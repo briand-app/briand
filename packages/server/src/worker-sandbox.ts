@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -448,7 +448,7 @@ export function buildNamespaceCommand(input: {
   command: readonly string[];
   uid: number;
   gid: number;
-  seccompPolicyPath: string;
+  seccompPolicyPath?: string;
 }): { executable: string; args: string[] } {
   return {
     executable: input.unsharePath,
@@ -469,7 +469,6 @@ export function buildNamespaceCommand(input: {
       '--no-new-privs',
       '--bounding-set=-all',
       '--inh-caps=-all',
-      `--seccomp-filter=${input.seccompPolicyPath}`,
       '--',
       ...input.command,
     ],
@@ -719,69 +718,72 @@ export async function executeHardenedSandbox(
     options.stagingDir ?? join(tmpdir(), `briand-sbx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
   );
   await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  try {
+    let execFile: string;
+    let execArgs: string[];
+    let ociConfig: Record<string, unknown> | undefined;
 
-  let execFile: string;
-  let execArgs: string[];
-  let ociConfig: Record<string, unknown> | undefined;
+    if (selected === 'gvisor-runsc') {
+      ociConfig = buildGvisorOciConfig({
+        workDir: resolvedWorkDir,
+        command,
+        env,
+        seccompPolicy,
+        uid,
+        gid,
+        memoryLimitMb,
+        maxPids,
+        maxOpenFiles,
+        maxFileSizeMb,
+      });
+      await writeFile(join(stagingDir, 'config.json'), JSON.stringify(ociConfig, null, 2), { mode: 0o600 });
+      execFile = runscPath;
+      execArgs = buildRunscArgs(stagingDir, `sbx-${options.profile}-${Date.now()}`);
+    } else {
+      const policyPath = join(stagingDir, 'seccomp.json');
+      await writeFile(policyPath, JSON.stringify(seccompPolicy, null, 2), { mode: 0o600 });
+      const built = buildNamespaceCommand({
+        unsharePath,
+        command,
+        uid,
+        gid,
+        seccompPolicyPath: policyPath,
+      });
+      execFile = built.executable;
+      execArgs = built.args;
+    }
 
-  if (selected === 'gvisor-runsc') {
-    ociConfig = buildGvisorOciConfig({
+    const plan: HardenedSandboxLaunchPlan = {
+      backend: selected,
+      profile: options.profile,
       workDir: resolvedWorkDir,
-      command,
+      executable: execFile,
+      args: execArgs,
       env,
       seccompPolicy,
+      ...(ociConfig ? { ociConfig } : {}),
+      userNamespacesDisabled: userNsDisabled,
+      maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, ...(options.forbiddenPaths ?? [])],
       uid,
       gid,
-      memoryLimitMb,
-      maxPids,
-      maxOpenFiles,
-      maxFileSizeMb,
-    });
-    await writeFile(join(stagingDir, 'config.json'), JSON.stringify(ociConfig, null, 2), { mode: 0o600 });
-    execFile = runscPath;
-    execArgs = buildRunscArgs(stagingDir, `sbx-${options.profile}-${Date.now()}`);
-  } else {
-    const policyPath = join(stagingDir, 'seccomp.json');
-    await writeFile(policyPath, JSON.stringify(seccompPolicy, null, 2), { mode: 0o600 });
-    const built = buildNamespaceCommand({
-      unsharePath,
-      command,
-      uid,
-      gid,
-      seccompPolicyPath: policyPath,
-    });
-    execFile = built.executable;
-    execArgs = built.args;
-  }
+    };
 
-  const plan: HardenedSandboxLaunchPlan = {
-    backend: selected,
-    profile: options.profile,
-    workDir: resolvedWorkDir,
-    executable: execFile,
-    args: execArgs,
-    env,
-    seccompPolicy,
-    ...(ociConfig ? { ociConfig } : {}),
-    userNamespacesDisabled: userNsDisabled,
-    maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, ...(options.forbiddenPaths ?? [])],
-    uid,
-    gid,
-  };
-
-  if (options.launcher) {
-    const overridden = options.launcher(plan);
-    return spawnBounded(
-      overridden.executable,
-      overridden.args,
-      resolvedWorkDir,
-      overridden.env,
-      selected,
-      options,
-      options.profile,
-    );
+    if (options.launcher) {
+      const overridden = options.launcher(plan);
+      return await spawnBounded(
+        overridden.executable,
+        overridden.args,
+        resolvedWorkDir,
+        overridden.env,
+        selected,
+        options,
+        options.profile,
+      );
+    }
+    return await spawnBounded(execFile, execArgs, resolvedWorkDir, env, selected, options, options.profile);
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
   }
-  return spawnBounded(execFile, execArgs, resolvedWorkDir, env, selected, options, options.profile);
 }
 
 /**

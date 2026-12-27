@@ -292,6 +292,7 @@ export class BackgroundJobQueue {
         .prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,0)
           ON CONFLICT(owner_did) DO UPDATE SET last_activity_at=MAX(background_owner_activity.last_activity_at,excluded.last_activity_at)`)
         .run(owner, now);
+      this.emitStateChange(owner, 'dream', { activityOnly: true });
     }
     const row = this.row(owner, id);
     this.event(row);

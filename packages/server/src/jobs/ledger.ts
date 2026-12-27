@@ -222,7 +222,16 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
   }
 
   disableSchedules(owner: string): void {
-    this.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE owner_did=?').run(this.now(), owner);
+    this.tx(() => {
+      const rows = this.db
+        .prepare('SELECT DISTINCT kind FROM background_schedules WHERE owner_did=? AND enabled=1')
+        .all(owner) as Array<{ kind: BackgroundJobKind }>;
+      this.db
+        .prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE owner_did=?')
+        .run(this.now(), owner);
+      if (rows.some(r => r.kind === 'routine.run')) this.emitStateChange(owner, 'routines');
+      if (rows.some(r => r.kind === 'memory.dream')) this.emitStateChange(owner, 'dream');
+    });
   }
 
   enqueueDueSchedules(): number {
@@ -232,6 +241,10 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
         .prepare('SELECT * FROM background_schedules WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at LIMIT 25')
         .all(now) as JobRow[];
       let enqueued = 0;
+      const emitScheduleDomain = (ownerDid: string, kind: BackgroundJobKind) => {
+        if (kind === 'routine.run') this.emitStateChange(ownerDid, 'routines');
+        else if (kind === 'memory.dream') this.emitStateChange(ownerDid, 'dream');
+      };
       for (const row of due) {
         try {
           const payload = this.unseal(row.owner_did, row.id, 'schedule', row.payload);
@@ -259,15 +272,18 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
           this.db
             .prepare('UPDATE background_schedules SET next_run_at=?,updated_at=? WHERE id=?')
             .run(next, now, row.id);
+          emitScheduleDomain(row.owner_did, row.kind);
           enqueued++;
         } catch (error) {
           if (error instanceof BackgroundJobError && error.code === 'JOB_QUOTA') {
             this.db
               .prepare('UPDATE background_schedules SET next_run_at=?,updated_at=? WHERE id=?')
               .run(now + 5_000, now, row.id);
+            emitScheduleDomain(row.owner_did, row.kind);
             continue;
           }
           this.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE id=?').run(now, row.id);
+          emitScheduleDomain(row.owner_did, row.kind);
           const code = error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW';
           console.warn(JSON.stringify({ event: 'job_schedule_disabled', id: row.id, code }));
         }

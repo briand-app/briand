@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Enbox } from '@enbox/api';
@@ -73,6 +73,8 @@ export interface DelegatedDwnSessionPoolOptions {
   now?: () => number;
   /** Only the isolated background service opts into writes. MCP pools stay read-only. */
   backgroundWrites?: boolean;
+  /** Optional parent directory for ephemeral agent temp dirs (RAM-only tmpfs inside TDX guests). */
+  tempRootDir?: string;
   additionalModules?: readonly ModulePermissionRequest[];
 }
 
@@ -319,7 +321,9 @@ export class DelegatedDwnSessionPool {
       if (staleDestroy) await staleDestroy;
       await this.pruneCacheIfNeeded(cacheKey);
       const dwnEndpoints = await this.selectedDwnEndpoints(input.ownerDid, session.dwnEndpoints);
-      tempDir = await mkdtemp(join(tmpdir(), 'enbox-mcp-delegate-'));
+      const tempRoot = this.options.tempRootDir ?? tmpdir();
+      await mkdir(tempRoot, { recursive: true, mode: 0o700 });
+      tempDir = await mkdtemp(join(tempRoot, 'enbox-mcp-delegate-'));
       agent = await this.createEphemeralAgent(tempDir, input.ownerDid, session.providerDid, backgroundWrites);
       const modules = this.buildModulePermissionRequests(input, backgroundWrites);
 

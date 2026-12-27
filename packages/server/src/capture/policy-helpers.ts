@@ -1,3 +1,4 @@
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
@@ -109,12 +110,18 @@ export function evaluateCandidateReviewPolicy(params: {
 export function requiredFileAccess(
   fileLinks: readonly CaptureFileLink[] | undefined,
   grantedModules: readonly string[] | undefined,
-  options?: { includeFileRead?: boolean; keepOriginalFiles?: boolean },
+  options?: { includeFileRead?: boolean; keepOriginalFiles?: boolean; confidential?: boolean },
 ): Record<string, AccessLevel> {
   const required: Record<string, AccessLevel> = {};
   const has = (uri: string) => Boolean(grantedModules?.includes(uri));
   if (options?.keepOriginalFiles || fileLinks?.some(link => link.kind === 'attachment')) {
-    if (!has(BRIAND_PROTOCOL_URI)) mergeAccessLevel(required, BRIAND_PROTOCOL_URI, 'read');
+    if (!has(BRIAND_PROTOCOL_URI) && !has(BRIAND_PRIVATE_PROTOCOL_URI)) {
+      const attachmentUri =
+        options?.confidential || process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
+          ? BRIAND_PRIVATE_PROTOCOL_URI
+          : BRIAND_PROTOCOL_URI;
+      mergeAccessLevel(required, attachmentUri, 'read');
+    }
     if (!has(FILES_PROTOCOL_URI)) mergeAccessLevel(required, FILES_PROTOCOL_URI, 'write');
   } else if (fileLinks?.length && options?.includeFileRead !== false && !has(FILES_PROTOCOL_URI)) {
     mergeAccessLevel(required, FILES_PROTOCOL_URI, 'read');

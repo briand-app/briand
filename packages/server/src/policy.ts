@@ -76,19 +76,28 @@ export class GuardedInferenceProvider implements InferenceProvider {
   readonly models?: Readonly<ModelRouting>;
   readonly guarded = true;
   readonly rawProvider: InferenceProvider;
-  private readonly protectedValues: string[];
+  private readonly staticProtectedValues: string[];
+  private readonly getProtectedValues?: () => readonly (string | undefined)[];
   constructor(
     private readonly provider: InferenceProvider,
     private readonly classifier: Classifier,
-    protectedValues: string[] = [],
+    protectedValues: readonly string[] | (() => readonly (string | undefined)[]) = [],
   ) {
     this.model = provider.model;
     this.models = provider.models;
     this.rawProvider = provider;
-    this.protectedValues = expandProtectedSecrets(protectedValues);
+    if (typeof protectedValues === 'function') {
+      this.staticProtectedValues = [];
+      this.getProtectedValues = protectedValues;
+    } else {
+      this.staticProtectedValues = expandProtectedSecrets(protectedValues);
+    }
   }
   private containsSecret(value: unknown) {
-    return containsProtectedSecret(value, this.protectedValues);
+    const activeSecrets = this.getProtectedValues
+      ? expandProtectedSecrets(this.getProtectedValues())
+      : this.staticProtectedValues;
+    return containsProtectedSecret(value, activeSecrets);
   }
   private session(signal?: AbortSignal) {
     const audit: Audit = { version: SAFETY_POLICY_VERSION, model: '', decisions: [], usage: zeroUsage() };

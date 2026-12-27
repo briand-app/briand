@@ -48,6 +48,7 @@ interface DomainSyncSlot {
   lastSnapshot?: string;
   dirty: boolean;
   activityOnly: boolean;
+  retryAttempts: number;
   timer?: ReturnType<typeof setTimeout>;
   inFlight?: Promise<void>;
 }
@@ -94,10 +95,10 @@ export class ConfidentialDwnStateSync {
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
     this.activityDebounceMs = Math.max(this.debounceMs, options.activityDebounceMs ?? ACTIVITY_DEBOUNCE_MS);
     this.slots = {
-      routines: { dirty: false, activityOnly: false },
-      briefings: { dirty: false, activityOnly: false },
-      dream: { dirty: false, activityOnly: false },
-      'notification-prefs': { dirty: false, activityOnly: false },
+      routines: { dirty: false, activityOnly: false, retryAttempts: 0 },
+      briefings: { dirty: false, activityOnly: false, retryAttempts: 0 },
+      dream: { dirty: false, activityOnly: false, retryAttempts: 0 },
+      'notification-prefs': { dirty: false, activityOnly: false, retryAttempts: 0 },
     };
   }
 
@@ -388,8 +389,20 @@ export class ConfidentialDwnStateSync {
       const committed = await this.commitSnapshotWithCasRetry(domain, slot, key, payload);
       if (committed) {
         slot.lastSnapshot = snapshot;
+        slot.retryAttempts = 0;
       } else {
+        slot.dirty = true;
         this.warn('STATE_PERSIST_FAILED');
+        if (!this.disposed && !slot.timer) {
+          const delay = Math.min(30_000, Math.max(250, this.debounceMs || 250) * 2 ** Math.min(slot.retryAttempts, 6));
+          slot.retryAttempts += 1;
+          slot.timer = setTimeout(() => {
+            slot.timer = undefined;
+            void this.triggerDomainWrite(domain);
+          }, delay);
+          slot.timer.unref?.();
+        }
+        break;
       }
     }
   }

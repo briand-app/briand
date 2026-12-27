@@ -238,6 +238,19 @@ export async function executeOutboxWrite(
       throw new BackgroundDwnError(options.recordConflictMessage, 'BACKGROUND_RECORD_CONFLICT', 409);
     }
     assertActive();
+    if (ctx.onBeforeSend) {
+      await ctx.onBeforeSend({
+        operationId,
+        kind,
+        module,
+        path,
+        recordId: prepared.record_id,
+        expectedDataCid: prepared.expected_data_cid,
+        targetDataCid: prepared.data_cid,
+        digest: prepared.digest,
+        ...(sourceJobId ? { sourceJobId } : {}),
+      });
+    }
     let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
     try {
       sent = isDelete

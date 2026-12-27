@@ -44,6 +44,8 @@ import {
 } from './confidential-worker-runtime.js';
 import { BackgroundJobLedger } from './jobs/index.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
+import { GuardedInferenceProvider } from './policy.js';
+import type { SafetyChecker } from './safety-classifier.js';
 import { createConfidentialChannel } from './confidential-channel.js';
 import { decodeBase64Url } from './confidential-channel.js';
 import { dreamScheduleId } from './dream/service.js';
@@ -248,6 +250,8 @@ async function bootAndBindRuntime(input: {
   inference?: ConfidentialInferenceAdapter;
   queueClient?: ConfidentialQueueClient;
   semanticIndex?: MemorySemanticIndex;
+  safety?: SafetyChecker;
+  dwnBackendOverrides?: Partial<ConfidentialDwnBackend>;
   pollMs?: number;
 }) {
   const workDir = await mkdtemp(join(tmpdir(), 'briand-state-rt-'));
@@ -260,9 +264,10 @@ async function bootAndBindRuntime(input: {
     manifest: TEST_MANIFEST,
     quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
     inference: input.inference ?? makeMockInference(),
-    dwnBackend: input.store.asBackend(),
+    dwnBackend: input.store.asBackend(input.dwnBackendOverrides),
     queueClient: input.queueClient,
     semanticIndex: input.semanticIndex,
+    safety: input.safety,
     pollMs: input.pollMs ?? 40,
     webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
     nowMs: input.nowMs,
@@ -825,6 +830,294 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       );
       // Confirm every stored record stayed strictly under BRIAND_PRIVATE_PROTOCOL_URI!
       assert.ok([...store.records.values()].every(r => r.module === BRIAND_PRIVATE_PROTOCOL_URI));
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('Test 8: emits activity/schedule state changes, retries failed drainDomain writes on flush, and orders shutdown flush before worker_drain_complete', async () => {
+    const events: Array<{ domain: string; activityOnly?: boolean }> = [];
+    const ledger = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: Buffer.alloc(32, 9),
+      now: () => NOW_MS,
+      onStateChange: (_owner, domain, meta) => events.push({ domain, activityOnly: meta?.activityOnly }),
+    });
+    try {
+      // 1. insertJob emits dream { activityOnly: true } for activity job kinds.
+      ledger.enqueue({
+        ownerDid: OWNER_DID,
+        kind: 'assistant.turn',
+        title: 'Activity ping',
+        input: { text: 'hello' },
+        idempotencyKey: 'act-emit-1',
+      });
+      assert.ok(events.some(e => e.domain === 'dream' && e.activityOnly === true));
+
+      // 2. enqueueDueSchedules emits routines / dream on next_run_at advance and disableSchedules emits both.
+      ledger.upsertSchedule({
+        ownerDid: OWNER_DID,
+        id: 'sched-r-1',
+        kind: 'routine.run',
+        title: 'Daily routine',
+        input: { routineId: 'missing-routine' },
+        intervalMs: 3_600_000,
+        enabled: true,
+        nextRunAt: NOW_MS - 1_000,
+      });
+      ledger.upsertSchedule({
+        ownerDid: OWNER_DID,
+        id: dreamScheduleId(OWNER_DID),
+        kind: 'memory.dream',
+        title: 'Dream',
+        input: { trigger: 'schedule', mode: 'auto' },
+        intervalMs: 12 * 3_600_000,
+        enabled: true,
+        nextRunAt: NOW_MS - 1_000,
+      });
+      events.length = 0;
+      assert.equal(ledger.enqueueDueSchedules(), 2);
+      assert.ok(events.some(e => e.domain === 'routines'));
+      assert.ok(events.some(e => e.domain === 'dream'));
+
+      events.length = 0;
+      ledger.disableSchedules(OWNER_DID);
+      assert.ok(events.some(e => e.domain === 'routines'));
+      assert.ok(events.some(e => e.domain === 'dream'));
+
+      // 3. drainDomain restores dirty=true, schedules retry, and breaks on !committed so flush() retries on shutdown.
+      const store = new FakePrivateDwnStore();
+      let failWrites = true;
+      let commitAttempts = 0;
+      const warnings: string[] = [];
+      const sync = new ConfidentialDwnStateSync({
+        ownerDid: OWNER_DID,
+        ledger,
+        nowMs: () => NOW_MS,
+        debounceMs: 60_000,
+        onWarning: code => warnings.push(code),
+        dwnBackend: {
+          execute: async (op, assertActive) => {
+            if (op.operation === 'commit') {
+              commitAttempts += 1;
+              if (failWrites) throw new Error('dwn offline');
+            }
+            return store.asBackend().execute(op, assertActive);
+          },
+        },
+      });
+      try {
+        ledger.setNotificationPreferences(OWNER_DID, { notifyRoutineBriefing: false });
+        sync.markDirty('notification-prefs');
+        await sync.flush(1_000);
+        assert.equal(commitAttempts, 1);
+        assert.ok(warnings.includes('STATE_PERSIST_FAILED'));
+
+        // Next flush retries cleanly without dropping the dirty domain!
+        failWrites = false;
+        await sync.flush(1_000);
+        assert.equal(commitAttempts, 2);
+        assert.ok(
+          [...store.records.values()].some(
+            r => (r.data as { key?: string }).key === STATE_KEY_BY_DOMAIN['notification-prefs'],
+          ),
+        );
+      } finally {
+        sync.dispose();
+      }
+    } finally {
+      ledger.close();
+    }
+
+    // 4. initiateShutdown flushes stateSync BEFORE dwnBackend.zeroize() and emits worker_drain_complete AFTER flush.
+    const order: string[] = [];
+    const store2 = new FakePrivateDwnStore();
+    const baseBackend = store2.asBackend();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-shutdown-order',
+      store: store2,
+      kUser,
+      nowMs: () => NOW_MS,
+      inference: makeMockInference(),
+      dwnBackendOverrides: {
+        execute: async (op, assertActive) => {
+          if (op.operation === 'commit') order.push('state_flush_commit');
+          return baseBackend.execute(op, assertActive);
+        },
+        zeroize: async () => {
+          order.push('dwn_zeroize');
+        },
+      },
+    });
+    const origSend = rt.harness.sent;
+    const drainWatcher = setInterval(() => {
+      if (origSend.some(m => m.type === 'worker_drain_complete') && !order.includes('worker_drain_complete')) {
+        order.push('worker_drain_complete');
+      }
+    }, 1);
+    try {
+      const ws = rt.runtime.getWorkspace()!;
+      ws.coordinator.jobs.setNotificationPreferences(OWNER_DID, { notifyRoutineBriefing: false });
+      await rt.runtime.initiateShutdown('explicit_stop');
+      clearInterval(drainWatcher);
+      if (origSend.some(m => m.type === 'worker_drain_complete') && !order.includes('worker_drain_complete')) {
+        order.push('worker_drain_complete');
+      }
+      const flushIdx = order.indexOf('state_flush_commit');
+      const zeroIdx = order.indexOf('dwn_zeroize');
+      const drainIdx = order.indexOf('worker_drain_complete');
+      assert.ok(flushIdx >= 0, `expected state_flush_commit in ${JSON.stringify(order)}`);
+      assert.ok(zeroIdx > flushIdx, `expected dwn_zeroize after state_flush_commit in ${JSON.stringify(order)}`);
+      assert.ok(drainIdx > zeroIdx, `expected worker_drain_complete after dwn_zeroize in ${JSON.stringify(order)}`);
+    } finally {
+      clearInterval(drainWatcher);
+      await rt.cleanup();
+    }
+  });
+
+  it('Test 9: wraps confidential inference in GuardedInferenceProvider so safety.check runs for chat, routine, and memory dream and blocks dynamic secrets', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const safetyStages: string[] = [];
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-guarded-01',
+      store,
+      kUser,
+      nowMs: () => NOW_MS,
+      safety: {
+        async check(input) {
+          safetyStages.push(input.stage);
+          return {
+            allowed: true,
+            categories: [],
+            model: 'tinfoil-safety',
+            version: 'test-1',
+            durationMs: 1,
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          };
+        },
+      },
+      inference: makeMockInference(
+        JSON.stringify({
+          triggered: true,
+          headline: 'Guarded Check',
+          summary: 'Checked safely',
+          markdown: 'Safe output',
+          operations: [],
+        }),
+      ),
+      pollMs: 25,
+    });
+    try {
+      const ws = rt.runtime.getWorkspace()!;
+      assert.equal(ws.inference?.guarded, true);
+
+      // 1. Chat turn triggers safety.check.
+      const beforeChat = safetyStages.length;
+      const chatJob = ws.coordinator.jobs.enqueue({
+        ownerDid: OWNER_DID,
+        kind: 'assistant.turn',
+        title: 'Guarded chat',
+        input: { text: 'Hello guarded world', conversationKey: 'conv_guarded_key_0001' },
+        idempotencyKey: 'guarded-chat-1',
+      });
+      for (let i = 0; i < 60; i += 1) {
+        const cur = ws.coordinator.jobs.get(OWNER_DID, chatJob.id);
+        if (cur.status === 'succeeded' || cur.status === 'failed') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.ok(safetyStages.length > beforeChat, 'expected safety.check() calls for chat turn');
+
+      // 2. Routine execution triggers safety.check.
+      const beforeRoutine = safetyStages.length;
+      const routine = ws.routines.create(OWNER_DID, {
+        name: 'Guarded Watch',
+        kind: 'briefing',
+        prompt: 'Check guarded notes',
+        cadence: 'daily',
+        allowWebSearch: false,
+        stageReviews: true,
+        notifyPush: false,
+        enabled: true,
+      });
+      const rJob = ws.routines.runNow(OWNER_DID, routine.id, 'guarded-routine-1');
+      for (let i = 0; i < 60; i += 1) {
+        const cur = ws.coordinator.jobs.get(OWNER_DID, rJob.id);
+        if (cur.status === 'succeeded' || cur.status === 'failed') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.equal(ws.coordinator.jobs.get(OWNER_DID, rJob.id).status, 'succeeded');
+      assert.ok(safetyStages.length > beforeRoutine, 'expected safety.check() calls for routine.run');
+
+      // 3. Memory dream triggers safety.check (seed 2 memories so dream invokes inference.generate()).
+      for (let i = 1; i <= 2; i += 1) {
+        await ws.data(OWNER_DID, {
+          operation: 'commit',
+          module: BRIAND_PROTOCOL_URI,
+          path: 'memory',
+          operationId: `op-guarded-mem-${i}`,
+          data: {
+            content: i === 1 ? 'Prefers pour-over coffee in the morning' : 'Likes brewing filter coffee at 7am',
+            category: 'preference',
+            status: 'confirmed',
+            confidence: 0.9,
+            createdAt: new Date(NOW_MS).toISOString(),
+            updatedAt: new Date(NOW_MS).toISOString(),
+          },
+        });
+      }
+      const beforeDream = safetyStages.length;
+      const dreamJob = ws.memoryDream.runNow(OWNER_DID, 'guarded-dream-1', 'auto');
+      for (let i = 0; i < 60; i += 1) {
+        const cur = ws.coordinator.jobs.get(OWNER_DID, dreamJob.id);
+        if (cur.status === 'succeeded' || cur.status === 'failed') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.equal(ws.coordinator.jobs.get(OWNER_DID, dreamJob.id).status, 'succeeded');
+      assert.ok(safetyStages.length > beforeDream, 'expected safety.check() calls for memory.dream');
+
+      // 4. Dynamic protected secret getter blocks braveApiKey supplied after construction.
+      let dynamicBraveKey: string | undefined;
+      const dynamicGuarded = new GuardedInferenceProvider(
+        {
+          model: 'test-model',
+          run: async () => ({
+            content: `Leak: ${dynamicBraveKey ?? ''}`,
+            reasoningDetails: [],
+            toolRuns: [],
+            sources: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'test-model',
+            durationMs: 1,
+            generationIds: [],
+            finishReason: 'stop',
+          }),
+          generate: async () => ({
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'test-model',
+            finishReason: 'stop',
+          }),
+        },
+        {
+          async check() {
+            return {
+              allowed: true,
+              categories: [],
+              model: 'tinfoil-safety',
+              version: 'test-1',
+              durationMs: 1,
+              usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            };
+          },
+        },
+        () => [dynamicBraveKey],
+      );
+      dynamicBraveKey = 'BSA_dynamic_secret_token_987654321';
+      const blocked = await dynamicGuarded.run({ messages: [{ role: 'user', content: 'Say hi' }] });
+      assert.equal(blocked.finishReason, 'policy_blocked');
     } finally {
       await rt.cleanup();
     }

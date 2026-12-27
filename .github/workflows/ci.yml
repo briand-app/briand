@@ -249,3 +249,64 @@ jobs:
 
       - name: Run microapp runtime & verification tests
         run: bun run --filter @briand/server test:bucket -- --bucket=microapps-runtime
+
+  test-confidential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/mcp-ingress/go.mod
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run shared confidential protocol, attestation, and channel tests
+        run: >-
+          node --import tsx --test
+          packages/shared/src/briand-private-protocol.test.ts
+          packages/shared/src/confidential-attestation.test.ts
+          packages/shared/src/confidential-channel.test.ts
+
+      - name: Run TDX verifier WASM tests
+        run: node --import tsx --test packages/tdx-verifier/src/wasm.test.ts
+
+      - name: Run Key Locker tests
+        run: node --import tsx --test packages/key-locker/src/key-locker.test.ts
+
+      - name: Run confidential web tests
+        run: bun test apps/web/tests/confidential.test.ts
+
+      - name: Build confidential web bundle with pinned manifest key
+        env:
+          VITE_CONFIDENTIAL_MODE: "1"
+          VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"ci-pin","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}}]'
+        run: bun run --filter @briand/web build:private
+
+      - name: Verify standard web build emits zero WASM files
+        run: |
+          bun run build:web
+          WASM_COUNT=$(find apps/web/dist/assets -maxdepth 2 -name '*.wasm' | wc -l)
+          echo "Found $WASM_COUNT .wasm files in standard apps/web/dist/assets"
+          test "$WASM_COUNT" -eq 0
+
+      - name: Run Go mcp-ingress tests
+        run: (cd packages/mcp-ingress && go test ./...)
