@@ -4101,4 +4101,153 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('skips actively in-flight checkpoints during reconcileCheckpoints and still reconciles failed writes', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-inflight-cp-'));
+    const ownerDid = 'did:dht:inflight_cp_01';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const savedCheckpoints: Array<Parameters<ConfidentialQueueClient['putCheckpoint']>[0]> = [];
+    const confirmed: string[] = [];
+    let releaseFirstWrite!: () => void;
+    let firstWriteStarted!: () => void;
+    let releaseSecondWrite!: () => void;
+    let secondWriteStarted!: () => void;
+    let callCount = 0;
+
+    const firstStartedPromise = new Promise<void>(resolve => {
+      firstWriteStarted = resolve;
+    });
+    const firstReleasePromise = new Promise<void>(resolve => {
+      releaseFirstWrite = resolve;
+    });
+    const secondStartedPromise = new Promise<void>(resolve => {
+      secondWriteStarted = resolve;
+    });
+    const secondReleasePromise = new Promise<void>(resolve => {
+      releaseSecondWrite = resolve;
+    });
+
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-inflight-cp-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-inflight-cp-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient: {
+        putCheckpoint: async cp => {
+          savedCheckpoints.push(cp);
+          return { ok: true };
+        },
+        confirmCheckpoint: async ({ jobId }) => {
+          confirmed.push(jobId);
+          return { ok: true };
+        },
+        putResult: async () => ({ ok: true }),
+        putError: async () => ({ ok: true }),
+        postEvent: async () => ({ ok: true }),
+      },
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'missing' };
+        },
+        async execute(op) {
+          if (op.operation !== 'commit') return { records: [] };
+          callCount += 1;
+          if (callCount === 1) {
+            firstWriteStarted();
+            await firstReleasePromise;
+            return { committed: true, recordId: 'rec-inflight-1', dataCid: 'cid-inflight-1' };
+          }
+          secondWriteStarted();
+          await secondReleasePromise;
+          throw new Error('simulated remote write drop');
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-inflight-cp-1', 'dv_inflight1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_inflight1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-inflight-cp-1',
+        deviceId: 'dv_inflight1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const coord = (runtime as unknown as { coordinator: ConfidentialWorkerCoordinator }).coordinator;
+      const firstPromise = coord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'op-inflight-1',
+        sourceJobId: 'job-inflight-01',
+        data: { text: 'hello' },
+      });
+      await firstStartedPromise;
+      assert.equal(savedCheckpoints.length, 1);
+      assert.equal(coord.isOperationInFlight('op-inflight-1'), true);
+
+      // Reconciling while the save is still running must skip it (no false safe_to_retry banner).
+      const duringFirst = await runtime.reconcileCheckpoints([savedCheckpoints[0]!.envelope]);
+      assert.deepEqual(duringFirst, []);
+
+      // Once the first write succeeds, it clears cleanly and is no longer marked in-flight.
+      releaseFirstWrite();
+      const firstResult = await firstPromise;
+      assert.equal(firstResult.committed, true);
+      assert.equal(coord.isOperationInFlight('op-inflight-1'), false);
+      assert.deepEqual(confirmed, ['job-inflight-01']);
+
+      // A second write that fails in executeDwn must clear its in-flight mark so reconcile DOES report safe_to_retry.
+      const secondPromise = coord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'op-inflight-2',
+        sourceJobId: 'job-inflight-02',
+        data: { text: 'world' },
+      });
+      await secondStartedPromise;
+      assert.equal(savedCheckpoints.length, 2);
+      assert.deepEqual(await runtime.reconcileCheckpoints([savedCheckpoints[1]!.envelope]), []);
+
+      releaseSecondWrite();
+      await assert.rejects(secondPromise, /simulated remote write drop/);
+      assert.equal(coord.isOperationInFlight('op-inflight-2'), false);
+
+      const afterFailure = await runtime.reconcileCheckpoints([savedCheckpoints[1]!.envelope]);
+      assert.equal(afterFailure.length, 1);
+      assert.equal(afterFailure[0]!.state, 'safe_to_retry');
+      assert.equal(afterFailure[0]!.operationId, 'op-inflight-2');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

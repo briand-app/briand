@@ -2181,6 +2181,10 @@ export class ConfidentialWorkerRuntime {
         continue;
       }
 
+      if (this.coordinator?.isOperationInFlight(state.operationId)) {
+        continue;
+      }
+
       const probe = await this.dwnBackend.probeRecordVersion(state.module, state.path, state.recordId);
       if (probe.status === 'permission_denied') {
         outcomes.push({

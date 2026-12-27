@@ -1613,4 +1613,120 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       ledger.close();
     }
   });
+
+  it('rebuilds local snapshot right before 3-way merge so edits during a 409 conflict are not lost', async () => {
+    const ownerDid = 'did:dht:merge_during_conflict_01';
+    const store = new FakePrivateDwnStore();
+    const baseBackend = store.asBackend();
+    const mkRoutine = (id: string, name: string, updatedMs = NOW_MS) => ({
+      id,
+      ownerDid,
+      name,
+      kind: 'briefing' as const,
+      prompt: `Prompt ${name}`,
+      cadence: 'daily' as const,
+      hourLocal: 9,
+      timeZone: 'UTC',
+      modules: [],
+      allowWebSearch: false,
+      stageReviews: true,
+      notifyPush: false,
+      enabled: true,
+      createdAt: new Date(NOW_MS - 10_000).toISOString(),
+      updatedAt: new Date(updatedMs).toISOString(),
+    });
+    const seedRes = await baseBackend.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-mid-conflict',
+        tags: { key: STATE_KEY_BY_DOMAIN.routines },
+        data: {
+          key: STATE_KEY_BY_DOMAIN.routines,
+          value: {
+            schemaVersion: 1,
+            routines: [mkRoutine('rt-keep', 'Keep'), mkRoutine('rt-delete-local', 'Delete locally mid-conflict')],
+            schedules: [],
+          },
+          updatedAt: new Date(NOW_MS).toISOString(),
+        },
+      },
+      () => {},
+    );
+
+    const ledger = new BackgroundJobLedger({ path: ':memory:', secret: 'x'.repeat(32), now: () => NOW_MS });
+    let injectedConflict = false;
+    const sync = new ConfidentialDwnStateSync({
+      ownerDid,
+      dwnBackend: {
+        execute: async (op, assertActive, hooks) => {
+          if (op.operation === 'commit' && !injectedConflict) {
+            injectedConflict = true;
+            // Remote concurrently adds rt-remote-added.
+            const current = store.records.get(seedRes.recordId!)!;
+            await baseBackend.execute(
+              {
+                operation: 'commit',
+                module: BRIAND_PRIVATE_PROTOCOL_URI,
+                path: 'catalog',
+                operationId: 'remote-mid-conflict-add',
+                recordId: current.id,
+                expectedDataCid: current.dataCid,
+                tags: { key: STATE_KEY_BY_DOMAIN.routines },
+                data: {
+                  key: STATE_KEY_BY_DOMAIN.routines,
+                  value: {
+                    schemaVersion: 1,
+                    routines: [
+                      mkRoutine('rt-keep', 'Keep'),
+                      mkRoutine('rt-delete-local', 'Delete locally mid-conflict'),
+                      mkRoutine('rt-remote-added', 'Remote Added', NOW_MS + 1000),
+                    ],
+                    schedules: [],
+                  },
+                  updatedAt: new Date(NOW_MS + 1000).toISOString(),
+                },
+              },
+              () => {},
+            );
+            // Local user ALSO adds rt-added-mid-conflict AND deletes rt-delete-local while this write is in flight.
+            ledger.upsertRoutine(ownerDid, mkRoutine('rt-added-mid-conflict', 'Added Mid Conflict', NOW_MS + 1500));
+            ledger.deleteRoutine(ownerDid, 'rt-delete-local');
+            throw Object.assign(new Error('conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+          }
+          return baseBackend.execute(op, assertActive, hooks);
+        },
+      },
+      ledger,
+      nowMs: () => NOW_MS + 2000,
+      debounceMs: 5,
+    });
+    try {
+      assert.equal(await sync.hydrate(), true);
+      ledger.upsertRoutine(ownerDid, mkRoutine('rt-initial-local', 'Initial Local', NOW_MS + 500));
+      sync.markDirty('routines');
+      await sync.flush(2_000);
+
+      const finalData = store.records.get(seedRes.recordId!)?.data as {
+        value: { routines: Array<{ id: string }> };
+      };
+      assert.deepEqual(finalData.value.routines.map(r => r.id).sort(), [
+        'rt-added-mid-conflict',
+        'rt-initial-local',
+        'rt-keep',
+        'rt-remote-added',
+      ]);
+      assert.deepEqual(
+        ledger
+          .listRoutines(ownerDid)
+          .map(r => r.id)
+          .sort(),
+        ['rt-added-mid-conflict', 'rt-initial-local', 'rt-keep', 'rt-remote-added'],
+      );
+    } finally {
+      sync.dispose();
+      ledger.close();
+    }
+  });
 });

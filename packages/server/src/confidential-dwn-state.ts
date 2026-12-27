@@ -830,13 +830,15 @@ export class ConfidentialDwnStateSync {
                 this.warn('STATE_CONFLICT_VERSION_UNSUPPORTED');
                 return { committed: false, blocked: true };
               }
-              this.mergeConflictAndApply(domain, slot.baseValue, currentValue, remoteValue);
+              const latestLocal = this.buildDomainValue(domain);
+              this.mergeConflictAndApply(domain, slot.baseValue, latestLocal, remoteValue);
               slot.baseValue = structuredClone(remoteValue);
               currentValue = this.buildDomainValue(domain);
             } else {
               slot.recordId = undefined;
               slot.dataCid = undefined;
               slot.baseValue = undefined;
+              currentValue = this.buildDomainValue(domain);
             }
             continue;
           } catch {

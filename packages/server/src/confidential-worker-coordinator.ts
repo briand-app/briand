@@ -55,6 +55,7 @@ export class ConfidentialWorkerCoordinator {
   readonly jobRunner: BackgroundJobRunner;
   private readonly ledgerSecret: Buffer;
   private readonly jobWriteChains = new Map<string, Promise<void>>();
+  private readonly inFlightOperations = new Set<string>();
   private closed = false;
 
   constructor(private readonly options: ConfidentialCoordinatorOptions) {
@@ -89,6 +90,10 @@ export class ConfidentialWorkerCoordinator {
         403,
       );
     }
+  }
+
+  isOperationInFlight(operationId: string): boolean {
+    return this.inFlightOperations.has(operationId);
   }
 
   private async withJobWriteLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
@@ -153,76 +158,89 @@ export class ConfidentialWorkerCoordinator {
     };
 
     const runOperation = async (): Promise<BackgroundDataResult> => {
-      assertActive();
-      if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
-        const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
-        const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
-        const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
-        const expectedCid =
-          'expectedDataCid' in request && typeof request.expectedDataCid === 'string' ? request.expectedDataCid : null;
-        const digest = createHash('sha256').update(canonicalJson(request)).digest('hex');
-        const targetDataCid =
-          meta.kind === 'write' && 'data' in request && request.data !== undefined
-            ? await Cid.computeDagPbCidFromBytes(Buffer.from(JSON.stringify(request.data)))
-            : '';
-        await this.options.onBeforeDwnWrite({
-          operationId,
-          jobId,
-          kind: meta.kind === 'delete' ? 'delete' : 'write',
-          module: moduleUri,
-          path: pathVal,
-          recordId,
-          expectedDataCid: expectedCid,
-          targetDataCid,
-          digest,
-          createdAt: new Date(now()).toISOString(),
-        });
-        preparedCheckpoints.push({ operationId, jobId });
+      const trackedInFlightOps: string[] = [];
+      try {
+        assertActive();
+        if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
+          const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
+          const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
+          const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
+          const expectedCid =
+            'expectedDataCid' in request && typeof request.expectedDataCid === 'string'
+              ? request.expectedDataCid
+              : null;
+          const digest = createHash('sha256').update(canonicalJson(request)).digest('hex');
+          const targetDataCid =
+            meta.kind === 'write' && 'data' in request && request.data !== undefined
+              ? await Cid.computeDagPbCidFromBytes(Buffer.from(JSON.stringify(request.data)))
+              : '';
+          this.inFlightOperations.add(operationId);
+          trackedInFlightOps.push(operationId);
+          await this.options.onBeforeDwnWrite({
+            operationId,
+            jobId,
+            kind: meta.kind === 'delete' ? 'delete' : 'write',
+            module: moduleUri,
+            path: pathVal,
+            recordId,
+            expectedDataCid: expectedCid,
+            targetDataCid,
+            digest,
+            createdAt: new Date(now()).toISOString(),
+          });
+          preparedCheckpoints.push({ operationId, jobId });
+          try {
+            assertActive();
+          } catch (err) {
+            await clearCheckpointsBestEffort(preparedCheckpoints);
+            throw err;
+          }
+        }
+
+        const hooks: BackgroundDwnExecuteHooks | undefined =
+          this.options.supportsPreparedCheckpoint && this.options.onBeforeDwnWrite
+            ? {
+                onBeforeSend: async cp => {
+                  const resolvedJobId =
+                    cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
+                  this.inFlightOperations.add(cp.operationId);
+                  trackedInFlightOps.push(cp.operationId);
+                  preparedCheckpoints.push({ operationId: cp.operationId, jobId: resolvedJobId });
+                  await this.options.onBeforeDwnWrite!({
+                    operationId: cp.operationId,
+                    jobId: resolvedJobId,
+                    kind: cp.kind,
+                    module: cp.module,
+                    path: cp.path,
+                    recordId: cp.recordId,
+                    expectedDataCid: cp.expectedDataCid,
+                    targetDataCid: cp.targetDataCid,
+                    digest: cp.digest,
+                    createdAt: new Date(now()).toISOString(),
+                  });
+                },
+              }
+            : undefined;
+
+        let result: BackgroundDataResult;
         try {
-          assertActive();
+          result = await this.options.executeDwn(request, assertActive, hooks);
         } catch (err) {
-          await clearCheckpointsBestEffort(preparedCheckpoints);
+          if (isMutating && preparedCheckpoints.length > 0 && (err as { unsent?: unknown })?.unsent === true) {
+            await clearCheckpointsBestEffort(preparedCheckpoints);
+          }
           throw err;
         }
-      }
 
-      const hooks: BackgroundDwnExecuteHooks | undefined =
-        this.options.supportsPreparedCheckpoint && this.options.onBeforeDwnWrite
-          ? {
-              onBeforeSend: async cp => {
-                const resolvedJobId =
-                  cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
-                preparedCheckpoints.push({ operationId: cp.operationId, jobId: resolvedJobId });
-                await this.options.onBeforeDwnWrite!({
-                  operationId: cp.operationId,
-                  jobId: resolvedJobId,
-                  kind: cp.kind,
-                  module: cp.module,
-                  path: cp.path,
-                  recordId: cp.recordId,
-                  expectedDataCid: cp.expectedDataCid,
-                  targetDataCid: cp.targetDataCid,
-                  digest: cp.digest,
-                  createdAt: new Date(now()).toISOString(),
-                });
-              },
-            }
-          : undefined;
-
-      let result: BackgroundDataResult;
-      try {
-        result = await this.options.executeDwn(request, assertActive, hooks);
-      } catch (err) {
-        if (isMutating && preparedCheckpoints.length > 0 && (err as { unsent?: unknown })?.unsent === true) {
+        if (isMutating && preparedCheckpoints.length > 0) {
           await clearCheckpointsBestEffort(preparedCheckpoints);
         }
-        throw err;
+        return result;
+      } finally {
+        for (const opId of trackedInFlightOps) {
+          this.inFlightOperations.delete(opId);
+        }
       }
-
-      if (isMutating && preparedCheckpoints.length > 0) {
-        await clearCheckpointsBestEffort(preparedCheckpoints);
-      }
-      return result;
     };
 
     return isMutating ? this.withJobWriteLock(jobId, runOperation) : runOperation();
@@ -302,6 +320,7 @@ export class ConfidentialWorkerCoordinator {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.inFlightOperations.clear();
     await this.jobRunner.close();
     try {
       this.jobs.close();
