@@ -94,6 +94,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
       .prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,0)
         ON CONFLICT(owner_did) DO UPDATE SET last_activity_at=MAX(background_owner_activity.last_activity_at,excluded.last_activity_at)`)
       .run(clean, at);
+    this.emitStateChange(clean, 'dream', { activityOnly: true });
   }
 
   recordDreamCompleted(owner: string, at = this.now(), dreamMeta?: DreamRunMeta): void {
@@ -105,6 +106,33 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
           last_dream_at=MAX(background_owner_activity.last_dream_at,excluded.last_dream_at),
           dream_state=COALESCE(excluded.dream_state,background_owner_activity.dream_state)`)
       .run(clean, at, at, sealed);
+    this.emitStateChange(clean, 'dream');
+  }
+
+  /** Restores exact persisted activity & dream timestamps without forcing `lastActivityAt >= lastDreamAt`. */
+  restoreOwnerActivity(
+    owner: string,
+    state: { lastActivityAt: number; lastDreamAt: number; dreamMeta?: DreamRunMeta },
+  ): void {
+    const clean = boundedText(owner, 'owner', 2048);
+    const lastActivityAt =
+      typeof state.lastActivityAt === 'number' && Number.isFinite(state.lastActivityAt) && state.lastActivityAt > 0
+        ? Math.floor(state.lastActivityAt)
+        : 0;
+    const lastDreamAt =
+      typeof state.lastDreamAt === 'number' && Number.isFinite(state.lastDreamAt) && state.lastDreamAt > 0
+        ? Math.floor(state.lastDreamAt)
+        : 0;
+    const sealed = state.dreamMeta ? this.seal(clean, 'dream-state', 'dream-state', state.dreamMeta) : null;
+    this.db
+      .prepare(
+        `INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at,dream_state) VALUES(?,?,?,?)
+         ON CONFLICT(owner_did) DO UPDATE SET
+           last_activity_at=excluded.last_activity_at,
+           last_dream_at=excluded.last_dream_at,
+           dream_state=excluded.dream_state`,
+      )
+      .run(clean, lastActivityAt, lastDreamAt, sealed);
   }
 
   getOwnerActivity(owner: string): { lastActivityAt: number; lastDreamAt: number; dreamMeta?: DreamRunMeta } {
@@ -176,6 +204,8 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
           existing?.created_at ?? now,
           now,
         );
+      if (input.kind === 'routine.run') this.emitStateChange(input.ownerDid, 'routines');
+      else if (input.kind === 'memory.dream') this.emitStateChange(input.ownerDid, 'dream');
       return this.listSchedules(input.ownerDid).find(s => s.id === input.id)!;
     });
   }
@@ -280,6 +310,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
           createdMs,
           now,
         );
+      this.emitStateChange(owner, 'routines');
       return stored;
     });
   }
@@ -288,6 +319,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
     return this.tx(() => {
       const deleted = this.deleteOwnedRow('background_routines', owner, id);
       if (scheduleId) this.deleteOwnedRow('background_schedules', owner, scheduleId);
+      if (deleted) this.emitStateChange(owner, 'routines');
       return deleted;
     });
   }
@@ -329,6 +361,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
            )`,
         )
         .run(owner, owner, MAX_BRIEFINGS_PER_OWNER);
+      this.emitStateChange(owner, 'briefings');
       return stored;
     });
   }
@@ -344,6 +377,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
         this.db
           .prepare('UPDATE background_routine_briefings SET read_at=? WHERE owner_did=? AND id=?')
           .run(now, owner, id);
+        this.emitStateChange(owner, 'briefings');
       }
       const data = this.unseal(owner, row.id, 'briefing', row.payload) as RoutineBriefing;
       return { ...data, readAt: iso(now) };
@@ -351,7 +385,11 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
   }
 
   deleteBriefing(owner: string, id: string): boolean {
-    return this.deleteOwnedRow('background_routine_briefings', owner, id);
+    return this.tx(() => {
+      const deleted = this.deleteOwnedRow('background_routine_briefings', owner, id);
+      if (deleted) this.emitStateChange(owner, 'briefings');
+      return deleted;
+    });
   }
 
   listPushSubscriptions(owner: string): StoredPushSubscription[] {
@@ -456,6 +494,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
            ON CONFLICT(owner_did) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
         )
         .run(owner, this.seal(owner, 'notification-prefs', 'prefs', next), this.now());
+      this.emitStateChange(owner, 'notification-prefs');
       return next;
     });
   }

@@ -67,6 +67,7 @@ import {
   type WorkerStatusState,
 } from './confidential-contracts.js';
 import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
+import { ConfidentialDwnStateSync } from './confidential-dwn-state.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
@@ -167,6 +168,17 @@ export interface LeaseRenewalClient {
     reason?: string;
   }>;
   releaseLease(input: { sessionId: string; leaseId: string; ownerDid: string }): Promise<void>;
+}
+
+function boundedSummary(value: unknown, maxBytes = 24_000): unknown {
+  if (value === undefined) return undefined;
+  try {
+    const encoded = JSON.stringify(value);
+    if (Buffer.byteLength(encoded, 'utf8') <= maxBytes) return value;
+    return { truncated: true, preview: encoded.slice(0, Math.min(2_000, maxBytes)) };
+  } catch {
+    return { truncated: true };
+  }
 }
 
 export interface ConfidentialWorkerRuntimeOptions {
@@ -549,6 +561,9 @@ export class ConfidentialWorkerRuntime {
   private coordinator?: ConfidentialWorkerCoordinator;
   private workspace?: BackgroundWorkspace;
   private dwnBackend?: ConfidentialDwnBackend;
+  private stateSync?: ConfidentialDwnStateSync;
+  private readonly queueTrackedJobs = new Set<string>();
+  private readonly publishedTerminalJobs = new Set<string>();
   private unsubscribeJobChanges?: () => void;
   private unsubscribeListingChanges?: () => void;
 
@@ -1616,14 +1631,28 @@ export class ConfidentialWorkerRuntime {
     this.coordinator = new ConfidentialWorkerCoordinator({
       ownerDid: this.ownerDid,
       pollMs: this.options.pollMs ?? 50,
+      now: this.nowMs,
       executeDwn: (op, assertActive) => this.dwnBackend!.execute(op, assertActive),
       onBeforeDwnWrite: state => this.persistEncryptedCheckpoint(state),
       onDwnWriteConfirmed: (operationId, jobId) => this.clearCheckpoint(operationId, jobId),
       onForgetSources: (recordIds, jobIds) => {
         this.dwnBackend?.forget?.(recordIds, jobIds);
       },
+      onStateChange: (_owner, domain, meta) => {
+        this.stateSync?.markDirty(domain, meta);
+      },
       onJobDiagnostic: diag => {
         this.audit('job_failed', { code: diag.code });
+      },
+    });
+
+    this.stateSync = new ConfidentialDwnStateSync({
+      ownerDid: this.ownerDid,
+      dwnBackend: this.dwnBackend,
+      ledger: this.coordinator.jobs,
+      nowMs: this.nowMs,
+      onWarning: code => {
+        this.audit('state_sync_warning', { code });
       },
     });
 
@@ -1645,6 +1674,51 @@ export class ConfidentialWorkerRuntime {
       if (id && this.coordinator) {
         try {
           const job = this.coordinator.jobs.get(owner, id);
+          if (
+            (job.status === 'succeeded' || job.status === 'failed') &&
+            !this.queueTrackedJobs.has(job.id) &&
+            !this.publishedTerminalJobs.has(job.id) &&
+            this.queueClient &&
+            this.kUserBytes &&
+            this.keyId &&
+            this.opaqueWorkspaceId &&
+            /^[a-zA-Z0-9_-]{8,96}$/.test(job.id)
+          ) {
+            this.publishedTerminalJobs.add(job.id);
+            const failed = job.status === 'failed';
+            const summary = {
+              jobId: job.id,
+              kind: job.kind,
+              title: job.title,
+              status: job.status,
+              updatedAt: job.updatedAt,
+              ...(failed ? { error: job.error } : { result: boundedSummary(job.result, 24_000) }),
+            };
+            const kUserCopy = new Uint8Array(this.kUserBytes);
+            const keyId = this.keyId;
+            const workspace = this.opaqueWorkspaceId;
+            const queueClient = this.queueClient;
+            void encryptQueueEnvelope(
+              kUserCopy,
+              {
+                workspace,
+                jobId: job.id,
+                keyId,
+                field: failed ? 'error' : 'result',
+                direction: 'worker_to_browser',
+              },
+              summary,
+            )
+              .then(envelope =>
+                failed
+                  ? queueClient.putError({ jobId: job.id, envelope })
+                  : queueClient.putResult({ jobId: job.id, envelope }),
+              )
+              .catch(() => {})
+              .finally(() => {
+                kUserCopy.fill(0);
+              });
+          }
           const payload = { topic: 'jobs', detail: { jobs: [job] } };
           if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_EVENT_SUMMARY_BYTES) {
             const targets = [...this.devices.values()].filter(dev => dev.verifiedOwner && !dev.zeroized);
@@ -1666,7 +1740,9 @@ export class ConfidentialWorkerRuntime {
     this.unsubscribeListingChanges = this.workspace.listingChanges.add((_owner, topic) => {
       if (topic) void this.emitEncryptedEvent(topic);
     });
+    await this.stateSync.hydrate();
     this.workspace.start();
+    this.coordinator.jobs.enqueueDueSchedules();
 
     if (credentials.wake) {
       this.armLeaseWatchdog(credentials.wake.leaseId, credentials.wake.leaseExpiresAtMs);
@@ -1895,6 +1971,7 @@ export class ConfidentialWorkerRuntime {
         payload.input,
         payload.requestId,
       );
+      this.queueTrackedJobs.add(job.id);
       const statusEnv = await encryptQueueEnvelope(
         this.kUserBytes,
         {
@@ -1978,7 +2055,11 @@ export class ConfidentialWorkerRuntime {
     if (this.ownerDid && this.coordinator) {
       await this.coordinator.purgeOwner(this.ownerDid);
     }
+    this.stateSync?.dispose();
+    this.stateSync = undefined;
     this.pendingCheckpoints.clear();
+    this.queueTrackedJobs.clear();
+    this.publishedTerminalJobs.clear();
     await this.initiateShutdown('owner_purge');
   }
 
@@ -2103,6 +2184,15 @@ export class ConfidentialWorkerRuntime {
     this.unsubscribeJobChanges = undefined;
     this.unsubscribeListingChanges?.();
     this.unsubscribeListingChanges = undefined;
+    if (this.stateSync) {
+      if (reason !== 'owner_purge') {
+        await this.stateSync.flush(5_000).catch(() => {});
+      }
+      this.stateSync.dispose();
+      this.stateSync = undefined;
+    }
+    this.queueTrackedJobs.clear();
+    this.publishedTerminalJobs.clear();
     if (this.coordinator) {
       await this.coordinator.close();
       this.coordinator = undefined;

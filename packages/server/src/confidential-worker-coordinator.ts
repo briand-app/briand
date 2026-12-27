@@ -3,7 +3,7 @@ import { Cid } from '@enbox/dwn-sdk-js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { getBackgroundDataOperationMeta } from '@briand/shared/background-data';
 import { canonicalJson } from '@briand/shared/record-schema';
-import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundJobLedger, type LedgerStateChangeListener } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { CheckpointOutboxState } from './confidential-contracts.js';
 import { ConfidentialSecurityError } from './confidential-contracts.js';
@@ -21,6 +21,10 @@ export interface ConfidentialCoordinatorOptions {
   onForgetSources?: (recordIds: readonly string[], jobIds: readonly string[]) => Promise<void> | void;
   /** Optional non-sensitive diagnostic hook (codes/stages/status only). */
   onJobDiagnostic?: (event: JobDiagnosticEvent) => void;
+  /** Optional observer for durable workspace state changes (`routines`, `briefings`, `dream`, `notification-prefs`). */
+  onStateChange?: LedgerStateChangeListener;
+  /** Optional clock provider for the in-RAM job ledger. */
+  now?: () => number;
   /** Optional ephemeral key for in-RAM job ledger sealing (destroyed on zeroize). */
   ledgerSecret?: Buffer;
   /** Optional poll interval for the in-RAM job runner (ms). */
@@ -52,6 +56,8 @@ export class ConfidentialWorkerCoordinator {
     this.jobs = new BackgroundJobLedger({
       path: ':memory:',
       secret: this.ledgerSecret,
+      now: options.now,
+      onStateChange: options.onStateChange,
     });
     this.jobRunner = new BackgroundJobRunner(this.jobs, {
       pollMs: options.pollMs ?? 150,
@@ -84,10 +90,11 @@ export class ConfidentialWorkerCoordinator {
       throw new ConfidentialSecurityError('Confidential coordinator is closed.', 'COORDINATOR_CLOSED', 409);
     }
     this.assertOwner(ownerDid);
+    const now = this.options.now ?? Date.now;
     const assertActive = () => {
       context?.signal?.throwIfAborted();
       context?.assertActive?.();
-      if (context?.expiresAt && Date.now() >= context.expiresAt()) {
+      if (context?.expiresAt && now() >= context.expiresAt()) {
         throw new ConfidentialSecurityError('Job lease expired.', 'JOB_LEASE_LOST', 409);
       }
     };
@@ -98,7 +105,11 @@ export class ConfidentialWorkerCoordinator {
     const operationId =
       ('operationId' in request && typeof request.operationId === 'string' && request.operationId) ||
       `${request.sourceJobId ?? 'op'}-${randomBytes(8).toString('hex')}`;
-    const jobId = request.sourceJobId ?? 'direct';
+    const rawJobId = request.sourceJobId;
+    const jobId =
+      rawJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(rawJobId)
+        ? rawJobId
+        : `direct_${createHash('sha256').update(operationId).digest('hex').slice(0, 16)}`;
 
     if (isMutating && this.options.onBeforeDwnWrite) {
       const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
