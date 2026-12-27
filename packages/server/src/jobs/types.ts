@@ -62,6 +62,16 @@ export interface StoredPushSubscription {
 
 export type DreamRunMeta = Pick<MemoryDreamState, 'lastDreamAt' | 'lastTraceId' | 'lastStatus' | 'lastSummary'>;
 
+export type LedgerStateDomain = 'routines' | 'briefings' | 'dream' | 'notification-prefs';
+export interface LedgerStateChangeMeta {
+  activityOnly?: boolean;
+}
+export type LedgerStateChangeListener = (
+  ownerDid: string,
+  domain: LedgerStateDomain,
+  meta?: LedgerStateChangeMeta,
+) => void;
+
 export const MAX_INPUT_BYTES = 512 * 1024;
 export const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 export const MAX_QUEUED_PER_OWNER = 100;

@@ -1,0 +1,832 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { SoftwareFixtureQuoteProvider, randomSessionChallenge } from './confidential-attestation-provider.js';
+import {
+  decryptQueueEnvelope,
+  deriveUserKeyId,
+  encodeBase64Url,
+  generateX25519RawKeyPair,
+  sealWorkerCredentials,
+  sha256Hex,
+  computeReportDataCommitment,
+} from './confidential-channel.js';
+import {
+  CONFIDENTIAL_CHANNEL_VERSION,
+  QUEUE_ENVELOPE_VERSION,
+  type CheckpointOutboxState,
+  type ConfidentialChannelBinding,
+  type ConfidentialInferenceAdapter,
+  type ConfidentialQueueClient,
+  type EncryptedQueueEnvelope,
+  type RelayToWorkerMessage,
+  type SignedReleaseManifest,
+  type WorkerToRelayMessage,
+} from './confidential-contracts.js';
+import { ConfidentialDwnStateSync, STATE_KEY_BY_DOMAIN } from './confidential-dwn-state.js';
+import type { WebSocketLike } from './confidential-relay-client.js';
+import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
+import {
+  ConfidentialWorkerRuntime,
+  type ConfidentialDwnBackend,
+  type DwnRevocationCheckResult,
+  type DwnStateProbeResult,
+} from './confidential-worker-runtime.js';
+import { BackgroundJobLedger } from './jobs/index.js';
+import { MemorySemanticIndex } from './memory-embeddings.js';
+import { createConfidentialChannel } from './confidential-channel.js';
+import { decodeBase64Url } from './confidential-channel.js';
+import { dreamScheduleId } from './dream/service.js';
+
+const BUILD_TIME = 1_766_700_000;
+const NOW_SEC = BUILD_TIME + 3_600;
+const NOW_MS = NOW_SEC * 1_000;
+const OWNER_DID = 'did:dht:statedurable0001';
+
+const TEST_MANIFEST: SignedReleaseManifest = {
+  payload: {
+    schemaVersion: 1,
+    releaseId: 'test-release-state-1',
+    channel: 'private-dev',
+    imageBuildTimeSeconds: BUILD_TIME,
+    expiresAtSeconds: BUILD_TIME + 86_400 * 30,
+    measurements: {
+      mrTd: '11'.repeat(48),
+      expectedCmdline: 'briand.role=worker roothash=test',
+      expectedDmVerityRootHash: 'ab'.repeat(32),
+      allowedMrOwners: ['22'.repeat(48)],
+      allowedGcpZones: ['us-central1-a'],
+    },
+    tdAttributesPolicy: {
+      requireDebugOff: true,
+      requirePerfmonOff: true,
+      requireSeptVeDisable: true,
+      rejectMigratable: true,
+    },
+    trustRootsSha256: 'ee'.repeat(32),
+    secureBootMode: 'off',
+    buildFingerprint: 'state-test-sha',
+  },
+  keyId: 'test-manifest-key',
+  signature: 'AAAA',
+};
+
+interface StoredRecord extends BackgroundDataRecord {
+  tags: Record<string, string>;
+}
+
+/** In-memory encrypted-vault simulator supporting CAS `expectedDataCid`, tags, and `briand/v1` <-> `briand-private/v1`. */
+class FakePrivateDwnStore {
+  readonly records = new Map<string, StoredRecord>();
+  private clock = NOW_MS;
+
+  private cidFor(data: Record<string, unknown>): string {
+    return `bafy${createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 48)}`;
+  }
+
+  private normalizeModule(mod: string): string {
+    return mod === BRIAND_PROTOCOL_URI ? BRIAND_PRIVATE_PROTOCOL_URI : mod;
+  }
+
+  asBackend(overrides: Partial<ConfidentialDwnBackend> = {}): ConfidentialDwnBackend {
+    return {
+      async initializeSession() {},
+      async verifyDeviceDelegate(): Promise<DwnRevocationCheckResult> {
+        return { valid: true, modules: [BRIAND_PRIVATE_PROTOCOL_URI] };
+      },
+      probeRecordVersion: async (mod, path, recordId): Promise<DwnStateProbeResult> => {
+        const rec = this.records.get(recordId);
+        if (!rec || rec.module !== this.normalizeModule(mod) || (path && rec.path !== path)) {
+          return { status: 'missing' };
+        }
+        return { status: 'exists', cid: rec.dataCid };
+      },
+      execute: async (op: BackgroundDataOperation): Promise<BackgroundDataResult> => {
+        if (op.operation === 'status') {
+          return { ready: true, modules: [BRIAND_PRIVATE_PROTOCOL_URI] };
+        }
+        if (op.operation === 'check-access') {
+          return { ready: true };
+        }
+        if (op.operation === 'query') {
+          const mod = this.normalizeModule(op.module);
+          const requestedStandard = op.module === BRIAND_PROTOCOL_URI;
+          const matches = [...this.records.values()]
+            .filter(r => r.module === mod && r.path === op.path)
+            .filter(r => !op.recordId || r.id === op.recordId)
+            .filter(r => !op.parentContextId || r.parentContextId === op.parentContextId)
+            .filter(r => !op.tags || Object.entries(op.tags).every(([k, v]) => r.tags[k] === v))
+            .map(r => (requestedStandard ? { ...r, module: BRIAND_PROTOCOL_URI } : { ...r }));
+          return { records: matches.slice(0, op.limit ?? 100) };
+        }
+        if (op.operation === 'read-record') {
+          const mod = this.normalizeModule(op.module);
+          const requestedStandard = op.module === BRIAND_PROTOCOL_URI;
+          const rec = this.records.get(op.recordId);
+          if (!rec || rec.module !== mod || (op.path && op.path !== '*' && rec.path !== op.path)) return {};
+          return { record: requestedStandard ? { ...rec, module: BRIAND_PROTOCOL_URI } : { ...rec } };
+        }
+        if (op.operation === 'exists') {
+          const rec = this.records.get(op.recordId);
+          return { exists: Boolean(rec && rec.module === this.normalizeModule(op.module)) };
+        }
+        if (op.operation === 'commit') {
+          const mod = this.normalizeModule(op.module);
+          const existing = op.recordId ? this.records.get(op.recordId) : undefined;
+          if (op.recordId && existing && op.expectedDataCid && existing.dataCid !== op.expectedDataCid) {
+            throw Object.assign(new Error('Record conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+          }
+          const id = op.recordId ?? `rec-${randomUUID()}`;
+          const nowIso = new Date(++this.clock).toISOString();
+          const dataCid = this.cidFor(op.data);
+          this.records.set(id, {
+            id,
+            module: mod,
+            path: op.path,
+            data: structuredClone(op.data),
+            dataCid,
+            contextId: op.parentContextId ? `${op.parentContextId}/${id}` : id,
+            ...(op.parentContextId ? { parentContextId: op.parentContextId } : {}),
+            createdAt: existing?.createdAt ?? nowIso,
+            updatedAt: nowIso,
+            tags: { ...(existing?.tags ?? {}), ...(op.tags ?? {}) },
+          });
+          return { committed: true, recordId: id, dataCid };
+        }
+        if (op.operation === 'delete') {
+          const existing = this.records.get(op.recordId);
+          if (existing && existing.dataCid !== op.expectedDataCid) {
+            throw Object.assign(new Error('Record conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+          }
+          this.records.delete(op.recordId);
+          return { deleted: true, recordId: op.recordId };
+        }
+        return {};
+      },
+      async zeroize() {},
+      ...overrides,
+    };
+  }
+}
+
+function makeFakeWsHarness() {
+  const sent: WorkerToRelayMessage[] = [];
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  let openFn: (() => void) | undefined;
+  class FakeWebSocket implements WebSocketLike {
+    readyState = 0;
+    constructor(_url: string, _opts?: unknown) {
+      openFn = () => {
+        this.readyState = 1;
+        for (const fn of listeners.get('open') ?? []) fn({});
+      };
+    }
+    send(data: string) {
+      sent.push(JSON.parse(data) as WorkerToRelayMessage);
+    }
+    close() {
+      this.readyState = 3;
+      for (const fn of listeners.get('close') ?? []) fn({ code: 1000 });
+    }
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    }
+  }
+  const deliver = (msg: RelayToWorkerMessage) => {
+    for (const fn of listeners.get('message') ?? []) fn({ data: JSON.stringify(msg) });
+  };
+  const waitForSent = async <T extends WorkerToRelayMessage['type']>(
+    type: T,
+    minCount = 1,
+  ): Promise<Extract<WorkerToRelayMessage, { type: T }>> => {
+    for (let i = 0; i < 200; i += 1) {
+      const matches = sent.filter(m => m.type === type);
+      if (matches.length >= minCount) {
+        return matches[minCount - 1] as Extract<WorkerToRelayMessage, { type: T }>;
+      }
+      await new Promise(r => setTimeout(r, 10));
+    }
+    throw new Error(`Timed out waiting for ${type} #${minCount}`);
+  };
+  return { FakeWebSocket, sent, open: () => openFn?.(), deliver, waitForSent };
+}
+
+function makeMockInference(reply = 'OK'): ConfidentialInferenceAdapter {
+  return {
+    providerId: 'tinfoil-ehbp',
+    routerTransitiveTrust: true,
+    model: 'tinfoil/test-model',
+    async verifyReady() {},
+    async runChat() {
+      return {
+        content: reply,
+        model: 'tinfoil/test-model',
+        finishReason: 'stop',
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+      };
+    },
+  };
+}
+
+async function bootAndBindRuntime(input: {
+  sessionId: string;
+  store: FakePrivateDwnStore;
+  kUser: Uint8Array;
+  nowMs: () => number;
+  inference?: ConfidentialInferenceAdapter;
+  queueClient?: ConfidentialQueueClient;
+  semanticIndex?: MemorySemanticIndex;
+  pollMs?: number;
+}) {
+  const workDir = await mkdtemp(join(tmpdir(), 'briand-state-rt-'));
+  const harness = makeFakeWsHarness();
+  const keyId = await deriveUserKeyId(input.kUser);
+  const runtime = new ConfidentialWorkerRuntime({
+    sessionId: input.sessionId,
+    relayUrl: `wss://private-api.briand.app/v1/sessions/${input.sessionId}/worker`,
+    workDir,
+    manifest: TEST_MANIFEST,
+    quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+    inference: input.inference ?? makeMockInference(),
+    dwnBackend: input.store.asBackend(),
+    queueClient: input.queueClient,
+    semanticIndex: input.semanticIndex,
+    pollMs: input.pollMs ?? 40,
+    webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+    nowMs: input.nowMs,
+    hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+    poweroff: async () => {},
+  });
+  await runtime.start();
+  harness.open();
+  await harness.waitForSent('worker_hello');
+
+  const browserKeys = await generateX25519RawKeyPair();
+  const challengeB = randomSessionChallenge();
+  harness.deliver({
+    type: 'browser_hello',
+    v: 1,
+    sessionId: input.sessionId,
+    deviceId: 'dv_state_1',
+    challengeB,
+    pkB: browserKeys.publicKeyBase64Url,
+    clientTimeMs: input.nowMs(),
+  });
+  const attMsg = await harness.waitForSent('worker_attestation', 1);
+  const quoteBytes = decodeBase64Url(attMsg.evidence.quote);
+  const quoteHash = sha256Hex(quoteBytes);
+  await computeReportDataCommitment({
+    challengeB,
+    pkW: attMsg.pkW,
+    pkB: browserKeys.publicKeyBase64Url,
+    sessionId: input.sessionId,
+    role: 'worker',
+  });
+  const binding: ConfidentialChannelBinding = {
+    version: CONFIDENTIAL_CHANNEL_VERSION,
+    sessionId: input.sessionId,
+    quoteHash,
+    challengeB,
+    pkB: browserKeys.publicKeyBase64Url,
+    pkW: attMsg.pkW,
+    role: 'browser',
+    peerRole: 'worker',
+  };
+  const channel = await createConfidentialChannel({
+    binding,
+    localPrivateKey: browserKeys.privateKey,
+    isInitiator: true,
+  });
+  const sealed = await sealWorkerCredentials(binding, binding.pkW, {
+    ownerDid: OWNER_DID,
+    grantGeneration: 1,
+    allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:state1' } },
+    userKey: {
+      schemaVersion: 1,
+      keyId,
+      kUser: encodeBase64Url(input.kUser),
+      createdAt: new Date(input.nowMs()).toISOString(),
+    },
+  });
+  harness.deliver({
+    type: 'ciphertext_frame',
+    v: 1,
+    sessionId: input.sessionId,
+    deviceId: 'dv_state_1',
+    frame: await channel.sealFrame('session.seal', { requestId: 'seal-state', envelope: sealed }),
+  });
+  const readyFrame = await harness.waitForSent('ciphertext_frame', 1);
+  const readyOpened = await channel.openFrame<{ ready: boolean }>(readyFrame.frame);
+  assert.equal(readyOpened.type, 'session.ready');
+  return {
+    runtime,
+    harness,
+    channel,
+    keyId,
+    workspaceId: runtime.getWorkspaceId()!,
+    cleanup: async () => {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
+  it('Test 1 & 2: persists routines, briefings (+readAt), dream state (+lastActivityAt/lastDreamAt/dreamMeta), notification prefs, and deletions across VM restart', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    let currentTime = NOW_MS;
+
+    // Boot #1: create state across all 4 domains.
+    const rt1 = await bootAndBindRuntime({
+      sessionId: 'sess-dur-0001',
+      store,
+      kUser,
+      nowMs: () => currentTime,
+    });
+    const ws1 = rt1.runtime.getWorkspace()!;
+    const createdRoutine = ws1.routines.create(OWNER_DID, {
+      name: 'Morning Digest',
+      kind: 'briefing',
+      prompt: 'Summarize my open priorities',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'UTC',
+      allowWebSearch: false,
+      stageReviews: true,
+      notifyPush: false,
+      enabled: true,
+    });
+    const savedBriefing = ws1.coordinator.jobs.saveBriefing(OWNER_DID, {
+      id: 'brief-1',
+      routineId: createdRoutine.id,
+      routineName: createdRoutine.name,
+      kind: 'briefing',
+      triggered: true,
+      headline: 'Morning briefing',
+      summary: 'Two open tasks',
+      markdown: '# Briefing\n- Two open tasks',
+      createdAt: new Date(currentTime).toISOString(),
+    });
+    const readBriefing = ws1.coordinator.jobs.markBriefingRead(OWNER_DID, savedBriefing.id)!;
+    assert.ok(readBriefing.readAt);
+
+    await ws1.memoryDream.updateSchedule(OWNER_DID, { enabled: true, intervalHours: 6, mode: 'review' });
+    const dreamAt = currentTime - 10_000;
+    const activityAt = currentTime - 2_000;
+    ws1.coordinator.jobs.recordDreamCompleted(OWNER_DID, dreamAt, {
+      lastDreamAt: new Date(dreamAt).toISOString(),
+      lastTraceId: 'dream-trace-1',
+      lastStatus: 'completed',
+      lastSummary: 'Consolidated 2 memories',
+    });
+    ws1.coordinator.jobs.recordOwnerActivity(OWNER_DID, activityAt);
+    ws1.coordinator.jobs.setNotificationPreferences(OWNER_DID, {
+      pushEnabled: false,
+      notifyWatchAlert: false,
+    });
+
+    await rt1.cleanup(); // flushes all 4 domains into FakePrivateDwnStore
+
+    const stateKeys = [...store.records.values()]
+      .filter(r => r.module === BRIAND_PRIVATE_PROTOCOL_URI && r.path === 'catalog')
+      .map(r => r.tags.key)
+      .sort();
+    assert.deepEqual(stateKeys, Object.values(STATE_KEY_BY_DOMAIN).sort());
+
+    // Boot #2 (fresh :memory: runtime): verify exact restoration across all 4 domains.
+    currentTime = NOW_MS + 60_000;
+    const rt2 = await bootAndBindRuntime({
+      sessionId: 'sess-dur-0002',
+      store,
+      kUser,
+      nowMs: () => currentTime,
+    });
+    const ws2 = rt2.runtime.getWorkspace()!;
+    const list2 = ws2.routines.list(OWNER_DID);
+    assert.equal(list2.routines.length, 1);
+    assert.equal(list2.routines[0]?.id, createdRoutine.id);
+    assert.equal(list2.routines[0]?.name, 'Morning Digest');
+    assert.equal(list2.briefings.length, 1);
+    assert.equal(list2.briefings[0]?.id, 'brief-1');
+    assert.equal(list2.briefings[0]?.readAt, readBriefing.readAt);
+
+    const dreamSched = ws2.coordinator.jobs.listSchedules(OWNER_DID).find(s => s.id === dreamScheduleId(OWNER_DID));
+    assert.ok(dreamSched);
+    assert.equal(dreamSched.intervalMs, 6 * 3_600_000);
+    assert.equal((ws2.coordinator.jobs.getScheduleInput(OWNER_DID, dreamSched.id) as { mode: string }).mode, 'review');
+    const activity = ws2.coordinator.jobs.getOwnerActivity(OWNER_DID);
+    assert.equal(activity.lastDreamAt, dreamAt);
+    assert.equal(activity.lastActivityAt, activityAt);
+    assert.equal(activity.dreamMeta?.lastSummary, 'Consolidated 2 memories');
+    assert.equal(ws2.coordinator.jobs.getNotificationPreferences(OWNER_DID).pushEnabled, false);
+    assert.equal(ws2.coordinator.jobs.getNotificationPreferences(OWNER_DID).notifyWatchAlert, false);
+
+    // Test 2: Delete routine + briefing -> flush -> Boot #3 confirms both stay deleted.
+    assert.equal(ws2.routines.delete(OWNER_DID, createdRoutine.id), true);
+    assert.equal(ws2.routines.deleteBriefing(OWNER_DID, 'brief-1'), true);
+    await rt2.cleanup();
+
+    const rt3 = await bootAndBindRuntime({
+      sessionId: 'sess-dur-0003',
+      store,
+      kUser,
+      nowMs: () => currentTime + 60_000,
+    });
+    const ws3 = rt3.runtime.getWorkspace()!;
+    assert.equal(ws3.routines.list(OWNER_DID).routines.length, 0);
+    assert.equal(ws3.routines.list(OWNER_DID).briefings.length, 0);
+    await rt3.cleanup();
+  });
+
+  it('Test 3: auto-enqueues and runs an overdue Memory Dream on wake when lastActivityAt > lastDreamAt', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    let seedSync!: ConfidentialDwnStateSync;
+    const seedLedger = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: crypto.getRandomValues(new Uint8Array(32)),
+      now: () => NOW_MS,
+      onStateChange: (_owner, domain, meta) => seedSync.markDirty(domain, meta),
+    });
+    seedSync = new ConfidentialDwnStateSync({
+      ownerDid: OWNER_DID,
+      dwnBackend: store.asBackend(),
+      ledger: seedLedger,
+      nowMs: () => NOW_MS,
+      debounceMs: 0,
+    });
+    seedLedger.upsertSchedule({
+      ownerDid: OWNER_DID,
+      id: dreamScheduleId(OWNER_DID),
+      kind: 'memory.dream',
+      title: 'Consolidate memories',
+      input: { trigger: 'schedule', mode: 'auto' },
+      intervalMs: 12 * 3_600_000,
+      enabled: true,
+      nextRunAt: NOW_MS - 60_000, // overdue!
+    });
+    seedLedger.restoreOwnerActivity(OWNER_DID, {
+      lastDreamAt: NOW_MS - 3_600_000,
+      lastActivityAt: NOW_MS - 30_000,
+    });
+    await seedSync.flush(2_000);
+    seedSync.dispose();
+    seedLedger.close();
+
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-dream-wake',
+      store,
+      kUser,
+      nowMs: () => NOW_MS,
+      inference: makeMockInference(JSON.stringify({ summary: 'No changes needed', operations: [] })),
+      pollMs: 25,
+    });
+    try {
+      const ws = rt.runtime.getWorkspace()!;
+      let dreamJobs = ws.coordinator.jobs.list(OWNER_DID, { kind: 'memory.dream', limit: 10 });
+      for (let i = 0; i < 60 && !dreamJobs.some(j => j.status === 'succeeded' || j.status === 'failed'); i += 1) {
+        await new Promise(r => setTimeout(r, 25));
+        dreamJobs = ws.coordinator.jobs.list(OWNER_DID, { kind: 'memory.dream', limit: 10 });
+      }
+      assert.ok(dreamJobs.length >= 1, 'overdue memory.dream should be auto-enqueued on wake');
+      assert.ok(
+        dreamJobs.some(j => j.status === 'succeeded'),
+        `expected succeeded dream job, saw: ${dreamJobs.map(j => `${j.status}:${j.error?.code}`).join(',')}`,
+      );
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('Test 4: trims oldest briefings to stay under 220 KB and keeps CaptureService.directory clean', async () => {
+    const store = new FakePrivateDwnStore();
+    let sync!: ConfidentialDwnStateSync;
+    const ledger = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: crypto.getRandomValues(new Uint8Array(32)),
+      now: () => NOW_MS,
+      onStateChange: (_owner, domain, meta) => sync.markDirty(domain, meta),
+    });
+    sync = new ConfidentialDwnStateSync({
+      ownerDid: OWNER_DID,
+      dwnBackend: store.asBackend(),
+      ledger,
+      nowMs: () => NOW_MS,
+      debounceMs: 0,
+    });
+    for (let i = 0; i < 20; i += 1) {
+      ledger.saveBriefing(OWNER_DID, {
+        id: `b-${String(i).padStart(2, '0')}`,
+        routineId: 'r-1',
+        routineName: 'Heavy routine',
+        kind: 'briefing',
+        triggered: true,
+        headline: `Headline ${i}`,
+        summary: `Summary ${i}`,
+        markdown: 'M'.repeat(20_000),
+        createdAt: new Date(NOW_MS + i * 1_000).toISOString(),
+      });
+    }
+    // Populate all 4 state records.
+    ledger.upsertRoutine(OWNER_DID, {
+      id: 'r-1',
+      name: 'Heavy routine',
+      kind: 'briefing',
+      prompt: 'Check',
+      cadence: 'daily',
+      allowWebSearch: false,
+      stageReviews: true,
+      notifyPush: false,
+      enabled: true,
+      createdAt: new Date(NOW_MS).toISOString(),
+      updatedAt: new Date(NOW_MS).toISOString(),
+    });
+    ledger.setNotificationPreferences(OWNER_DID, { pushEnabled: false });
+    ledger.recordOwnerActivity(OWNER_DID, NOW_MS);
+    await sync.flush(2_000);
+    sync.dispose();
+    ledger.close();
+
+    const briefingsRec = [...store.records.values()].find(r => r.tags.key === STATE_KEY_BY_DOMAIN.briefings)!;
+    assert.ok(briefingsRec);
+    const payloadBytes = Buffer.byteLength(JSON.stringify(briefingsRec.data), 'utf8');
+    assert.ok(payloadBytes <= 220_000, `briefings payload exceeded 220KB: ${payloadBytes}`);
+    const savedList = (briefingsRec.data.value as { briefings: Array<{ id: string }> }).briefings;
+    assert.equal(savedList[0]?.id, 'b-19'); // newest preserved
+    assert.ok(savedList.length < 20);
+
+    // CaptureService.directory ignores all briand-state:*:v1 catalog records.
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-dir-clean',
+      store,
+      kUser: crypto.getRandomValues(new Uint8Array(32)),
+      nowMs: () => NOW_MS,
+    });
+    try {
+      const dir = await rt.runtime.getWorkspace()!.capture.directory(OWNER_DID);
+      assert.ok(dir.every(m => !m.bundle.id.includes('briand-state')));
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('Test 5: generates direct_<hex16> checkpoint jobId matching AccountQueueDO regex when sourceJobId is omitted', async () => {
+    const seen: CheckpointOutboxState[] = [];
+    const coord = new ConfidentialWorkerCoordinator({
+      ownerDid: OWNER_DID,
+      pollMs: 500,
+      executeDwn: async () => ({ committed: true, recordId: 'rec-d1', dataCid: 'bafyd1' }),
+      onBeforeDwnWrite: async cp => {
+        seen.push(cp);
+      },
+    });
+    try {
+      await coord.executeBackgroundData(OWNER_DID, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'memory',
+        operationId: 'op-direct-001',
+        data: { text: 'Direct write without job' },
+      });
+      assert.equal(seen.length, 1);
+      assert.match(seen[0]!.jobId, /^direct_[0-9a-f]{16}$/);
+      assert.match(seen[0]!.jobId, /^[a-zA-Z0-9_-]{8,96}$/);
+    } finally {
+      await coord.close();
+    }
+  });
+
+  it('Test 6: pushes encrypted terminal result/error envelopes to AccountQueueDO for RPC-submitted jobs', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const pushedResults: Array<{ jobId: string; envelope: EncryptedQueueEnvelope }> = [];
+    const pushedErrors: Array<{ jobId: string; envelope: EncryptedQueueEnvelope }> = [];
+    const queueClient: ConfidentialQueueClient = {
+      async putCheckpoint() {
+        return { ok: true };
+      },
+      async confirmCheckpoint() {
+        return { ok: true };
+      },
+      async putResult({ jobId, envelope }) {
+        pushedResults.push({ jobId, envelope });
+        return { ok: true };
+      },
+      async putError({ jobId, envelope }) {
+        pushedErrors.push({ jobId, envelope });
+        return { ok: true };
+      },
+      async postEvent() {
+        return { ok: true };
+      },
+    };
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-term-queue',
+      store,
+      kUser,
+      nowMs: () => NOW_MS,
+      queueClient,
+      pollMs: 25,
+    });
+    try {
+      const ws = rt.runtime.getWorkspace()!;
+      const okJob = ws.coordinator.jobs.enqueue({
+        ownerDid: OWNER_DID,
+        kind: 'assistant.turn',
+        title: 'Succeeded turn',
+        input: { text: 'hi' },
+        idempotencyKey: 'rpc-ok-1',
+      });
+      const okLease = ws.coordinator.jobs.claim(30_000)!;
+      ws.coordinator.jobs.complete(okLease, { reply: 'Hello!' });
+
+      const failJob = ws.coordinator.jobs.enqueue({
+        ownerDid: OWNER_DID,
+        kind: 'assistant.turn',
+        title: 'Failed turn',
+        input: { text: 'boom' },
+        idempotencyKey: 'rpc-fail-1',
+      });
+      const failLease = ws.coordinator.jobs.claim(30_000)!;
+      ws.coordinator.jobs.fail(failLease, { code: 'TEST_FAIL', message: 'Boom' }, { retryable: false });
+
+      for (let i = 0; i < 40 && (pushedResults.length < 1 || pushedErrors.length < 1); i += 1) {
+        await new Promise(r => setTimeout(r, 20));
+      }
+      assert.equal(pushedResults.length, 1);
+      assert.equal(pushedResults[0]!.jobId, okJob.id);
+      const decOk = await decryptQueueEnvelope<{ jobId: string; status: string; result: { reply: string } }>(
+        kUser,
+        pushedResults[0]!.envelope,
+        {
+          workspace: rt.workspaceId,
+          jobId: okJob.id,
+          keyId: rt.keyId,
+          field: 'result',
+          direction: 'worker_to_browser',
+          version: QUEUE_ENVELOPE_VERSION,
+        },
+      );
+      assert.equal(decOk.jobId, okJob.id);
+      assert.equal(decOk.status, 'succeeded');
+      assert.deepEqual(decOk.result, { reply: 'Hello!' });
+
+      assert.equal(pushedErrors.length, 1);
+      assert.equal(pushedErrors[0]!.jobId, failJob.id);
+      const decFail = await decryptQueueEnvelope<{ jobId: string; status: string; error: { code: string } }>(
+        kUser,
+        pushedErrors[0]!.envelope,
+        {
+          workspace: rt.workspaceId,
+          jobId: failJob.id,
+          keyId: rt.keyId,
+          field: 'error',
+          direction: 'worker_to_browser',
+          version: QUEUE_ENVELOPE_VERSION,
+        },
+      );
+      assert.equal(decFail.jobId, failJob.id);
+      assert.equal(decFail.status, 'failed');
+      assert.equal(decFail.error.code, 'TEST_FAIL');
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('Test 7: runs memories, semantic recall, memory dream, routine execution, and review save/undo end-to-end inside ConfidentialWorkerRuntime', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const semanticIndex = new MemorySemanticIndex({
+      provider: {
+        model: 'test-embed',
+        async embed(texts) {
+          return texts.map(t => (t.toLowerCase().includes('sourdough') ? [1, 0, 0] : [0, 1, 0]));
+        },
+      },
+      minCosine: 0.2,
+    });
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-matrix-01',
+      store,
+      kUser,
+      nowMs: () => NOW_MS,
+      semanticIndex,
+      inference: makeMockInference(
+        JSON.stringify({
+          triggered: true,
+          headline: 'Sourdough Watch',
+          summary: 'Checked sourdough reminder',
+          markdown: 'Reminder active',
+          operations: [],
+        }),
+      ),
+      pollMs: 25,
+    });
+    try {
+      const ws = rt.runtime.getWorkspace()!;
+
+      // 1. Memory commit + semantic recall.
+      const memWrite = await ws.data(OWNER_DID, {
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'memory',
+        operationId: 'op-mem-1',
+        data: {
+          content: 'Loves baking sourdough bread on Sundays',
+          category: 'preference',
+          status: 'confirmed',
+          confidence: 0.95,
+          createdAt: new Date(NOW_MS).toISOString(),
+          updatedAt: new Date(NOW_MS).toISOString(),
+        },
+      });
+      assert.equal(memWrite.committed, true);
+      const recalled = await semanticIndex.rankItems({
+        ownerDid: OWNER_DID,
+        query: 'sourdough starter recipe',
+        items: [
+          { id: memWrite.recordId!, text: 'Loves baking sourdough bread on Sundays' },
+          { id: 'mem-other', text: 'Plays tennis' },
+        ],
+      });
+      assert.equal(recalled[0]?.id, memWrite.recordId);
+
+      // 2. Manual Memory Dream runs cleanly inside confidential runtime.
+      const dreamJob = ws.memoryDream.runNow(OWNER_DID, 'matrix-dream-1', 'auto');
+      for (let i = 0; i < 60; i += 1) {
+        const cur = ws.coordinator.jobs.get(OWNER_DID, dreamJob.id);
+        if (cur.status === 'succeeded' || cur.status === 'failed') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.equal(ws.coordinator.jobs.get(OWNER_DID, dreamJob.id).status, 'succeeded');
+
+      // 3. Routine creation & execution saves encrypted briefing.
+      const routine = ws.routines.create(OWNER_DID, {
+        name: 'Sourdough Watch',
+        kind: 'briefing',
+        prompt: 'Check sourdough notes',
+        cadence: 'daily',
+        allowWebSearch: false,
+        stageReviews: true,
+        notifyPush: false,
+        enabled: true,
+      });
+      const rJob = ws.routines.runNow(OWNER_DID, routine.id, 'matrix-routine-1');
+      for (let i = 0; i < 60; i += 1) {
+        const cur = ws.coordinator.jobs.get(OWNER_DID, rJob.id);
+        if (cur.status === 'succeeded' || cur.status === 'failed') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.equal(ws.coordinator.jobs.get(OWNER_DID, rJob.id).status, 'succeeded');
+      assert.equal(ws.routines.list(OWNER_DID).briefings.length, 1);
+
+      // 4. Inline Save/Review commit + Undo (delete).
+      const savedReview = await ws.data(OWNER_DID, {
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'review',
+        operationId: 'op-rev-1',
+        data: { status: 'pending', title: 'Confirm note' },
+      });
+      assert.equal(savedReview.committed, true);
+      const undone = await ws.data(OWNER_DID, {
+        operation: 'delete',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'review',
+        operationId: 'op-rev-undo-1',
+        recordId: savedReview.recordId!,
+        expectedDataCid: savedReview.dataCid!,
+      });
+      assert.equal(undone.deleted, true);
+      assert.equal(
+        (
+          await ws.data(OWNER_DID, {
+            operation: 'exists',
+            module: BRIAND_PROTOCOL_URI,
+            path: 'review',
+            recordId: savedReview.recordId!,
+          })
+        ).exists,
+        false,
+      );
+      // Confirm every stored record stayed strictly under BRIAND_PRIVATE_PROTOCOL_URI!
+      assert.ok([...store.records.values()].every(r => r.module === BRIAND_PRIVATE_PROTOCOL_URI));
+    } finally {
+      await rt.cleanup();
+    }
+  });
+});

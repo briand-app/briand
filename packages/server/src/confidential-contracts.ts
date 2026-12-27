@@ -334,7 +334,8 @@ export interface AuditEvent {
     | 'tab_presence'
     | 'shutdown_started'
     | 'shutdown_complete'
-    | 'relay_rejected_message';
+    | 'relay_rejected_message'
+    | 'state_sync_warning';
   sessionId: string;
   ts: string;
   code?: string;
