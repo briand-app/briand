@@ -49,6 +49,21 @@ export function describePausedCheckpoints(items: readonly Record<string, unknown
             : `${count} previous private saves paused because those records changed on another device.`,
       };
     }
+    if (only === 'safe_to_retry') {
+      return {
+        message:
+          count === 1
+            ? 'A previous private save was interrupted before reaching your Enbox storage. Your data is intact — review and resubmit if needed.'
+            : `${count} previous private saves were interrupted before reaching your Enbox storage. Your data is intact — review and resubmit if needed.`,
+        retryLabel: 'Re-check',
+      };
+    }
+    if (only === 'checkpoint_fetch_unavailable') {
+      return {
+        message: "Couldn't check for interrupted private saves from your last session.",
+        retryLabel: 'Retry',
+      };
+    }
     if (only === 'paused_key_mismatch') {
       return {
         message:
@@ -60,13 +75,20 @@ export function describePausedCheckpoints(items: readonly Record<string, unknown
   }
 
   const hasPermission = statuses.includes('paused_permission');
-  const hasUnreachable = statuses.includes('paused_unreachable');
+  const hasUnreachable = statuses.includes('paused_unreachable') || statuses.includes('checkpoint_fetch_unavailable');
+  const hasSafeToRetry = statuses.includes('safe_to_retry');
   return {
     message:
       count === 1
         ? 'A previous private save paused and needs attention.'
         : `${count} previous private saves paused and need attention.`,
-    ...(hasPermission ? { retryLabel: 'Authorize & retry' } : hasUnreachable ? { retryLabel: 'Retry' } : {}),
+    ...(hasPermission
+      ? { retryLabel: 'Authorize & retry' }
+      : hasUnreachable
+        ? { retryLabel: 'Retry' }
+        : hasSafeToRetry
+          ? { retryLabel: 'Re-check' }
+          : {}),
   };
 }
 
@@ -86,7 +108,7 @@ export function PausedCheckpointsBanner({
   onDismiss,
 }: {
   onRetry?: (items: readonly Record<string, unknown>[]) => void;
-  onDismiss?: () => void;
+  onDismiss?: (items: readonly Record<string, unknown>[]) => void;
 }) {
   const items = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
@@ -110,8 +132,11 @@ export function PausedCheckpointsBanner({
           type="button"
           className="button ghost small"
           onClick={() => {
-            confidentialTransport.clearPausedCheckpoints();
-            onDismiss?.();
+            if (onDismiss) {
+              onDismiss(items);
+            } else {
+              confidentialTransport.clearPausedCheckpoints();
+            }
           }}
         >
           <X size={13} aria-hidden="true" /> Dismiss

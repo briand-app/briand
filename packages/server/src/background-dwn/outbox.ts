@@ -251,6 +251,15 @@ export async function executeOutboxWrite(
         ...(sourceJobId ? { sourceJobId } : {}),
       });
     }
+    try {
+      assertActive();
+    } catch (err) {
+      deletePreparedOutbox(ctx.db, operationId);
+      if (err && typeof err === 'object') {
+        (err as { unsent?: boolean }).unsent = true;
+      }
+      throw err;
+    }
     let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
     try {
       sent = isDelete

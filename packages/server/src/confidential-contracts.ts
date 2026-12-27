@@ -116,18 +116,27 @@ export interface CheckpointOutboxState {
 }
 
 export type CheckpointReconcileOutcome =
-  | { state: 'committed_cleared'; operationId: string; recordId: string }
-  | { state: 'safe_to_retry'; operationId: string; recordId: string }
-  | { state: 'paused_conflict'; operationId: string; recordId: string; code: string }
+  | { state: 'committed_cleared'; operationId: string; recordId: string; jobId?: string }
+  | {
+      state: 'safe_to_retry';
+      operationId: string;
+      recordId: string;
+      jobId?: string;
+      kind?: 'write' | 'delete';
+      module?: string;
+      path?: string;
+    }
+  | { state: 'paused_conflict'; operationId: string; recordId: string; jobId?: string; code: string }
   | { state: 'paused_key_mismatch'; jobId: string; code: 'KEY_ID_MISMATCH' }
   | {
       state: 'paused_permission';
       operationId: string;
       recordId: string;
+      jobId?: string;
       module?: string;
       code: 'BACKGROUND_PERMISSION_REQUIRED';
     }
-  | { state: 'paused_unreachable'; operationId: string; recordId: string; code: 'DWN_UNAVAILABLE' };
+  | { state: 'paused_unreachable'; operationId: string; recordId: string; jobId?: string; code: string };
 
 /**
  * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract.
@@ -301,8 +310,11 @@ export interface ConfidentialQueueClient {
     jobId: string;
     checkpointSeq: number;
     envelope: EncryptedQueueEnvelope;
-  }): Promise<{ ok: boolean }>;
-  confirmCheckpoint(input: { jobId: string; checkpointSeq: number }): Promise<{ ok: boolean }>;
+  }): Promise<{ ok: boolean; status?: number; code?: string; currentCheckpointSeq?: number }>;
+  confirmCheckpoint(input: {
+    jobId: string;
+    checkpointSeq: number;
+  }): Promise<{ ok: boolean; status?: number; code?: string }>;
   putResult(input: {
     jobId: string;
     envelope: EncryptedQueueEnvelope;

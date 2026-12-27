@@ -36,6 +36,7 @@ import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer } from './media-
 import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
 import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
+import { EntitlementError } from './entitlement-ledger.js';
 
 const CANARY_SECRET = 'CANARY_PRIVATE_NOTE_9f3c1e72b8a4';
 const CANARY_ERROR = 'CANARY_PROVIDER_RAW_DIAG_7a1b2c3d';
@@ -1030,5 +1031,66 @@ test('multi-replica router discovery allows canonical router-N.tinfoil.sh only i
         (err.code === 'TINFOIL_ENCLAVE_URL_INVALID' || err.code === 'TINFOIL_ENDPOINT_REJECTED'),
       `expected reject for ${badHost}`,
     );
+  }
+});
+
+test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, provider, safety, media, and embeddings', async () => {
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 402,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          code: 'LLM_CREDITS_REQUIRED',
+          error: 'SECRET_UPSTREAM_DIAG_SHOULD_NOT_ECHO',
+        }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-proxy-test-token',
+        mode: 'router-ehbp',
+        allowLoopbackProxyForTests: true,
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const isCreditsErr = (err: unknown) =>
+      err instanceof EntitlementError &&
+      err.status === 402 &&
+      err.code === 'LLM_CREDITS_REQUIRED' &&
+      !err.message.includes('SECRET_UPSTREAM_DIAG');
+
+    await assert.rejects(
+      () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+      isCreditsErr,
+    );
+
+    const provider = new TinfoilEhbpProvider(transport);
+    await assert.rejects(() => provider.run({ messages: [{ role: 'user', content: 'hi' }] }), isCreditsErr);
+    await assert.rejects(() => provider.generate({ system: 's', prompt: 'p', purpose: 'capture' }), isCreditsErr);
+
+    const safety = new TinfoilEhbpSafetyClassifier({ transport });
+    await assert.rejects(() => safety.check({ stage: 'input', content: 'hello' }), isCreditsErr);
+
+    const media = new TinfoilEhbpAttachmentAnalyzer({ transport, safety });
+    await assert.rejects(
+      () =>
+        media.analyze(
+          { filename: 'shot.png', mimeType: 'image/png', data: PNG_1PX_BASE64, question: 'what is this?' },
+          { signal: new AbortController().signal },
+        ),
+      isCreditsErr,
+    );
+
+    const embeddings = new TinfoilEhbpEmbeddingProvider({ transport });
+    await assert.rejects(() => embeddings.embed(['hello']), isCreditsErr);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
   }
 });

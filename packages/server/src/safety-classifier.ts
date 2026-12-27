@@ -1,4 +1,10 @@
-import { addUsage, isSafeguardModel, type TinfoilEhbpTransport, type Usage } from './inference.js';
+import {
+  addUsage,
+  isSafeguardModel,
+  maybeThrowTinfoilEntitlementError,
+  type TinfoilEhbpTransport,
+  type Usage,
+} from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import { abortable, postOpenRouter, readBoundedBody, usageOf, zeroUsage } from './openrouter-http.js';
 
@@ -457,6 +463,9 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
       );
       if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
         httpStatus = response.status;
+      }
+      if (response.status === 402) {
+        await maybeThrowTinfoilEntitlementError(response);
       }
       const bodyText = await readBoundedBody(response, signal, {
         maxBytes: MAX_RESPONSE_BYTES,

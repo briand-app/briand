@@ -561,6 +561,35 @@ export class ConfidentialTransport {
     for (const listener of this.pausedCheckpointListeners) listener([]);
   }
 
+  async acknowledgeInterruptedCheckpoints(ownerDid: string, items: readonly Record<string, unknown>[]): Promise<void> {
+    const jobIds = [
+      ...new Set(
+        items
+          .filter(item => {
+            const state =
+              typeof item.state === 'string'
+                ? item.state
+                : typeof item.status === 'string'
+                  ? item.status
+                  : typeof item.outcome === 'string'
+                    ? item.outcome
+                    : '';
+            return state === 'safe_to_retry';
+          })
+          .map(item => (typeof item.jobId === 'string' ? item.jobId : ''))
+          .filter(id => /^[a-zA-Z0-9_-]{8,96}$/.test(id)),
+      ),
+    ];
+    if (jobIds.length > 0) {
+      await Promise.allSettled(
+        jobIds.map(jobId =>
+          this.relayFetch(`/v1/queue/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }, ownerDid),
+        ),
+      );
+    }
+    this.clearPausedCheckpoints();
+  }
+
   subscribeEvents(listener: (event: { topic: string; detail?: unknown }) => void): () => void {
     this.eventListeners.add(listener);
     return () => {
@@ -993,6 +1022,7 @@ export class ConfidentialTransport {
         let attemptStopPing: (() => void) | undefined;
         let attemptEarlyError: { code: string; message: string } | undefined;
         let removeEarlyListener: (() => void) | undefined;
+        let attestationStream: ReturnType<typeof createAttestationStream> | undefined;
         try {
           await waitForWebSocketOpen(attemptWs, remainingMs, handshakeAbort.signal);
           attemptStopPing = startWsPingKeepalive(attemptWs, this.pingIntervalMs);
@@ -1047,20 +1077,15 @@ export class ConfidentialTransport {
             clientTimeMs: Date.now(),
           });
 
-          // Attach the initial attestation listener before sending browser_hello so synchronous WS
-          // responses can never be missed. Tolerate up to 2 stale late REPORT_DATA_MISMATCH replies
-          // from a superseded reconnect attempt without flashing a false failure.
-          let nextEvidencePromise: ReturnType<typeof waitForAttestationOrTerminal> | undefined =
-            waitForAttestationOrTerminal(attemptWs, Math.max(1, deadlineAt - Date.now()), handshakeAbort.signal);
-          nextEvidencePromise.catch(() => {});
+          // Attach the continuous FIFO attestation listener before sending browser_hello so both
+          // synchronous replies and fresh attestations arriving during stale verification are buffered.
+          attestationStream = createAttestationStream(attemptWs, handshakeAbort.signal);
           attemptWs.send(helloPayload);
 
           let attemptVerified!: Awaited<ReturnType<typeof verifyWorkerAttestation>>;
           for (let staleAttempt = 0; ; staleAttempt += 1) {
             const waitMs = Math.max(1, deadlineAt - Date.now());
-            const receivedEvidence = await (nextEvidencePromise ??
-              waitForAttestationOrTerminal(attemptWs, waitMs, handshakeAbort.signal));
-            nextEvidencePromise = undefined;
+            const receivedEvidence = await attestationStream.next(waitMs);
             assertCurrent();
             const evidencePayload = (receivedEvidence.evidence ?? receivedEvidence) as AttestationEvidenceBundle;
             const allowStaleRetry = staleAttempt < 2;
@@ -1086,6 +1111,8 @@ export class ConfidentialTransport {
             }
             break;
           }
+          attestationStream.dispose();
+          attestationStream = undefined;
 
           if (!attemptVerified.ok) {
             removeEarlyListener();
@@ -1135,6 +1162,8 @@ export class ConfidentialTransport {
           removeEarlyListener = undefined;
           break;
         } catch (err) {
+          attestationStream?.dispose();
+          attestationStream = undefined;
           removeEarlyListener?.();
           removeEarlyListener = undefined;
           attemptStopPing?.();
@@ -1282,7 +1311,19 @@ export class ConfidentialTransport {
       const checkpointResult = await this.fetchPendingCheckpoints(ownerDid, handshakeAbort.signal);
       assertCurrent();
       const pendingCheckpoints = checkpointResult.envelopes;
-      if (checkpointResult.ok && pendingCheckpoints.length === 0) {
+      if (!checkpointResult.ok) {
+        const notice: Record<string, unknown>[] = [
+          { state: 'checkpoint_fetch_unavailable', code: 'CHECKPOINT_QUERY_FAILED' },
+        ];
+        this.pausedCheckpoints = notice;
+        for (const listener of this.pausedCheckpointListeners) {
+          try {
+            listener([...notice]);
+          } catch {
+            /* Isolate listener errors so active TDX session stays healthy. */
+          }
+        }
+      } else if (pendingCheckpoints.length === 0) {
         this.clearPausedCheckpoints();
       }
 
@@ -1533,7 +1574,7 @@ export class ConfidentialTransport {
                     : typeof item.outcome === 'string'
                       ? item.outcome
                       : '';
-              return state.startsWith('paused_');
+              return state.startsWith('paused_') || state === 'safe_to_retry';
             });
             if (paused.length > 0 || this.pausedCheckpoints.length > 0) {
               this.pausedCheckpoints = paused;
@@ -2118,111 +2159,143 @@ function waitForWebSocketOpen(ws: WebSocketLike, timeoutMs: number, signal?: Abo
   });
 }
 
-function waitForAttestationOrTerminal(
+type AttestationFrame = {
+  type: 'worker_attestation';
+  evidence?: AttestationEvidenceBundle;
+} & Partial<AttestationEvidenceBundle>;
+
+function createAttestationStream(
   ws: WebSocketLike,
-  timeoutMs: number,
   signal?: AbortSignal,
-): Promise<
-  {
-    type: 'worker_attestation';
-    evidence?: AttestationEvidenceBundle;
-  } & Partial<AttestationEvidenceBundle>
-> {
-  if (signal?.aborted) {
+): { next: (timeoutMs: number) => Promise<AttestationFrame>; dispose: () => void } {
+  const queue: AttestationFrame[] = [];
+  let terminalError: Error | undefined;
+  let waiter:
+    | { resolve: (frame: AttestationFrame) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    | undefined;
+  let disposed = false;
+
+  const fail = (err: Error) => {
+    if (terminalError || disposed) return;
+    terminalError = err;
+    if (waiter) {
+      const current = waiter;
+      waiter = undefined;
+      clearTimeout(current.timer);
+      current.reject(err);
+    }
+  };
+
+  const onMessage = (event: MessageEvent) => {
+    if (disposed) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (parsed?.type === 'worker_attestation') {
+      const frame = parsed as AttestationFrame;
+      if (waiter) {
+        const current = waiter;
+        waiter = undefined;
+        clearTimeout(current.timer);
+        current.resolve(frame);
+      } else {
+        queue.push(frame);
+      }
+      return;
+    }
+    if (parsed?.type === 'session_terminated') {
+      const reason = typeof parsed.reason === 'string' && parsed.reason ? parsed.reason : 'Session terminated.';
+      fail(new SessionFatalHandshakeError(`Private workspace session ended: ${reason}`, 'SESSION_TERMINATED'));
+      return;
+    }
+    if (parsed?.type === 'error') {
+      const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
+      const msg =
+        typeof parsed.message === 'string' && parsed.message
+          ? parsed.message
+          : typeof parsed.error === 'string' && parsed.error
+            ? parsed.error
+            : code === 'RELAY_VERIFICATION_UNAVAILABLE'
+              ? 'Temporary relay verification error. Please retry.'
+              : 'Private workspace session failed.';
+      if (code === 'RELAY_VERIFICATION_UNAVAILABLE') {
+        const err = new Error(msg) as Error & { code?: string };
+        err.code = code;
+        fail(err);
+        return;
+      }
+      fail(new SessionFatalHandshakeError(msg, code));
+      return;
+    }
+    if (
+      parsed?.type === 'session_state' &&
+      (parsed.state === 'terminated' || (parsed.state === 'draining' && parsed.workerConnected === false))
+    ) {
+      fail(
+        new SessionFatalHandshakeError(
+          'Private workspace session ended before verification completed.',
+          parsed.state === 'draining' ? 'SESSION_DRAINING' : 'SESSION_TERMINATED',
+        ),
+      );
+    }
+  };
+  const onClose = () => fail(new HandshakeWsClosedError());
+  const onAbort = () => {
     try {
       ws.close(1000, 'aborted');
     } catch {
       /* ignore close errors */
     }
-    return Promise.reject(abortReason(signal));
-  }
-  if (ws.readyState !== WS_OPEN) {
-    return Promise.reject(new HandshakeWsClosedError());
-  }
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('Timed out waiting for private workspace attestation.'));
-    }, timeoutMs);
-    const onMessage = (event: MessageEvent) => {
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
-      } catch {
-        return;
+    fail(abortReason(signal!));
+  };
+
+  ws.addEventListener('message', onMessage);
+  ws.addEventListener('close', onClose, { once: true });
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  return {
+    next(timeoutMs: number): Promise<AttestationFrame> {
+      if (queue.length > 0) {
+        return Promise.resolve(queue.shift()!);
       }
-      if (parsed?.type === 'worker_attestation') {
-        cleanup();
-        resolve(
-          parsed as {
-            type: 'worker_attestation';
-            evidence?: AttestationEvidenceBundle;
-          } & Partial<AttestationEvidenceBundle>,
-        );
-        return;
-      }
-      if (parsed?.type === 'session_terminated') {
-        cleanup();
-        const reason = typeof parsed.reason === 'string' && parsed.reason ? parsed.reason : 'Session terminated.';
-        reject(new SessionFatalHandshakeError(`Private workspace session ended: ${reason}`, 'SESSION_TERMINATED'));
-        return;
-      }
-      if (parsed?.type === 'error') {
-        cleanup();
-        const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
-        const msg =
-          typeof parsed.message === 'string' && parsed.message
-            ? parsed.message
-            : typeof parsed.error === 'string' && parsed.error
-              ? parsed.error
-              : code === 'RELAY_VERIFICATION_UNAVAILABLE'
-                ? 'Temporary relay verification error. Please retry.'
-                : 'Private workspace session failed.';
-        if (code === 'RELAY_VERIFICATION_UNAVAILABLE') {
-          const err = new Error(msg) as Error & { code?: string };
-          err.code = code;
-          reject(err);
-          return;
+      if (signal?.aborted) {
+        try {
+          ws.close(1000, 'aborted');
+        } catch {
+          /* ignore close errors */
         }
-        reject(new SessionFatalHandshakeError(msg, code));
-        return;
+        return Promise.reject(abortReason(signal));
       }
-      if (
-        parsed?.type === 'session_state' &&
-        (parsed.state === 'terminated' || (parsed.state === 'draining' && parsed.workerConnected === false))
-      ) {
-        cleanup();
-        reject(
-          new SessionFatalHandshakeError(
-            'Private workspace session ended before verification completed.',
-            parsed.state === 'draining' ? 'SESSION_DRAINING' : 'SESSION_TERMINATED',
-          ),
-        );
+      if (terminalError) {
+        return Promise.reject(terminalError);
       }
-    };
-    const onClose = () => {
-      cleanup();
-      reject(new HandshakeWsClosedError());
-    };
-    const onAbort = () => {
-      cleanup();
-      try {
-        ws.close(1000, 'aborted');
-      } catch {
-        /* ignore close errors */
+      if (ws.readyState !== WS_OPEN) {
+        return Promise.reject(new HandshakeWsClosedError());
       }
-      reject(abortReason(signal!));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (waiter?.timer === timer) waiter = undefined;
+          reject(new Error('Timed out waiting for private workspace attestation.'));
+        }, timeoutMs);
+        waiter = { resolve, reject, timer };
+      });
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (waiter) {
+        const current = waiter;
+        waiter = undefined;
+        clearTimeout(current.timer);
+      }
       signal?.removeEventListener('abort', onAbort);
       ws.removeEventListener('message', onMessage);
       ws.removeEventListener('close', onClose);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    ws.addEventListener('message', onMessage);
-    ws.addEventListener('close', onClose, { once: true });
-  });
+    },
+  };
 }
 
 function waitForWsMessage<T>(

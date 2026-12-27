@@ -221,6 +221,14 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
     return this.unsealOne<{ input?: unknown }>(owner, 'schedule', 'background_schedules', id)?.input;
   }
 
+  deleteSchedule(owner: string, id: string): boolean {
+    return this.tx(() => {
+      const deleted = this.deleteOwnedRow('background_schedules', owner, id);
+      if (deleted) this.emitStateChange(owner, 'routines');
+      return deleted;
+    });
+  }
+
   disableSchedules(owner: string): void {
     this.tx(() => {
       const rows = this.db

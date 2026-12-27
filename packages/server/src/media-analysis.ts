@@ -1,6 +1,6 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
-import { addUsage, type TinfoilEhbpTransport, type Usage } from './inference.js';
+import { addUsage, maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport, type Usage } from './inference.js';
 import { abortable, postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { containsProtectedSecret, expandProtectedSecrets } from './policy.js';
 import {
@@ -364,6 +364,9 @@ export class TinfoilEhbpAttachmentAnalyzer {
         { signal },
       );
       if (!response.ok) {
+        if (response.status === 402) {
+          await maybeThrowTinfoilEntitlementError(response);
+        }
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential media analysis failed');
       }

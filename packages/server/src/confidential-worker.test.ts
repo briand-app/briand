@@ -63,6 +63,7 @@ import { requiredFileAccess } from './capture/policy-helpers.js';
 import { executeCodeLocally } from './code-sandbox.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { TurnError } from './http-error.js';
+import { EntitlementError } from './entitlement-ledger.js';
 import type { InferenceAuth } from './inference-auth.js';
 import {
   buildTinfoilTransportOptions,
@@ -3792,6 +3793,309 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       assert.equal(cpOpened.type, 'checkpoint_reconciled');
       assert.equal(cpOpened.payload.outcomes[0]?.state, 'committed_cleared');
       assert.deepEqual(confirmed, ['job-reseal-1']);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes overlapping mutating DWN writes per jobId and discards unsent checkpoints', async () => {
+    const ownerDid = 'did:dht:serial-cp-1';
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const events: string[] = [];
+    const coordinator = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      supportsPreparedCheckpoint: true,
+      executeDwn: async (op, assertActive, hooks) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          const opId = 'operationId' in op && op.operationId ? op.operationId : 'op-x';
+          events.push(`start:${opId}`);
+          await hooks?.onBeforeSend?.({
+            operationId: opId,
+            kind: 'write',
+            module: BRIAND_PRIVATE_PROTOCOL_URI,
+            path: 'memory',
+            recordId: `rec-${opId}`,
+            expectedDataCid: null,
+            targetDataCid: `cid-${opId}`,
+            digest: '00'.repeat(32),
+            sourceJobId: op.sourceJobId,
+          });
+          await new Promise(r => setTimeout(r, 20));
+          assertActive();
+          events.push(`done:${opId}`);
+          return { committed: true, recordId: `rec-${opId}`, dataCid: `cid-${opId}` };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      onBeforeDwnWrite: async cp => {
+        events.push(`cp:${cp.operationId}`);
+      },
+      onDwnWriteConfirmed: async opId => {
+        events.push(`confirm:${opId}`);
+      },
+    });
+    try {
+      await Promise.all([
+        coordinator.executeBackgroundData(ownerDid, {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          operationId: 'op-ser-1',
+          sourceJobId: 'job-serial-1',
+          data: { a: 1 },
+        }),
+        coordinator.executeBackgroundData(ownerDid, {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          operationId: 'op-ser-2',
+          sourceJobId: 'job-serial-1',
+          data: { a: 2 },
+        }),
+      ]);
+      assert.equal(maxInFlight, 1);
+      assert.deepEqual(events, [
+        'start:op-ser-1',
+        'cp:op-ser-1',
+        'done:op-ser-1',
+        'confirm:op-ser-1',
+        'start:op-ser-2',
+        'cp:op-ser-2',
+        'done:op-ser-2',
+        'confirm:op-ser-2',
+      ]);
+    } finally {
+      await coordinator.close();
+    }
+  });
+
+  it('advances checkpointSeq on 409 CHECKPOINT_SEQ_REGRESSED and fails closed when confirmCheckpoint fails', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-cp-seq-'));
+    const ownerDid = 'did:dht:cp-seq-1';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenSeqs: number[] = [];
+    let confirmOk = false;
+    const queueClient: ConfidentialQueueClient = {
+      putCheckpoint: async ({ checkpointSeq }) => {
+        seenSeqs.push(checkpointSeq);
+        if (seenSeqs.length === 1) {
+          return { ok: false, status: 409, code: 'CHECKPOINT_SEQ_REGRESSED', currentCheckpointSeq: 7 };
+        }
+        return { ok: true, status: 200 };
+      },
+      confirmCheckpoint: async () => (confirmOk ? { ok: true, status: 200 } : { ok: false, status: 500 }),
+      putResult: async () => ({ ok: true }),
+      putError: async () => ({ ok: true }),
+      postEvent: async () => ({ ok: true }),
+    };
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-cp-seq-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-cp-seq-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'exists', cid: 'cid-done' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-cp-seq-1', 'dv_cpseq1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_cpseq1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-cp-seq-1',
+        deviceId: 'dv_cpseq1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const cp: CheckpointOutboxState = {
+        operationId: 'op-seq-1',
+        jobId: 'job-seq-1',
+        kind: 'write',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'memory',
+        recordId: 'rec-seq-1',
+        expectedDataCid: null,
+        targetDataCid: 'cid-done',
+        digest: '11'.repeat(32),
+        createdAt: new Date(NOW_MS).toISOString(),
+      };
+      await runtime.persistEncryptedCheckpoint(cp);
+      assert.deepEqual(seenSeqs, [1, 8]);
+
+      // Failed confirm must throw and NOT clear pending checkpoint.
+      await assert.rejects(
+        () => runtime.clearCheckpoint('op-seq-1', 'job-seq-1', 8),
+        /Could not confirm encrypted write checkpoint/,
+      );
+      const env = await encryptQueueEnvelope(
+        kUser,
+        {
+          workspace: workspaceId,
+          jobId: 'job-seq-1',
+          keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        { ...cp, checkpointSeq: 8 },
+      );
+      const failReconcile = await runtime.reconcileCheckpoints([env]);
+      assert.equal(failReconcile[0]?.state, 'paused_unreachable');
+      confirmOk = true;
+      const okReconcile = await runtime.reconcileCheckpoints([env]);
+      assert.equal(okReconcile[0]?.state, 'committed_cleared');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('createLoopbackErrorHandler preserves EntitlementError 402 and code', async () => {
+    const app = express();
+    app.get('/credits', (_req, _res, next) => {
+      next(new EntitlementError('Active LLM credits are required.', 402, 'LLM_CREDITS_REQUIRED'));
+    });
+    app.use(createLoopbackErrorHandler());
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/credits`);
+      assert.equal(res.status, 402);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, 'LLM_CREDITS_REQUIRED');
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+  });
+
+  it('suppresses terminal queue summary publication for forgotten job IDs', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-forget-pub-'));
+    const ownerDid = 'did:dht:forget_pub_01';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const published: string[] = [];
+    const queueClient: ConfidentialQueueClient = {
+      putCheckpoint: async () => ({ ok: true }),
+      confirmCheckpoint: async () => ({ ok: true }),
+      putResult: async ({ jobId }) => {
+        published.push(`result:${jobId}`);
+        return { ok: true };
+      },
+      putError: async ({ jobId }) => {
+        published.push(`error:${jobId}`);
+        return { ok: true };
+      },
+      postEvent: async () => ({ ok: true }),
+    };
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-forget-pub-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-forget-pub-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'missing' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-forget-pub-1', 'dv_fgpub1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_fgpub1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-forget-pub-1',
+        deviceId: 'dv_fgpub1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const coord = (runtime as unknown as { coordinator: ConfidentialWorkerCoordinator }).coordinator;
+      const forgottenJob = coord.jobs.enqueue({
+        ownerDid,
+        kind: 'memory.dream',
+        title: 'Forget me',
+        idempotencyKey: 'req-fg-pub-1',
+        input: { recordId: 'rec-fg-1', trigger: 'manual' },
+      });
+      const keptJob = coord.jobs.enqueue({
+        ownerDid,
+        kind: 'memory.dream',
+        title: 'Keep me',
+        idempotencyKey: 'req-kp-pub-1',
+        input: { recordId: 'rec-kp-1', trigger: 'manual' },
+      });
+      await coord.purgeOwner(ownerDid, { recordIds: ['rec-fg-1'] });
+      const lease = coord.jobs.claim(30_000)!;
+      // Even if a worker finishes a previously-forgotten job ID right before observing cancellation,
+      // `forgottenJobIds` suppresses terminal queue publication while unrelated jobs still publish.
+      assert.equal(lease.job.id, keptJob.id);
+      coord.jobs.complete(lease, { summary: 'kept' });
+      const forgottenLedger = coord.jobs.get(ownerDid, forgottenJob.id);
+      assert.equal(forgottenLedger.status, 'cancelled');
+      // Force synthetic terminal state change on forgotten ID to verify the listener guard directly.
+      coord.jobs.changes.emit(ownerDid, forgottenJob.id);
+      await new Promise(r => setTimeout(r, 40));
+      assert.deepEqual(published, [`result:${keptJob.id}`]);
     } finally {
       await runtime.initiateShutdown('explicit_stop');
       await rm(workDir, { recursive: true, force: true });

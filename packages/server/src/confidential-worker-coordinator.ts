@@ -54,6 +54,7 @@ export class ConfidentialWorkerCoordinator {
   readonly jobs: BackgroundJobLedger;
   readonly jobRunner: BackgroundJobRunner;
   private readonly ledgerSecret: Buffer;
+  private readonly jobWriteChains = new Map<string, Promise<void>>();
   private closed = false;
 
   constructor(private readonly options: ConfidentialCoordinatorOptions) {
@@ -90,6 +91,25 @@ export class ConfidentialWorkerCoordinator {
     }
   }
 
+  private async withJobWriteLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.jobWriteChains.get(jobId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.jobWriteChains.set(jobId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.jobWriteChains.get(jobId) === tail) {
+        this.jobWriteChains.delete(jobId);
+      }
+    }
+  }
+
   async executeBackgroundData(
     ownerDid: string,
     request: BackgroundDataOperation,
@@ -121,68 +141,91 @@ export class ConfidentialWorkerCoordinator {
         : `direct_${createHash('sha256').update(operationId).digest('hex').slice(0, 16)}`;
 
     const preparedCheckpoints: Array<{ operationId: string; jobId: string }> = [];
-
-    if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
-      const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
-      const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
-      const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
-      const expectedCid =
-        'expectedDataCid' in request && typeof request.expectedDataCid === 'string' ? request.expectedDataCid : null;
-      const digest = createHash('sha256').update(canonicalJson(request)).digest('hex');
-      const targetDataCid =
-        meta.kind === 'write' && 'data' in request && request.data !== undefined
-          ? await Cid.computeDagPbCidFromBytes(Buffer.from(JSON.stringify(request.data)))
-          : '';
-      await this.options.onBeforeDwnWrite({
-        operationId,
-        jobId,
-        kind: meta.kind === 'delete' ? 'delete' : 'write',
-        module: moduleUri,
-        path: pathVal,
-        recordId,
-        expectedDataCid: expectedCid,
-        targetDataCid,
-        digest,
-        createdAt: new Date(now()).toISOString(),
-      });
-      preparedCheckpoints.push({ operationId, jobId });
-    }
-
-    const hooks: BackgroundDwnExecuteHooks | undefined =
-      this.options.supportsPreparedCheckpoint && this.options.onBeforeDwnWrite
-        ? {
-            onBeforeSend: async cp => {
-              const resolvedJobId =
-                cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
-              preparedCheckpoints.push({ operationId: cp.operationId, jobId: resolvedJobId });
-              await this.options.onBeforeDwnWrite!({
-                operationId: cp.operationId,
-                jobId: resolvedJobId,
-                kind: cp.kind,
-                module: cp.module,
-                path: cp.path,
-                recordId: cp.recordId,
-                expectedDataCid: cp.expectedDataCid,
-                targetDataCid: cp.targetDataCid,
-                digest: cp.digest,
-                createdAt: new Date(now()).toISOString(),
-              });
-            },
-          }
-        : undefined;
-
-    const result = await this.options.executeDwn(request, assertActive, hooks);
-
-    if (isMutating && preparedCheckpoints.length > 0 && this.options.onDwnWriteConfirmed) {
-      for (const cp of preparedCheckpoints) {
+    const clearCheckpointsBestEffort = async (entries: ReadonlyArray<{ operationId: string; jobId: string }>) => {
+      if (!this.options.onDwnWriteConfirmed) return;
+      for (const cp of entries) {
         try {
           await this.options.onDwnWriteConfirmed(cp.operationId, cp.jobId);
         } catch {
           this.options.onCheckpointWarning?.('CHECKPOINT_CLEAR_FAILED');
         }
       }
-    }
-    return result;
+    };
+
+    const runOperation = async (): Promise<BackgroundDataResult> => {
+      assertActive();
+      if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
+        const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
+        const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
+        const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
+        const expectedCid =
+          'expectedDataCid' in request && typeof request.expectedDataCid === 'string' ? request.expectedDataCid : null;
+        const digest = createHash('sha256').update(canonicalJson(request)).digest('hex');
+        const targetDataCid =
+          meta.kind === 'write' && 'data' in request && request.data !== undefined
+            ? await Cid.computeDagPbCidFromBytes(Buffer.from(JSON.stringify(request.data)))
+            : '';
+        await this.options.onBeforeDwnWrite({
+          operationId,
+          jobId,
+          kind: meta.kind === 'delete' ? 'delete' : 'write',
+          module: moduleUri,
+          path: pathVal,
+          recordId,
+          expectedDataCid: expectedCid,
+          targetDataCid,
+          digest,
+          createdAt: new Date(now()).toISOString(),
+        });
+        preparedCheckpoints.push({ operationId, jobId });
+        try {
+          assertActive();
+        } catch (err) {
+          await clearCheckpointsBestEffort(preparedCheckpoints);
+          throw err;
+        }
+      }
+
+      const hooks: BackgroundDwnExecuteHooks | undefined =
+        this.options.supportsPreparedCheckpoint && this.options.onBeforeDwnWrite
+          ? {
+              onBeforeSend: async cp => {
+                const resolvedJobId =
+                  cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
+                preparedCheckpoints.push({ operationId: cp.operationId, jobId: resolvedJobId });
+                await this.options.onBeforeDwnWrite!({
+                  operationId: cp.operationId,
+                  jobId: resolvedJobId,
+                  kind: cp.kind,
+                  module: cp.module,
+                  path: cp.path,
+                  recordId: cp.recordId,
+                  expectedDataCid: cp.expectedDataCid,
+                  targetDataCid: cp.targetDataCid,
+                  digest: cp.digest,
+                  createdAt: new Date(now()).toISOString(),
+                });
+              },
+            }
+          : undefined;
+
+      let result: BackgroundDataResult;
+      try {
+        result = await this.options.executeDwn(request, assertActive, hooks);
+      } catch (err) {
+        if (isMutating && preparedCheckpoints.length > 0 && (err as { unsent?: unknown })?.unsent === true) {
+          await clearCheckpointsBestEffort(preparedCheckpoints);
+        }
+        throw err;
+      }
+
+      if (isMutating && preparedCheckpoints.length > 0) {
+        await clearCheckpointsBestEffort(preparedCheckpoints);
+      }
+      return result;
+    };
+
+    return isMutating ? this.withJobWriteLock(jobId, runOperation) : runOperation();
   }
 
   async appArtifact(): Promise<never> {

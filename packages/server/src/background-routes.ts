@@ -513,8 +513,11 @@ export function createBackgroundRouter(options: {
           { code: error.code },
         ),
       );
-    if (error instanceof JobExecutionError)
-      return next(Object.assign(new TurnError(error.retryable ? 503 : 422, error.message), { code: error.code }));
+    if (error instanceof JobExecutionError) {
+      const status =
+        error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
+      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+    }
     next(error);
   });
   return router;

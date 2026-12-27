@@ -173,7 +173,16 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
         </div>
       )}
 
-      <PausedCheckpointsBanner onRetry={items => void handleRetryPausedCheckpoints(items).catch(() => {})} />
+      <PausedCheckpointsBanner
+        onRetry={items => void handleRetryPausedCheckpoints(items).catch(() => {})}
+        onDismiss={items => {
+          if (ownerDid) {
+            void confidentialTransport.acknowledgeInterruptedCheckpoints(ownerDid, items).catch(() => {});
+          } else {
+            confidentialTransport.clearPausedCheckpoints();
+          }
+        }}
+      />
 
       {staleReviewNotice && (
         <div className="paused-checkpoints-banner" role="alert" data-testid="stale-review-notice">

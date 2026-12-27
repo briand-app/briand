@@ -15,6 +15,7 @@ import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import { PausedCheckpointsBanner, describePausedCheckpoints } from '../src/confidential/PausedCheckpointsBanner';
+import { executeCleanForget } from '../src/purge-service';
 import {
   dismissStaleReviewNotice,
   getReviewRequestState,
@@ -89,6 +90,7 @@ import {
   getCachedWorkspaceUserKey,
   isCollectionAccessibleToStandardApp,
   markCollectionSharedWithStandard,
+  setCachedWorkspaceUserKeyForTesting,
 } from '../src/confidential/vault';
 import {
   setTdxVerifierBackendForTesting,
@@ -3611,6 +3613,260 @@ describe('private static build headers & manifest', () => {
       unsub();
       verificationStore.reset();
       setTdxVerifierBackendForTesting(undefined);
+    }
+  });
+
+  it('queues fresh worker_attestation arriving while stale verification is still running', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const nowSec = Math.floor(Date.now() / 1000);
+    setImageBuildTimeForTesting(nowSec - 600);
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: nowSec - 300,
+      expiresAtSeconds: nowSec + 3600,
+    });
+    setPinnedManifestKeysForTesting([pinnedKey]);
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const workerKeys = await generateX25519RawKeyPair();
+    const userKey = await generateWorkspaceUserKey();
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${toBase64Url(new TextEncoder().encode(JSON.stringify({ sub: 'ac_q_01', workspace: 'ws_q_01', deviceId: 'dv_q_01' })))}.sig`;
+
+    let calls = 0;
+    setTdxVerifierBackendForTesting({
+      verify(request: TdxVerifyRequest) {
+        calls += 1;
+        if (calls === 1) {
+          return { ok: false, code: 'REPORT_DATA_MISMATCH', reason: 'stale_in_flight' };
+        }
+        return {
+          ok: true,
+          tcbStatus: 'UpToDate',
+          advisoryIds: [],
+          mrTd: request.expectedMrTd,
+          mrOwner,
+          rtMrs: {
+            rtMr0: request.expectedRtMrs?.rtMr0 ?? '',
+            rtMr1: request.expectedRtMrs?.rtMr1 ?? '',
+            rtMr2: request.expectedRtMrs?.rtMr2 ?? '',
+            rtMr3: request.expectedRtMrs?.rtMr3 ?? '',
+          },
+          quoteVersion: 4,
+          ccelVerified: true,
+        };
+      },
+    });
+    const makeEvidence = (sessionId: string): AttestationEvidenceBundle => ({
+      schemaVersion: 1,
+      quote: toBase64Url(new Uint8Array(64).fill(5)),
+      ccel: toBase64Url(new Uint8Array([1, 2, 3, 4])),
+      collateral: dummyCollateral,
+      guestTimeSeconds: nowSec,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: TEST_PROJECT_NUMBER,
+        zone: TEST_ZONE,
+        instanceId: TEST_INSTANCE_ID,
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId,
+      role: 'worker',
+      manifest,
+    });
+
+    class SimultaneousAttestationSocket {
+      readyState = 1;
+      listeners = new Map<string, Array<(e: any) => void>>();
+      workerChannel?: any;
+      addEventListener(type: string, fn: (e: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      removeEventListener(type: string, fn: (e: any) => void) {
+        this.listeners.set(
+          type,
+          (this.listeners.get(type) ?? []).filter(f => f !== fn),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+      emit(obj: unknown) {
+        for (const fn of this.listeners.get('message') ?? []) fn({ data: JSON.stringify(obj) });
+      }
+      async send(raw: string) {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'browser_hello') {
+          const ev = makeEvidence(msg.sessionId);
+          // Emit stale AND fresh synchronously back-to-back before the first async verify settles.
+          this.emit({ type: 'worker_attestation', evidence: ev });
+          this.emit({ type: 'worker_attestation', evidence: ev });
+          const quoteHash = await crypto.subtle
+            .digest('SHA-256', new Uint8Array(64).fill(5))
+            .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''));
+          this.workerChannel = await createConfidentialChannel({
+            binding: {
+              version: CONFIDENTIAL_CHANNEL_VERSION,
+              sessionId: msg.sessionId,
+              quoteHash,
+              challengeB: msg.challengeB,
+              pkB: msg.pkB,
+              pkW: workerKeys.publicKeyBase64Url,
+              role: 'worker',
+              peerRole: 'browser',
+            },
+            localPrivateKey: workerKeys.privateKey,
+            isInitiator: false,
+          });
+        } else if (msg.type === 'ciphertext_frame' && this.workerChannel) {
+          const opened = await this.workerChannel.openFrame<any>(msg.frame);
+          if (opened.type === 'confirm') {
+            this.emit({
+              type: 'ciphertext_frame',
+              frame: await this.workerChannel.sealFrame('confirm', {
+                confirmTag: await this.workerChannel.confirmTag(),
+              }),
+            });
+          } else if (opened.type === 'session.seal') {
+            this.emit({
+              type: 'ciphertext_frame',
+              frame: await this.workerChannel.sealFrame('session.ready', {
+                requestId: opened.payload.requestId,
+                ready: true,
+                modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+              }),
+            });
+          }
+        }
+      }
+    }
+
+    const deletedJobs: string[] = [];
+    const transport = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'DELETE' && url.includes('/v1/queue/jobs/')) {
+          deletedJobs.push(url.split('/v1/queue/jobs/')[1]!);
+          return Response.json({ ok: true });
+        }
+        if (url.includes('/v1/queue/jobs')) return new Response('unavailable', { status: 503 });
+        return Response.json(
+          {
+            sessionId: 'sess-queue-att-1',
+            browserWsUrl: '/v1/sessions/sess-queue-att-1/browser',
+            leaseExpiresAtMs: Date.now() + 60_000,
+          },
+          { status: 201 },
+        );
+      },
+      createWebSocket: () => new SimultaneousAttestationSocket() as unknown as WebSocketLike,
+    });
+    try {
+      const res = await transport.ensureSession(
+        'did:dht:owner-queue-att',
+        async () => ({
+          delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
+          userKey: userKey.record,
+          grantGeneration: 1,
+        }),
+        { forceNew: true },
+      );
+      expect(res.ready).toBe(true);
+      expect(calls).toBe(2);
+      // Failed initial checkpoint query must be surfaced, not treated as an empty list.
+      expect(transport.getPausedCheckpoints()[0]?.state).toBe('checkpoint_fetch_unavailable');
+      expect(describePausedCheckpoints(transport.getPausedCheckpoints()).retryLabel).toBe('Retry');
+      expect(describePausedCheckpoints([{ state: 'safe_to_retry', jobId: 'job-safe-1' }]).message).toContain(
+        'interrupted before reaching your Enbox storage',
+      );
+      await transport.acknowledgeInterruptedCheckpoints('did:dht:owner-queue-att', [
+        { state: 'safe_to_retry', jobId: 'job-safe-1' },
+      ]);
+      expect(deletedJobs).toEqual(['job-safe-1']);
+      expect(transport.getPausedCheckpoints()).toEqual([]);
+      transport.close(true);
+    } finally {
+      verificationStore.reset();
+      setTdxVerifierBackendForTesting(undefined);
+    }
+  });
+
+  it('executeCleanForget deletes returned and earlier-session matching encrypted queue jobs while preserving unrelated ones', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:owner-forget-q';
+    const userKey = await generateWorkspaceUserKey();
+    setCachedWorkspaceUserKeyForTesting(owner, userKey.record);
+    const workspace = await resolveOpaqueWorkspaceId(owner);
+    const matchingEnv = await encryptQueueEnvelope(
+      userKey.keyBytes,
+      {
+        workspace,
+        jobId: 'job_prev_match_1',
+        keyId: userKey.keyId,
+        field: 'result',
+        direction: 'worker_to_browser',
+      },
+      { jobId: 'job_prev_match_1', result: { conversationId: 'conv-forget-99', reply: 'secret' } },
+    );
+    const unrelatedEnv = await encryptQueueEnvelope(
+      userKey.keyBytes,
+      {
+        workspace,
+        jobId: 'job_unrelated_1',
+        keyId: userKey.keyId,
+        field: 'result',
+        direction: 'worker_to_browser',
+      },
+      { jobId: 'job_unrelated_1', result: { conversationId: 'conv-keep-42', reply: 'keep' } },
+    );
+    const deleted: string[] = [];
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner } as any);
+    const origTombstone = spyOn(browserData, 'recordPurgeTombstone').mockResolvedValue(undefined as any);
+    const origDeleteConv = spyOn(browserData, 'deleteConversation').mockResolvedValue(undefined as any);
+    const origRelayJson = spyOn(confidentialTransport, 'relayJson').mockResolvedValue({
+      jobs: [
+        { jobId: 'job_prev_match_1', result: matchingEnv },
+        { jobId: 'job_unrelated_1', result: unrelatedEnv },
+      ],
+    });
+    const origRelayFetch = spyOn(confidentialTransport, 'relayFetch').mockImplementation(async (path, init) => {
+      if (init?.method === 'DELETE') deleted.push(path);
+      return Response.json({ ok: true });
+    });
+    const origLocalAccess = spyOn(browserData, 'localAccess').mockResolvedValue({} as any);
+    const origEnsureInf = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue(undefined as any);
+    const origEncFetch = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(
+      Response.json({ ok: true, forgottenJobIds: ['job_worker_live_1'] }),
+    );
+    const origIsOpen = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    try {
+      await executeCleanForget(
+        {
+          target: { type: 'conversation', id: 'conv-forget-99', label: 'Secret chat' },
+          allMemoryIds: ['mem-forget-1'],
+          derivedMemoryIds: [],
+          messageIds: ['msg-forget-1'],
+        } as any,
+        owner,
+      );
+      expect(deleted.sort()).toEqual(['/v1/queue/jobs/job_prev_match_1', '/v1/queue/jobs/job_worker_live_1']);
+    } finally {
+      origGetSnap.mockRestore();
+      origTombstone.mockRestore();
+      origDeleteConv.mockRestore();
+      origRelayJson.mockRestore();
+      origRelayFetch.mockRestore();
+      origLocalAccess.mockRestore();
+      origEnsureInf.mockRestore();
+      origEncFetch.mockRestore();
+      origIsOpen.mockRestore();
+      clearCachedWorkspaceUserKey(owner);
     }
   });
 });

@@ -71,6 +71,8 @@ import {
 import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
 import { ConfidentialDwnStateSync } from './confidential-dwn-state.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
+import { EntitlementError } from './entitlement-ledger.js';
+import type { LedgerStateDomain } from './background-jobs.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
@@ -297,6 +299,62 @@ export interface ConfidentialWorkerRuntimeOptions {
 const STATE_SYNC_RPC_PATH_RE =
   /^\/(?:api\/)?background\/(routines|briefings|memory\/dream|push\/preferences|push\/config)(?:\/|\?|$)/i;
 
+function stateSyncDomainForRpcPath(path: string): LedgerStateDomain | undefined {
+  const match = STATE_SYNC_RPC_PATH_RE.exec(path);
+  if (!match) return undefined;
+  const segment = match[1]!.toLowerCase();
+  if (segment === 'routines') return 'routines';
+  if (segment === 'briefings') return 'briefings';
+  if (segment === 'memory/dream') return 'dream';
+  if (segment === 'push/preferences' || segment === 'push/config') return 'notification-prefs';
+  return undefined;
+}
+
+const MAX_QUEUE_ERROR_BODY_BYTES = 2_048;
+
+async function readBoundedQueueErrorJson(res: Response): Promise<{ code?: string; currentCheckpointSeq?: number }> {
+  if (!res.body) return {};
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < MAX_QUEUE_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = MAX_QUEUE_ERROR_BODY_BYTES - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (value.byteLength >= remaining) break;
+    }
+  } catch {
+    return {};
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  if (total === 0) return {};
+  try {
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const parsed = JSON.parse(new TextDecoder().decode(combined)) as {
+      code?: unknown;
+      currentCheckpointSeq?: unknown;
+    };
+    return {
+      ...(typeof parsed?.code === 'string' && parsed.code ? { code: parsed.code } : {}),
+      ...(typeof parsed?.currentCheckpointSeq === 'number' && Number.isSafeInteger(parsed.currentCheckpointSeq)
+        ? { currentCheckpointSeq: parsed.currentCheckpointSeq }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export interface EncryptedRpcRequest {
   requestId: string;
   method: string;
@@ -337,9 +395,13 @@ function createHttpQueueClient(input: {
   fetchImpl: typeof fetch;
 }): ConfidentialQueueClient {
   const root = input.baseUrl.replace(/\/+$/, '');
-  const call = async (method: string, path: string, body: unknown): Promise<{ ok: boolean }> => {
+  const call = async (
+    method: string,
+    path: string,
+    body: unknown,
+  ): Promise<{ ok: boolean; status?: number; code?: string; currentCheckpointSeq?: number }> => {
     const token = input.getToken();
-    if (!token) return { ok: false };
+    if (!token) return { ok: false, code: 'NO_WORKER_TOKEN' };
     const res = await input.fetchImpl(`${root}${path}`, {
       method,
       headers: {
@@ -351,8 +413,12 @@ function createHttpQueueClient(input: {
       redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
-    await res.body?.cancel();
-    return { ok: res.ok };
+    if (res.ok) {
+      await res.body?.cancel();
+      return { ok: true, status: res.status };
+    }
+    const errMeta = await readBoundedQueueErrorJson(res);
+    return { ok: false, status: res.status, ...errMeta };
   };
   return {
     putCheckpoint: ({ jobId, checkpointSeq, envelope }) =>
@@ -581,6 +647,7 @@ export class ConfidentialWorkerRuntime {
   private stateSync?: ConfidentialDwnStateSync;
   private readonly queueTrackedJobs = new Set<string>();
   private readonly publishedTerminalJobs = new Set<string>();
+  private readonly forgottenJobIds = new Set<string>();
   private unsubscribeJobChanges?: () => void;
   private unsubscribeListingChanges?: () => void;
 
@@ -1551,20 +1618,44 @@ export class ConfidentialWorkerRuntime {
         });
         return;
       }
+      const method = (rpcReq.method || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        const domain = stateSyncDomainForRpcPath(rpcReq.path);
+        if (domain && this.stateSync.isDomainBlocked(domain)) {
+          await this.sendRpcResponse(dev, {
+            requestId: rpcReq.requestId,
+            status: 409,
+            body: {
+              code: 'STATE_SYNC_SCHEMA_UNSUPPORTED',
+              error:
+                'Your saved settings use a newer or unreadable format. Update Private Briand before changing them.',
+            },
+          });
+          return;
+        }
+      }
     }
     let response: EncryptedRpcResponse;
     if (this.options.onEncryptedRpc) {
       try {
         response = await this.options.onEncryptedRpc(rpcReq);
       } catch (err) {
-        response = {
-          requestId: rpcReq.requestId,
-          status: err instanceof ConfidentialSecurityError ? err.status : 500,
-          body: {
-            error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
-            code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
-          },
-        };
+        if (err instanceof EntitlementError) {
+          response = {
+            requestId: rpcReq.requestId,
+            status: err.status,
+            body: { error: err.message, code: err.code },
+          };
+        } else {
+          response = {
+            requestId: rpcReq.requestId,
+            status: err instanceof ConfidentialSecurityError ? err.status : 500,
+            body: {
+              error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
+              code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
+            },
+          };
+        }
       }
     } else {
       response = {
@@ -1773,6 +1864,10 @@ export class ConfidentialWorkerRuntime {
         this.audit('state_sync_warning', { code });
       },
       onForgetSources: (recordIds, jobIds) => {
+        for (const id of jobIds) {
+          this.forgottenJobIds.add(id);
+          this.queueTrackedJobs.delete(id);
+        }
         this.dwnBackend?.forget?.(recordIds, jobIds);
       },
       onStateChange: (_owner, domain, meta) => {
@@ -1824,6 +1919,7 @@ export class ConfidentialWorkerRuntime {
           const job = this.coordinator.jobs.get(owner, id);
           if (
             (job.status === 'succeeded' || job.status === 'failed') &&
+            !this.forgottenJobIds.has(job.id) &&
             !this.queueTrackedJobs.has(job.id) &&
             !this.publishedTerminalJobs.has(job.id) &&
             this.queueClient &&
@@ -1857,11 +1953,12 @@ export class ConfidentialWorkerRuntime {
               },
               summary,
             )
-              .then(envelope =>
-                failed
+              .then(envelope => {
+                if (this.shuttingDown || this.forgottenJobIds.has(job.id)) return undefined;
+                return failed
                   ? queueClient.putError({ jobId: job.id, envelope })
-                  : queueClient.putResult({ jobId: job.id, envelope }),
-              )
+                  : queueClient.putResult({ jobId: job.id, envelope });
+              })
               .catch(() => {})
               .finally(() => {
                 kUserCopy.fill(0);
@@ -1947,24 +2044,30 @@ export class ConfidentialWorkerRuntime {
       throw new ConfidentialSecurityError('Worker credentials not initialized.', 'NOT_READY', 409);
     }
     assertCredentialFreeCheckpoint(state);
-    const seq = state.checkpointSeq ?? ++this.checkpointSeq;
+    const hasExplicitSeq = state.checkpointSeq !== undefined;
+    let seq = hasExplicitSeq ? state.checkpointSeq! : ++this.checkpointSeq;
     if (seq > this.checkpointSeq) this.checkpointSeq = seq;
-    const persistedState: CheckpointOutboxState = { ...state, checkpointSeq: seq };
-    this.pendingCheckpoints.set(state.operationId, persistedState);
-    this.checkpointSeqByOp.set(state.operationId, seq);
-    const envelope = await encryptQueueEnvelope(
-      this.kUserBytes,
-      {
-        workspace: this.opaqueWorkspaceId,
-        jobId: state.jobId,
-        keyId: this.keyId,
-        field: 'checkpoint_ct',
-        direction: 'worker_to_queue',
-      },
-      persistedState,
-    );
-    if (this.queueClient) {
-      let res: { ok: boolean } | undefined;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const persistedState: CheckpointOutboxState = { ...state, checkpointSeq: seq };
+      this.pendingCheckpoints.set(state.operationId, persistedState);
+      this.checkpointSeqByOp.set(state.operationId, seq);
+      const envelope = await encryptQueueEnvelope(
+        this.kUserBytes,
+        {
+          workspace: this.opaqueWorkspaceId,
+          jobId: state.jobId,
+          keyId: this.keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        persistedState,
+      );
+      if (!this.queueClient) {
+        this.audit('checkpoint_saved');
+        return;
+      }
+      let res: { ok: boolean; status?: number; code?: string; currentCheckpointSeq?: number } | undefined;
       try {
         res = await this.queueClient.putCheckpoint({
           jobId: state.jobId,
@@ -1980,27 +2083,60 @@ export class ConfidentialWorkerRuntime {
           503,
         );
       }
-      if (!res?.ok) {
-        this.pendingCheckpoints.delete(state.operationId);
-        this.checkpointSeqByOp.delete(state.operationId);
+      if (res?.ok) {
+        this.audit('checkpoint_saved');
+        return;
+      }
+      if (
+        attempt === 0 &&
+        !hasExplicitSeq &&
+        res?.status === 409 &&
+        res.code === 'CHECKPOINT_SEQ_REGRESSED' &&
+        typeof res.currentCheckpointSeq === 'number' &&
+        Number.isSafeInteger(res.currentCheckpointSeq)
+      ) {
+        seq = Math.max(this.checkpointSeq, res.currentCheckpointSeq) + 1;
+        this.checkpointSeq = seq;
+        continue;
+      }
+      this.pendingCheckpoints.delete(state.operationId);
+      this.checkpointSeqByOp.delete(state.operationId);
+      throw new ConfidentialSecurityError(
+        'Could not persist encrypted write checkpoint.',
+        'CHECKPOINT_PERSIST_FAILED',
+        503,
+      );
+    }
+  }
+
+  async clearCheckpoint(operationId: string, jobId: string, explicitSeq?: number): Promise<void> {
+    const seq = explicitSeq ?? this.checkpointSeqByOp.get(operationId) ?? 0;
+    if (this.queueClient) {
+      let res: { ok: boolean; status?: number; code?: string } | undefined;
+      try {
+        res = await this.queueClient.confirmCheckpoint({
+          jobId,
+          checkpointSeq: seq,
+        });
+      } catch {
+        this.audit('state_sync_warning', { code: 'CHECKPOINT_CLEAR_FAILED' });
         throw new ConfidentialSecurityError(
-          'Could not persist encrypted write checkpoint.',
-          'CHECKPOINT_PERSIST_FAILED',
+          'Could not confirm encrypted write checkpoint.',
+          'CHECKPOINT_CLEAR_FAILED',
+          503,
+        );
+      }
+      if (!res?.ok) {
+        this.audit('state_sync_warning', { code: 'CHECKPOINT_CLEAR_FAILED' });
+        throw new ConfidentialSecurityError(
+          'Could not confirm encrypted write checkpoint.',
+          'CHECKPOINT_CLEAR_FAILED',
           503,
         );
       }
     }
-    this.audit('checkpoint_saved');
-  }
-
-  async clearCheckpoint(operationId: string, jobId: string, explicitSeq?: number): Promise<void> {
     this.pendingCheckpoints.delete(operationId);
-    const seq = explicitSeq ?? this.checkpointSeqByOp.get(operationId) ?? 0;
     this.checkpointSeqByOp.delete(operationId);
-    await this.queueClient?.confirmCheckpoint({
-      jobId,
-      checkpointSeq: seq,
-    });
     this.audit('checkpoint_cleared');
   }
 
@@ -2051,6 +2187,7 @@ export class ConfidentialWorkerRuntime {
           state: 'paused_permission',
           operationId: state.operationId,
           recordId: state.recordId,
+          jobId: state.jobId,
           module: state.module,
           code: 'BACKGROUND_PERMISSION_REQUIRED',
         });
@@ -2060,6 +2197,7 @@ export class ConfidentialWorkerRuntime {
           state: 'paused_unreachable',
           operationId: state.operationId,
           recordId: state.recordId,
+          jobId: state.jobId,
           code: 'DWN_UNAVAILABLE',
         });
         this.audit('checkpoint_reconciled', { code: 'DWN_UNAVAILABLE' });
@@ -2067,13 +2205,25 @@ export class ConfidentialWorkerRuntime {
         (state.kind === 'delete' && probe.status === 'missing') ||
         (state.kind === 'write' && probe.status === 'exists' && probe.cid === state.targetDataCid)
       ) {
-        await this.clearCheckpoint(state.operationId, state.jobId, state.checkpointSeq);
-        outcomes.push({
-          state: 'committed_cleared',
-          operationId: state.operationId,
-          recordId: state.recordId,
-        });
-        this.audit('checkpoint_reconciled', { code: 'COMMITTED_CLEARED' });
+        try {
+          await this.clearCheckpoint(state.operationId, state.jobId, state.checkpointSeq);
+          outcomes.push({
+            state: 'committed_cleared',
+            operationId: state.operationId,
+            recordId: state.recordId,
+            jobId: state.jobId,
+          });
+          this.audit('checkpoint_reconciled', { code: 'COMMITTED_CLEARED' });
+        } catch {
+          outcomes.push({
+            state: 'paused_unreachable',
+            operationId: state.operationId,
+            recordId: state.recordId,
+            jobId: state.jobId,
+            code: 'CHECKPOINT_CLEAR_FAILED',
+          });
+          this.audit('checkpoint_reconciled', { code: 'CHECKPOINT_CLEAR_FAILED' });
+        }
       } else if (
         (state.expectedDataCid === null && probe.status === 'missing') ||
         (state.expectedDataCid !== null && probe.status === 'exists' && probe.cid === state.expectedDataCid)
@@ -2082,6 +2232,10 @@ export class ConfidentialWorkerRuntime {
           state: 'safe_to_retry',
           operationId: state.operationId,
           recordId: state.recordId,
+          jobId: state.jobId,
+          kind: state.kind,
+          module: state.module,
+          path: state.path,
         });
         this.audit('checkpoint_reconciled', { code: 'SAFE_TO_RETRY' });
       } else {
@@ -2089,6 +2243,7 @@ export class ConfidentialWorkerRuntime {
           state: 'paused_conflict',
           operationId: state.operationId,
           recordId: state.recordId,
+          jobId: state.jobId,
           code: 'BACKGROUND_RECORD_CONFLICT',
         });
         this.audit('checkpoint_reconciled', { code: 'BACKGROUND_RECORD_CONFLICT' });
@@ -2223,6 +2378,7 @@ export class ConfidentialWorkerRuntime {
     this.pendingCheckpoints.clear();
     this.queueTrackedJobs.clear();
     this.publishedTerminalJobs.clear();
+    this.forgottenJobIds.clear();
     await this.initiateShutdown('owner_purge');
   }
 
@@ -2360,6 +2516,7 @@ export class ConfidentialWorkerRuntime {
     }
     this.queueTrackedJobs.clear();
     this.publishedTerminalJobs.clear();
+    this.forgottenJobIds.clear();
     if (this.coordinator) {
       await this.coordinator.close();
       this.coordinator = undefined;

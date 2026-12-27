@@ -1542,7 +1542,8 @@ test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/p
   await assert.rejects(runNb(stalled), (e: any) => e.code === 'NOTEBOOK_PAGINATION_STALLED');
 
   const f = await createBackgroundDwnHarness();
-  const resolveBundle = async () => internalWorkspaceBundle(BRIAND_PROTOCOL_URI);
+  const resolveBundle = async (module: string) =>
+    module === CANONICAL_STOCKS_PROTOCOL_URI ? f.stockBundle : internalWorkspaceBundle(module);
   const { dir, acquire } = f;
   const outbox = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(dir, 's.db'), acquire, resolveBundle });
   const jobs = new BackgroundJobLedger({ path: join(dir, 'j.db'), secret: 'sync-secret-at-least-32-bytes-long!' });
@@ -1611,4 +1612,105 @@ test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/p
   assert.deepEqual(approved, [[mR], 'read', [mW], 'write']);
   await disableWorkspace(host, own);
   assert.deepEqual(evicted, [own]);
+});
+
+test('re-checks assertActive after onBeforeSend checkpoint hook for both create and delete', async () => {
+  const f = await createBackgroundDwnHarness();
+  const resolveBundle = async (module: string) =>
+    module === CANONICAL_STOCKS_PROTOCOL_URI ? f.stockBundle : internalWorkspaceBundle(module);
+  const outboxPath = join(f.dir, 'cancel-after-cp.db');
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: outboxPath,
+    acquire: f.acquire,
+    resolveBundle,
+  });
+  try {
+    // 1. Create cancelled/forgotten during onBeforeSend must never send RecordsWrite.
+    await assert.rejects(
+      () =>
+        store.execute(
+          {
+            operation: 'commit',
+            module: BRIAND_PROTOCOL_URI,
+            path: 'conversation',
+            operationId: 'op-cancel-create-1',
+            sourceJobId: 'job-cancel-create-1',
+            data: { title: 'Should not land', createdAt: '2026-12-27T00:00:00.000Z' },
+          },
+          () => {},
+          undefined,
+          {
+            onBeforeSend: async () => {
+              store.forget([], ['job-cancel-create-1']);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof BackgroundDwnError &&
+        err.code === 'SOURCE_FORGOTTEN' &&
+        (err as { unsent?: boolean }).unsent === true,
+    );
+    const afterCreate = await store.execute({
+      operation: 'query',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'conversation',
+    });
+    assert.equal((afterCreate.records ?? []).length, 0);
+
+    // 2. Seed a real watchlist record (delegate has delete grant on watchlist), then cancel delete during onBeforeSend.
+    const seeded = await store.execute({
+      operation: 'commit',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'op-seed-del-1',
+      data: { name: 'KEEP-ME' },
+    });
+    assert.equal(seeded.committed, true);
+    let cancelledDelete = false;
+    await assert.rejects(
+      () =>
+        store.execute(
+          {
+            operation: 'delete',
+            module: CANONICAL_STOCKS_PROTOCOL_URI,
+            path: 'watchlist',
+            operationId: 'op-cancel-del-1',
+            recordId: seeded.recordId!,
+            expectedDataCid: seeded.dataCid!,
+          },
+          () => {
+            if (cancelledDelete) {
+              throw new BackgroundDwnError('Cancelled.', 'JOB_CANCELLED', 409);
+            }
+          },
+          undefined,
+          {
+            onBeforeSend: async () => {
+              cancelledDelete = true;
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof BackgroundDwnError &&
+        err.code === 'JOB_CANCELLED' &&
+        (err as { unsent?: boolean }).unsent === true,
+    );
+    const afterDel = await store.execute({
+      operation: 'query',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+    });
+    assert.equal((afterDel.records ?? []).length, 1);
+    assert.equal(afterDel.records?.[0]?.id, seeded.recordId);
+    const row = queryOutboxRow<{ state: string }>(
+      outboxPath,
+      'SELECT state FROM background_dwn_outbox WHERE operation_id=?',
+      'op-cancel-del-1',
+    );
+    assert.equal(row, undefined);
+  } finally {
+    store.close();
+    await f.close();
+  }
 });

@@ -48,6 +48,8 @@ interface DomainSyncSlot {
   recordId?: string;
   dataCid?: string;
   lastSnapshot?: string;
+  baseValue?: Record<string, unknown>;
+  blockedReason?: 'malformed' | 'unsupported_version' | 'domain_error';
   dirty: boolean;
   activityOnly: boolean;
   retryAttempts: number;
@@ -119,6 +121,14 @@ export class ConfidentialDwnStateSync {
 
   isHydrated(): boolean {
     return this.hydrateState === 'hydrated';
+  }
+
+  isDomainBlocked(domain: LedgerStateDomain): boolean {
+    return this.slots[domain].blockedReason !== undefined;
+  }
+
+  getBlockedDomains(): LedgerStateDomain[] {
+    return ALL_DOMAINS.filter(domain => this.slots[domain].blockedReason !== undefined);
   }
 
   ensureHydrated(): Promise<boolean> {
@@ -249,22 +259,27 @@ export class ConfidentialDwnStateSync {
       slot.recordId = rec.id;
       slot.dataCid = rec.dataCid;
       if (!isRecord(rec.data) || !isRecord(rec.data.value)) {
+        slot.blockedReason = 'malformed';
         this.warn('STATE_HYDRATE_MALFORMED');
         continue;
       }
       const value = rec.data.value;
       if (value.schemaVersion !== 1) {
+        slot.blockedReason = 'unsupported_version';
         this.warn('STATE_HYDRATE_VERSION_UNSUPPORTED');
         continue;
       }
       try {
         this.applyHydratedDomain(domain, value, slot.dirty, slot.activityOnly);
+        slot.blockedReason = undefined;
+        slot.baseValue = structuredClone(value);
         // Compute canonical snapshot from the live ledger state so unchanged domains skip redundant writes.
         // Leave lastSnapshot unset for dirty domains so delayed hydration persists merged local+remote state.
         if (!slot.dirty) {
           slot.lastSnapshot = canonicalJson(this.buildDomainValue(domain));
         }
       } catch {
+        slot.blockedReason = 'domain_error';
         this.warn('STATE_HYDRATE_DOMAIN_FAILED');
       }
     }
@@ -272,7 +287,7 @@ export class ConfidentialDwnStateSync {
     this.hydrateState = 'hydrated';
     this.hydrateRetryAttempts = 0;
     for (const domain of ALL_DOMAINS) {
-      if (this.slots[domain].dirty && !this.disposed) {
+      if (this.slots[domain].dirty && !this.slots[domain].blockedReason && !this.disposed) {
         void this.triggerDomainWrite(domain);
       }
     }
@@ -477,6 +492,241 @@ export class ConfidentialDwnStateSync {
     return run;
   }
 
+  private mergeByIdThreeWay(
+    baseItems: readonly unknown[],
+    localItems: readonly unknown[],
+    remoteItems: readonly unknown[],
+  ): Record<string, unknown>[] {
+    const toMap = (items: readonly unknown[]) => {
+      const map = new Map<string, Record<string, unknown>>();
+      for (const raw of items) {
+        if (isRecord(raw) && typeof raw.id === 'string' && raw.id) {
+          map.set(raw.id, raw);
+        }
+      }
+      return map;
+    };
+    const baseMap = toMap(baseItems);
+    const localMap = toMap(localItems);
+    const remoteMap = toMap(remoteItems);
+    const allIds = new Set<string>([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()]);
+    const merged: Record<string, unknown>[] = [];
+    for (const id of allIds) {
+      const base = baseMap.get(id);
+      const local = localMap.get(id);
+      const remote = remoteMap.get(id);
+      if (local && remote) {
+        if (base) {
+          const baseJson = canonicalJson(base);
+          if (canonicalJson(local) === baseJson) {
+            merged.push(remote);
+          } else if (canonicalJson(remote) === baseJson) {
+            merged.push(local);
+          } else {
+            const localTs = parseEpochMs(local.updatedAt) ?? parseEpochMs(local.createdAt) ?? 0;
+            const remoteTs = parseEpochMs(remote.updatedAt) ?? parseEpochMs(remote.createdAt) ?? 0;
+            merged.push(remoteTs > localTs ? remote : local);
+          }
+        } else {
+          const localTs = parseEpochMs(local.updatedAt) ?? parseEpochMs(local.createdAt) ?? 0;
+          const remoteTs = parseEpochMs(remote.updatedAt) ?? parseEpochMs(remote.createdAt) ?? 0;
+          merged.push(remoteTs > localTs ? remote : local);
+        }
+      } else if (local && !remote) {
+        if (!base) {
+          merged.push(local); // Local addition.
+        } else if (canonicalJson(local) !== canonicalJson(base)) {
+          merged.push(local); // Local modification beats remote deletion.
+        }
+        // Else unchanged from base and deleted remotely -> keep deleted.
+      } else if (remote && !local) {
+        if (!base) {
+          merged.push(remote); // Remote addition.
+        } else if (canonicalJson(remote) !== canonicalJson(base)) {
+          merged.push(remote); // Remote modification beats local deletion.
+        }
+        // Else unchanged from base and deleted locally -> keep deleted.
+      }
+    }
+    return merged;
+  }
+
+  private mergeConflictAndApply(
+    domain: LedgerStateDomain,
+    baseValue: Record<string, unknown> | undefined,
+    localValue: Record<string, unknown>,
+    remoteValue: Record<string, unknown>,
+  ): void {
+    const owner = this.options.ownerDid;
+    this.options.ledger.withStateChangeSuppressed(() => {
+      if (domain === 'routines') {
+        const mergedRoutines = this.mergeByIdThreeWay(
+          Array.isArray(baseValue?.routines) ? baseValue.routines : [],
+          Array.isArray(localValue.routines) ? localValue.routines : [],
+          Array.isArray(remoteValue.routines) ? remoteValue.routines : [],
+        );
+        const mergedSchedules = this.mergeByIdThreeWay(
+          Array.isArray(baseValue?.schedules) ? baseValue.schedules : [],
+          Array.isArray(localValue.schedules) ? localValue.schedules : [],
+          Array.isArray(remoteValue.schedules) ? remoteValue.schedules : [],
+        );
+        const keepRoutineIds = new Set(mergedRoutines.map(item => String(item.id)));
+        const keepScheduleIds = new Set(mergedSchedules.map(item => String(item.id)));
+        for (const existing of this.options.ledger.listRoutines(owner)) {
+          if (!keepRoutineIds.has(existing.id)) {
+            this.options.ledger.deleteRoutine(owner, existing.id);
+          }
+        }
+        for (const existing of this.options.ledger.listSchedules(owner)) {
+          if (existing.kind === 'routine.run' && !keepScheduleIds.has(existing.id)) {
+            this.options.ledger.deleteSchedule(owner, existing.id);
+          }
+        }
+        const routineById = new Map<string, RoutineDefinition>();
+        for (const raw of mergedRoutines) {
+          if (typeof raw.id !== 'string' || typeof raw.name !== 'string') continue;
+          const routine = raw as unknown as RoutineDefinition;
+          routineById.set(routine.id, routine);
+          this.options.ledger.upsertRoutine(owner, routine);
+        }
+        for (const rawSched of mergedSchedules) {
+          if (
+            typeof rawSched.id !== 'string' ||
+            typeof rawSched.routineId !== 'string' ||
+            typeof rawSched.title !== 'string' ||
+            typeof rawSched.intervalMs !== 'number'
+          ) {
+            continue;
+          }
+          const routine = routineById.get(rawSched.routineId);
+          const nextRunAt =
+            parseEpochMs(rawSched.nextRunAt) ??
+            (routine
+              ? computeAnchoredRoutineRunMs({
+                  cadence: routine.cadence,
+                  hourLocal: routine.hourLocal,
+                  timeZone: routine.timeZone,
+                  nowMs: this.nowMs(),
+                })
+              : this.nowMs() + Math.max(60_000, rawSched.intervalMs));
+          this.options.ledger.upsertSchedule({
+            ownerDid: owner,
+            id: rawSched.id,
+            kind: 'routine.run',
+            title: rawSched.title,
+            input: { trigger: 'schedule', routineId: rawSched.routineId },
+            intervalMs: Math.floor(rawSched.intervalMs),
+            enabled: Boolean(rawSched.enabled),
+            nextRunAt,
+          });
+        }
+        return;
+      }
+
+      if (domain === 'briefings') {
+        const mergedBriefings = this.mergeByIdThreeWay(
+          Array.isArray(baseValue?.briefings) ? baseValue.briefings : [],
+          Array.isArray(localValue.briefings) ? localValue.briefings : [],
+          Array.isArray(remoteValue.briefings) ? remoteValue.briefings : [],
+        );
+        const keepIds = new Set(mergedBriefings.map(item => String(item.id)));
+        for (const existing of this.options.ledger.listBriefings(owner, MAX_BRIEFINGS_PER_OWNER)) {
+          if (!keepIds.has(existing.id)) {
+            this.options.ledger.deleteBriefing(owner, existing.id);
+          }
+        }
+        for (const raw of mergedBriefings) {
+          if (typeof raw.id !== 'string' || typeof raw.routineId !== 'string') continue;
+          this.options.ledger.saveBriefing(owner, raw as unknown as RoutineBriefing);
+        }
+        return;
+      }
+
+      if (domain === 'dream') {
+        const baseConfigJson = isRecord(baseValue?.config) ? canonicalJson(baseValue.config) : undefined;
+        const localConfigJson = isRecord(localValue.config) ? canonicalJson(localValue.config) : undefined;
+        const remoteConfig = isRecord(remoteValue.config) ? remoteValue.config : undefined;
+        const chosenConfig =
+          localConfigJson !== baseConfigJson
+            ? isRecord(localValue.config)
+              ? localValue.config
+              : remoteConfig
+            : (remoteConfig ?? (isRecord(localValue.config) ? localValue.config : undefined));
+        if (chosenConfig) {
+          const intervalHours =
+            typeof chosenConfig.intervalHours === 'number' &&
+            Number.isInteger(chosenConfig.intervalHours) &&
+            chosenConfig.intervalHours >= 1 &&
+            chosenConfig.intervalHours <= 720
+              ? chosenConfig.intervalHours
+              : 12;
+          const mode: MemoryDreamConfig['mode'] = chosenConfig.mode === 'review' ? 'review' : 'auto';
+          const enabled = chosenConfig.enabled !== false;
+          const nextRunAt =
+            localConfigJson !== baseConfigJson
+              ? (parseEpochMs(localValue.nextRunAt) ?? parseEpochMs(remoteValue.nextRunAt))
+              : (parseEpochMs(remoteValue.nextRunAt) ?? parseEpochMs(localValue.nextRunAt));
+          this.options.ledger.upsertSchedule({
+            ownerDid: owner,
+            id: dreamScheduleId(owner),
+            kind: 'memory.dream',
+            title: 'Consolidate memories',
+            input: { trigger: 'schedule', mode },
+            intervalMs: intervalHours * HOUR_MS,
+            enabled,
+            ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+          });
+        }
+        const lastActivityAt = Math.max(
+          parseEpochMs(localValue.lastActivityAt) ?? 0,
+          parseEpochMs(remoteValue.lastActivityAt) ?? 0,
+        );
+        const lastDreamAt = Math.max(
+          parseEpochMs(localValue.lastDreamAt) ?? 0,
+          parseEpochMs(remoteValue.lastDreamAt) ?? 0,
+        );
+        const baseMetaJson = isRecord(baseValue?.dreamMeta) ? canonicalJson(baseValue.dreamMeta) : undefined;
+        const localMetaJson = isRecord(localValue.dreamMeta) ? canonicalJson(localValue.dreamMeta) : undefined;
+        const dreamMeta =
+          localMetaJson !== baseMetaJson
+            ? ((isRecord(localValue.dreamMeta) ? localValue.dreamMeta : remoteValue.dreamMeta) as
+                | DreamRunMeta
+                | undefined)
+            : ((isRecord(remoteValue.dreamMeta) ? remoteValue.dreamMeta : localValue.dreamMeta) as
+                | DreamRunMeta
+                | undefined);
+        this.options.ledger.restoreOwnerActivity(owner, {
+          lastActivityAt,
+          lastDreamAt,
+          ...(dreamMeta ? { dreamMeta } : {}),
+        });
+        return;
+      }
+
+      if (domain === 'notification-prefs') {
+        const basePrefs = isRecord(baseValue?.prefs) ? baseValue.prefs : {};
+        const localPrefs = isRecord(localValue.prefs) ? localValue.prefs : {};
+        const remotePrefs = isRecord(remoteValue.prefs) ? remoteValue.prefs : {};
+        const patch: Partial<NotificationPreferences> = {};
+        const keys = new Set<string>([
+          ...Object.keys(basePrefs),
+          ...Object.keys(localPrefs),
+          ...Object.keys(remotePrefs),
+        ]);
+        for (const k of keys) {
+          if (localPrefs[k] !== basePrefs[k] && typeof localPrefs[k] === 'boolean') {
+            (patch as Record<string, boolean>)[k] = localPrefs[k] as boolean;
+          } else if (typeof remotePrefs[k] === 'boolean') {
+            (patch as Record<string, boolean>)[k] = remotePrefs[k] as boolean;
+          } else if (typeof localPrefs[k] === 'boolean') {
+            (patch as Record<string, boolean>)[k] = localPrefs[k] as boolean;
+          }
+        }
+        this.options.ledger.setNotificationPreferences(owner, patch);
+      }
+    });
+  }
+
   private async drainDomain(domain: LedgerStateDomain): Promise<void> {
     const slot = this.slots[domain];
     if (!slot.dirty || this.disposed) return;
@@ -488,6 +738,10 @@ export class ConfidentialDwnStateSync {
         return;
       }
     }
+    if (slot.blockedReason) {
+      this.warn('STATE_WRITE_BLOCKED_UNSUPPORTED_SCHEMA');
+      return;
+    }
     while (slot.dirty && !this.disposed) {
       slot.dirty = false;
       slot.activityOnly = false;
@@ -495,15 +749,13 @@ export class ConfidentialDwnStateSync {
       const value = this.buildDomainValue(domain);
       const snapshot = canonicalJson(value);
       if (slot.lastSnapshot === snapshot) continue;
-      const payload = {
-        key,
-        value,
-        updatedAt: new Date(this.nowMs()).toISOString(),
-      };
-      const committed = await this.commitSnapshotWithCasRetry(domain, slot, key, payload);
-      if (committed) {
-        slot.lastSnapshot = snapshot;
+      const result = await this.commitSnapshotWithCasRetry(domain, slot, key, value);
+      if (result.committed) {
+        slot.lastSnapshot = canonicalJson(result.committedValue);
+        slot.baseValue = structuredClone(result.committedValue);
         slot.retryAttempts = 0;
+      } else if (result.blocked) {
+        break;
       } else {
         slot.dirty = true;
         this.warn('STATE_PERSIST_FAILED');
@@ -525,11 +777,17 @@ export class ConfidentialDwnStateSync {
     domain: LedgerStateDomain,
     slot: DomainSyncSlot,
     key: string,
-    payload: Record<string, unknown>,
-  ): Promise<boolean> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    initialValue: Record<string, unknown>,
+  ): Promise<{ committed: true; committedValue: Record<string, unknown> } | { committed: false; blocked?: boolean }> {
+    let currentValue = initialValue;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const payload = {
+        key,
+        value: currentValue,
+        updatedAt: new Date(this.nowMs()).toISOString(),
+      };
       const digestPrefix = createHash('sha256')
-        .update(`${domain}\0${canonicalJson(payload.value)}`)
+        .update(`${domain}\0${canonicalJson(currentValue)}`)
         .digest('hex')
         .slice(0, 16);
       const operationId = `state-${domain}-${this.nowMs()}-${digestPrefix}-${attempt}`;
@@ -549,11 +807,11 @@ export class ConfidentialDwnStateSync {
         if (res.committed && res.recordId) {
           slot.recordId = res.recordId;
           if (res.dataCid) slot.dataCid = res.dataCid;
-          return true;
+          return { committed: true, committedValue: currentValue };
         }
-        return false;
+        return { committed: false };
       } catch (err) {
-        if (attempt === 0 && isConflictError(err)) {
+        if (attempt < 2 && isConflictError(err)) {
           try {
             const latest = (await this.queryCatalogRecords(key)).sort(
               (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0),
@@ -561,19 +819,34 @@ export class ConfidentialDwnStateSync {
             if (latest) {
               slot.recordId = latest.id;
               slot.dataCid = latest.dataCid;
+              if (!isRecord(latest.data) || !isRecord(latest.data.value)) {
+                slot.blockedReason = 'malformed';
+                this.warn('STATE_CONFLICT_MALFORMED');
+                return { committed: false, blocked: true };
+              }
+              const remoteValue = latest.data.value;
+              if (remoteValue.schemaVersion !== 1) {
+                slot.blockedReason = 'unsupported_version';
+                this.warn('STATE_CONFLICT_VERSION_UNSUPPORTED');
+                return { committed: false, blocked: true };
+              }
+              this.mergeConflictAndApply(domain, slot.baseValue, currentValue, remoteValue);
+              slot.baseValue = structuredClone(remoteValue);
+              currentValue = this.buildDomainValue(domain);
             } else {
               slot.recordId = undefined;
               slot.dataCid = undefined;
+              slot.baseValue = undefined;
             }
             continue;
           } catch {
-            return false;
+            return { committed: false };
           }
         }
-        return false;
+        return { committed: false };
       }
     }
-    return false;
+    return { committed: false };
   }
 
   async flush(timeoutMs = 5_000): Promise<void> {

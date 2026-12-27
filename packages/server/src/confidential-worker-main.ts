@@ -17,6 +17,7 @@ import { createBackgroundRouter } from './background-routes.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { ChangeFeed } from './change-feed.js';
 import { TurnError } from './http-error.js';
+import { EntitlementError } from './entitlement-ledger.js';
 import {
   ConfigfsTsmQuoteProvider,
   UnixSocketTsmQuoteProvider,
@@ -354,6 +355,10 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
         error: err.message,
         ...(typeof code === 'string' && code ? { code } : {}),
       });
+      return;
+    }
+    if (err instanceof EntitlementError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
     if (err instanceof ConfidentialSecurityError) {

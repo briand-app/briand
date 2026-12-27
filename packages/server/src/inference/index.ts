@@ -61,6 +61,7 @@ export {
 export {
   TinfoilEhbpError,
   TinfoilEhbpTransport,
+  maybeThrowTinfoilEntitlementError,
   redactTinfoilError,
   sanitizeProxyHeaders,
   validateEnclaveUrlHeader,

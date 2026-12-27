@@ -1422,4 +1422,195 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       await rt.cleanup();
     }
   });
+
+  it('blocks writes strictly for malformed or unsupported schemaVersion domains without overwriting v2', async () => {
+    const store = new FakePrivateDwnStore();
+    const warnings: string[] = [];
+    const ownerDid = 'did:dht:owner-schema-v2';
+    const v2Payload = {
+      key: STATE_KEY_BY_DOMAIN.routines,
+      value: { schemaVersion: 2, routines: [{ id: 'rt-future', name: 'Future v2' }], schedules: [] },
+      updatedAt: new Date(NOW_MS).toISOString(),
+    };
+    const v2Rec = await store.asBackend().execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-v2',
+        tags: { key: STATE_KEY_BY_DOMAIN.routines },
+        data: v2Payload,
+      },
+      () => {},
+    );
+    assert.equal(v2Rec.committed, true);
+
+    const ledger = new BackgroundJobLedger({ path: ':memory:', secret: 'x'.repeat(32), now: () => NOW_MS });
+    const sync = new ConfidentialDwnStateSync({
+      ownerDid,
+      dwnBackend: store.asBackend(),
+      ledger,
+      nowMs: () => NOW_MS,
+      debounceMs: 5,
+      onWarning: code => warnings.push(code),
+    });
+    try {
+      assert.equal(await sync.hydrate(), true);
+      assert.equal(sync.isDomainBlocked('routines'), true);
+      assert.equal(sync.isDomainBlocked('notification-prefs'), false);
+
+      // Mutate blocked domain + healthy domain.
+      ledger.upsertRoutine(ownerDid, {
+        id: 'rt-local-v1',
+        name: 'Must not overwrite v2',
+        kind: 'briefing',
+        prompt: 'p',
+        cadence: 'daily',
+        hourLocal: 9,
+        timeZone: 'UTC',
+        allowWebSearch: false,
+        stageReviews: true,
+        notifyPush: false,
+        enabled: true,
+        createdAt: new Date(NOW_MS).toISOString(),
+        updatedAt: new Date(NOW_MS).toISOString(),
+      });
+      ledger.setNotificationPreferences(ownerDid, { pushEnabled: false });
+      sync.markDirty('routines');
+      sync.markDirty('notification-prefs');
+      await sync.flush(2_000);
+
+      // Remote v2 routines record must remain untouched!
+      const storedRoutines = store.records.get(v2Rec.recordId!)?.data as {
+        value: { schemaVersion: number; routines: Array<{ id: string }> };
+      };
+      assert.equal(storedRoutines.value.schemaVersion, 2);
+      assert.deepEqual(
+        storedRoutines.value.routines.map(r => r.id),
+        ['rt-future'],
+      );
+      assert.equal(warnings.includes('STATE_HYDRATE_VERSION_UNSUPPORTED'), true);
+      assert.equal(warnings.includes('STATE_WRITE_BLOCKED_UNSUPPORTED_SCHEMA'), true);
+
+      // Healthy domain (notification-prefs) still persisted cleanly.
+      const prefRec = [...store.records.values()].find(
+        r => (r.data as { key?: string }).key === STATE_KEY_BY_DOMAIN['notification-prefs'],
+      );
+      assert.ok(prefRec);
+      assert.equal((prefRec.data as { value: { prefs: { pushEnabled: boolean } } }).value.prefs.pushEnabled, false);
+    } finally {
+      sync.dispose();
+      ledger.close();
+    }
+  });
+
+  it('three-way merges routines and briefings on 409 conflict preserving remote additions and deletions', async () => {
+    const store = new FakePrivateDwnStore();
+    const baseBackend = store.asBackend();
+    const ownerDid = 'did:dht:owner-3way-1';
+    const mkRoutine = (id: string, name: string, updatedMs = NOW_MS) => ({
+      id,
+      name,
+      kind: 'briefing' as const,
+      prompt: `prompt-${id}`,
+      cadence: 'daily' as const,
+      hourLocal: 9,
+      timeZone: 'UTC',
+      allowWebSearch: false,
+      stageReviews: true,
+      notifyPush: false,
+      enabled: true,
+      createdAt: new Date(NOW_MS - 10_000).toISOString(),
+      updatedAt: new Date(updatedMs).toISOString(),
+    });
+    const seedRes = await baseBackend.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-3way',
+        tags: { key: STATE_KEY_BY_DOMAIN.routines },
+        data: {
+          key: STATE_KEY_BY_DOMAIN.routines,
+          value: {
+            schemaVersion: 1,
+            routines: [mkRoutine('rt-delete-remote', 'Delete me remotely'), mkRoutine('rt-keep', 'Keep')],
+            schedules: [],
+          },
+          updatedAt: new Date(NOW_MS).toISOString(),
+        },
+      },
+      () => {},
+    );
+
+    const ledger = new BackgroundJobLedger({ path: ':memory:', secret: 'x'.repeat(32), now: () => NOW_MS });
+    let injectedConflict = false;
+    const sync = new ConfidentialDwnStateSync({
+      ownerDid,
+      dwnBackend: {
+        execute: async (op, assertActive, hooks) => {
+          if (op.operation === 'commit' && !injectedConflict) {
+            injectedConflict = true;
+            // Remote deletes rt-delete-remote AND adds rt-remote-added concurrently.
+            const current = store.records.get(seedRes.recordId!)!;
+            await baseBackend.execute(
+              {
+                operation: 'commit',
+                module: BRIAND_PRIVATE_PROTOCOL_URI,
+                path: 'catalog',
+                operationId: 'remote-concurrent-edit',
+                recordId: current.id,
+                expectedDataCid: current.dataCid,
+                tags: { key: STATE_KEY_BY_DOMAIN.routines },
+                data: {
+                  key: STATE_KEY_BY_DOMAIN.routines,
+                  value: {
+                    schemaVersion: 1,
+                    routines: [
+                      mkRoutine('rt-keep', 'Keep'),
+                      mkRoutine('rt-remote-added', 'Remote Added', NOW_MS + 1000),
+                    ],
+                    schedules: [],
+                  },
+                  updatedAt: new Date(NOW_MS + 1000).toISOString(),
+                },
+              },
+              () => {},
+            );
+            throw Object.assign(new Error('conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+          }
+          return baseBackend.execute(op, assertActive, hooks);
+        },
+      },
+      ledger,
+      nowMs: () => NOW_MS + 2000,
+      debounceMs: 5,
+    });
+    try {
+      assert.equal(await sync.hydrate(), true);
+      ledger.upsertRoutine(ownerDid, mkRoutine('rt-local-added', 'Local Added', NOW_MS + 500));
+      sync.markDirty('routines');
+      await sync.flush(2_000);
+
+      const finalData = store.records.get(seedRes.recordId!)?.data as {
+        value: { routines: Array<{ id: string }> };
+      };
+      assert.deepEqual(finalData.value.routines.map(r => r.id).sort(), [
+        'rt-keep',
+        'rt-local-added',
+        'rt-remote-added',
+      ]);
+      // Local ledger also reconciled to drop remote deletion and include remote addition.
+      assert.deepEqual(
+        ledger
+          .listRoutines(ownerDid)
+          .map(r => r.id)
+          .sort(),
+        ['rt-keep', 'rt-local-added', 'rt-remote-added'],
+      );
+    } finally {
+      sync.dispose();
+      ledger.close();
+    }
+  });
 });

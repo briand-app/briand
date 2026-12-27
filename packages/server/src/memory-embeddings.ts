@@ -8,7 +8,7 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
-import type { TinfoilEhbpTransport } from './inference.js';
+import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
 import { postOpenRouter, readBoundedJson } from './openrouter-http.js';
 import { withUsageScope } from './usage-meter.js';
 
@@ -72,6 +72,9 @@ export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
       { signal: options?.signal },
     );
     if (!response.ok) {
+      if (response.status === 402) {
+        await maybeThrowTinfoilEntitlementError(response);
+      }
       await response.body?.cancel().catch(() => {});
       throw new Error('Confidential embeddings provider could not complete the request.');
     }

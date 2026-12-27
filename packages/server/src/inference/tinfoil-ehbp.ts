@@ -18,6 +18,7 @@ import {
   type VerificationReport,
   type VerifiedFacts,
 } from 'tinfoil';
+import { EntitlementError } from '../entitlement-ledger.js';
 import {
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
   DEFAULT_MAX_FRESHNESS_AGE_MS,
@@ -267,6 +268,58 @@ export function sanitizeProxyHeaders(
   clean.set('authorization', `Bearer ${workerToken}`);
   clean.set('x-tinfoil-enclave-url', validatedEnclaveUrl);
   return clean;
+}
+
+const ALLOWED_ENTITLEMENT_ERROR_CODES = new Set(['LLM_CREDITS_REQUIRED', 'VM_SEAT_REQUIRED', 'QUOTA_EXCEEDED']);
+const MAX_ENTITLEMENT_ERROR_BODY_BYTES = 2_048;
+
+/** Converts an HTTP 402 blind-proxy response into a safe `EntitlementError` without echoing raw body text. */
+export async function maybeThrowTinfoilEntitlementError(response: Response): Promise<void> {
+  if (response.status !== 402) return;
+  let resolvedCode = 'LLM_CREDITS_REQUIRED';
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < MAX_ENTITLEMENT_ERROR_BODY_BYTES) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        const remaining = MAX_ENTITLEMENT_ERROR_BODY_BYTES - total;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (value.byteLength >= remaining) break;
+      }
+    } catch {
+      /* Ignore unreadable error bodies and fall back to LLM_CREDITS_REQUIRED. */
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (total > 0) {
+      try {
+        const combined = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          combined.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        const parsed = JSON.parse(new TextDecoder().decode(combined)) as { code?: unknown };
+        if (typeof parsed?.code === 'string' && ALLOWED_ENTITLEMENT_ERROR_CODES.has(parsed.code)) {
+          resolvedCode = parsed.code;
+        }
+      } catch {
+        /* Ignore non-JSON bodies and keep safe default code. */
+      }
+    }
+  }
+  const message =
+    resolvedCode === 'VM_SEAT_REQUIRED'
+      ? 'A Briand Workspace Pass is required to run your workspace.'
+      : resolvedCode === 'QUOTA_EXCEEDED'
+        ? 'Daily credit limit reached.'
+        : 'Active LLM credits are required for inference.';
+  throw new EntitlementError(message, 402, resolvedCode);
 }
 
 /** Maps any SDK or runtime error to a redacted `TinfoilEhbpError`. */
@@ -634,6 +687,7 @@ export class TinfoilEhbpTransport {
         signal: options.signal,
       });
     } catch (error) {
+      if (error instanceof EntitlementError) throw error;
       throw redactTinfoilError(error, options.signal);
     }
   }
@@ -659,6 +713,7 @@ export class TinfoilEhbpTransport {
         signal: options.signal,
       });
     } catch (error) {
+      if (error instanceof EntitlementError) throw error;
       throw redactTinfoilError(error, options.signal);
     }
   }
@@ -907,6 +962,9 @@ function createGuardedProxyFetch(config: {
       ok: response.ok,
       ...(!response.ok ? { errorCategory: 'http' as const } : {}),
     });
+    if (response.status === 402) {
+      await maybeThrowTinfoilEntitlementError(response);
+    }
     return response;
   };
 }

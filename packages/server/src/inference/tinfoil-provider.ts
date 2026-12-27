@@ -17,6 +17,7 @@ import { isSafeguardModel, type TinfoilTrustDisclosure } from './tinfoil-config.
 import {
   TinfoilEhbpError,
   TinfoilEhbpTransport,
+  maybeThrowTinfoilEntitlementError,
   redactTinfoilError,
   type TinfoilEhbpTransportOptions,
 } from './tinfoil-ehbp.js';
@@ -469,6 +470,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     } catch (error) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
+      if (error instanceof EntitlementError) throw error;
       if (idleFired && !options.signal.aborted) {
         throw new InferenceError('The confidential inference stream stalled.', 504, 'TINFOIL_TIMEOUT');
       }
@@ -478,9 +480,12 @@ export class TinfoilEhbpProvider implements InferenceProvider {
 
     if (!response.ok) {
       clearIdle();
+      options.signal.removeEventListener('abort', onParentAbort);
+      if (response.status === 402) {
+        await maybeThrowTinfoilEntitlementError(response);
+      }
       // Cancel body immediately without decoding or logging provider error text.
       await response.body?.cancel().catch(() => {});
-      options.signal.removeEventListener('abort', onParentAbort);
       throw new InferenceError(
         'Verified confidential inference could not complete this request.',
         response.status === 429 ? 429 : 502,
