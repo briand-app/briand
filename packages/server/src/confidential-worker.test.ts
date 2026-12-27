@@ -1621,6 +1621,9 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     assert.equal(normalizeLoopbackRpcPath('/background/jobs'), '/api/background/jobs');
     assert.equal(normalizeLoopbackRpcPath('background/jobs?limit=5'), '/api/background/jobs?limit=5');
     assert.equal(normalizeLoopbackRpcPath('/background'), '/api/background');
+    assert.equal(normalizeLoopbackRpcPath('/inference/transcribe'), '/api/inference/transcribe');
+    assert.equal(normalizeLoopbackRpcPath('/inference/transcribe?replace=1'), '/api/inference/transcribe?replace=1');
+    assert.equal(normalizeLoopbackRpcPath('/inference/speak'), '/api/inference/speak');
     assert.equal(normalizeLoopbackRpcPath('/api/background/jobs'), '/api/background/jobs');
     assert.equal(normalizeLoopbackRpcPath('/v1/sessions'), '/v1/sessions');
     assert.equal(normalizeLoopbackRpcPath('/confidential/key-locker'), '/confidential/key-locker');

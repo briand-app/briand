@@ -14,10 +14,22 @@ import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createBackgroundRouter } from './background-routes.js';
+import { mountSpeechRoutes, type SpeechRouteControl } from './app/speech-routes.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { ChangeFeed } from './change-feed.js';
 import { TurnError } from './http-error.js';
 import { EntitlementError } from './entitlement-ledger.js';
+import {
+  resolveTtsVoiceCatalog,
+  SpeechSynthesisError,
+  TinfoilEhbpSpeechSynthesizer,
+  type SpeechSynthesisProvider,
+} from './speech-synthesis.js';
+import {
+  SpeechTranscriptionError,
+  TinfoilEhbpSpeechTranscriber,
+  type SpeechTranscriptionProvider,
+} from './speech-transcription.js';
 import {
   ConfigfsTsmQuoteProvider,
   UnixSocketTsmQuoteProvider,
@@ -234,6 +246,8 @@ export class LazyTinfoilSuite {
     safety: TinfoilEhbpSafetyClassifier;
     embeddings: TinfoilEhbpEmbeddingProvider;
     media: TinfoilEhbpAttachmentAnalyzer;
+    speechTranscriber: TinfoilEhbpSpeechTranscriber;
+    speechSynthesizer: TinfoilEhbpSpeechSynthesizer;
   }>;
 
   constructor(
@@ -276,6 +290,14 @@ export class LazyTinfoilSuite {
             safety,
             embeddings: new TinfoilEhbpEmbeddingProvider({ transport }),
             media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
+            speechTranscriber: new TinfoilEhbpSpeechTranscriber({
+              transport,
+              protectedValues: [this.token, this.getBraveApiKey()].filter((v): v is string => Boolean(v)),
+            }),
+            speechSynthesizer: new TinfoilEhbpSpeechSynthesizer({
+              transport,
+              protectedValues: [this.token, this.getBraveApiKey()].filter((v): v is string => Boolean(v)),
+            }),
           };
         })
         .catch(err => {
@@ -329,6 +351,23 @@ export class LazyTinfoilSuite {
     };
   }
 
+  asSpeechTranscriber(): Pick<SpeechTranscriptionProvider, 'transcribe'> {
+    return {
+      transcribe: async (input, opts) => (await this.get()).speechTranscriber.transcribe(input, opts),
+    };
+  }
+
+  asSpeechSynthesizer(): Pick<SpeechSynthesisProvider, 'model' | 'defaultVoice' | 'voices' | 'synthesize'> {
+    const model = DEFAULT_TINFOIL_MODELS.speechSynthesis;
+    const catalog = resolveTtsVoiceCatalog(model);
+    return {
+      model,
+      defaultVoice: catalog.defaultVoice,
+      voices: catalog.voices,
+      synthesize: async (input, opts) => (await this.get()).speechSynthesizer.synthesize(input, opts),
+    };
+  }
+
   async close(): Promise<void> {
     if (this.initPromise) {
       const suite = await this.initPromise.catch(() => undefined);
@@ -342,7 +381,9 @@ export class LazyTinfoilSuite {
 
 export function normalizeLoopbackRpcPath(path: string): string {
   const withSlash = path.startsWith('/') ? path : `/${path}`;
-  return /^\/background(?:\/|\?|$)/.test(withSlash) ? `/api${withSlash}` : withSlash;
+  if (/^\/background(?:\/|\?|$)/.test(withSlash)) return `/api${withSlash}`;
+  if (/^\/inference\/(?:transcribe|speak)(?:\?|$)/.test(withSlash)) return `/api${withSlash}`;
+  return withSlash;
 }
 
 export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: Response, next: NextFunction) => void {
@@ -364,6 +405,10 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
       return;
     }
     if (err instanceof ConfidentialSecurityError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err instanceof SpeechTranscriptionError || err instanceof SpeechSynthesisError) {
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
@@ -701,6 +746,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     },
   });
 
+  let speechControl: SpeechRouteControl | undefined;
   const ensureLoopbackRouter = async (runtime: ConfidentialWorkerRuntime): Promise<string> => {
     if (loopbackUrl) return loopbackUrl;
     const workspace = runtime.getWorkspace();
@@ -708,12 +754,19 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       throw new ConfidentialSecurityError('Workspace not initialized.', 'NOT_READY', 503);
     }
     const app = express();
-    app.use(express.json({ limit: '16mb' }));
+    const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth;
+    // Mount turn-based voice routes BEFORE broad JSON parsing so admitInFlight guards body allocation.
+    speechControl = mountSpeechRoutes(app, {
+      auth: loopbackAuth,
+      speechTranscriber: tinfoil.asSpeechTranscriber(),
+      speechSynthesizer: tinfoil.asSpeechSynthesizer(),
+    });
     app.use(
       '/api/background',
+      express.json({ limit: '16mb' }),
       createBackgroundRouter({
         // `background-routes.ts` invokes only `account`, `principal`, and `requireManagement`.
-        auth: createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth,
+        auth: loopbackAuth,
         workspace,
         changes,
       }),
@@ -823,6 +876,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     poweroff: async () => {
       clearInterval(keepAliveTimer);
       braveApiKey = undefined;
+      speechControl?.abortAll();
       await tinfoil.close();
       loopbackServer?.closeAllConnections?.();
       loopbackServer?.close();
