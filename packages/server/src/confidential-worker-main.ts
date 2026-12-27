@@ -9,6 +9,7 @@ import {
   type PinnedManifestPublicKey,
   type ReleaseManifestPayload,
 } from '@briand/shared/confidential-attestation';
+import { MAX_RPC_REASSEMBLED_BYTES } from '@briand/shared/confidential-channel';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
@@ -865,6 +866,14 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         return { requestId: req.requestId, status: res.status, headers: respHeaders, body: await res.text() };
       }
       const bytes = Buffer.from(await res.arrayBuffer());
+      const maxBinaryBytes = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
+      if (bytes.byteLength > maxBinaryBytes) {
+        return {
+          requestId: req.requestId,
+          status: 413,
+          body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+        };
+      }
       return {
         requestId: req.requestId,
         status: res.status,
