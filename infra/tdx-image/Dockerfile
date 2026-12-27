@@ -1,0 +1,214 @@
+# Hermetic, bit-for-bit reproducible Intel TDX worker image builder.
+#
+# Build inputs are strictly pinned by digest/snapshot/SHA-256:
+#   - Base image: ubuntu:24.04 digest-pinned
+#   - APT packages: snapshot.ubuntu.com timestamp snapshot
+#   - Node 24 LTS binary: official tarball verified by SHA-256
+#   - Bun (build-stage only): official release zip verified by SHA-256
+#   - Source tree: exported via `git archive` by infra/tdx-image/build.sh
+#
+# Output target `artifacts` contains unsigned reproducible artifacts + build-provenance.json + SHA256SUMS.
+# Production release signing (sbsign for Custom UEFI Secure Boot PK/KEK/db) happens strictly outside Docker.
+
+ARG BASE_IMAGE=ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ARG UBUNTU_SNAPSHOT=20261226T000000Z
+ARG KERNEL_VERSION=7.0.0-1022-gcp
+ARG NODE_VERSION=24.24.0
+ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+ARG BUN_VERSION=1.3.14
+ARG BUN_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
+ARG BRIAND_REF=dev
+ARG SOURCE_DATE_EPOCH=1766707200
+ARG DEBUG_SERIAL=0
+
+# ------------------------------------------------------------------------------
+# Stage 1: Fetch and SHA-256-verify Node 24 LTS and Bun binaries
+# ------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS tool-fetch
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG UBUNTU_SNAPSHOT
+ARG NODE_VERSION
+ARG NODE_SHA256
+ARG BUN_VERSION
+ARG BUN_SHA256
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+RUN set -euo pipefail \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends ca-certificates curl unzip xz-utils >/dev/null \
+ && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update -qq \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && mkdir -p /tools/node /tools/bun \
+ && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
+ && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+ && tar -xJf /tmp/node.tar.xz -C /tools/node --strip-components=1 \
+ && chmod 0755 /tools/node/bin/node \
+ && curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" -o /tmp/bun.zip \
+ && echo "${BUN_SHA256}  /tmp/bun.zip" | sha256sum -c - \
+ && unzip -q /tmp/bun.zip -d /tmp/bun-unpack \
+ && mv /tmp/bun-unpack/bun-linux-x64/bun /tools/bun/bun \
+ && chmod 0755 /tools/bun/bun \
+ && rm -rf /tmp/node.tar.xz /tmp/bun.zip /tmp/bun-unpack
+
+# ------------------------------------------------------------------------------
+# Stage 2: Install and prune Briand worker payload (Bun is build-stage only)
+# ------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS payload-builder
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG SOURCE_DATE_EPOCH
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+COPY --from=tool-fetch /tools/bun/bun /usr/local/bin/bun
+COPY --from=tool-fetch /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+WORKDIR /opt/briand-worker
+COPY . /opt/briand-worker/
+
+RUN set -euo pipefail \
+ && bun install --frozen-lockfile --ignore-scripts \
+ && rm -rf \
+      /opt/briand-worker/.git \
+      /opt/briand-worker/apps/web \
+      /opt/briand-worker/tests \
+      /opt/briand-worker/docs \
+      /opt/briand-worker/plugins \
+      /opt/briand-worker/scripts \
+      /opt/briand-worker/infra \
+      /opt/briand-worker/.github \
+      /opt/briand-worker/packages/mcp-ingress \
+      /opt/briand-worker/packages/tdx-verifier/target \
+      /opt/briand-worker/packages/tdx-verifier/src \
+      /opt/briand-worker/packages/tdx-verifier/tests \
+      /opt/briand-worker/packages/server/src/test-support \
+      /opt/briand-worker/packages/server/scripts \
+      /opt/briand-worker/node_modules/@biomejs \
+      /opt/briand-worker/node_modules/@turbo \
+      /opt/briand-worker/node_modules/@rolldown \
+      /opt/briand-worker/node_modules/@playwright \
+      /opt/briand-worker/node_modules/playwright \
+      /opt/briand-worker/node_modules/vite \
+      /opt/briand-worker/node_modules/@vitejs \
+      /opt/briand-worker/node_modules/vite-plugin-pwa \
+      /opt/briand-worker/node_modules/workbox-* \
+      /opt/briand-worker/node_modules/@fontsource-variable \
+      /opt/briand-worker/node_modules/recharts \
+      /opt/briand-worker/node_modules/leaflet \
+      /opt/briand-worker/node_modules/react \
+      /opt/briand-worker/node_modules/react-dom \
+      /opt/briand-worker/node_modules/lucide-react \
+      /opt/briand-worker/node_modules/qrcode.react \
+      /opt/briand-worker/node_modules/react-markdown \
+      /opt/briand-worker/node_modules/remark-gfm \
+      /opt/briand-worker/node_modules/concurrently \
+      /opt/briand-worker/node_modules/typescript \
+      /opt/briand-worker/node_modules/@types \
+ && find /opt/briand-worker/packages -type f -name '*.test.ts' -delete \
+ && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
+ && test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild \
+ && chown -R 0:0 /opt/briand-worker \
+ && chmod -R a+rX /opt/briand-worker \
+ && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
+ && find /opt/briand-worker -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+
+# ------------------------------------------------------------------------------
+# Stage 3: Minimal hardened guest OS root filesystem
+# ------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS guest-rootfs
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG UBUNTU_SNAPSHOT
+ARG KERNEL_VERSION
+ARG BRIAND_REF
+ARG SOURCE_DATE_EPOCH
+ARG DEBUG_SERIAL
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+# Bootstrap ca-certificates from GA noble (GPG-verified), then pin all repos to snapshot.ubuntu.com.
+RUN set -euo pipefail \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update -qq \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends --reinstall ca-certificates >/dev/null \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
+      curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs \
+      libstdc++6 systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
+      "linux-image-${KERNEL_VERSION}" >/dev/null \
+ && test -f "/boot/vmlinuz-${KERNEL_VERSION}" \
+ && ln -snf /usr/share/zoneinfo/UTC /etc/localtime \
+ && echo "UTC" > /etc/timezone
+
+COPY --from=tool-fetch /tools/node/bin/node /usr/bin/node
+COPY --from=payload-builder /opt/briand-worker /opt/briand-worker
+
+COPY infra/tdx-image/guest/briand-tdx-quote-daemon /usr/local/bin/briand-tdx-quote-daemon
+COPY infra/tdx-image/guest/briand-lease-watchdog /usr/local/bin/briand-lease-watchdog
+COPY infra/tdx-image/guest/briand-fetch-meta-and-lock /usr/local/bin/briand-fetch-meta-and-lock
+COPY infra/tdx-image/guest/briand-debug-proof /tmp/briand-debug-proof
+COPY infra/tdx-image/guest/metadata-block.nft /etc/nftables.d/metadata-block.nft
+COPY infra/tdx-image/guest/guest-sysctl.conf /etc/sysctl.d/99-briand-tdx.conf
+COPY infra/tdx-image/guest/10-gcp-gvnic.network /etc/systemd/network/10-gcp-gvnic.network
+COPY infra/tdx-image/guest/99-briand-timesyncd.conf /etc/systemd/timesyncd.conf.d/99-briand-timesyncd.conf
+COPY infra/tdx-image/guest/initramfs/hook-briand-verity-root /etc/initramfs-tools/hooks/briand-verity-root
+COPY infra/tdx-image/guest/initramfs/local-top-briand-verity-root /etc/initramfs-tools/scripts/local-top/briand-verity-root
+COPY infra/tdx-image/setup-guest.sh /tmp/setup-guest.sh
+
+RUN set -euo pipefail \
+ && chmod 0755 /tmp/setup-guest.sh \
+ && KERNEL_VERSION="${KERNEL_VERSION}" \
+    BRIAND_REF="${BRIAND_REF}" \
+    SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+    DEBUG_SERIAL="${DEBUG_SERIAL}" \
+    /tmp/setup-guest.sh \
+ && rm -f /tmp/setup-guest.sh
+
+# ------------------------------------------------------------------------------
+# Stage 4: Assemble unsigned reproducible artifacts (squashfs, verity, GRUB EFI, GPT raw disk)
+# ------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS image-assembler
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG UBUNTU_SNAPSHOT
+ARG KERNEL_VERSION
+ARG NODE_VERSION
+ARG NODE_SHA256
+ARG BUN_VERSION
+ARG BUN_SHA256
+ARG BRIAND_REF
+ARG SOURCE_DATE_EPOCH
+ARG DEBUG_SERIAL
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+RUN set -euo pipefail \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update -qq \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
+      ca-certificates coreutils cpio cryptsetup-bin dosfstools gdisk grub-efi-amd64-bin \
+      gzip initramfs-tools mtools python3 sbsigntool squashfs-tools tar zstd >/dev/null
+
+COPY --from=guest-rootfs / /rootfs
+COPY infra/tdx-image/assemble-unsigned.sh /usr/local/src/tdx-image/assemble-unsigned.sh
+COPY infra/tdx-image/pack-gpt-disk.sh /usr/local/src/tdx-image/pack-gpt-disk.sh
+COPY infra/tdx-image/pe-authenticode.py /usr/local/src/tdx-image/pe-authenticode.py
+
+RUN set -euo pipefail \
+ && chmod 0755 /usr/local/src/tdx-image/assemble-unsigned.sh /usr/local/src/tdx-image/pack-gpt-disk.sh /usr/local/src/tdx-image/pe-authenticode.py \
+ && ROOTFS=/rootfs \
+    OUT_DIR=/out \
+    KERNEL_VERSION="${KERNEL_VERSION}" \
+    BRIAND_REF="${BRIAND_REF}" \
+    SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+    UBUNTU_SNAPSHOT="${UBUNTU_SNAPSHOT}" \
+    NODE_VERSION="${NODE_VERSION}" \
+    NODE_SHA256="${NODE_SHA256}" \
+    BUN_VERSION="${BUN_VERSION}" \
+    BUN_SHA256="${BUN_SHA256}" \
+    DEBUG_SERIAL="${DEBUG_SERIAL}" \
+    /usr/local/src/tdx-image/assemble-unsigned.sh
+
+# ------------------------------------------------------------------------------
+# Stage 5: Export only reproducible unsigned release artifacts
+# ------------------------------------------------------------------------------
+FROM scratch AS artifacts
+COPY --from=image-assembler /out/ /

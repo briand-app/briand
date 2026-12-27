@@ -1,0 +1,58 @@
+#!/bin/sh
+# Hard lease-expiry and maximum-lifetime watchdog for Briand Intel TDX VMs.
+# Uses monotonic /proc/uptime for max lifetime (immune to guest clock jumps).
+# If max lifetime expires OR the RAM deadline epoch file is reached (partitioned
+# from Key Locker / relay), force immediate poweroff so a replacement VM cannot
+# cause split-brain DWN writes.
+set -eu
+
+MAX_LIFETIME_SECONDS=21600
+DEADLINE_FILE="/run/briand-worker/lease-deadline"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --max-lifetime-seconds=*) MAX_LIFETIME_SECONDS="${1#--max-lifetime-seconds=}" ;;
+    --max-lifetime-seconds) MAX_LIFETIME_SECONDS="$2"; shift ;;
+    --deadline-file=*) DEADLINE_FILE="${1#--deadline-file=}" ;;
+    --deadline-file) DEADLINE_FILE="$2"; shift ;;
+    *) exit 2 ;;
+  esac
+  shift
+done
+
+case "$MAX_LIFETIME_SECONDS" in
+  ""|*[!0-9]*) exit 2 ;;
+esac
+
+trigger_poweroff() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl poweroff --force --no-block 2>/dev/null || poweroff -f 2>/dev/null || true
+  else
+    poweroff -f 2>/dev/null || true
+  fi
+  exit 0
+}
+
+while :; do
+  # Monotonic uptime seconds (integer part of field 1 in /proc/uptime).
+  UPTIME_S="$(awk '{print int($1)}' /proc/uptime)"
+  if [ "$UPTIME_S" -ge "$MAX_LIFETIME_SECONDS" ]; then
+    trigger_poweroff
+  fi
+
+  # Optional Key Locker lease deadline (unix epoch seconds written atomically in RAM).
+  if [ -r "$DEADLINE_FILE" ]; then
+    DEADLINE="$(tr -d '[:space:]' < "$DEADLINE_FILE" 2>/dev/null || true)"
+    case "$DEADLINE" in
+      ""|*[!0-9]*) ;;
+      *)
+        NOW_S="$(date -u +%s)"
+        if [ "$NOW_S" -ge "$DEADLINE" ]; then
+          trigger_poweroff
+        fi
+        ;;
+    esac
+  fi
+
+  sleep 2
+done

@@ -1,0 +1,57 @@
+name: Reproducible TDX Image
+
+on:
+  pull_request:
+    paths:
+      - "infra/tdx-image/**"
+      - "packages/server/**"
+      - "packages/shared/**"
+      - "bun.lock"
+      - ".github/workflows/reproducible-tdx-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/tdx-image/**"
+      - "packages/server/**"
+      - "packages/shared/**"
+      - "bun.lock"
+      - ".github/workflows/reproducible-tdx-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: reproducible-tdx-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reproducibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check script and helper syntax
+        run: |
+          bash -n infra/tdx-image/*.sh
+          sh -n infra/tdx-image/guest/briand-lease-watchdog
+          sh -n infra/tdx-image/guest/briand-fetch-meta-and-lock
+          sh -n infra/tdx-image/guest/initramfs/hook-briand-verity-root
+          sh -n infra/tdx-image/guest/initramfs/local-top-briand-verity-root
+          python3 -m py_compile infra/tdx-image/pe-authenticode.py
+          node --check infra/tdx-image/guest/briand-tdx-quote-daemon
+          node --check infra/tdx-image/guest/briand-debug-proof
+
+      - name: Double-build bit-for-bit reproducibility check
+        run: |
+          ./infra/tdx-image/verify-repro.sh --ref "${{ github.sha }}" --out-dir ./tdx-artifacts
+
+      - name: Upload reproducibility provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdx-repro-provenance-${{ github.sha }}
+          path: |
+            tdx-artifacts/SHA256SUMS
+            tdx-artifacts/build-provenance.json
+            tdx-artifacts/cmdline.txt
+          retention-days: 30
