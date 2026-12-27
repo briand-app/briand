@@ -10,7 +10,7 @@
 // Zero user code, args, stdout, or stderr are ever logged.
 'use strict';
 
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -236,13 +236,14 @@ function validateRequest(raw, options = {}) {
   };
 }
 
-function chownWorkTree(rootDir, uid, gid) {
+function chownWorkTree(rootDir, uid, gid, strict = true) {
   const stack = [rootDir];
   const visited = [];
   while (stack.length > 0) {
     const current = stack.pop();
     const st = fs.lstatSync(current);
     if (st.isSymbolicLink()) {
+      if (!strict) continue;
       const target = fs.readlinkSync(current);
       if (target.startsWith('/deps/')) continue;
       if (path.isAbsolute(target) || target.split('/').includes('..')) {
@@ -358,13 +359,13 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
 
   const cleanup = () => {
     try {
-      spawn(runscPath, ['delete', '-force', containerId], { stdio: 'ignore' }).unref();
+      spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
     } catch {
       // ignore
     }
     if (chowned) {
       try {
-        chownWorkTree(req.workDir, req.workUid, req.workGid);
+        chownWorkTree(req.workDir, req.workUid, req.workGid, false);
       } catch {
         // ignore
       }

@@ -862,7 +862,7 @@ export async function executeViaSandboxDaemon(
     sock.on('connect', () => sock.end(payload));
     sock.on('data', chunk => {
       total += chunk.byteLength;
-      if (total > 512_000) {
+      if (total > 2_097_152) {
         finishErr(
           new WorkerSandboxSecurityError('Sandbox daemon response exceeded cap.', 'SANDBOX_OUTPUT_OVERFLOW', 413),
         );

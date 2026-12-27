@@ -38,7 +38,7 @@ const daemon = daemonMod.exports as {
       seccomp: { defaultAction: string; syscalls: Array<{ names: string[]; action: string }> };
     };
   };
-  chownWorkTree: (rootDir: string, uid: number, gid: number) => void;
+  chownWorkTree: (rootDir: string, uid: number, gid: number, strict?: boolean) => void;
 };
 
 test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBinds fail-closed', async () => {
@@ -129,13 +129,16 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
       }
     }
 
-    // Symlink escape rejected by chownWorkTree (while /deps/node_modules is permitted).
+    // Symlink escape rejected pre-run (strict=true), skipped on post-run restore (strict=false).
+    const uid = process.getuid?.() ?? 0;
+    const gid = process.getgid?.() ?? 0;
     await writeFile(join(workDir, 'ok.txt'), 'hi');
     await symlink('/deps/node_modules', join(workDir, 'node_modules'));
     await symlink('/etc/passwd', join(workDir, 'escape'));
-    assert.throws(() => daemon.chownWorkTree(workDir, process.getuid?.() ?? 0, process.getgid?.() ?? 0), {
+    assert.throws(() => daemon.chownWorkTree(workDir, uid, gid), {
       message: 'SYMLINK_ESCAPE_REJECTED',
     });
+    assert.doesNotThrow(() => daemon.chownWorkTree(workDir, uid, gid, false));
   } finally {
     await rm(base, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
@@ -148,7 +151,7 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
   const sockPath = join(dir, 'sandbox.sock');
   await mkdir(workDir, { recursive: true });
 
-  let mode: 'ok' | 'deny' = 'ok';
+  let mode: 'ok' | 'deny' | 'large' = 'ok';
   const server = createServer({ allowHalfOpen: true }, socket => {
     const chunks: Buffer[] = [];
     socket.on('data', c => chunks.push(c));
@@ -156,6 +159,20 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
       const req = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { profile: string; workDir: string };
       if (mode === 'deny') {
         socket.end(JSON.stringify({ ok: false, code: 'TOOL_PROFILE_DENIED', error: 'denied' }));
+        return;
+      }
+      if (mode === 'large') {
+        socket.end(
+          JSON.stringify({
+            ok: true,
+            exitCode: 0,
+            stdout: '\u0000'.repeat(100_000),
+            stderr: '',
+            durationMs: 7,
+            isolationMode: 'gvisor-runsc',
+            profile: req.profile,
+          }),
+        );
         return;
       }
       socket.end(
@@ -188,6 +205,14 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
       sandboxSocketPath: sockPath,
     });
     assert.equal(routed.stdout, 'ran:run_code');
+
+    mode = 'large';
+    const large = await executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', '_runner.mjs'], {
+      profile: 'run_code',
+      maxOutputBytes: 131_072,
+    });
+    assert.equal(large.exitCode, 0);
+    assert.equal(large.stdout.length, 100_000);
 
     mode = 'deny';
     await assert.rejects(
