@@ -122,6 +122,7 @@ export async function verifyWorkerAttestation(params: {
   maxClockSkewSeconds?: number;
   expectedChannel?: ReleaseManifestPayload['channel'];
   requireCcel?: boolean;
+  shouldPublish?: () => boolean;
 }): Promise<
   | {
       ok: true;
@@ -135,7 +136,13 @@ export async function verifyWorkerAttestation(params: {
     }
   | { ok: false; code: string; reason: string; userMessage: string }
 > {
-  verificationStore.publish({
+  const publish = (next: ConfidentialVerificationSnapshot) => {
+    if (!params.shouldPublish || params.shouldPublish()) {
+      verificationStore.publish(next);
+    }
+  };
+
+  publish({
     phase: 'verifying',
     sessionId: params.sessionId,
     buildFingerprint: getBuildFingerprint(),
@@ -147,7 +154,7 @@ export async function verifyWorkerAttestation(params: {
   } catch (err) {
     const reason = err instanceof Error ? err.message : 'WASM verifier could not be loaded.';
     const userMessage = 'Private workspace verification failed — offline verifier unavailable.';
-    verificationStore.publish({
+    publish({
       phase: 'failed',
       sessionId: params.sessionId,
       buildFingerprint: getBuildFingerprint(),
@@ -168,7 +175,7 @@ export async function verifyWorkerAttestation(params: {
     params.evidence.manifest.payload.imageBuildTimeSeconds < imageBuildFloor
   ) {
     const userMessage = 'The private workspace image appears older than required. Refresh and try again.';
-    verificationStore.publish({
+    publish({
       phase: 'failed',
       sessionId: params.sessionId,
       buildFingerprint: getBuildFingerprint(),
@@ -200,7 +207,7 @@ export async function verifyWorkerAttestation(params: {
   );
 
   if (!result.ok) {
-    verificationStore.publish({
+    publish({
       phase: 'failed',
       sessionId: params.sessionId,
       buildFingerprint: getBuildFingerprint(),
@@ -211,7 +218,7 @@ export async function verifyWorkerAttestation(params: {
   }
 
   const clockSkewSeconds = params.evidence.guestTimeSeconds - browserTimeSeconds;
-  verificationStore.publish({
+  publish({
     phase: 'active',
     sessionId: params.sessionId,
     quoteHash: result.quoteHash,

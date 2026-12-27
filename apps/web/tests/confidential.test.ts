@@ -4,7 +4,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
+import AppLiveFrame, { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
+import { ChangeStream } from '../src/change-stream';
 import * as apiModule from '../src/api';
 import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
 import { browserBackground, describeBackgroundStage } from '../src/background-client';
@@ -84,6 +85,7 @@ import {
   clearSharedCollectionState,
   ensureWorkspaceUserKey,
   getActiveInternalWorkspaceBundle,
+  getCachedWorkspaceUserKey,
   isCollectionAccessibleToStandardApp,
   markCollectionSharedWithStandard,
 } from '../src/confidential/vault';
@@ -2728,8 +2730,19 @@ describe('private static build headers & manifest', () => {
 
   it('restores previous key locker opt-out state when PUT fails', async () => {
     setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const owner = 'did:dht:owner-kl-restore';
-    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    const seenUrls: string[] = [];
+    const t = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      fetch: async input => {
+        seenUrls.push(String(input));
+        return new Response(JSON.stringify({ error: 'boom' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
     const fetchSpy = spyOn(t, 'encryptedFetch').mockResolvedValue(
       new Response(JSON.stringify({ error: 'boom' }), { status: 500 }),
     );
@@ -2741,6 +2754,10 @@ describe('private static build headers & manifest', () => {
       writeStoredKeyLockerOptOut(owner, true);
       await expect(t.setKeyLockerOptOut(owner, false)).rejects.toThrow();
       expect(readStoredKeyLockerOptOut(owner)).toBe(true);
+      expect(seenUrls).toEqual([
+        'https://private-api.briand.app/v1/account/key-locker-policy',
+        'https://private-api.briand.app/v1/account/key-locker-policy',
+      ]);
     } finally {
       writeStoredKeyLockerOptOut(owner, false);
       fetchSpy.mockRestore();
@@ -2916,5 +2933,395 @@ describe('private static build headers & manifest', () => {
     expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(true);
     clearSharedCollectionState();
     expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(false);
+  });
+
+  it('renders inline notice without mounting a draft iframe in confidential AppLiveFrame', () => {
+    setConfidentialModeForTesting(true);
+    const html = renderToStaticMarkup(
+      createElement(AppLiveFrame, {
+        appId: 'app-draft-1',
+        versionId: 'v1',
+        appName: 'Budget Tracker',
+      }),
+    );
+    expect(html).not.toContain('<iframe');
+    expect(html).toContain('data-testid="private-draft-preview-notice"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain(
+      'Interactive app draft previews aren&#x27;t available in Private Briand yet — isolated app sandboxing is coming in a future update.',
+    );
+  });
+
+  it('guards superseded verificationStore publishes and aborts in-flight handshake sockets on close', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    verificationStore.reset();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
+      expiresAtSeconds: nowSec + 86_400,
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    const workerKeys = await generateX25519RawKeyPair();
+    const browserKeys = await generateX25519RawKeyPair();
+    const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+    expectedReportDataForMock = await computeReportDataCommitment({
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-superseded',
+      role: 'worker',
+    });
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+    try {
+      const res = await verifyWorkerAttestation({
+        evidence: {
+          schemaVersion: 1,
+          quote: toBase64Url(new Uint8Array(64).fill(7)),
+          ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+          collateral: dummyCollateral,
+          guestTimeSeconds: nowSec,
+          gcpPzid: {
+            projectId: 'enbox-517120',
+            projectNumber: TEST_PROJECT_NUMBER,
+            zone: TEST_ZONE,
+            instanceId: TEST_INSTANCE_ID,
+          },
+          pkW: workerKeys.publicKeyBase64Url,
+          sessionId: 'sess-superseded',
+          role: 'worker',
+          manifest,
+        },
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId: 'sess-superseded',
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: nowSec,
+        shouldPublish: () => false,
+      });
+      expect(res.ok).toBe(true);
+      expect(verificationStore.getSnapshot().phase).toBe('idle');
+
+      // Verify close() aborts in-flight waitForWebSocketOpen and closes attemptWs immediately.
+      let wsClosed = false;
+      const t = new ConfidentialTransport({
+        pingIntervalMs: 0,
+        fetch: async () =>
+          new Response(
+            JSON.stringify({ sessionId: 'sess-abort-1', browserWsUrl: '/v1/sessions/sess-abort-1/browser' }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          ),
+        createWebSocket: () => ({
+          readyState: 0,
+          addEventListener() {},
+          removeEventListener() {},
+          close() {
+            wsClosed = true;
+            this.readyState = 3;
+          },
+          send() {},
+        }),
+      });
+      const userKey = await generateWorkspaceUserKey();
+      const attempt = t.ensureSession('did:dht:owner-abort', async () => ({
+        delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
+        userKey: userKey.record,
+        grantGeneration: 1,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 15));
+      t.close(true);
+      await expect(attempt).rejects.toThrow();
+      expect(wsClosed).toBe(true);
+      expect(verificationStore.getSnapshot().phase).toBe('idle');
+    } finally {
+      setTdxVerifierBackendForTesting(undefined);
+      setImageBuildTimeForTesting(undefined);
+      verificationStore.reset();
+    }
+  });
+
+  it('survives null-payload channel frames without poisoning recvQueue', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-recvqueue-1',
+      quoteHash: '34'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      close() {
+        (this as any).readyState = 3;
+      },
+      send() {},
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-recv';
+    (t as any).sessionId = 'sess-recvqueue-1';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    (t as any).attachChannelListener(ws, bch, 'did:dht:owner-recv');
+
+    let sawHealthy = false;
+    t.subscribeEvents(ev => {
+      if (ev.topic === 'after.null') sawHealthy = true;
+    });
+
+    const nullFrame = await wch.sealFrame('checkpoint_reconciled', null as any);
+    const okFrame = await wch.sealFrame('event', { topic: 'after.null', detail: {} });
+    for (const fn of listeners.get('message') ?? []) {
+      fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: nullFrame }) });
+      fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: okFrame }) });
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(sawHealthy).toBe(true);
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('does not install a local 25s keepalive timer in openEncryptedChangeStream', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const seenIntervals: number[] = [];
+    const origSetInterval = globalThis.setInterval;
+    const intervalSpy = spyOn(globalThis, 'setInterval').mockImplementation(((fn: any, ms?: any, ...args: any[]) => {
+      if (typeof ms === 'number') seenIntervals.push(ms);
+      return origSetInterval(fn, ms, ...args);
+    }) as typeof setInterval);
+    const abort = new AbortController();
+    const t = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      fetch: async () =>
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+    });
+    const userKey = await generateWorkspaceUserKey();
+    try {
+      const resp = await t.openEncryptedChangeStream('did:dht:owner-sse-no-timer', abort.signal, async () => ({
+        record: userKey.record,
+        rawBytes: userKey.keyBytes,
+      }));
+      expect(resp.status).toBe(200);
+      expect(seenIntervals).not.toContain(25_000);
+      await resp.body?.cancel();
+    } finally {
+      abort.abort();
+      intervalSpy.mockRestore();
+      t.close(true);
+    }
+  });
+
+  it('invalidates in-flight vault lookups with cacheEpoch on clear and forceRemoteRefresh', async () => {
+    const owner = 'did:dht:owner-epoch';
+    const key1 = await generateWorkspaceUserKey();
+    const key2 = await generateWorkspaceUserKey();
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>(resolve => {
+      releaseInit = resolve;
+    });
+    let callCount = 0;
+
+    const makeApi = (records: Array<{ id: string; dateCreated: string; record: unknown }>) =>
+      ({
+        using: () => ({
+          records: {
+            query: async (_type: string, opts: { from?: string }) => {
+              if (opts.from) {
+                callCount += 1;
+                if (callCount === 1) await initGate;
+              }
+              return {
+                records: records.map(item => ({
+                  id: item.id,
+                  dateCreated: item.dateCreated,
+                  value: async () => item.record,
+                })),
+              };
+            },
+          },
+        }),
+      }) as any;
+
+    clearCachedWorkspaceUserKey(owner);
+    const initPromise = ensureWorkspaceUserKey(
+      makeApi([{ id: 'r1', dateCreated: '2026-12-01T00:00:00Z', record: key1.record }]),
+      owner,
+    );
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const refreshPromise = ensureWorkspaceUserKey(
+      makeApi([{ id: 'r2', dateCreated: '2026-12-02T00:00:00Z', record: key2.record }]),
+      owner,
+      { forceRemoteRefresh: true },
+    );
+    const refreshed = await refreshPromise;
+    expect(refreshed.record.keyId).toBe(key2.keyId);
+    releaseInit();
+    const staleInit = await initPromise;
+    expect(staleInit.rawBytes.every(b => b === 0)).toBe(true);
+    expect(getCachedWorkspaceUserKey(owner)?.record.keyId).toBe(key2.keyId);
+
+    // Clearing while in flight zeroizes returned bytes and leaves cache empty.
+    let releaseCleared!: () => void;
+    const clearGate = new Promise<void>(resolve => {
+      releaseCleared = resolve;
+    });
+    const clearApi = {
+      using: () => ({
+        records: {
+          query: async (_type: string, opts: { from?: string }) => {
+            if (opts.from) await clearGate;
+            return {
+              records: [
+                {
+                  id: 'r3',
+                  dateCreated: '2026-12-03T00:00:00Z',
+                  value: async () => key1.record,
+                },
+              ],
+            };
+          },
+        },
+      }),
+    } as any;
+    clearCachedWorkspaceUserKey(owner);
+    const pendingClear = ensureWorkspaceUserKey(clearApi, owner);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    clearCachedWorkspaceUserKey(owner);
+    releaseCleared();
+    const clearedRes = await pendingClear;
+    expect(clearedRes.rawBytes.every(b => b === 0)).toBe(true);
+    expect(getCachedWorkspaceUserKey(owner)).toBeUndefined();
+  });
+
+  it('distinguishes authoritative empty checkpoint reconciliation from errors and coalesces concurrent calls', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-reconcile-coalesce',
+      quoteHash: '56'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      close() {
+        (this as any).readyState = 3;
+      },
+      send() {},
+    };
+    let fetchCount = 0;
+    let nextStatus = 500;
+    let releaseFetch: (() => void) | undefined;
+    const t = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      fetch: async () => {
+        fetchCount += 1;
+        if (releaseFetch) {
+          await new Promise<void>(resolve => {
+            const done = releaseFetch!;
+            releaseFetch = undefined;
+            setTimeout(() => {
+              done();
+              resolve();
+            }, 10);
+          });
+        }
+        if (nextStatus !== 200) {
+          return new Response(JSON.stringify({ error: 'err' }), { status: nextStatus });
+        }
+        return new Response(JSON.stringify({ jobs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    (t as any).owner = 'did:dht:owner-coal';
+    (t as any).sessionId = 'sess-reconcile-coalesce';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    (t as any).pausedCheckpoints = [{ jobId: 'j-paused', state: 'paused_unreachable' }];
+
+    // Non-OK response must NOT clear paused checkpoints.
+    await t.reconcilePendingCheckpoints('did:dht:owner-coal');
+    expect(t.getPausedCheckpoints()).toEqual([{ jobId: 'j-paused', state: 'paused_unreachable' }]);
+
+    // Concurrent calls coalesce and authoritative 200 { jobs: [] } clears paused checkpoints.
+    nextStatus = 200;
+    releaseFetch = () => {};
+    await Promise.all([
+      t.reconcilePendingCheckpoints('did:dht:owner-coal'),
+      t.reconcilePendingCheckpoints('did:dht:owner-coal'),
+    ]);
+    expect(fetchCount).toBe(2);
+    expect(t.getPausedCheckpoints()).toEqual([]);
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('propagates confidential queue polling errors in ChangeStream fallback', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const relaySpy = spyOn(confidentialTransport, 'relayJson').mockRejectedValue(new Error('relay 503'));
+    try {
+      const cs = new ChangeStream({ debounceMs: 5 });
+      await expect((cs as any).fetchEventsFn('/events')).rejects.toThrow('relay 503');
+    } finally {
+      relaySpy.mockRestore();
+    }
   });
 });
