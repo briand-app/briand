@@ -169,8 +169,12 @@ export class ConfidentialRelayClient {
     if (this.ws && this.ws.readyState === WS_OPEN) return;
     this.armDisconnectWatchdog();
 
+    const baseProtocols = this.options.protocols ?? [];
     const protocols = this.workerReconnectToken
-      ? ['briand-worker-v1', `briand-reconnect.${this.workerReconnectToken}`]
+      ? [
+          ...(baseProtocols.length ? baseProtocols : ['briand-worker-v1']),
+          `briand-reconnect.${this.workerReconnectToken}`,
+        ]
       : this.options.protocols;
     const ws = protocols?.length
       ? new this.wsCtor(this.url.href, protocols)

@@ -91,6 +91,7 @@ export {
 export type DeviceJoinProofBindingInput = DeviceJoinProofInput;
 const RPC_CHUNK_TIMEOUT_MS = 60_000;
 const MAX_PENDING_RPC_CHUNKS = 32;
+const MAX_RPC_TOTAL_CHUNKS = 256;
 const MAX_ACTIVE_DEVICES = 16;
 
 function extractDelegateDidFromSession(session: Record<string, unknown> | undefined): string | undefined {
@@ -1555,6 +1556,7 @@ export class ConfidentialWorkerRuntime {
       typeof totalChunks !== 'number' ||
       !Number.isInteger(totalChunks) ||
       totalChunks < 1 ||
+      totalChunks > MAX_RPC_TOTAL_CHUNKS ||
       chunkIndex < 0 ||
       chunkIndex >= totalChunks ||
       typeof data !== 'string'
@@ -1964,6 +1966,9 @@ export class ConfidentialWorkerRuntime {
           version: QUEUE_ENVELOPE_VERSION,
         });
         assertCredentialFreeCheckpoint(state);
+        if (typeof state.checkpointSeq === 'number' && state.checkpointSeq > this.checkpointSeq) {
+          this.checkpointSeq = state.checkpointSeq;
+        }
       } catch (err) {
         if (err instanceof QueueKeyMismatchError) {
           outcomes.push({ state: 'paused_key_mismatch', jobId: envelope.jobId, code: 'KEY_ID_MISMATCH' });
