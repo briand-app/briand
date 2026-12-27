@@ -66,6 +66,7 @@ import { TurnError } from './http-error.js';
 import type { InferenceAuth } from './inference-auth.js';
 import {
   buildTinfoilTransportOptions,
+  createBoundConfidentialDwnBackend,
   createLoopbackAuth,
   createLoopbackErrorHandler,
   loadSignedReleaseManifest,
@@ -3054,7 +3055,11 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     for (let i = 0; i < 40 && reconnectProtocols.length < 2; i += 1) {
       await new Promise(r => setTimeout(r, 15));
     }
-    assert.deepEqual(reconnectProtocols[1], ['briand-worker-v1', `briand-reconnect.${token}`]);
+    assert.deepEqual(reconnectProtocols[1], [
+      'briand-worker-v1',
+      'briand-instance.bw-recon0001',
+      `briand-reconnect.${token}`,
+    ]);
     relay.close('done');
     assert.equal((relay as unknown as { workerReconnectToken?: string }).workerReconnectToken, undefined);
 
@@ -3253,6 +3258,49 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       if (outcomes[1]?.state === 'paused_permission') {
         assert.equal(outcomes[1].module, 'https://briand.app/modules/notes/v1');
       }
+      // reconcileCheckpoints advances checkpointSeq past 8 so retry writes never regress.
+      assert.equal((runtime as unknown as { checkpointSeq: number }).checkpointSeq, 8);
+
+      // Chunked RPC rejects totalChunks > 256 before allocating an oversized sparse array.
+      const prevDevAFrames = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a').length;
+      const badChunkFrame = await devA.channel.sealFrame('rpc.request.chunk', {
+        requestId: 'req-too-many-chunks',
+        chunkIndex: 0,
+        totalChunks: 257,
+        data: 'x',
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        frame: badChunkFrame,
+      });
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const cur = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a');
+        if (cur.length > prevDevAFrames) break;
+        await new Promise(r => setTimeout(r, 15));
+      }
+      const devAFrames = harness.sent.filter(
+        (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> =>
+          m.type === 'ciphertext_frame' && m.deviceId === 'dev-a',
+      );
+      let chunkRespOpened:
+        | { type: string; payload: { requestId: string; status: number; body: { code: string } } }
+        | undefined;
+      for (const msg of devAFrames) {
+        const opened = await devA.channel.openFrame<{
+          requestId: string;
+          status: number;
+          body: { code: string };
+        }>(msg.frame);
+        if (opened.type === 'rpc.response' && opened.payload.requestId === 'req-too-many-chunks') {
+          chunkRespOpened = opened;
+        }
+      }
+      assert.ok(chunkRespOpened, 'expected rpc.response for req-too-many-chunks');
+      assert.equal(chunkRespOpened.payload.status, 400);
+      assert.equal(chunkRespOpened.payload.body.code, 'INVALID_RPC_CHUNK');
 
       // background-routes returns clean 404 for /machine/status and /machine/wake without fleetLedger.
       const app = express();
@@ -3310,17 +3358,19 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
 
-    // 3. ConfidentialWorkerCoordinator prepared-checkpoint hook + non-fatal onDwnWriteConfirmed.
+    // 3. ConfidentialWorkerCoordinator prepared-checkpoint hook + multi-write cleanup + appArtifact 501.
     let warnedCode: string | undefined;
     const preparedSeen: CheckpointOutboxState[] = [];
+    const clearedOps: Array<{ opId: string; jobId: string }> = [];
     const prepCoord = new ConfidentialWorkerCoordinator({
       ownerDid,
       supportsPreparedCheckpoint: true,
       onBeforeDwnWrite: async cp => {
         preparedSeen.push(cp);
       },
-      onDwnWriteConfirmed: async () => {
-        throw new Error('transient relay blip');
+      onDwnWriteConfirmed: async (opId, jobId) => {
+        clearedOps.push({ opId, jobId });
+        if (opId === 'op-real-1') throw new Error('transient relay blip');
       },
       onCheckpointWarning: code => {
         warnedCode = code;
@@ -3331,12 +3381,22 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
           kind: 'write',
           module: BRIAND_PRIVATE_PROTOCOL_URI,
           path: 'memory',
-          recordId: 'real-rec-id',
+          recordId: 'real-rec-id-1',
           expectedDataCid: null,
-          targetDataCid: 'real-jwe-cid',
+          targetDataCid: 'real-jwe-cid-1',
           digest: 'ab'.repeat(32),
         });
-        return { committed: true, recordId: 'real-rec-id', dataCid: 'real-jwe-cid' };
+        await hooks?.onBeforeSend?.({
+          operationId: 'op-real-2',
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'real-rec-id-2',
+          expectedDataCid: null,
+          targetDataCid: 'real-jwe-cid-2',
+          digest: 'cd'.repeat(32),
+        });
+        return { committed: true, recordId: 'real-rec-id-2', dataCid: 'real-jwe-cid-2' };
       },
     });
     try {
@@ -3348,13 +3408,70 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         data: { content: 'hello' },
       });
       assert.equal(res.committed, true);
-      assert.equal(preparedSeen.length, 1);
-      assert.equal(preparedSeen[0]?.recordId, 'real-rec-id');
-      assert.equal(preparedSeen[0]?.targetDataCid, 'real-jwe-cid');
+      assert.equal(preparedSeen.length, 2);
+      assert.equal(preparedSeen[0]?.recordId, 'real-rec-id-1');
+      assert.equal(preparedSeen[1]?.recordId, 'real-rec-id-2');
+      assert.equal(clearedOps.length, 2);
+      assert.deepEqual(
+        clearedOps.map(c => c.opId),
+        ['op-real-1', 'op-real-2'],
+      );
       assert.equal(warnedCode, 'CHECKPOINT_CLEAR_FAILED');
+      await assert.rejects(() => prepCoord.appArtifact(), {
+        code: 'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        status: 501,
+      });
+      await assert.rejects(() => prepCoord.deleteAppArtifact(), {
+        code: 'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        status: 501,
+      });
     } finally {
       await prepCoord.close();
     }
+
+    // 3b. Production createBoundConfidentialDwnBackend exposes supportsPreparedCheckpoint and forwards hooks.
+    let forwardedHookPresent = false;
+    let currentInner: ConfidentialDwnBackend | undefined;
+    const boundBackend = createBoundConfidentialDwnBackend({
+      getInner: () => currentInner,
+      async initializeSession() {},
+      async verifyDeviceDelegate() {
+        return { valid: true };
+      },
+      async probeRecordVersion() {
+        return { status: 'missing' };
+      },
+      async zeroize() {},
+    });
+    assert.equal(boundBackend.supportsPreparedCheckpoint, true);
+    await assert.rejects(async () => boundBackend.execute({ operation: 'status' }, () => {}), {
+      code: 'NOT_READY',
+      status: 503,
+    });
+    currentInner = makeMockDwn({
+      async execute(_op, _assertActive, hooks) {
+        forwardedHookPresent = typeof hooks?.onBeforeSend === 'function';
+        await hooks?.onBeforeSend?.({
+          operationId: 'op-bound-1',
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'bound-rec-1',
+          expectedDataCid: null,
+          targetDataCid: 'bound-cid-1',
+          digest: 'ef'.repeat(32),
+        });
+        return { committed: true, recordId: 'bound-rec-1', dataCid: 'bound-cid-1' };
+      },
+    });
+    let boundHookFired = false;
+    await boundBackend.execute({ operation: 'status' }, () => {}, {
+      onBeforeSend: async () => {
+        boundHookFired = true;
+      },
+    });
+    assert.equal(forwardedHookPresent, true);
+    assert.equal(boundHookFired, true);
 
     // 4. requiredFileAccess accepts briand-private/v1 and requests it when confidential.
     assert.deepEqual(

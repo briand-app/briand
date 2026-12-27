@@ -673,6 +673,13 @@ export async function executeHardenedSandbox(
     }
     selected = 'gvisor-runsc';
   } else if (preference === 'ns-seccomp') {
+    if (requireStrong) {
+      throw new WorkerSandboxSecurityError(
+        'ns-seccomp backend cannot guarantee real seccomp-bpf and mount masking without gVisor runsc in confidential mode.',
+        'SANDBOX_ISOLATION_UNAVAILABLE',
+        503,
+      );
+    }
     if (!binaryExists(unsharePath)) {
       throw new WorkerSandboxSecurityError(
         'Supervisor unshare binary not found.',
@@ -683,11 +690,11 @@ export async function executeHardenedSandbox(
     selected = 'ns-seccomp';
   } else {
     if (binaryExists(runscPath)) selected = 'gvisor-runsc';
-    else if (binaryExists(unsharePath)) selected = 'ns-seccomp';
+    else if (!requireStrong && binaryExists(unsharePath)) selected = 'ns-seccomp';
     else if (!requireStrong) selected = 'process-sandbox';
     else {
       throw new WorkerSandboxSecurityError(
-        'No strong sandbox backend (gVisor runsc or namespaces+seccomp) is available.',
+        'gVisor runsc strong sandbox backend is unavailable in confidential mode.',
         'SANDBOX_ISOLATION_UNAVAILABLE',
         503,
       );

@@ -120,9 +120,7 @@ export class ConfidentialWorkerCoordinator {
         ? rawJobId
         : `direct_${createHash('sha256').update(operationId).digest('hex').slice(0, 16)}`;
 
-    let checkpointOpId = operationId;
-    let checkpointJobId = jobId;
-    let checkpointPersisted = false;
+    const preparedCheckpoints: Array<{ operationId: string; jobId: string }> = [];
 
     if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
       const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
@@ -147,7 +145,7 @@ export class ConfidentialWorkerCoordinator {
         digest,
         createdAt: new Date(now()).toISOString(),
       });
-      checkpointPersisted = true;
+      preparedCheckpoints.push({ operationId, jobId });
     }
 
     const hooks: BackgroundDwnExecuteHooks | undefined =
@@ -156,9 +154,7 @@ export class ConfidentialWorkerCoordinator {
             onBeforeSend: async cp => {
               const resolvedJobId =
                 cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
-              checkpointOpId = cp.operationId;
-              checkpointJobId = resolvedJobId;
-              checkpointPersisted = true;
+              preparedCheckpoints.push({ operationId: cp.operationId, jobId: resolvedJobId });
               await this.options.onBeforeDwnWrite!({
                 operationId: cp.operationId,
                 jobId: resolvedJobId,
@@ -177,14 +173,32 @@ export class ConfidentialWorkerCoordinator {
 
     const result = await this.options.executeDwn(request, assertActive, hooks);
 
-    if (isMutating && checkpointPersisted && this.options.onDwnWriteConfirmed) {
-      try {
-        await this.options.onDwnWriteConfirmed(checkpointOpId, checkpointJobId);
-      } catch {
-        this.options.onCheckpointWarning?.('CHECKPOINT_CLEAR_FAILED');
+    if (isMutating && preparedCheckpoints.length > 0 && this.options.onDwnWriteConfirmed) {
+      for (const cp of preparedCheckpoints) {
+        try {
+          await this.options.onDwnWriteConfirmed(cp.operationId, cp.jobId);
+        } catch {
+          this.options.onCheckpointWarning?.('CHECKPOINT_CLEAR_FAILED');
+        }
       }
     }
     return result;
+  }
+
+  async appArtifact(): Promise<never> {
+    throw new ConfidentialSecurityError(
+      'Personal app builds are not yet available in Private Briand.',
+      'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+      501,
+    );
+  }
+
+  async deleteAppArtifact(): Promise<void> {
+    throw new ConfidentialSecurityError(
+      'Personal app builds are not yet available in Private Briand.',
+      'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+      501,
+    );
   }
 
   async stopRunner(): Promise<void> {

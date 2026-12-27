@@ -165,6 +165,28 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
           }),
         { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
       );
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', '1'], {
+            profile: 'run_code',
+            backend: 'ns-seccomp',
+            requireStrongIsolation: true,
+            readSysctl: () => '0\n',
+            binaryExists: p => p === '/usr/bin/unshare',
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
+      );
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', '1'], {
+            profile: 'run_code',
+            backend: 'auto',
+            requireStrongIsolation: true,
+            readSysctl: () => '0\n',
+            binaryExists: p => p === '/usr/bin/unshare',
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
+      );
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }
@@ -204,6 +226,7 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       const nsRes = await executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
         profile: 'run_code',
         backend: 'ns-seccomp',
+        requireStrongIsolation: false,
         forbiddenPaths: [keyDir],
         stagingDir: join(stagingDir, 'ns'),
         readSysctl: () => '0\n',

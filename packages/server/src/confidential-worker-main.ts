@@ -386,6 +386,32 @@ function logAudit(event: AuditEvent): void {
   console.log(JSON.stringify(event));
 }
 
+export function createBoundConfidentialDwnBackend(input: {
+  getInner: () => ConfidentialDwnBackend | undefined;
+  initializeSession: ConfidentialDwnBackend['initializeSession'];
+  refreshSession?: ConfidentialDwnBackend['refreshSession'];
+  verifyDeviceDelegate: ConfidentialDwnBackend['verifyDeviceDelegate'];
+  probeRecordVersion: ConfidentialDwnBackend['probeRecordVersion'];
+  zeroize: ConfidentialDwnBackend['zeroize'];
+}): ConfidentialDwnBackend {
+  return {
+    supportsPreparedCheckpoint: true,
+    initializeSession: input.initializeSession,
+    ...(input.refreshSession ? { refreshSession: input.refreshSession } : {}),
+    execute: (op, assertActive, hooks) => {
+      const inner = input.getInner();
+      if (!inner) throw new ConfidentialSecurityError('DWN backend not initialized.', 'NOT_READY', 503);
+      return inner.execute(op, assertActive, hooks);
+    },
+    verifyDeviceDelegate: input.verifyDeviceDelegate,
+    probeRecordVersion: input.probeRecordVersion,
+    forget: (recordIds, jobIds) => {
+      input.getInner()?.forget?.(recordIds, jobIds);
+    },
+    zeroize: input.zeroize,
+  };
+}
+
 export async function runConfidentialWorkerMain(): Promise<void> {
   process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
   const meta = loadGuestInstanceMetadata(process.env.BRIAND_INSTANCE_METADATA_PATH || DEFAULT_INSTANCE_METADATA_PATH);
@@ -600,7 +626,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     }
   };
 
-  const dwnBackend: ConfidentialDwnBackend = {
+  const dwnBackend = createBoundConfidentialDwnBackend({
+    getInner: () => innerDwn,
     async initializeSession(credentials: ConfidentialSessionCredentials) {
       currentOwnerDid = credentials.ownerDid;
       currentGrantGen = credentials.grantGeneration;
@@ -656,15 +683,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       currentSession = credentials.delegatedDwnSession as unknown as SealedDelegatedSessionPayload;
       return { modules: [...currentAllowed] };
     },
-    execute: (op, assertActive) => {
-      if (!innerDwn) throw new ConfidentialSecurityError('DWN backend not initialized.', 'NOT_READY', 503);
-      return innerDwn.execute(op, assertActive);
-    },
     verifyDeviceDelegate: verifyLiveDelegate,
     probeRecordVersion: probeLiveRecordVersion,
-    forget: (recordIds, jobIds) => {
-      innerDwn?.forget?.(recordIds, jobIds);
-    },
     async zeroize() {
       await innerDwn?.zeroize();
       innerDwn = undefined;
@@ -672,7 +692,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       currentSession = undefined;
       currentOwnerDid = undefined;
     },
-  };
+  });
 
   const ensureLoopbackRouter = async (runtime: ConfidentialWorkerRuntime): Promise<string> => {
     if (loopbackUrl) return loopbackUrl;
