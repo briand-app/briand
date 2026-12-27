@@ -12,14 +12,15 @@ const decoder = new TextDecoder();
 export interface EncryptedPeerHandoffPacket {
   version: 1;
   quoteHash: string;
+  challengeB: string;
   senderPk: string; // b64url 32B X25519
   recipientPk: string; // b64url 32B X25519
   nonce: string; // b64url 12B
   ciphertext: string; // b64url AES-256-GCM + 16B tag
 }
 
-function handoffAad(quoteHash: string, senderPk: string, recipientPk: string): Uint8Array {
-  return encoder.encode(`briand-key-locker-peer-handoff-v1|${quoteHash}|${senderPk}|${recipientPk}`);
+function handoffAad(quoteHash: string, challengeB: string, senderPk: string, recipientPk: string): Uint8Array {
+  return encoder.encode(`briand-key-locker-peer-handoff-v1|${quoteHash}|${challengeB}|${senderPk}|${recipientPk}`);
 }
 
 /**
@@ -49,13 +50,21 @@ export async function generatePeerKeyPair(): Promise<{
 export async function sealPeerHandoffState(input: {
   state: KeyLockerPeerState;
   recipientEvidence: AttestationEvidence;
+  expectedChallengeB: string;
   verifier: AttestationVerifier;
   referenceTimeSeconds: number;
   maxClockSkewSeconds?: number;
 }): Promise<EncryptedPeerHandoffPacket> {
+  if (!input.expectedChallengeB) {
+    throw new KeyLockerError('Peer handoff challenge is required.', 'CHALLENGE_INVALID', 403);
+  }
+  if (input.recipientEvidence.challengeB !== input.expectedChallengeB) {
+    throw new KeyLockerError('Peer evidence challenge mismatch.', 'CHALLENGE_INVALID', 403);
+  }
   const check = await input.verifier.verify({
     evidence: input.recipientEvidence,
     expectedRole: 'key-locker',
+    expectedChallengeB: input.expectedChallengeB,
     referenceTimeSeconds: input.referenceTimeSeconds,
     maxClockSkewSeconds: input.maxClockSkewSeconds,
   });
@@ -82,12 +91,15 @@ export async function sealPeerHandoffState(input: {
   const plaintext = Buffer.from(JSON.stringify(input.state), 'utf8');
   try {
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
-    cipher.setAAD(handoffAad(check.quoteHash, eph.publicKeyBase64Url, input.recipientEvidence.pkW));
+    cipher.setAAD(
+      handoffAad(check.quoteHash, input.expectedChallengeB, eph.publicKeyBase64Url, input.recipientEvidence.pkW),
+    );
     const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
     return {
       version: 1,
       quoteHash: check.quoteHash,
+      challengeB: input.expectedChallengeB,
       senderPk: eph.publicKeyBase64Url,
       recipientPk: input.recipientEvidence.pkW,
       nonce: nonce.toString('base64url'),
@@ -104,7 +116,11 @@ export async function unsealPeerHandoffState(input: {
   recipientPrivateKey: CryptoKey;
   recipientPublicKeyBase64Url: string;
 }): Promise<KeyLockerPeerState> {
-  if (input.packet.version !== 1 || input.packet.recipientPk !== input.recipientPublicKeyBase64Url) {
+  if (
+    input.packet.version !== 1 ||
+    !input.packet.challengeB ||
+    input.packet.recipientPk !== input.recipientPublicKeyBase64Url
+  ) {
     throw new KeyLockerError('Peer handoff packet recipient mismatch.', 'PEER_PACKET_MISMATCH', 403);
   }
   const senderRaw = Buffer.from(input.packet.senderPk, 'base64url');
@@ -118,11 +134,17 @@ export async function unsealPeerHandoffState(input: {
   shared.fill(0);
   const combined = Buffer.from(input.packet.ciphertext, 'base64url');
   const nonce = Buffer.from(input.packet.nonce, 'base64url');
+  if (nonce.byteLength !== 12 || combined.byteLength < 16) {
+    key.fill(0);
+    throw new KeyLockerError('Invalid peer handoff nonce or ciphertext.', 'PEER_HANDOFF_AUTH_FAILED', 403);
+  }
   const ct = combined.subarray(0, combined.byteLength - 16);
   const tag = combined.subarray(combined.byteLength - 16);
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
-    decipher.setAAD(handoffAad(input.packet.quoteHash, input.packet.senderPk, input.packet.recipientPk));
+    decipher.setAAD(
+      handoffAad(input.packet.quoteHash, input.packet.challengeB, input.packet.senderPk, input.packet.recipientPk),
+    );
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ct), decipher.final()]);
     try {

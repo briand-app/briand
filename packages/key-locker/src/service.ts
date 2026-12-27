@@ -1,15 +1,18 @@
-import { createCipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
-  generatePeerKeyPair,
-  sealPeerHandoffState,
-  unsealPeerHandoffState,
-  type EncryptedPeerHandoffPacket,
-} from './peer-handoff.js';
+  CONFIDENTIAL_CHANNEL_VERSION,
+  type ConfidentialChannelBinding,
+  generateX25519RawKeyPair,
+  sealWorkerCredentials,
+} from '../../shared/src/confidential-channel.js';
+import { sealPeerHandoffState, unsealPeerHandoffState, type EncryptedPeerHandoffPacket } from './peer-handoff.js';
 import {
   KeyLockerError,
   type ActiveLease,
   type AttestationEvidence,
   type AttestationVerifier,
+  type ChallengePurpose,
+  type ConfidentialWakeCredentials,
   type EncryptedBackupSnapshot,
   type KeyLockerPeerState,
   type KeyLockerRole,
@@ -30,6 +33,7 @@ export interface KeyLockerServiceOptions {
   /** Additional post-expiry fencing margin before a replacement VM may unwrap. */
   fencingGraceMs?: number;
   maxClockSkewSeconds?: number;
+  challengeTtlMs?: number;
   nowMs?: () => number;
   /** Optional peer replication callback (active -> backup over attested RAM-to-RAM channel). */
   onReplicate?: (state: KeyLockerPeerState) => Promise<void> | void;
@@ -37,43 +41,8 @@ export interface KeyLockerServiceOptions {
 
 const DEFAULT_LEASE_DURATION_MS = 60_000;
 const DEFAULT_FENCING_GRACE_MS = 2_000;
-
-async function sealBundleToWorker(
-  bundle: StaticCredentialBundle,
-  workerPkW: string,
-  sessionId: string,
-  quoteHash: string,
-): Promise<SealedWorkerWakeBundle> {
-  const eph = await generatePeerKeyPair();
-  const recipRaw = Buffer.from(workerPkW, 'base64url');
-  if (recipRaw.byteLength !== 32) {
-    throw new KeyLockerError('Invalid worker X25519 public key.', 'INVALID_WORKER_KEY', 400);
-  }
-  const recipPub = await crypto.subtle.importKey('raw', recipRaw, { name: 'X25519' }, true, []);
-  const shared = Buffer.from(await crypto.subtle.deriveBits({ name: 'X25519', public: recipPub }, eph.privateKey, 256));
-  const salt = Buffer.from(`${sessionId}|${quoteHash}`, 'utf8');
-  const key = Buffer.from(hkdfSync('sha256', shared, salt, 'briand-worker-cred-key-v1', 32));
-  shared.fill(0);
-  const nonce = randomBytes(12);
-  const plaintext = Buffer.from(JSON.stringify(bundle), 'utf8');
-  try {
-    const cipher = createCipheriv('aes-256-gcm', key, nonce);
-    cipher.setAAD(Buffer.from(`briand-kl-wake-v1|${sessionId}|${quoteHash}|${eph.publicKeyBase64Url}|${workerPkW}`));
-    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return {
-      version: 1,
-      sessionId,
-      quoteHash,
-      ephemeralPk: eph.publicKeyBase64Url,
-      nonce: nonce.toString('base64url'),
-      ciphertext: Buffer.concat([ct, tag]).toString('base64url'),
-    };
-  } finally {
-    key.fill(0);
-    plaintext.fill(0);
-  }
-}
+const DEFAULT_CHALLENGE_TTL_MS = 60_000;
+const MAX_PENDING_CHALLENGES = 4_096;
 
 /**
  * 2-VM Active/Backup Google Cloud Intel TDX Key Locker Service.
@@ -95,9 +64,11 @@ export class KeyLockerService {
   private readonly zeroStorageOptOuts = new Set<string>();
   private readonly purgedOwners = new Map<string, number>(); // ownerDid -> purgedAtGrantGen
   private readonly leases = new Map<string, ActiveLease>();
+  private readonly challenges = new Map<string, { purpose: ChallengePurpose; expiresAtMs: number }>();
   private readonly nowMs: () => number;
   private readonly leaseDurationMs: number;
   private readonly fencingGraceMs: number;
+  private readonly challengeTtlMs: number;
 
   constructor(private readonly options: KeyLockerServiceOptions) {
     this.zone = options.zone;
@@ -106,6 +77,34 @@ export class KeyLockerService {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.leaseDurationMs = Math.max(500, options.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS);
     this.fencingGraceMs = Math.max(0, options.fencingGraceMs ?? DEFAULT_FENCING_GRACE_MS);
+    this.challengeTtlMs = Math.max(1_000, options.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+  }
+
+  /** Issues a single-use 32-byte freshness challenge bound to wake or peer-handoff attestation. */
+  issueChallenge(purpose: ChallengePurpose): { challengeB: string; expiresAtMs: number } {
+    this.assertActive();
+    const now = this.nowMs();
+    for (const [key, entry] of this.challenges) {
+      if (now >= entry.expiresAtMs) this.challenges.delete(key);
+    }
+    if (this.challenges.size >= MAX_PENDING_CHALLENGES) {
+      throw new KeyLockerError('Challenge capacity reached.', 'CHALLENGE_CAPACITY_REACHED', 429);
+    }
+    const challengeB = randomBytes(32).toString('base64url');
+    const expiresAtMs = now + this.challengeTtlMs;
+    this.challenges.set(challengeB, { purpose, expiresAtMs });
+    return { challengeB, expiresAtMs };
+  }
+
+  private consumeChallenge(challengeB: string | undefined, expectedPurpose: ChallengePurpose): void {
+    if (!challengeB || typeof challengeB !== 'string') {
+      throw new KeyLockerError('Fresh Key Locker challenge is required.', 'CHALLENGE_INVALID', 403);
+    }
+    const entry = this.challenges.get(challengeB);
+    this.challenges.delete(challengeB);
+    if (!entry || entry.purpose !== expectedPurpose || this.nowMs() >= entry.expiresAtMs) {
+      throw new KeyLockerError('Challenge is missing, expired, replayed, or wrong purpose.', 'CHALLENGE_INVALID', 403);
+    }
   }
 
   getRole(): KeyLockerRole {
@@ -192,20 +191,32 @@ export class KeyLockerService {
   }
 
   /**
-   * Unwraps the static ~16 KB bundle into RAM and HPKE-seals it strictly to an attested worker VM `PK_W`.
-   * Enforces live quote verification, wake policy, expiry, revocation, zero-storage opt-out,
-   * and anti-split-brain lease-expiry fencing.
+   * Unwraps the static ~16 KB bundle into RAM and HPKE-seals `ConfidentialSessionCredentials`
+   * strictly to an attested worker VM `PK_W` via `@briand/shared/confidential-channel`.
+   * Enforces single-use challenge, live quote verification, wake policy, expiry, revocation,
+   * zero-storage opt-out, and anti-split-brain lease-expiry fencing.
+   * Seals BEFORE committing the fencing lease so seal failures never leak a lock.
    */
-  async wakeUnwrap(input: { ownerDid: string; wakeReason: WakeReason; workerEvidence: AttestationEvidence }): Promise<{
+  async wakeUnwrap(input: {
+    ownerDid: string;
+    wakeReason: WakeReason;
+    challengeB: string;
+    workerEvidence: AttestationEvidence;
+  }): Promise<{
     leaseId: string;
     leaseExpiresAtMs: number;
     sealedBundle: SealedWorkerWakeBundle;
   }> {
     this.assertActive();
+    this.consumeChallenge(input.challengeB, 'wake');
+    if (input.workerEvidence.challengeB !== input.challengeB) {
+      throw new KeyLockerError('Worker evidence challenge mismatch.', 'CHALLENGE_INVALID', 403);
+    }
     const now = this.nowMs();
     const verification = await this.options.verifier.verify({
       evidence: input.workerEvidence,
       expectedRole: 'worker',
+      expectedChallengeB: input.challengeB,
       referenceTimeSeconds: Math.floor(now / 1000),
       maxClockSkewSeconds: this.options.maxClockSkewSeconds,
     });
@@ -256,6 +267,34 @@ export class KeyLockerService {
     const bundle = this.keyRing.unwrap(record);
     const leaseId = `lease-${randomBytes(12).toString('hex')}`;
     const leaseExpiresAtMs = now + this.leaseDurationMs;
+    const ephemKeyPair = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: input.workerEvidence.sessionId,
+      quoteHash: verification.quoteHash,
+      challengeB: input.challengeB,
+      pkB: ephemKeyPair.publicKeyBase64Url,
+      pkW: input.workerEvidence.pkW,
+      role: 'key-locker',
+      peerRole: 'worker',
+    };
+    const credentials: ConfidentialWakeCredentials = {
+      ownerDid: bundle.ownerDid,
+      grantGeneration: bundle.grantGeneration,
+      allowedProtocols: bundle.allowedProtocols,
+      delegatedDwnSession: bundle.delegatedDwnSession,
+      kUser: bundle.kUser,
+      keyId: bundle.keyId,
+      peerTimeSeconds: Math.floor(now / 1000),
+      wake: {
+        reason: input.wakeReason,
+        leaseId,
+        leaseExpiresAtMs,
+        keyLockerEpoch: record.keyVersion,
+      },
+    };
+    // Seal BEFORE recording the fencing lease so any seal error never leaks a lock.
+    const sealedBundle = await sealWorkerCredentials(binding, input.workerEvidence.pkW, credentials);
     this.leases.set(input.ownerDid, {
       ownerDid: input.ownerDid,
       sessionId: input.workerEvidence.sessionId,
@@ -264,12 +303,6 @@ export class KeyLockerService {
       issuedAtMs: now,
       expiresAtMs: leaseExpiresAtMs,
     });
-    const sealedBundle = await sealBundleToWorker(
-      bundle,
-      input.workerEvidence.pkW,
-      input.workerEvidence.sessionId,
-      verification.quoteHash,
-    );
     await this.replicate();
     return { leaseId, leaseExpiresAtMs, sealedBundle };
   }
@@ -289,9 +322,29 @@ export class KeyLockerService {
       this.leases.delete(input.ownerDid);
       return { ok: false, reason: 'lease_expired' };
     }
-    if (this.zeroStorageOptOuts.has(input.ownerDid) || !this.records.has(input.ownerDid)) {
+    if (this.zeroStorageOptOuts.has(input.ownerDid)) {
       this.leases.delete(input.ownerDid);
       return { ok: false, reason: 'bundle_removed' };
+    }
+    const record = this.records.get(input.ownerDid);
+    if (!record) {
+      this.leases.delete(input.ownerDid);
+      return { ok: false, reason: 'bundle_removed' };
+    }
+    if (record.expiresAt <= now) {
+      this.records.delete(input.ownerDid);
+      this.leases.delete(input.ownerDid);
+      await this.replicate();
+      return { ok: false, reason: 'bundle_expired' };
+    }
+    const rev = await this.options.revocationChecker.check(input.ownerDid, record.grantGeneration);
+    if (rev.revoked || rev.reason === 'unreachable') {
+      if (rev.revoked) {
+        this.leases.delete(input.ownerDid);
+        await this.replicate();
+        return { ok: false, reason: 'delegation_revoked' };
+      }
+      return { ok: false, reason: 'dwn_unavailable' };
     }
     lease.expiresAtMs = now + this.leaseDurationMs;
     await this.replicate();
@@ -395,10 +448,16 @@ export class KeyLockerService {
   }
 
   /** RAM-to-RAM attested peer handoff to bring a fresh replacement VM online with zero downtime. */
-  async preparePeerHandoff(replacementEvidence: AttestationEvidence): Promise<EncryptedPeerHandoffPacket> {
+  async preparePeerHandoff(
+    replacementEvidence: AttestationEvidence,
+    challengeB: string,
+  ): Promise<EncryptedPeerHandoffPacket> {
+    this.assertActive();
+    this.consumeChallenge(challengeB, 'peer_handoff');
     return sealPeerHandoffState({
       state: this.exportPeerState(),
       recipientEvidence: replacementEvidence,
+      expectedChallengeB: challengeB,
       verifier: this.options.verifier,
       referenceTimeSeconds: Math.floor(this.nowMs() / 1000),
       maxClockSkewSeconds: this.options.maxClockSkewSeconds,
@@ -418,5 +477,6 @@ export class KeyLockerService {
     this.keyRing.zeroize();
     this.records.clear();
     this.leases.clear();
+    this.challenges.clear();
   }
 }

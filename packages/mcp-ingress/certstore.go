@@ -26,6 +26,7 @@ type AttestationEvidence struct {
 	PublicKeyX25519   string `json:"pkW"`
 	SessionID         string `json:"sessionId"`
 	Role              string `json:"role"`
+	ChallengeB        string `json:"challengeB,omitempty"`
 	GuestTimeSeconds  int64  `json:"guestTimeSeconds"`
 	ImageBuildSeconds int64  `json:"imageBuildTimeSeconds"`
 }
@@ -59,6 +60,7 @@ type LeaderElector interface {
 type EncryptedCertPacket struct {
 	Version     int    `json:"version"`
 	QuoteHash   string `json:"quoteHash"`
+	ChallengeB  string `json:"challengeB"`
 	SenderPK    string `json:"senderPk"`
 	RecipientPK string `json:"recipientPk"`
 	Nonce       string `json:"nonce"`
@@ -166,8 +168,20 @@ func (s *VolatileCertStore) RenewIfLeader(elector LeaderElector, issuer CertIssu
 	return true, nil
 }
 
-// SealCertForPeer encrypts the live RAM TLS cert+key to a verified standby mcp-ingress replica.
-func (s *VolatileCertStore) SealCertForPeer(peerEvidence AttestationEvidence, verifier AttestationVerifier, now time.Time) (EncryptedCertPacket, error) {
+// SealCertForPeer encrypts the live RAM TLS cert+key to a verified standby mcp-ingress replica,
+// bound to a fresh single-use leader-issued challenge.
+func (s *VolatileCertStore) SealCertForPeer(
+	peerEvidence AttestationEvidence,
+	expectedChallenge string,
+	verifier AttestationVerifier,
+	now time.Time,
+) (EncryptedCertPacket, error) {
+	if expectedChallenge == "" {
+		return EncryptedCertPacket{}, errors.New("peer handoff challenge is required")
+	}
+	if peerEvidence.ChallengeB != expectedChallenge {
+		return EncryptedCertPacket{}, errors.New("peer evidence challenge mismatch")
+	}
 	quoteHashHex, err := verifier.Verify(peerEvidence, "mcp-ingress", now)
 	if err != nil {
 		return EncryptedCertPacket{}, err
@@ -220,7 +234,7 @@ func (s *VolatileCertStore) SealCertForPeer(peerEvidence AttestationEvidence, ve
 		return EncryptedCertPacket{}, err
 	}
 	senderPK := base64.RawURLEncoding.EncodeToString(ephPriv.PublicKey().Bytes())
-	aad := []byte("briand-mcp-cert-handoff-v1|" + quoteHashHex + "|" + senderPK + "|" + peerEvidence.PublicKeyX25519)
+	aad := []byte("briand-mcp-cert-handoff-v1|" + quoteHashHex + "|" + expectedChallenge + "|" + senderPK + "|" + peerEvidence.PublicKeyX25519)
 	plaintext, err := json.Marshal(mat)
 	if err != nil {
 		return EncryptedCertPacket{}, err
@@ -231,6 +245,7 @@ func (s *VolatileCertStore) SealCertForPeer(peerEvidence AttestationEvidence, ve
 	return EncryptedCertPacket{
 		Version:     1,
 		QuoteHash:   quoteHashHex,
+		ChallengeB:  expectedChallenge,
 		SenderPK:    senderPK,
 		RecipientPK: peerEvidence.PublicKeyX25519,
 		Nonce:       base64.RawURLEncoding.EncodeToString(nonce),
@@ -242,6 +257,9 @@ func (s *VolatileCertStore) SealCertForPeer(peerEvidence AttestationEvidence, ve
 func (s *VolatileCertStore) InstallCertFromPeer(packet EncryptedCertPacket, priv *ecdh.PrivateKey) error {
 	if packet.Version != 1 {
 		return errors.New("unsupported cert handoff packet version")
+	}
+	if packet.ChallengeB == "" {
+		return errors.New("cert handoff packet missing challenge")
 	}
 	localPK := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
 	if packet.RecipientPK != localPK {
@@ -280,14 +298,14 @@ func (s *VolatileCertStore) InstallCertFromPeer(packet EncryptedCertPacket, priv
 		return err
 	}
 	nonce, err := base64.RawURLEncoding.DecodeString(packet.Nonce)
-	if err != nil {
-		return err
+	if err != nil || len(nonce) != aead.NonceSize() {
+		return errors.New("invalid cert handoff nonce length")
 	}
 	ct, err := base64.RawURLEncoding.DecodeString(packet.Ciphertext)
-	if err != nil {
-		return err
+	if err != nil || len(ct) < aead.Overhead() {
+		return errors.New("invalid cert handoff ciphertext")
 	}
-	aad := []byte("briand-mcp-cert-handoff-v1|" + packet.QuoteHash + "|" + packet.SenderPK + "|" + packet.RecipientPK)
+	aad := []byte("briand-mcp-cert-handoff-v1|" + packet.QuoteHash + "|" + packet.ChallengeB + "|" + packet.SenderPK + "|" + packet.RecipientPK)
 	plaintext, err := aead.Open(nil, nonce, ct, aad)
 	if err != nil {
 		return errors.New("cert handoff authentication failed")

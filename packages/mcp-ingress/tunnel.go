@@ -5,21 +5,28 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 )
 
+const TunnelSaltBytes = 32
+
 // TunnelFrame carries encrypted transient MCP traffic between the mcp-ingress VM
-// and a single-tenant user TDX worker VM with monotonic sequence numbers and direction tags.
+// and a single-tenant user TDX worker VM with a unique per-tunnel salt, monotonic
+// sequence numbers, and direction tags.
 type TunnelFrame struct {
 	Version    int    `json:"version"`
 	SessionID  string `json:"sessionId"`
+	Salt       string `json:"salt"`      // base64url 32-byte per-request/tunnel CSPRNG salt
 	Direction  string `json:"direction"` // "I->W" or "W->I"
 	Seq        uint64 `json:"seq"`
 	Nonce      string `json:"nonce"`
@@ -31,6 +38,7 @@ type AttestedTunnel struct {
 	mu          sync.Mutex
 	sessionID   string
 	quoteHash   string
+	saltB64     string
 	sendDir     string
 	recvDir     string
 	sendAEAD    cipher.AEAD
@@ -44,8 +52,19 @@ type AttestedTunnel struct {
 	recvKeyCopy []byte
 }
 
-// OpenAttestedTunnel verifies the remote peer's TDX attestation evidence before deriving
-// directional X25519 + HKDF-SHA256 + AES-256-GCM session keys bound to BOTH peers' quote hashes.
+func validateQuoteHashHex(value, label string) error {
+	if len(value) != 64 {
+		return fmt.Errorf("%s must be 64 hex characters", label)
+	}
+	if _, err := hex.DecodeString(value); err != nil {
+		return fmt.Errorf("invalid %s hex", label)
+	}
+	return nil
+}
+
+// OpenAttestedTunnel opens a fresh initiator-side mutually attested tunnel with a newly
+// generated 32-byte CSPRNG salt so two `/mcp` requests in the same session never reuse
+// an AES-256-GCM `(key, seq=0)` nonce.
 func OpenAttestedTunnel(
 	sessionID string,
 	localPriv *ecdh.PrivateKey,
@@ -56,8 +75,79 @@ func OpenAttestedTunnel(
 	isIngress bool,
 	now time.Time,
 ) (*AttestedTunnel, error) {
+	if !isIngress {
+		return nil, errors.New("responder must call AcceptAttestedTunnel with request frame salt")
+	}
+	salt := make([]byte, TunnelSaltBytes)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, err
+	}
+	defer clearBytes(salt)
+	return openAttestedTunnelWithSalt(
+		sessionID,
+		localPriv,
+		localQuoteHashHex,
+		peerEvidence,
+		expectedPeerRole,
+		verifier,
+		true,
+		salt,
+		now,
+	)
+}
+
+// AcceptAttestedTunnel opens a responder-side mutually attested tunnel bound to the
+// initiator's per-request 32-byte CSPRNG salt carried in the incoming `TunnelFrame`.
+func AcceptAttestedTunnel(
+	sessionID string,
+	localPriv *ecdh.PrivateKey,
+	localQuoteHashHex string,
+	peerEvidence AttestationEvidence,
+	expectedPeerRole string,
+	verifier AttestationVerifier,
+	frameSaltB64 string,
+	now time.Time,
+) (*AttestedTunnel, error) {
+	salt, err := base64.RawURLEncoding.DecodeString(frameSaltB64)
+	if err != nil || len(salt) != TunnelSaltBytes {
+		return nil, errors.New("invalid tunnel salt")
+	}
+	defer clearBytes(salt)
+	return openAttestedTunnelWithSalt(
+		sessionID,
+		localPriv,
+		localQuoteHashHex,
+		peerEvidence,
+		expectedPeerRole,
+		verifier,
+		false,
+		salt,
+		now,
+	)
+}
+
+func openAttestedTunnelWithSalt(
+	sessionID string,
+	localPriv *ecdh.PrivateKey,
+	localQuoteHashHex string,
+	peerEvidence AttestationEvidence,
+	expectedPeerRole string,
+	verifier AttestationVerifier,
+	isIngress bool,
+	salt []byte,
+	now time.Time,
+) (*AttestedTunnel, error) {
 	if sessionID == "" {
 		return nil, errors.New("tunnel sessionId is required")
+	}
+	if len(salt) != TunnelSaltBytes {
+		return nil, errors.New("tunnel salt must be 32 bytes")
+	}
+	if err := validateQuoteHashHex(localQuoteHashHex, "localQuoteHashHex"); err != nil {
+		return nil, err
+	}
+	if peerEvidence.SessionID != sessionID {
+		return nil, errors.New("peer attestation sessionId mismatch")
 	}
 	peerQuoteHashHex, err := verifier.Verify(peerEvidence, expectedPeerRole, now)
 	if err != nil {
@@ -85,15 +175,14 @@ func OpenAttestedTunnel(
 		ingressQuoteHash = peerQuoteHashHex
 		workerQuoteHash = localQuoteHashHex
 	}
-	if _, err := hex.DecodeString(workerQuoteHash); err != nil {
-		return nil, errors.New("invalid worker quote hash hex")
+	if err := validateQuoteHashHex(ingressQuoteHash, "ingressQuoteHash"); err != nil {
+		return nil, err
 	}
-	if ingressQuoteHash != "" {
-		if _, err := hex.DecodeString(ingressQuoteHash); err != nil {
-			return nil, errors.New("invalid ingress quote hash hex")
-		}
+	if err := validateQuoteHashHex(workerQuoteHash, "workerQuoteHash"); err != nil {
+		return nil, err
 	}
-	combinedHash := sha256.Sum256([]byte("briand-mcp-mutual-v1|" + ingressQuoteHash + "|" + workerQuoteHash + "|" + sessionID))
+	saltHex := hex.EncodeToString(salt)
+	combinedHash := sha256.Sum256([]byte("briand-mcp-mutual-v1|" + ingressQuoteHash + "|" + workerQuoteHash + "|" + sessionID + "|" + saltHex))
 	quoteHashHex := hex.EncodeToString(combinedHash[:])
 	saltInput := combinedHash[:]
 	i2wRaw, err := hkdf.Key(sha256.New, shared, saltInput, "briand-mcp-tunnel-i2w-v1", 44)
@@ -127,6 +216,7 @@ func OpenAttestedTunnel(
 	t := &AttestedTunnel{
 		sessionID: sessionID,
 		quoteHash: quoteHashHex,
+		saltB64:   base64.RawURLEncoding.EncodeToString(salt),
 	}
 	if isIngress {
 		t.sendDir = "I->W"
@@ -150,6 +240,12 @@ func OpenAttestedTunnel(
 	return t, nil
 }
 
+func (t *AttestedTunnel) Salt() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.saltB64
+}
+
 func deriveTunnelNonce(base [12]byte, seq uint64) [12]byte {
 	var out [12]byte
 	copy(out[:], base[:])
@@ -161,8 +257,8 @@ func deriveTunnelNonce(base [12]byte, seq uint64) [12]byte {
 	return out
 }
 
-func tunnelAAD(sessionID, quoteHash, dir string, seq uint64) []byte {
-	return []byte(fmt.Sprintf("briand-mcp-tunnel-v1|%s|%s|%s|%d", sessionID, quoteHash, dir, seq))
+func tunnelAAD(sessionID, quoteHash, saltB64, dir string, seq uint64) []byte {
+	return []byte(fmt.Sprintf("briand-mcp-tunnel-v1|%s|%s|%s|%s|%d", sessionID, quoteHash, saltB64, dir, seq))
 }
 
 func (t *AttestedTunnel) Seal(plaintext []byte) (TunnelFrame, error) {
@@ -172,13 +268,14 @@ func (t *AttestedTunnel) Seal(plaintext []byte) (TunnelFrame, error) {
 		return TunnelFrame{}, errors.New("tunnel is zeroized")
 	}
 	seq := t.sendSeq
-	t.sendSeq++
 	nonce := deriveTunnelNonce(t.sendIVBase, seq)
-	aad := tunnelAAD(t.sessionID, t.quoteHash, t.sendDir, seq)
+	aad := tunnelAAD(t.sessionID, t.quoteHash, t.saltB64, t.sendDir, seq)
 	ct := t.sendAEAD.Seal(nil, nonce[:], plaintext, aad)
+	t.sendSeq++
 	return TunnelFrame{
 		Version:    1,
 		SessionID:  t.sessionID,
+		Salt:       t.saltB64,
 		Direction:  t.sendDir,
 		Seq:        seq,
 		Nonce:      base64.RawURLEncoding.EncodeToString(nonce[:]),
@@ -192,19 +289,23 @@ func (t *AttestedTunnel) Open(frame TunnelFrame) ([]byte, error) {
 	if t.zeroized {
 		return nil, errors.New("tunnel is zeroized")
 	}
-	if frame.Version != 1 || frame.SessionID != t.sessionID || frame.Direction != t.recvDir || frame.Seq != t.recvSeq {
-		return nil, errors.New("tunnel frame failed version, direction, session, or sequence check")
+	if frame.Version != 1 ||
+		frame.SessionID != t.sessionID ||
+		subtle.ConstantTimeCompare([]byte(frame.Salt), []byte(t.saltB64)) != 1 ||
+		frame.Direction != t.recvDir ||
+		frame.Seq != t.recvSeq {
+		return nil, errors.New("tunnel frame failed version, salt, direction, session, or sequence check")
 	}
 	expectedNonce := deriveTunnelNonce(t.recvIVBase, frame.Seq)
 	gotNonce, err := base64.RawURLEncoding.DecodeString(frame.Nonce)
-	if err != nil || len(gotNonce) != 12 || string(gotNonce) != string(expectedNonce[:]) {
+	if err != nil || len(gotNonce) != 12 || subtle.ConstantTimeCompare(gotNonce, expectedNonce[:]) != 1 {
 		return nil, errors.New("tunnel frame nonce mismatch")
 	}
 	ct, err := base64.RawURLEncoding.DecodeString(frame.Ciphertext)
-	if err != nil {
+	if err != nil || len(ct) < t.recvAEAD.Overhead() {
 		return nil, errors.New("invalid tunnel ciphertext encoding")
 	}
-	aad := tunnelAAD(t.sessionID, t.quoteHash, t.recvDir, frame.Seq)
+	aad := tunnelAAD(t.sessionID, t.quoteHash, t.saltB64, t.recvDir, frame.Seq)
 	pt, err := t.recvAEAD.Open(nil, gotNonce, ct, aad)
 	if err != nil {
 		return nil, errors.New("tunnel frame authentication failed")
