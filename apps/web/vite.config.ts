@@ -47,7 +47,17 @@ function validateConfidentialManifestPins(): Plugin {
   };
 }
 
+const isConfidentialBuild = process.env.VITE_CONFIDENTIAL_MODE === '1' || process.env.VITE_CONFIDENTIAL_MODE === 'true';
+
 export default defineConfig({
+  resolve: {
+    alias:
+      !isConfidentialBuild && !process.env.VITEST
+        ? {
+            '@briand/tdx-verifier': resolve('src/confidential/tdx-verifier-stub.ts'),
+          }
+        : undefined,
+  },
   plugins: [
     validateConfidentialManifestPins(),
     react(),
@@ -67,7 +77,7 @@ export default defineConfig({
         globPatterns: [
           'index.html',
           'theme.js',
-          'assets/**/*.{js,css,woff2,svg,wasm}',
+          isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
           'favicon.svg',
           'manifest.webmanifest',
         ],

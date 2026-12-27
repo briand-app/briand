@@ -14,7 +14,13 @@ import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import { PausedCheckpointsBanner, describePausedCheckpoints } from '../src/confidential/PausedCheckpointsBanner';
-import { getReviewRequestState, resetReviewStoreState, submitReviewDecisions } from '../src/inbox/review-store';
+import {
+  dismissStaleReviewNotice,
+  getReviewRequestState,
+  getStaleReviewNotice,
+  resetReviewStoreState,
+  submitReviewDecisions,
+} from '../src/inbox/review-store';
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
@@ -68,10 +74,19 @@ import {
   clearSavedConfidentialSession,
   confidentialTransport,
   readSavedConfidentialSession,
+  readStoredKeyLockerOptOut,
   resolveOpaqueWorkspaceId,
+  writeStoredKeyLockerOptOut,
   type WebSocketLike,
 } from '../src/confidential/transport';
-import { clearCachedWorkspaceUserKey, ensureWorkspaceUserKey } from '../src/confidential/vault';
+import {
+  clearCachedWorkspaceUserKey,
+  clearSharedCollectionState,
+  ensureWorkspaceUserKey,
+  getActiveInternalWorkspaceBundle,
+  isCollectionAccessibleToStandardApp,
+  markCollectionSharedWithStandard,
+} from '../src/confidential/vault';
 import {
   setTdxVerifierBackendForTesting,
   setTdxVerifierLoaderForTesting,
@@ -640,6 +655,13 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
       message: '2 previous private saves paused and need attention.',
       retryLabel: 'Retry',
     });
+    expect(describePausedCheckpoints([{ state: 'paused_permission' }])).toEqual({
+      message: 'A previous private save paused because wallet permission is needed.',
+      retryLabel: 'Authorize & retry',
+    });
+    expect(describePausedCheckpoints([{ outcome: 'paused_key_mismatch' }])).toEqual({
+      message: "A previous private save couldn't be opened with your current workspace key.",
+    });
 
     // Drive real confidentialTransport paused state + clearPausedCheckpoints subscriber.
     const updates: Array<Array<Record<string, unknown>>> = [];
@@ -791,6 +813,11 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
       expect(getReviewRequestState([review]).error).toBe(
         'Your private session reset while idle, so this pending save expired — ask Briand to save it again.',
       );
+      expect(getStaleReviewNotice()).toBe(
+        'Your private session reset while idle, so this pending save expired — ask Briand to save it again.',
+      );
+      dismissStaleReviewNotice();
+      expect(getStaleReviewNotice()).toBeUndefined();
       expect(decidedCalls).toBe(1);
     } finally {
       resetReviewStoreState();
@@ -1281,9 +1308,14 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     const seenWsFrames: Array<Record<string, unknown>> = [];
     const pausedNotices: Array<Array<Record<string, unknown>>> = [];
     const fakeCheckpointEnvelope = {
+      version: QUEUE_ENVELOPE_VERSION,
+      workspace: 'ws_opaque_123456',
       jobId: 'job-ckpt-1',
-      checkpointSeq: 3,
-      checkpoint_ct: { nonce: 'abc', ciphertext: 'def' },
+      keyId: userKey.keyId,
+      field: 'checkpoint_ct',
+      direction: 'worker_to_queue',
+      nonce: toBase64Url(new Uint8Array(12).fill(5)),
+      ciphertext: toBase64Url(new Uint8Array(24).fill(6)),
     };
     const jwtPayload = toBase64Url(
       new TextEncoder().encode(
@@ -1403,7 +1435,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
               fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ready }) });
             }
             const ckptFrame = await this.workerChannel.sealFrame('checkpoint_reconciled', {
-              outcomes: [{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }],
+              outcomes: [{ jobId: 'job-ckpt-1', state: 'paused_unreachable' }],
             });
             for (const fn of this.listeners.get('message') ?? []) {
               fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ckptFrame }) });
@@ -1441,10 +1473,13 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
         const headers = new Headers(init?.headers);
         expect(headers.get('X-Enbox-Owner')).toBeNull();
         if (url.includes('/v1/queue/jobs?hasCheckpoint=1')) {
-          return new Response(JSON.stringify({ jobs: [fakeCheckpointEnvelope] }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
+          return new Response(
+            JSON.stringify({ jobs: [{ jobId: 'job-ckpt-1', checkpoint_ct: fakeCheckpointEnvelope }] }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
         }
         if (url.endsWith('/v1/queue/stream')) {
           return new Response(
@@ -1506,8 +1541,8 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
     // Wait briefly for queued checkpoint_reconciled frame to be surfaced.
     await new Promise(resolve => setTimeout(resolve, 10));
-    expect(pausedNotices).toEqual([[{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }]]);
-    expect(transport.getPausedCheckpoints()).toEqual([{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }]);
+    expect(pausedNotices).toEqual([[{ jobId: 'job-ckpt-1', state: 'paused_unreachable' }]]);
+    expect(transport.getPausedCheckpoints()).toEqual([{ jobId: 'job-ckpt-1', state: 'paused_unreachable' }]);
 
     const rpcResp = await transport.encryptedFetch('/background/jobs', {
       method: 'POST',
@@ -1681,7 +1716,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     }
   });
 
-  it('recovers from 409 ALREADY_BOUND via device_join and falls back once to forceNew on join_rejected', async () => {
+  it('falls back directly to forceNew on 409 ALREADY_BOUND without sending device_join', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
@@ -1705,204 +1740,148 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
         JSON.stringify({ sub: 'sub_join1234', workspace: 'ws_join_12345678', deviceId: 'dev_join1234' }),
       ),
     );
-    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_join_12345678`;
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_join12345678`;
 
-    const makeJoinTransport = (mode: 'accept' | 'reject_then_fresh') => {
-      const postBodies: Array<Record<string, unknown>> = [];
-      let seenDeviceJoin = 0;
-      let sessionSeq = 0;
+    const postBodies: Array<Record<string, unknown>> = [];
+    let seenDeviceJoin = 0;
+    let sessionSeq = 0;
 
-      const transport = new ConfidentialTransport({
-        getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
-        pingIntervalMs: 0,
-        fetch: async (input, init) => {
-          if (String(input).includes('/v1/queue/jobs')) {
-            return new Response(JSON.stringify({ jobs: [] }), {
-              status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
-          const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-          postBodies.push(parsedBody);
-          sessionSeq += 1;
-          const sid = `sess-join-${mode}-${sessionSeq}`;
-          return new Response(JSON.stringify({ sessionId: sid, browserWsUrl: `/v1/sessions/${sid}/browser` }), {
+    const transport = new ConfidentialTransport({
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+      pingIntervalMs: 0,
+      fetch: async (input, init) => {
+        if (String(input).includes('/v1/queue/jobs')) {
+          return new Response(JSON.stringify({ jobs: [] }), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
-        },
-        createWebSocket: () => {
-          const currentSessionNum = sessionSeq;
-          const listeners = new Map<string, Set<(ev: any) => void>>();
-          let workerChannel: Awaited<ReturnType<typeof createConfidentialChannel>> | undefined;
-          let binding: ConfidentialChannelBinding | undefined;
-          const emit = (type: string, payload: unknown) => {
-            for (const fn of listeners.get(type) ?? []) {
-              fn(type === 'message' ? { data: JSON.stringify(payload) } : payload);
-            }
-          };
-          const ws: WebSocketLike = {
-            readyState: 1,
-            addEventListener(type, fn) {
-              let set = listeners.get(type);
-              if (!set) listeners.set(type, (set = new Set()));
-              set.add(fn);
-            },
-            removeEventListener(type, fn) {
-              listeners.get(type)?.delete(fn);
-            },
-            close() {
-              (this as any).readyState = 3;
-              emit('close', {});
-            },
-            send(raw) {
-              const msg = JSON.parse(raw) as any;
-              void (async () => {
-                if (msg.type === 'browser_hello') {
-                  expectedReportDataForMock = await computeReportDataCommitment({
-                    challengeB: msg.challengeB,
-                    pkB: msg.pkB,
+        }
+        const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        postBodies.push(parsedBody);
+        sessionSeq += 1;
+        const sid = `sess-already-bound-${sessionSeq}`;
+        return new Response(JSON.stringify({ sessionId: sid, browserWsUrl: `/v1/sessions/${sid}/browser` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+      createWebSocket: () => {
+        const currentSessionNum = sessionSeq;
+        const listeners = new Map<string, Set<(ev: any) => void>>();
+        let workerChannel: Awaited<ReturnType<typeof createConfidentialChannel>> | undefined;
+        let binding: ConfidentialChannelBinding | undefined;
+        const emit = (type: string, payload: unknown) => {
+          for (const fn of listeners.get(type) ?? []) {
+            fn(type === 'message' ? { data: JSON.stringify(payload) } : payload);
+          }
+        };
+        const ws: WebSocketLike = {
+          readyState: 1,
+          addEventListener(type, fn) {
+            let set = listeners.get(type);
+            if (!set) listeners.set(type, (set = new Set()));
+            set.add(fn);
+          },
+          removeEventListener(type, fn) {
+            listeners.get(type)?.delete(fn);
+          },
+          close() {
+            (this as any).readyState = 3;
+            emit('close', {});
+          },
+          send(raw) {
+            const msg = JSON.parse(raw) as any;
+            void (async () => {
+              if (msg.type === 'browser_hello') {
+                expectedReportDataForMock = await computeReportDataCommitment({
+                  challengeB: msg.challengeB,
+                  pkB: msg.pkB,
+                  pkW: workerKeys.publicKeyBase64Url,
+                  sessionId: msg.sessionId,
+                  role: 'worker',
+                });
+                setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+                binding = {
+                  version: CONFIDENTIAL_CHANNEL_VERSION,
+                  sessionId: msg.sessionId,
+                  quoteHash: await crypto.subtle
+                    .digest('SHA-256', new Uint8Array(64).fill(9))
+                    .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')),
+                  challengeB: msg.challengeB,
+                  pkB: msg.pkB,
+                  pkW: workerKeys.publicKeyBase64Url,
+                  role: 'browser',
+                  peerRole: 'worker',
+                };
+                workerChannel = await createConfidentialChannel({
+                  binding: { ...binding, role: 'worker', peerRole: 'browser' },
+                  localPrivateKey: workerKeys.privateKey,
+                  isInitiator: false,
+                });
+                emit('message', {
+                  type: 'worker_attestation',
+                  evidence: {
+                    schemaVersion: 1,
+                    quote: toBase64Url(new Uint8Array(64).fill(9)),
+                    ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+                    collateral: dummyCollateral,
+                    guestTimeSeconds: nowSec,
+                    gcpPzid: {
+                      projectId: 'enbox-517120',
+                      projectNumber: TEST_PROJECT_NUMBER,
+                      zone: TEST_ZONE,
+                      instanceId: TEST_INSTANCE_ID,
+                    },
                     pkW: workerKeys.publicKeyBase64Url,
                     sessionId: msg.sessionId,
                     role: 'worker',
+                    manifest,
+                  },
+                });
+              } else if (msg.type === 'ciphertext_frame' && workerChannel && binding) {
+                const opened = await workerChannel.openFrame<any>(msg.frame as ConfidentialChannelFrame);
+                if (opened.type === 'confirm') {
+                  const reply = await workerChannel.sealFrame('confirm', {
+                    confirmTag: await workerChannel.confirmTag(),
                   });
-                  setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
-                  binding = {
-                    version: CONFIDENTIAL_CHANNEL_VERSION,
-                    sessionId: msg.sessionId,
-                    quoteHash: await crypto.subtle
-                      .digest('SHA-256', new Uint8Array(64).fill(9))
-                      .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')),
-                    challengeB: msg.challengeB,
-                    pkB: msg.pkB,
-                    pkW: workerKeys.publicKeyBase64Url,
-                    role: 'browser',
-                    peerRole: 'worker',
-                  };
-                  workerChannel = await createConfidentialChannel({
-                    binding: { ...binding, role: 'worker', peerRole: 'browser' },
-                    localPrivateKey: workerKeys.privateKey,
-                    isInitiator: false,
-                  });
-                  emit('message', {
-                    type: 'worker_attestation',
-                    evidence: {
-                      schemaVersion: 1,
-                      quote: toBase64Url(new Uint8Array(64).fill(9)),
-                      ccel: toBase64Url(new Uint8Array([1, 2, 3])),
-                      collateral: dummyCollateral,
-                      guestTimeSeconds: nowSec,
-                      gcpPzid: {
-                        projectId: 'enbox-517120',
-                        projectNumber: TEST_PROJECT_NUMBER,
-                        zone: TEST_ZONE,
-                        instanceId: TEST_INSTANCE_ID,
-                      },
-                      pkW: workerKeys.publicKeyBase64Url,
-                      sessionId: msg.sessionId,
-                      role: 'worker',
-                      manifest,
-                    },
-                  });
-                } else if (msg.type === 'ciphertext_frame' && workerChannel && binding) {
-                  const opened = await workerChannel.openFrame<any>(msg.frame as ConfidentialChannelFrame);
-                  if (opened.type === 'confirm') {
-                    const reply = await workerChannel.sealFrame('confirm', {
-                      confirmTag: await workerChannel.confirmTag(),
+                  emit('message', { type: 'ciphertext_frame', frame: reply });
+                } else if (opened.type === 'session.seal') {
+                  if (currentSessionNum === 1) {
+                    const errReply = await workerChannel.sealFrame('rpc.response', {
+                      requestId: opened.payload.requestId,
+                      status: 409,
+                      body: { error: 'Already bound', code: 'ALREADY_BOUND' },
                     });
-                    emit('message', { type: 'ciphertext_frame', frame: reply });
-                  } else if (opened.type === 'session.seal') {
-                    if (currentSessionNum === 1) {
-                      const errReply = await workerChannel.sealFrame('rpc.response', {
-                        requestId: opened.payload.requestId,
-                        status: 409,
-                        body: { error: 'Already bound', code: 'ALREADY_BOUND' },
-                      });
-                      emit('message', { type: 'ciphertext_frame', frame: errReply });
-                    } else {
-                      const ready = await workerChannel.sealFrame('session.ready', {
-                        requestId: opened.payload.requestId,
-                        ready: true,
-                        modules: [BRIAND_PRIVATE_PROTOCOL_URI],
-                      });
-                      emit('message', { type: 'ciphertext_frame', frame: ready });
-                    }
-                  } else if (opened.type === 'device_join') {
-                    seenDeviceJoin += 1;
-                    expect(opened.payload.delegateDid).toBe('did:jwk:delegate-join');
-                    expect(opened.payload.keyId).toBe(userKey.keyId);
-                    const macKey = await crypto.subtle.importKey(
-                      'raw',
-                      userKey.keyBytes as BufferSource,
-                      { name: 'HMAC', hash: 'SHA-256' },
-                      false,
-                      ['sign'],
-                    );
-                    const expectedProofMsg = new TextEncoder().encode(
-                      `briand-device-join-v1\0${JSON.stringify([
-                        binding.sessionId,
-                        opened.payload.deviceId,
-                        binding.challengeB,
-                        binding.pkB,
-                        binding.pkW,
-                        'did:jwk:delegate-join',
-                      ])}`,
-                    );
-                    const expectedProof = toBase64Url(
-                      new Uint8Array(await crypto.subtle.sign('HMAC', macKey, expectedProofMsg as BufferSource)),
-                    );
-                    expect(opened.payload.kUserProof).toBe(expectedProof);
-                    const reply =
-                      mode === 'accept'
-                        ? await workerChannel.sealFrame('join_accepted', {
-                            ok: true,
-                            requestId: opened.payload.requestId,
-                            modules: [BRIAND_PRIVATE_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'],
-                          })
-                        : await workerChannel.sealFrame('join_rejected', {
-                            code: 'DELEGATE_REVOKED',
-                            requestId: opened.payload.requestId,
-                          });
-                    emit('message', { type: 'ciphertext_frame', frame: reply });
+                    emit('message', { type: 'ciphertext_frame', frame: errReply });
+                  } else {
+                    const ready = await workerChannel.sealFrame('session.ready', {
+                      requestId: opened.payload.requestId,
+                      ready: true,
+                      modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+                    });
+                    emit('message', { type: 'ciphertext_frame', frame: ready });
                   }
+                } else if (opened.type === 'device_join') {
+                  seenDeviceJoin += 1;
                 }
-              })();
-            },
-          };
-          return ws;
-        },
-      });
-      return { transport, postBodies, getSeenDeviceJoin: () => seenDeviceJoin };
-    };
-
-    // Case 1: 409 ALREADY_BOUND -> device_join -> join_accepted succeeds without forceNew.
-    const accepted = makeJoinTransport('accept');
-    const acceptInit = await accepted.transport.ensureSession('did:dht:owner-join', async () => ({
-      delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
-      userKey: userKey.record,
-      grantGeneration: 1,
-      delegateDid: 'did:jwk:delegate-join',
-    }));
-    expect(acceptInit).toEqual({
-      ready: true,
-      modules: [BRIAND_PRIVATE_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'],
+              }
+            })();
+          },
+        };
+        return ws;
+      },
     });
-    expect(accepted.getSeenDeviceJoin()).toBe(1);
-    expect(accepted.postBodies).toEqual([{}]);
-    accepted.transport.close();
 
-    // Case 2: join_rejected transparently retries once with POST /v1/sessions { forceNew: true }.
-    const rejected = makeJoinTransport('reject_then_fresh');
-    const freshInit = await rejected.transport.ensureSession('did:dht:owner-join', async () => ({
+    const freshInit = await transport.ensureSession('did:dht:owner-join', async () => ({
       delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
       userKey: userKey.record,
       grantGeneration: 1,
       delegateDid: 'did:jwk:delegate-join',
     }));
     expect(freshInit.ready).toBe(true);
-    expect(rejected.getSeenDeviceJoin()).toBe(1);
-    expect(rejected.postBodies).toEqual([{}, { forceNew: true }]);
-    rejected.transport.close();
+    expect(seenDeviceJoin).toBe(0);
+    expect(postBodies).toEqual([{}, { forceNew: true }]);
+    transport.close();
   });
 
   it('chunks encryptedFetch requests > 256 KiB, rejects > 8 MiB pre-send, and reassembles rpc.response.chunk', async () => {
@@ -2648,5 +2627,294 @@ describe('private static build headers & manifest', () => {
     expect(html).not.toContain('</script><script>alert(1)</script>');
     expect(html).toContain('<\\/script>');
     expect(html).toContain('<\\/style>');
+    expect(html).toContain('<div id="app">');
+    expect(html).toContain('id="briand-private-preview-source"');
+    expect(html).toContain('<script type="module">');
+    expect(html).toContain('mountEnboxApp');
+    expect(html).toContain('URL.revokeObjectURL');
+    expect(html).toContain('briand:private-preview-error');
+  });
+
+  it('strips X-Enbox-Owner case-insensitively on /v1/* relay requests', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    let seenHeaders: Headers | undefined;
+    const t = new ConfidentialTransport({
+      getAuthHeaders: () => ({ Authorization: 'Bearer tok', 'x-enbox-owner': 'did:dht:leaked-owner' }),
+      fetch: async (_input, init) => {
+        seenHeaders = new Headers(init?.headers);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await t.relayFetch('/v1/sessions', { method: 'POST', headers: { 'X-Enbox-Owner': 'did:dht:also-leaked' } });
+    expect(seenHeaders?.get('x-enbox-owner')).toBeNull();
+    expect(seenHeaders?.get('X-Enbox-Owner')).toBeNull();
+    expect(seenHeaders?.get('authorization')).toBe('Bearer tok');
+    t.close(true);
+  });
+
+  it('reconciles raw checkpoint_ct envelopes via reconcile_checkpoints frame', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-reconcile-1',
+      quoteHash: 'cd'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const env = {
+      version: QUEUE_ENVELOPE_VERSION,
+      workspace: 'ws_reconcile_1234',
+      jobId: 'job-r1',
+      keyId: 'key-r1',
+      field: 'checkpoint_ct',
+      direction: 'worker_to_queue',
+      nonce: toBase64Url(new Uint8Array(12).fill(1)),
+      ciphertext: toBase64Url(new Uint8Array(16).fill(2)),
+    };
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        sentFrames.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+    };
+    const t = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            jobs: [
+              { jobId: 'job-r1', checkpoint_ct: env },
+              { jobId: 'job-invalid', checkpoint_ct: { bad: true } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    (t as any).owner = 'did:dht:owner-reconcile';
+    (t as any).sessionId = 'sess-reconcile-1';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    await t.reconcilePendingCheckpoints('did:dht:owner-reconcile');
+    expect(sentFrames).toHaveLength(1);
+    const opened = await wch.openFrame<{ envelopes: unknown[] }>(sentFrames[0]!.frame as ConfidentialChannelFrame);
+    expect(opened.type).toBe('reconcile_checkpoints');
+    expect(opened.payload.envelopes).toEqual([env]);
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('restores previous key locker opt-out state when PUT fails', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:owner-kl-restore';
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    const fetchSpy = spyOn(t, 'encryptedFetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: 'boom' }), { status: 500 }),
+    );
+    try {
+      writeStoredKeyLockerOptOut(owner, false);
+      await expect(t.setKeyLockerOptOut(owner, true)).rejects.toThrow();
+      expect(readStoredKeyLockerOptOut(owner)).toBe(false);
+
+      writeStoredKeyLockerOptOut(owner, true);
+      await expect(t.setKeyLockerOptOut(owner, false)).rejects.toThrow();
+      expect(readStoredKeyLockerOptOut(owner)).toBe(true);
+    } finally {
+      writeStoredKeyLockerOptOut(owner, false);
+      fetchSpy.mockRestore();
+      t.close(true);
+    }
+  });
+
+  it('throws immediately on pre-aborted encryptedFetch signal and returns null body for 204/205/304', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-empty-body',
+      quoteHash: 'ef'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    let nextStatus = 204;
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        const msg = JSON.parse(raw) as any;
+        if (msg.type === 'ciphertext_frame') {
+          void (async () => {
+            const opened = await wch.openFrame<any>(msg.frame);
+            const reply = await wch.sealFrame('rpc.response', {
+              requestId: opened.payload.requestId,
+              status: nextStatus,
+              body: { ignored: true },
+            });
+            for (const fn of listeners.get('message') ?? []) {
+              fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: reply }) });
+            }
+          })();
+        }
+      },
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-empty';
+    (t as any).sessionId = 'sess-empty-body';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    (t as any).attachChannelListener(ws, bch, 'did:dht:owner-empty');
+
+    const abortController = new AbortController();
+    abortController.abort(new Error('already aborted'));
+    await expect(t.encryptedFetch('/background/jobs', { signal: abortController.signal })).rejects.toThrow(
+      'already aborted',
+    );
+
+    for (const status of [204, 205, 304]) {
+      nextStatus = status;
+      const resp = await t.encryptedFetch('/background/jobs');
+      expect(resp.status).toBe(status);
+      expect(resp.body).toBeNull();
+    }
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('isolates throwing event and paused-checkpoint listeners without closing the channel', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-isolate-1',
+      quoteHash: '12'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      close() {
+        (this as any).readyState = 3;
+      },
+      send() {},
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-isolate';
+    (t as any).sessionId = 'sess-isolate-1';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    (t as any).attachChannelListener(ws, bch, 'did:dht:owner-isolate');
+
+    let healthyEventSeen = false;
+    let healthyPausedSeen = false;
+    t.subscribeEvents(() => {
+      throw new Error('boom event');
+    });
+    t.subscribeEvents(ev => {
+      if (ev.topic === 'ping.topic') healthyEventSeen = true;
+    });
+    t.subscribePausedCheckpoints(() => {
+      throw new Error('boom paused');
+    });
+    t.subscribePausedCheckpoints(items => {
+      if (items.length === 1) healthyPausedSeen = true;
+    });
+
+    const evFrame = await wch.sealFrame('event', { topic: 'ping.topic', detail: {} });
+    const ckptFrame = await wch.sealFrame('checkpoint_reconciled', {
+      outcomes: [{ jobId: 'j1', state: 'paused_permission' }],
+    });
+    for (const fn of listeners.get('message') ?? []) {
+      fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: evFrame }) });
+      fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ckptFrame }) });
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(healthyEventSeen).toBe(true);
+    expect(healthyPausedSeen).toBe(true);
+    expect(t.isSessionOpen('did:dht:owner-isolate')).toBe(true);
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('guards private-only bundle lookup in standard mode and clears shared collection warnings', () => {
+    setConfidentialModeForTesting(false);
+    expect(getActiveInternalWorkspaceBundle(BRIAND_PRIVATE_PROTOCOL_URI)).toBeUndefined();
+    expect(getActiveInternalWorkspaceBundle(WORKSPACE_SECRETS_PROTOCOL_URI)).toBeUndefined();
+    setConfidentialModeForTesting(true);
+    expect(getActiveInternalWorkspaceBundle(BRIAND_PRIVATE_PROTOCOL_URI)).toBeDefined();
+
+    markCollectionSharedWithStandard('https://enbox.id/modules/tasks/v1', true);
+    expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(true);
+    clearSharedCollectionState();
+    expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(false);
   });
 });

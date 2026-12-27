@@ -68,8 +68,29 @@ const waitUntilOnline = (signal: AbortSignal) => {
  */
 export interface ChangeStreamDeps {
   openStream?: (owner: string, signal: AbortSignal) => Promise<Response>;
-  fetchEvents?: (path: string) => Promise<{ events: unknown[]; cursor?: number }>;
+  fetchEvents?: (path: string) => Promise<{ events: unknown[]; cursor?: number | string }>;
   debounceMs?: number;
+}
+
+function computeJobsDigest(events: readonly unknown[]): string {
+  return events
+    .map(item => {
+      if (!item || typeof item !== 'object') return '';
+      const job = item as {
+        jobId?: unknown;
+        id?: unknown;
+        status?: unknown;
+        updatedAtMs?: unknown;
+        updatedAt?: unknown;
+      };
+      const id = String(job.jobId ?? job.id ?? '');
+      const status = String(job.status ?? '');
+      const updated = String(job.updatedAtMs ?? job.updatedAt ?? '');
+      return `${id}:${status}:${updated}`;
+    })
+    .filter(Boolean)
+    .sort()
+    .join('|');
 }
 
 export class ChangeStream {
@@ -78,7 +99,7 @@ export class ChangeStream {
   /** Details gathered during a burst; `null` once any part of the burst said "read the endpoint". */
   private readonly gathered = new Map<ChangeTopic, ChangeDetail | null>();
   private readonly openStreamFn: (owner: string, signal: AbortSignal) => Promise<Response>;
-  private readonly fetchEventsFn: (path: string) => Promise<{ events: unknown[]; cursor?: number }>;
+  private readonly fetchEventsFn: (path: string) => Promise<{ events: unknown[]; cursor?: number | string }>;
   private readonly debounceMs: number;
   private owner?: string;
   private stop?: AbortController;
@@ -91,7 +112,10 @@ export class ChangeStream {
       (path =>
         isConfidentialMode()
           ? confidentialTransport.relayJson<{ jobs?: unknown[] }>('/v1/queue/jobs').then(
-              data => ({ events: Array.isArray(data.jobs) ? data.jobs : [] }),
+              data => {
+                const events = Array.isArray(data.jobs) ? data.jobs : [];
+                return { events, cursor: computeJobsDigest(events) };
+              },
               () => ({ events: [] }),
             )
           : backgroundApi<{ events: unknown[]; cursor?: number }>(path));
@@ -254,14 +278,19 @@ export class ChangeStream {
     if (this.fallback && !this.fallback.signal.aborted) return;
     const fallback = (this.fallback = new AbortController());
     const stopped = () => signal.aborted || fallback.signal.aborted;
-    let cursor: number | undefined;
+    let cursor: number | string | undefined;
     /** 'changed' when job events arrived; 'unknown' without a cursor yet, or when the check failed. */
     const jobsChanged = async (): Promise<'changed' | 'unknown' | 'same'> => {
       try {
-        const page = await this.fetchEventsFn(cursor === undefined ? '/events' : `/events?after=${cursor}`);
-        const known = cursor !== undefined;
-        if (typeof page.cursor === 'number') cursor = page.cursor;
-        return !known ? 'unknown' : page.events.length > 0 ? 'changed' : 'same';
+        const query = typeof cursor === 'number' ? `/events?after=${cursor}` : '/events';
+        const page = await this.fetchEventsFn(query);
+        const prevCursor = cursor;
+        if (typeof page.cursor === 'number' || typeof page.cursor === 'string') cursor = page.cursor;
+        if (prevCursor === undefined) return 'unknown';
+        if (typeof page.cursor === 'string') {
+          return page.cursor !== prevCursor ? 'changed' : 'same';
+        }
+        return page.events.length > 0 ? 'changed' : 'same';
       } catch {
         return 'unknown';
       }

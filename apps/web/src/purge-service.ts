@@ -79,7 +79,7 @@ export async function purgeConfidentialAccountQueue(expectedOwner?: string): Pro
   const owner = expectedOwner || browserData.getSnapshot().did;
   if (!owner) throw new Error('Connect your wallet before purging account data.');
   if (isConfidentialMode()) {
-    await confidentialTransport.relayFetch('/v1/queue/purge', { method: 'POST', body: JSON.stringify({}) }, owner);
+    await confidentialTransport.relayJson('/v1/queue/purge', { method: 'POST', body: JSON.stringify({}) }, owner);
     clearCachedWorkspaceUserKey(owner);
   }
 }

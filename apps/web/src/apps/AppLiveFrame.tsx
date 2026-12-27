@@ -99,7 +99,7 @@ function escapeInlineClosingTag(source: string, tag: string): string {
  */
 export function buildPrivatePreviewSrcDoc(artifact: LoadedDraftArtifact, theme: 'light' | 'dark'): string {
   const safeCss = escapeInlineClosingTag(artifact.stylesCss ?? '', 'style');
-  const safeJs = escapeInlineClosingTag(artifact.appJs ?? '', 'script');
+  const safeSourceJson = escapeInlineClosingTag(JSON.stringify(artifact.appJs ?? ''), 'script');
   const safePayload = escapeInlineClosingTag(
     JSON.stringify({
       theme,
@@ -120,24 +120,36 @@ export function buildPrivatePreviewSrcDoc(artifact: LoadedDraftArtifact, theme: 
     `<style>${safeCss}</style>`,
     '</head>',
     '<body>',
-    '<div id="root"></div>',
+    '<div id="app"></div>',
     `<script id="briand-private-preview-data" type="application/json">${safePayload}</script>`,
-    '<script>',
+    `<script id="briand-private-preview-source" type="application/json">${safeSourceJson}</script>`,
+    '<script type="module">',
+    'const boot = JSON.parse(document.getElementById("briand-private-preview-data")?.textContent || "{}");',
+    'const appJs = JSON.parse(document.getElementById("briand-private-preview-source")?.textContent || "\\"\\"");',
+    'window.__BRIAND_PRIVATE_PREVIEW__ = boot;',
+    'window.addEventListener("message", ev => {',
+    '  if (ev.data && ev.data.type === "briand:preview-ready-ack" && ev.ports && ev.ports[0]) {',
+    '    window.__BRIAND_PREVIEW_PORT__ = ev.ports[0];',
+    '  }',
+    '  if (ev.data && ev.data.type === "briand:preview-theme") {',
+    '    document.documentElement.dataset.theme = ev.data.theme === "dark" ? "dark" : "light";',
+    '  }',
+    '});',
+    'let blobUrl;',
     'try {',
-    '  window.__BRIAND_PRIVATE_PREVIEW__ = JSON.parse(document.getElementById("briand-private-preview-data").textContent || "{}");',
-    '  window.addEventListener("message", function (ev) {',
-    '    if (ev.data && ev.data.type === "briand:preview-ready-ack" && ev.ports && ev.ports[0]) {',
-    '      window.__BRIAND_PREVIEW_PORT__ = ev.ports[0];',
-    '    }',
-    '    if (ev.data && ev.data.type === "briand:preview-theme") {',
-    '      document.documentElement.dataset.theme = ev.data.theme === "dark" ? "dark" : "light";',
-    '    }',
-    '  });',
-    '} catch (e) {}',
-    '</script>',
-    `<script>${safeJs}</script>`,
-    '<script>',
-    'try { parent.postMessage({ type: "briand:private-preview-mounted" }, "*"); } catch (e) {}',
+    '  blobUrl = URL.createObjectURL(new Blob([appJs], { type: "text/javascript" }));',
+    '  const mod = await import(blobUrl);',
+    '  if (typeof mod.mountEnboxApp !== "function") {',
+    '    throw new Error("Preview bundle does not export mountEnboxApp.");',
+    '  }',
+    '  await mod.mountEnboxApp(document.getElementById("app"), { ...boot, demo: true, demoSplash: false });',
+    '  parent.postMessage({ type: "briand:private-preview-mounted" }, "*");',
+    '} catch (err) {',
+    '  const message = err instanceof Error ? err.message : String(err);',
+    '  parent.postMessage({ type: "briand:private-preview-error", message }, "*");',
+    '} finally {',
+    '  if (blobUrl) URL.revokeObjectURL(blobUrl);',
+    '}',
     '</script>',
     '</body>',
     '</html>',
@@ -252,14 +264,23 @@ export default function AppLiveFrame({
   }, [appId, versionId, artifactKey, isPublishedLive, currentArtifact, artifactAttempt]);
 
   const sendThemeToSandbox = useCallback(() => {
+    const theme = currentDocumentTheme();
+    if (confidentialMode) {
+      try {
+        iframeRef.current?.contentWindow?.postMessage({ type: 'briand:preview-theme', theme }, '*');
+      } catch {
+        /* ignore detached frame */
+      }
+      return;
+    }
     const port = portRef.current;
     if (!port) return;
     try {
-      port.postMessage({ type: 'briand:preview-theme', theme: currentDocumentTheme() });
+      port.postMessage({ type: 'briand:preview-theme', theme });
     } catch {
       /* ignore detached port */
     }
-  }, []);
+  }, [confidentialMode]);
 
   // Keep the draft sandbox theme synced with Briand's light/dark toggle.
   useEffect(() => {
@@ -376,16 +397,24 @@ export default function AppLiveFrame({
     [confidentialMode, isPublishedLive, currentArtifact, reloadNonce],
   );
 
-  // Listen for private opaque-origin srcDoc mount signal without sending messages to *.on.briand.app.
+  // Listen for private opaque-origin srcDoc mount/error signals without sending messages to *.on.briand.app.
   useEffect(() => {
     if (!privatePreviewSrcDoc) return;
-    setSandboxState('ready');
+    setSandboxState('loading');
     setSandboxError('');
     const onMessage = (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
-      const data = event.data as { type?: unknown } | null;
+      const data = event.data as { type?: unknown; message?: unknown } | null;
       if (data?.type === 'briand:private-preview-mounted') {
         setSandboxState('ready');
+        setSandboxError('');
+      } else if (data?.type === 'briand:private-preview-error') {
+        const message =
+          typeof data.message === 'string' && data.message.trim()
+            ? data.message.trim()
+            : 'Interactive preview encountered an error.';
+        setSandboxError(message);
+        setSandboxState('error');
       }
     };
     window.addEventListener('message', onMessage);

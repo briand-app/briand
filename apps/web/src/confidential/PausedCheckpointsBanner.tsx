@@ -10,6 +10,7 @@ export interface PausedCheckpointBannerContent {
 }
 
 function statusOf(item: Record<string, unknown>): string {
+  if (typeof item.state === 'string') return item.state;
   if (typeof item.status === 'string') return item.status;
   if (typeof item.outcome === 'string') return item.outcome;
   return '';
@@ -80,7 +81,13 @@ const getSnapshot = () => {
 };
 const getServerSnapshot = () => confidentialTransport.getPausedCheckpoints();
 
-export function PausedCheckpointsBanner({ onRetry, onDismiss }: { onRetry?: () => void; onDismiss?: () => void }) {
+export function PausedCheckpointsBanner({
+  onRetry,
+  onDismiss,
+}: {
+  onRetry?: (items: readonly Record<string, unknown>[]) => void;
+  onDismiss?: () => void;
+}) {
   const items = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
   if (!isConfidentialMode() || items.length === 0) return null;
@@ -95,7 +102,7 @@ export function PausedCheckpointsBanner({ onRetry, onDismiss }: { onRetry?: () =
       </span>
       <div className="paused-checkpoints-actions">
         {retryLabel && onRetry && (
-          <button type="button" className="button secondary small" onClick={onRetry}>
+          <button type="button" className="button secondary small" onClick={() => onRetry(items)}>
             <RefreshCw size={13} aria-hidden="true" /> {retryLabel}
           </button>
         )}
