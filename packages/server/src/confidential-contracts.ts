@@ -103,6 +103,8 @@ export interface DeviceJoinProof {
 export interface CheckpointOutboxState {
   operationId: string;
   jobId: string;
+  /** Monotonic checkpoint sequence number persisted so post-crash confirmation clears the exact row. */
+  checkpointSeq?: number;
   kind: 'write' | 'delete';
   module: string;
   path: string;
@@ -118,7 +120,13 @@ export type CheckpointReconcileOutcome =
   | { state: 'safe_to_retry'; operationId: string; recordId: string }
   | { state: 'paused_conflict'; operationId: string; recordId: string; code: string }
   | { state: 'paused_key_mismatch'; jobId: string; code: 'KEY_ID_MISMATCH' }
-  | { state: 'paused_permission'; operationId: string; recordId: string; code: 'BACKGROUND_PERMISSION_REQUIRED' }
+  | {
+      state: 'paused_permission';
+      operationId: string;
+      recordId: string;
+      module?: string;
+      code: 'BACKGROUND_PERMISSION_REQUIRED';
+    }
   | { state: 'paused_unreachable'; operationId: string; recordId: string; code: 'DWN_UNAVAILABLE' };
 
 /**
@@ -231,6 +239,12 @@ export type WorkerToRelayMessage =
  * All variants carry `v: 1`.
  */
 export type RelayToWorkerMessage =
+  | {
+      type: 'worker_session_token';
+      v: 1;
+      sessionId: string;
+      workerReconnectToken: string;
+    }
   | {
       type: 'relay_ready';
       v: 1;

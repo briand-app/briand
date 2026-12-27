@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -218,6 +219,12 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       assert.ok(capturedNs!.args.includes('--no-new-privs'));
       assert.ok(capturedNs!.args.includes('--reuid=65534'));
       assert.ok(capturedNs!.args.includes('--bounding-set=-all'));
+      assert.equal(
+        capturedNs!.args.some(arg => arg.startsWith('--seccomp-filter=')),
+        false,
+      );
+      assert.equal(existsSync(join(stagingDir, 'gvisor')), false);
+      assert.equal(existsSync(join(stagingDir, 'ns')), false);
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }

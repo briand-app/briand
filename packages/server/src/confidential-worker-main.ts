@@ -4,8 +4,14 @@ import { join } from 'node:path';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import {
+  verifySignedReleaseManifest,
+  type PinnedManifestPublicKey,
+  type ReleaseManifestPayload,
+} from '@briand/shared/confidential-attestation';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { DwnInterface } from '@enbox/agent';
+import { DwnResponseError } from '@enbox/api';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createBackgroundRouter } from './background-routes.js';
 import type { InferenceAuth } from './inference-auth.js';
@@ -39,8 +45,10 @@ import {
   type InferenceProvider,
 } from './inference/index.js';
 import { DelegatedDwnSessionPool, hasCurrentModuleGrants } from './mcp/stores/index.js';
+import { MemoryMcpError } from './mcp/server/types.js';
 import { TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
+import { GuardedInferenceProvider } from './policy.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
 import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 
@@ -48,6 +56,54 @@ const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
 const DEFAULT_RELEASE_MANIFEST_URL = 'https://private.briand.app/.well-known/briand-release-manifest.json';
 const DEFAULT_LOCAL_MANIFEST_PATH = '/etc/briand/release-manifest.signed.json';
 const DEFAULT_RELAY_ORIGIN = 'wss://private-api.briand.app';
+
+export const DEFAULT_PINNED_MANIFEST_KEYS: readonly PinnedManifestPublicKey[] = [
+  {
+    keyId: 'briand-release-2026-12',
+    publicKeyJwk: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: 'ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0',
+    },
+  },
+];
+
+function resolvePinnedManifestKeys(override?: readonly PinnedManifestPublicKey[]): readonly PinnedManifestPublicKey[] {
+  if (override?.length) return override;
+  const raw = process.env.BRIAND_MANIFEST_KEYS_JSON?.trim();
+  if (!raw) return DEFAULT_PINNED_MANIFEST_KEYS;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfidentialSecurityError(
+      'BRIAND_MANIFEST_KEYS_JSON is not valid JSON.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length === 0 ||
+    parsed.some(
+      entry =>
+        !entry ||
+        typeof entry !== 'object' ||
+        typeof (entry as PinnedManifestPublicKey).keyId !== 'string' ||
+        !(entry as PinnedManifestPublicKey).keyId ||
+        (entry as PinnedManifestPublicKey).publicKeyJwk?.kty !== 'OKP' ||
+        (entry as PinnedManifestPublicKey).publicKeyJwk?.crv !== 'Ed25519' ||
+        typeof (entry as PinnedManifestPublicKey).publicKeyJwk?.x !== 'string',
+    )
+  ) {
+    throw new ConfidentialSecurityError(
+      'BRIAND_MANIFEST_KEYS_JSON must be a non-empty array of Ed25519 PinnedManifestPublicKey entries.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  return parsed as PinnedManifestPublicKey[];
+}
 
 export interface GuestInstanceMetadata {
   sessionId: string;
@@ -87,13 +143,18 @@ export async function loadSignedReleaseManifest(options: {
   localPath?: string;
   fetchImpl?: typeof fetch;
   retryDelayMs?: number;
+  pinnedPublicKeys?: readonly PinnedManifestPublicKey[];
+  nowSeconds?: number;
+  expectedChannel?: ReleaseManifestPayload['channel'];
 }): Promise<SignedReleaseManifest> {
   const url = options.manifestUrl ?? DEFAULT_RELEASE_MANIFEST_URL;
   const localPath = options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const pinnedKeys = resolvePinnedManifestKeys(options.pinnedPublicKeys);
   const baseDelayMs = Math.max(0, options.retryDelayMs ?? 500);
   const maxAttempts = 5;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let invalidSignature = false;
     try {
       const res = await fetchImpl(url, {
         method: 'GET',
@@ -102,19 +163,41 @@ export async function loadSignedReleaseManifest(options: {
         headers: { Accept: 'application/json' },
       });
       if (res.ok) {
-        return (await res.json()) as SignedReleaseManifest;
+        const candidate = (await res.json()) as SignedReleaseManifest;
+        const verified = await verifySignedReleaseManifest(candidate, pinnedKeys, {
+          nowSeconds: options.nowSeconds,
+          expectedChannel: options.expectedChannel,
+        });
+        if (verified.ok) {
+          return candidate;
+        }
+        invalidSignature = true;
+      } else {
+        await res.body?.cancel();
       }
-      await res.body?.cancel();
     } catch {
       /* transient error — retry below */
     }
+    if (invalidSignature) break;
     if (attempt < maxAttempts - 1) {
       const waitMs = baseDelayMs * 2 ** attempt;
       if (waitMs > 0) await new Promise<void>(resolve => setTimeout(resolve, waitMs));
     }
   }
   if (existsSync(localPath)) {
-    return JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;
+    const localCandidate = JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;
+    const verified = await verifySignedReleaseManifest(localCandidate, pinnedKeys, {
+      nowSeconds: options.nowSeconds,
+      expectedChannel: options.expectedChannel,
+    });
+    if (verified.ok) {
+      return localCandidate;
+    }
+    throw new ConfidentialSecurityError(
+      'Local signed release manifest failed signature or policy verification.',
+      verified.code,
+      403,
+    );
   }
   throw new ConfidentialSecurityError(
     'Unable to load signed release manifest from private.briand.app or local disk.',
@@ -143,13 +226,17 @@ export class LazyTinfoilSuite {
   private proxyBaseUrl?: string;
   private initPromise?: Promise<{
     transport: TinfoilEhbpTransport;
-    provider: TinfoilEhbpProvider;
+    rawProvider: TinfoilEhbpProvider;
+    provider: GuardedInferenceProvider;
     safety: TinfoilEhbpSafetyClassifier;
     embeddings: TinfoilEhbpEmbeddingProvider;
     media: TinfoilEhbpAttachmentAnalyzer;
   }>;
 
-  constructor(private readonly sessionId: string) {}
+  constructor(
+    private readonly sessionId: string,
+    private readonly getBraveApiKey: () => string | undefined = () => undefined,
+  ) {}
 
   setRelayGrant(workerProxyToken: string, proxyBaseUrl: string): void {
     this.token = workerProxyToken;
@@ -177,9 +264,12 @@ export class LazyTinfoilSuite {
       })
         .then(transport => {
           const safety = new TinfoilEhbpSafetyClassifier({ transport });
+          const rawProvider = new TinfoilEhbpProvider(transport);
+          const provider = new GuardedInferenceProvider(rawProvider, safety, () => [this.token, this.getBraveApiKey()]);
           return {
             transport,
-            provider: new TinfoilEhbpProvider(transport),
+            rawProvider,
+            provider,
             safety,
             embeddings: new TinfoilEhbpEmbeddingProvider({ transport }),
             media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
@@ -239,7 +329,7 @@ export class LazyTinfoilSuite {
   async close(): Promise<void> {
     if (this.initPromise) {
       const suite = await this.initPromise.catch(() => undefined);
-      await suite?.provider.close().catch(() => {});
+      await suite?.rawProvider.close().catch(() => {});
     }
     this.token = undefined;
     this.proxyBaseUrl = undefined;
@@ -297,6 +387,7 @@ function logAudit(event: AuditEvent): void {
 }
 
 export async function runConfidentialWorkerMain(): Promise<void> {
+  process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
   const meta = loadGuestInstanceMetadata(process.env.BRIAND_INSTANCE_METADATA_PATH || DEFAULT_INSTANCE_METADATA_PATH);
   const workDir = join(process.env.BRIAND_WORKER_TMPFS_DIR || '/run/briand-worker', meta.sessionId);
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
@@ -383,8 +474,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     return;
   }
 
-  const tinfoil = new LazyTinfoilSuite(meta.sessionId);
   let braveApiKey: string | undefined;
+  const tinfoil = new LazyTinfoilSuite(meta.sessionId, () => braveApiKey);
   const braveSearch = new ConfidentialBraveWebSearch({
     getApiKey: () => braveApiKey,
   });
@@ -396,6 +487,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   });
   const sessionPool = new DelegatedDwnSessionPool({
     production: true,
+    tempRootDir: join(workDir, 'delegate-pool'),
   });
   let currentSession: SealedDelegatedSessionPayload | undefined;
   let currentOwnerDid: string | undefined;
@@ -461,10 +553,14 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         if (ok) verifiedModules.push(uri);
       }
       return { valid: true as const, modules: verifiedModules };
-    } catch {
-      return { valid: false as const, reason: 'revoked' as const };
+    } catch (err) {
+      const revoked =
+        (err instanceof MemoryMcpError && (err.code === 'REVOKED' || err.status === 401 || err.status === 403)) ||
+        (err instanceof DwnResponseError && (err.status.code === 401 || err.status.code === 403));
+      return { valid: false as const, reason: revoked ? ('revoked' as const) : ('unreachable' as const) };
     } finally {
       if (handle) sessionPool.releaseHandle(handle);
+      await sessionPool.evictForConnector(proof.ownerDid, `verify-${proof.deviceId}`).catch(() => {});
     }
   };
 

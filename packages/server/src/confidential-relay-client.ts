@@ -52,6 +52,7 @@ export interface ConfidentialRelayClientOptions {
 }
 
 const RELAY_ALLOWED_KEYS: Record<RelayToWorkerMessage['type'], ReadonlySet<string>> = {
+  worker_session_token: new Set(['type', 'v', 'sessionId', 'workerReconnectToken']),
   relay_ready: new Set([
     'type',
     'v',
@@ -144,6 +145,8 @@ export class ConfidentialRelayClient {
   private disconnectTimer?: ReturnType<typeof setTimeout>;
   private pingTimer?: ReturnType<typeof setInterval>;
   private disconnectedAt?: number;
+  /** Ephemeral per-session reconnect token kept strictly in RAM (cleared on close). */
+  private workerReconnectToken?: string;
   private readonly outboxQueue: string[] = [];
 
   constructor(private readonly options: ConfidentialRelayClientOptions) {
@@ -166,8 +169,11 @@ export class ConfidentialRelayClient {
     if (this.ws && this.ws.readyState === WS_OPEN) return;
     this.armDisconnectWatchdog();
 
-    const ws = this.options.protocols?.length
-      ? new this.wsCtor(this.url.href, this.options.protocols)
+    const protocols = this.workerReconnectToken
+      ? ['briand-worker-v1', `briand-reconnect.${this.workerReconnectToken}`]
+      : this.options.protocols;
+    const ws = protocols?.length
+      ? new this.wsCtor(this.url.href, protocols)
       : this.options.headers
         ? new this.wsCtor(this.url.href, { headers: this.options.headers })
         : new this.wsCtor(this.url.href);
@@ -223,6 +229,14 @@ export class ConfidentialRelayClient {
         this.options.onRejectedMessage?.('session_id_mismatch');
         return;
       }
+      if (type === 'worker_session_token') {
+        const tok = parsed.workerReconnectToken;
+        if (typeof tok !== 'string' || !/^[a-zA-Z0-9._-]{16,256}$/.test(tok)) {
+          this.options.onRejectedMessage?.('invalid_reconnect_token');
+          return;
+        }
+        this.workerReconnectToken = tok;
+      }
       void Promise.resolve(this.options.onMessage(parsed as unknown as RelayToWorkerMessage)).catch(() => {
         this.options.onRejectedMessage?.('handler_error');
       });
@@ -274,6 +288,7 @@ export class ConfidentialRelayClient {
   close(reason = 'shutdown'): void {
     if (this.closed) return;
     this.closed = true;
+    this.workerReconnectToken = undefined;
     this.outboxQueue.length = 0;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

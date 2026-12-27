@@ -23,7 +23,7 @@ import {
 } from './microapps/screenshots/index.js';
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { executeSandboxedCommand } from './worker-sandbox.js';
+import { executeHardenedSandbox, executeSandboxedCommand } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -488,13 +488,21 @@ export class MicroAppArtifactStore {
       }
       if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
       await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
-      const result = await executeSandboxedCommand(workDir, buildArgs, {
+      const buildOpts = {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
         strictMaxOutput: true,
         activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
-      });
+      };
+      const result =
+        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
+          ? await executeHardenedSandbox(workDir, buildArgs, {
+              ...buildOpts,
+              profile: 'build_mjs',
+              requireStrongIsolation: true,
+            })
+          : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
       if (result.exitCode !== 0)
         throw new MicroAppBuildError(
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,

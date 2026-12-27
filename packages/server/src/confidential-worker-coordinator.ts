@@ -3,6 +3,7 @@ import { Cid } from '@enbox/dwn-sdk-js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { getBackgroundDataOperationMeta } from '@briand/shared/background-data';
 import { canonicalJson } from '@briand/shared/record-schema';
+import type { BackgroundDwnExecuteHooks } from './background-dwn/types.js';
 import { BackgroundJobLedger, type LedgerStateChangeListener } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { CheckpointOutboxState } from './confidential-contracts.js';
@@ -12,11 +13,19 @@ export interface ConfidentialCoordinatorOptions {
   /** Strictly bound to ONE owner DID established by the verified delegate. */
   ownerDid: string;
   /** Executes the DWN operation against the RAM-only `BackgroundDwnStore`. */
-  executeDwn: (op: BackgroundDataOperation, assertActive: () => void) => Promise<BackgroundDataResult>;
+  executeDwn: (
+    op: BackgroundDataOperation,
+    assertActive: () => void,
+    hooks?: BackgroundDwnExecuteHooks,
+  ) => Promise<BackgroundDataResult>;
+  /** True when `executeDwn` invokes `hooks.onBeforeSend` with real encrypted `recordId`/`dataCid`. */
+  supportsPreparedCheckpoint?: boolean;
   /** Persists a credential-free `checkpoint_ct` before any DWN write executes. */
   onBeforeDwnWrite?: (checkpoint: CheckpointOutboxState) => Promise<void>;
   /** Clears `checkpoint_ct` after the DWN confirms the write. */
   onDwnWriteConfirmed?: (operationId: string, jobId: string) => Promise<void>;
+  /** Optional allowlisted non-fatal warning callback for checkpoint clear errors. */
+  onCheckpointWarning?: (code: string) => void;
   /** Propagates forgotten record/job IDs to `BackgroundDwnStore.forget`. */
   onForgetSources?: (recordIds: readonly string[], jobIds: readonly string[]) => Promise<void> | void;
   /** Optional non-sensitive diagnostic hook (codes/stages/status only). */
@@ -111,7 +120,11 @@ export class ConfidentialWorkerCoordinator {
         ? rawJobId
         : `direct_${createHash('sha256').update(operationId).digest('hex').slice(0, 16)}`;
 
-    if (isMutating && this.options.onBeforeDwnWrite) {
+    let checkpointOpId = operationId;
+    let checkpointJobId = jobId;
+    let checkpointPersisted = false;
+
+    if (isMutating && this.options.onBeforeDwnWrite && !this.options.supportsPreparedCheckpoint) {
       const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
       const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
       const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
@@ -132,16 +145,50 @@ export class ConfidentialWorkerCoordinator {
         expectedDataCid: expectedCid,
         targetDataCid,
         digest,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(now()).toISOString(),
       });
+      checkpointPersisted = true;
     }
 
-    const result = await this.options.executeDwn(request, assertActive);
+    const hooks: BackgroundDwnExecuteHooks | undefined =
+      this.options.supportsPreparedCheckpoint && this.options.onBeforeDwnWrite
+        ? {
+            onBeforeSend: async cp => {
+              const resolvedJobId =
+                cp.sourceJobId && /^[a-zA-Z0-9_-]{8,96}$/.test(cp.sourceJobId) ? cp.sourceJobId : jobId;
+              checkpointOpId = cp.operationId;
+              checkpointJobId = resolvedJobId;
+              checkpointPersisted = true;
+              await this.options.onBeforeDwnWrite!({
+                operationId: cp.operationId,
+                jobId: resolvedJobId,
+                kind: cp.kind,
+                module: cp.module,
+                path: cp.path,
+                recordId: cp.recordId,
+                expectedDataCid: cp.expectedDataCid,
+                targetDataCid: cp.targetDataCid,
+                digest: cp.digest,
+                createdAt: new Date(now()).toISOString(),
+              });
+            },
+          }
+        : undefined;
 
-    if (isMutating && this.options.onDwnWriteConfirmed) {
-      await this.options.onDwnWriteConfirmed(operationId, jobId);
+    const result = await this.options.executeDwn(request, assertActive, hooks);
+
+    if (isMutating && checkpointPersisted && this.options.onDwnWriteConfirmed) {
+      try {
+        await this.options.onDwnWriteConfirmed(checkpointOpId, checkpointJobId);
+      } catch {
+        this.options.onCheckpointWarning?.('CHECKPOINT_CLEAR_FAILED');
+      }
     }
     return result;
+  }
+
+  async stopRunner(): Promise<void> {
+    await this.jobRunner.close();
   }
 
   async storeMachineDelegatedSession(): Promise<{ ok: true }> {

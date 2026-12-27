@@ -53,9 +53,15 @@ export function createBackgroundRouter(options: {
     }
   });
   router.get('/machine/status', async (req, res) => {
+    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
+      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
+    }
     res.json({ machine: await workspace.coordinator.getMachineStatus(owner(req)) });
   });
   router.post('/machine/wake', async (req, res) => {
+    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
+      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
+    }
     exact(req.body ?? {}, []);
     const accountId = owner(req);
     const machine = await workspace.coordinator.wakeMachine(accountId);
