@@ -119,11 +119,13 @@ export async function executeCodeLocally(
     }
 
     let execResult;
+    const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
+    const fsRoot = requireStrong ? '/work' : workDir;
     const sandboxCmd = [
       process.execPath,
       '--permission',
-      `--allow-fs-read=${workDir}`,
-      `--allow-fs-write=${workDir}`,
+      `--allow-fs-read=${fsRoot}`,
+      `--allow-fs-write=${fsRoot}`,
       '--disallow-code-generation-from-strings',
       '--max-old-space-size=256',
       '--no-addons',
@@ -135,14 +137,13 @@ export async function executeCodeLocally(
       signal: options.signal,
     };
     try {
-      execResult =
-        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
-          ? await executeHardenedSandbox(workDir, sandboxCmd, {
-              ...sandboxOpts,
-              profile: 'run_code',
-              requireStrongIsolation: true,
-            })
-          : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
+      execResult = requireStrong
+        ? await executeHardenedSandbox(workDir, sandboxCmd, {
+            ...sandboxOpts,
+            profile: 'run_code',
+            requireStrongIsolation: true,
+          })
+        : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {

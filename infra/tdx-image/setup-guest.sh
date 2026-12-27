@@ -11,7 +11,9 @@ DEBUG_SERIAL="${DEBUG_SERIAL:-0}"
 
 chmod 0755 \
   /usr/bin/node \
+  /usr/bin/runsc \
   /usr/local/bin/briand-tdx-quote-daemon \
+  /usr/local/bin/briand-sandbox-daemon \
   /usr/local/bin/briand-lease-watchdog \
   /usr/local/bin/briand-fetch-meta-and-lock \
   /etc/initramfs-tools/hooks/briand-verity-root \
@@ -24,7 +26,9 @@ chmod 0644 \
   /etc/systemd/timesyncd.conf.d/99-briand-timesyncd.conf
 
 /usr/bin/node --version
+/usr/bin/runsc --version
 /usr/bin/node --check /usr/local/bin/briand-tdx-quote-daemon
+/usr/bin/node --check /usr/local/bin/briand-sandbox-daemon
 sh -n /usr/local/bin/briand-lease-watchdog
 sh -n /usr/local/bin/briand-fetch-meta-and-lock
 sh -n /etc/initramfs-tools/hooks/briand-verity-root
@@ -167,11 +171,37 @@ WantedBy=multi-user.target
 EOF
   ln -sf /etc/systemd/system/briand-debug-proof.service /etc/systemd/system/multi-user.target.wants/briand-debug-proof.service
 else
-  cat > /etc/systemd/system/briand-worker.service <<EOF
+cat > /etc/systemd/system/briand-sandbox.service <<EOF
+[Unit]
+Description=Briand Root-Owned gVisor Sandbox Supervisor (runsc systrap Unix socket)
+After=local-fs.target briand-block-metadata.service
+Requires=briand-block-metadata.service
+Before=briand-worker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
+ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
+Restart=no
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run /var/lib/briand /tmp
+LimitCORE=0
+Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
+Environment=BRIAND_RUNSC_PATH=/usr/bin/runsc
+StandardOutput=${WORKER_STDIO}
+StandardError=${WORKER_STDIO}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/briand-worker.service <<EOF
 [Unit]
 Description=Briand Confidential TDX Worker (RAM-only)
-After=network-online.target local-fs.target briand-block-metadata.service briand-tdx-quote.service
-Requires=briand-block-metadata.service briand-tdx-quote.service
+After=network-online.target local-fs.target briand-block-metadata.service briand-tdx-quote.service briand-sandbox.service
+Requires=briand-block-metadata.service briand-tdx-quote.service briand-sandbox.service
 Wants=network-online.target
 
 [Service]
@@ -186,6 +216,7 @@ Environment=TMPDIR=/tmp
 Environment=BRIAND_RAM_ONLY=1
 Environment=BRIAND_DISABLE_SERIAL=1
 Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
+Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
 Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
 Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
 ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/server/src/confidential-worker-main.ts
@@ -211,6 +242,7 @@ ln -sf /lib/systemd/system/systemd-networkd-wait-online.service /etc/systemd/sys
 ln -sf /lib/systemd/system/systemd-timesyncd.service /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service
 ln -sf /etc/systemd/system/briand-block-metadata.service /etc/systemd/system/multi-user.target.wants/briand-block-metadata.service
 ln -sf /etc/systemd/system/briand-tdx-quote.service /etc/systemd/system/multi-user.target.wants/briand-tdx-quote.service
+ln -sf /etc/systemd/system/briand-sandbox.service /etc/systemd/system/multi-user.target.wants/briand-sandbox.service
 ln -sf /etc/systemd/system/briand-lease-watchdog.service /etc/systemd/system/multi-user.target.wants/briand-lease-watchdog.service
 
 ln -sf /dev/null /etc/systemd/system-generators/systemd-veritysetup-generator

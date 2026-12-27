@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -74,6 +75,10 @@ export interface HardenedSandboxOptions extends SandboxExecutionOptions {
     args: string[];
     env: NodeJS.ProcessEnv;
   };
+  /** Optional read-only bind mounts exposed under `/deps/<name>` inside `gvisor-runsc`. */
+  roBinds?: ReadonlyArray<{ source: string; destination: string }>;
+  /** Optional root-owned gVisor supervisor Unix socket (defaults to `BRIAND_SANDBOX_SOCKET` or `/run/briand-sandbox.sock`). */
+  sandboxSocketPath?: string;
   /** Optional path to supervisor `runsc` binary (default `/usr/bin/runsc`). */
   runscPath?: string;
   /** Optional path to supervisor `unshare` helper binary (default `/usr/bin/unshare`). */
@@ -655,7 +660,20 @@ export async function executeHardenedSandbox(
   const binaryExists = options.binaryExists ?? existsSync;
   const runscPath = options.runscPath ?? '/usr/bin/runsc';
   const unsharePath = options.unsharePath ?? '/usr/bin/unshare';
+  const sandboxSocketPath =
+    options.sandboxSocketPath ?? process.env.BRIAND_SANDBOX_SOCKET ?? '/run/briand-sandbox.sock';
   const preference = options.backend ?? 'auto';
+
+  // In confidential TDX VMs, `briand` (UID 1000) cannot invoke `runsc --rootless=false`
+  // directly; delegate to the root-owned `briand-sandbox-daemon` Unix socket when available.
+  if (
+    requireStrong &&
+    !options.launcher &&
+    (preference === 'auto' || preference === 'gvisor-runsc') &&
+    binaryExists(sandboxSocketPath)
+  ) {
+    return executeViaSandboxDaemon(sandboxSocketPath, resolvedWorkDir, command, options);
+  }
 
   let selected: SandboxIsolationMode;
   if (preference === 'process-sandbox') {
@@ -791,6 +809,116 @@ export async function executeHardenedSandbox(
   } finally {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function executeViaSandboxDaemon(
+  socketPath: string,
+  workDir: string,
+  command: readonly string[],
+  options: HardenedSandboxOptions,
+): Promise<SandboxExecutionResult> {
+  const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const payload = JSON.stringify({
+    profile: options.profile,
+    workDir,
+    command: [...command],
+    ...(options.roBinds?.length ? { roBinds: options.roBinds } : {}),
+    timeoutMs,
+    maxOutputBytes: options.maxOutputBytes ?? 32_768,
+    strictMaxOutput: Boolean(options.strictMaxOutput),
+    memoryLimitMb: options.memoryLimitMb ?? 512,
+    maxPids: options.maxPids ?? 64,
+    maxOpenFiles: options.maxOpenFiles ?? 256,
+    maxFileSizeMb: options.maxFileSizeMb ?? 64,
+  });
+
+  return new Promise<SandboxExecutionResult>((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted) {
+      rejectPromise(new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499));
+      return;
+    }
+    const sock = createConnection({ path: socketPath });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      sock.destroy();
+      rejectPromise(err);
+    };
+    const onAbort = () => finishErr(new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499));
+    const timer = setTimeout(
+      () =>
+        finishErr(
+          new WorkerSandboxSecurityError(`Sandbox command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408),
+        ),
+      timeoutMs + 5_000,
+    );
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    sock.on('connect', () => sock.end(payload));
+    sock.on('data', chunk => {
+      total += chunk.byteLength;
+      if (total > 512_000) {
+        finishErr(
+          new WorkerSandboxSecurityError('Sandbox daemon response exceeded cap.', 'SANDBOX_OUTPUT_OVERFLOW', 413),
+        );
+        return;
+      }
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    sock.on('error', err => {
+      finishErr(
+        new WorkerSandboxSecurityError(
+          `Sandbox daemon unavailable: ${err.message}`,
+          'SANDBOX_ISOLATION_UNAVAILABLE',
+          503,
+        ),
+      );
+    });
+    sock.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      let parsed: {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+        exitCode?: number;
+        stdout?: string;
+        stderr?: string;
+        durationMs?: number;
+        isolationMode?: SandboxIsolationMode;
+        profile?: SandboxToolProfile;
+      };
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        rejectPromise(new WorkerSandboxSecurityError('Malformed sandbox daemon response.', 'SANDBOX_EXEC_ERROR', 500));
+        return;
+      }
+      if (!parsed.ok) {
+        const code = parsed.code || 'SANDBOX_EXEC_ERROR';
+        const status = code === 'SANDBOX_TIMEOUT' ? 408 : code === 'SANDBOX_OUTPUT_OVERFLOW' ? 413 : 403;
+        rejectPromise(new WorkerSandboxSecurityError(parsed.error || 'Sandbox execution failed.', code, status));
+        return;
+      }
+      resolvePromise({
+        command: [...command],
+        cwd: workDir,
+        exitCode: parsed.exitCode ?? 1,
+        stdout: parsed.stdout ?? '',
+        stderr: parsed.stderr ?? '',
+        durationMs: Math.max(1, parsed.durationMs ?? 1),
+        isolationMode: parsed.isolationMode ?? 'gvisor-runsc',
+        ...(parsed.profile ? { profile: parsed.profile } : {}),
+      });
+    });
+  });
 }
 
 /**
