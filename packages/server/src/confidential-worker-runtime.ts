@@ -775,8 +775,9 @@ export class ConfidentialWorkerRuntime {
       case 'relay_ready':
         this.workerProxyToken = msg.workerProxyToken;
         this.proxyBaseUrl = msg.proxyBaseUrl;
-        this.braveApiKey =
-          typeof msg.braveApiKey === 'string' && msg.braveApiKey.trim() ? msg.braveApiKey.trim() : undefined;
+        if (typeof msg.braveApiKey === 'string' && msg.braveApiKey.trim()) {
+          this.braveApiKey = msg.braveApiKey.trim();
+        }
         if (!this.queueClient && msg.proxyBaseUrl) {
           this.queueClient = createHttpQueueClient({
             baseUrl: msg.proxyBaseUrl,
@@ -1034,6 +1035,7 @@ export class ConfidentialWorkerRuntime {
           kUser: credentials.kUser,
         });
         if (!auth.ok) {
+          const isTransient = auth.code === 'DWN_UNAVAILABLE' || auth.status >= 500;
           this.audit(isReseal ? 'join_revoked' : 'handshake_failed', { code: auth.code });
           if (isBrowserSeal) {
             await this.sendToDevice(dev, 'rpc.response', {
@@ -1047,7 +1049,7 @@ export class ConfidentialWorkerRuntime {
           dev.zeroized = true;
           dev.channel.zeroize();
           this.devices.delete(deviceId);
-          if (!isReseal) {
+          if (!isReseal && !isTransient) {
             await this.initiateShutdown('fatal_security_error');
           }
           return;
@@ -1090,6 +1092,10 @@ export class ConfidentialWorkerRuntime {
               workspaceId: this.opaqueWorkspaceId,
             });
           }
+          if (credentials.pendingCheckpoints?.length) {
+            const outcomes = await this.reconcileCheckpoints(credentials.pendingCheckpoints);
+            await this.sendToDevice(dev, 'checkpoint_reconciled', { outcomes });
+          }
           this.rescheduleIdleTimer();
           return;
         }
@@ -1129,21 +1135,31 @@ export class ConfidentialWorkerRuntime {
         }
         this.rescheduleIdleTimer();
       } catch (err) {
-        const code = err instanceof ConfidentialSecurityError ? err.code : 'CREDENTIALS_REJECTED';
+        const isSecurityError = err instanceof ConfidentialSecurityError || err instanceof QueueKeyMismatchError;
+        const status = isSecurityError ? (err instanceof ConfidentialSecurityError ? err.status : 403) : 503;
+        const code =
+          err instanceof ConfidentialSecurityError
+            ? err.code
+            : err instanceof QueueKeyMismatchError
+              ? 'KEY_ID_MISMATCH'
+              : 'TRANSIENT_SESSION_ERROR';
         this.audit('handshake_failed', { code });
         if (isBrowserSeal) {
           await this.sendToDevice(dev, 'rpc.response', {
             requestId,
-            status: 403,
-            body: { code, error: 'Could not verify session credentials.' },
+            status,
+            body: { code, error: isSecurityError ? 'Could not verify session credentials.' : 'Session initialization failed transiently. Please retry.' },
           });
         } else {
-          await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
+          await this.sendToDevice(dev, 'error', {
+            code,
+            message: isSecurityError ? 'Could not verify session credentials.' : 'Session initialization failed transiently. Please retry.',
+          });
         }
         dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
-        if (!isReseal) {
+        if (!isReseal && isSecurityError) {
           await this.initiateShutdown('fatal_security_error');
         }
       } finally {
@@ -1479,7 +1495,15 @@ export class ConfidentialWorkerRuntime {
             : check.reason === 'wrong_owner'
               ? 'WRONG_OWNER'
               : 'DEVICE_REVOKED';
-      return { ok: false, status: 403, code, message: 'Could not verify session delegate.' };
+      return {
+        ok: false,
+        status: check.reason === 'unreachable' ? 503 : 403,
+        code,
+        message:
+          check.reason === 'unreachable'
+            ? 'Could not reach your Enbox Node right now. Please try again.'
+            : 'Could not verify session delegate.',
+      };
     }
     const verifiedModules = check.modules?.length ? [...new Set(check.modules)] : requestedModules;
     if (!verifiedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI)) {
@@ -1674,6 +1698,30 @@ export class ConfidentialWorkerRuntime {
       throw new QueueKeyMismatchError(credentials.keyId, derivedKeyId);
     }
 
+    let backend: ConfidentialDwnBackend;
+    if (preverifiedBackend) {
+      backend = preverifiedBackend;
+    } else if (this.options.dwnBackend) {
+      backend = this.options.dwnBackend;
+    } else if (this.options.acquireEnboxHandle) {
+      backend = createRamBackgroundDwnBackend({
+        ownerDid: credentials.ownerDid,
+        workDir: this.options.workDir,
+        acquire: this.options.acquireEnboxHandle,
+        verifyDeviceDelegate: async () => ({ valid: false, reason: 'unreachable' }),
+        probeRecordVersion: async () => ({ status: 'unreachable' }),
+      });
+    } else {
+      kUser.fill(0);
+      throw new ConfidentialSecurityError('No confidential DWN backend configured.', 'DWN_BACKEND_MISSING', 500);
+    }
+    try {
+      await backend.initializeSession(credentials);
+    } catch (err) {
+      kUser.fill(0);
+      throw err;
+    }
+
     this.ownerDid = credentials.ownerDid;
     // Exact opaque workspace ID formula matching `private-api` (#23) & `conf-web` (#22) (never `did:...`).
     this.opaqueWorkspaceId =
@@ -1685,23 +1733,7 @@ export class ConfidentialWorkerRuntime {
     this.currentGrantGen = credentials.grantGeneration;
     this.currentModules = new Set(credentials.allowedProtocols);
     this.isUnattendedWake = unattended;
-
-    if (preverifiedBackend) {
-      this.dwnBackend = preverifiedBackend;
-    } else if (this.options.dwnBackend) {
-      this.dwnBackend = this.options.dwnBackend;
-    } else if (this.options.acquireEnboxHandle) {
-      this.dwnBackend = createRamBackgroundDwnBackend({
-        ownerDid: this.ownerDid,
-        workDir: this.options.workDir,
-        acquire: this.options.acquireEnboxHandle,
-        verifyDeviceDelegate: async () => ({ valid: false, reason: 'unreachable' }),
-        probeRecordVersion: async () => ({ status: 'unreachable' }),
-      });
-    } else {
-      throw new ConfidentialSecurityError('No confidential DWN backend configured.', 'DWN_BACKEND_MISSING', 500);
-    }
-    await this.dwnBackend.initializeSession(credentials);
+    this.dwnBackend = backend;
 
     this.coordinator = new ConfidentialWorkerCoordinator({
       ownerDid: this.ownerDid,

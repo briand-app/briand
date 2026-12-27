@@ -762,7 +762,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     dwnBackend,
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
-      braveApiKey = ready.braveApiKey?.trim() || undefined;
+      const nextBraveKey = ready.braveApiKey?.trim();
+      if (nextBraveKey) {
+        braveApiKey = nextBraveKey;
+      }
     },
     getAuthorizedModules: () => currentAllowed,
     onEncryptedRpc: async (req: EncryptedRpcRequest): Promise<EncryptedRpcResponse> => {
