@@ -10,6 +10,7 @@ import { isConfidentialMode } from './confidential/config';
 import { confidentialTransport } from './confidential/transport';
 import {
   clearCachedWorkspaceUserKey,
+  clearSharedCollectionState,
   detectStandardSharedCollections,
   ensureWorkspaceUserKey,
   getActiveInternalWorkspaceBundle,
@@ -37,10 +38,19 @@ export async function openChangeStream(owner: string, signal: AbortSignal): Prom
   if (isConfidentialMode()) {
     const enbox = await browserData.localAccess(owner);
     await ensureInferenceSession(enbox);
-    return confidentialTransport.openEncryptedChangeStream(owner, signal, async opts => {
+    const getUserKey = async (opts?: { forceRemoteRefresh?: boolean }) => {
       const api = await browserData.access(owner);
       return ensureWorkspaceUserKey(api, owner, opts);
-    });
+    };
+    const response = await confidentialTransport.openEncryptedChangeStream(owner, signal, getUserKey);
+    if (response.status === 401 && !signal.aborted) {
+      void response.body?.cancel().catch(() => {});
+      clearInferenceSessionToken();
+      retrySignInNow();
+      await ensureInferenceSession(enbox);
+      return confidentialTransport.openEncryptedChangeStream(owner, signal, getUserKey);
+    }
+    return response;
   }
   return gatewayFetch(
     '/background/stream',
@@ -132,6 +142,7 @@ class BrowserBackgroundClient {
       if (owner !== this.snapshot.owner) {
         if (this.snapshot.owner) {
           clearCachedWorkspaceUserKey(this.snapshot.owner);
+          clearSharedCollectionState();
           if (isConfidentialMode()) {
             confidentialTransport.clearPausedCheckpoints();
             confidentialTransport.close(true);
@@ -162,6 +173,7 @@ class BrowserBackgroundClient {
     )
       return;
     if (
+      !isConfidentialMode() &&
       !modules.length &&
       this.snapshot.owner === owner &&
       this.snapshot.phase === 'ready' &&
@@ -214,7 +226,7 @@ class BrowserBackgroundClient {
               return;
             }
             // First ensure local wallet grants for any requested collections.
-            const api = await browserData.access(owner);
+            let activeApi = await browserData.access(owner);
             assertActive();
             let missing = requested.length ? [...new Set(requested)] : [];
             if (missing.length && !authorizedMissing) {
@@ -233,24 +245,26 @@ class BrowserBackgroundClient {
                 );
                 await browserData.connect(bundles, false, access);
                 authorizedMissing = true;
+                activeApi = await browserData.access(owner);
               }
             }
             assertActive();
-            void detectStandardSharedCollections(api, owner, requested).catch(() => {});
+            void detectStandardSharedCollections(activeApi, owner, requested).catch(() => {});
             const enbox = await browserData.localAccess(owner);
             await ensureInferenceSession(enbox);
             assertActive();
             setStage('starting_workspace');
             const getCredentialsToSeal = async () => {
               setStage('securing_connection');
-              const userKeyEntry = await ensureWorkspaceUserKey(api, owner);
+              const freshApi = await browserData.access(owner);
+              const userKeyEntry = await ensureWorkspaceUserKey(freshApi, owner);
               const grantGeneration = Date.now();
               const delegatedDwnSession = await browserData.exportDelegatedSessionPayload(owner);
               return {
                 delegatedDwnSession,
                 userKey: userKeyEntry.record,
                 grantGeneration,
-                delegateDid: api.delegateDid,
+                delegateDid: freshApi.delegateDid,
               };
             };
             const connectOrRefresh = async () => {

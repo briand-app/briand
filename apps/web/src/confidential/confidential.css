@@ -193,6 +193,14 @@
 }
 
 @media (max-width: 760px) {
+  .confidential-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: calc(56px + env(safe-area-inset-top));
+    width: auto;
+  }
+
   .paused-checkpoints-banner {
     padding: 10px 14px;
     font-size: 13px;

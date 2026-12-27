@@ -1,7 +1,10 @@
+import { useSyncExternalStore } from 'react';
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import { ConfidentialBadge } from '../confidential/ConfidentialBadge';
 import { PausedCheckpointsBanner } from '../confidential/PausedCheckpointsBanner';
+import { confidentialTransport } from '../confidential/transport';
+import { dismissStaleReviewNotice, getStaleReviewNotice, subscribeStaleReviewNotice } from '../inbox/review-store';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
@@ -17,6 +20,30 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
   const showThread = nav.workspaceView === 'chat' && (!!chat.selected || hasDetails);
   const searchable = ownerDid && session.dataReady && nav.workspaceView !== 'search';
   const overCoast = searchable && nav.workspaceView === 'chat' && !showThread;
+  const staleReviewNotice = useSyncExternalStore(
+    subscribeStaleReviewNotice,
+    getStaleReviewNotice,
+    getStaleReviewNotice,
+  );
+
+  const handleRetryPausedCheckpoints = async (items: readonly Record<string, unknown>[]) => {
+    const permissionModules = [
+      ...new Set(
+        items
+          .filter(item => (item.state ?? item.status ?? item.outcome) === 'paused_permission')
+          .map(item => (typeof item.module === 'string' && item.module ? item.module : undefined))
+          .filter((uri): uri is string => uri !== undefined),
+      ),
+    ];
+    if (permissionModules.length > 0) {
+      await browserBackground.authorize(permissionModules, true);
+    } else {
+      await browserBackground.sync();
+    }
+    if (ownerDid) {
+      await confidentialTransport.reconcilePendingCheckpoints(ownerDid);
+    }
+  };
 
   return (
     <>
@@ -143,7 +170,20 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
         </div>
       )}
 
-      <PausedCheckpointsBanner onRetry={() => void browserBackground.sync().catch(() => {})} />
+      <PausedCheckpointsBanner onRetry={items => void handleRetryPausedCheckpoints(items).catch(() => {})} />
+
+      {staleReviewNotice && (
+        <div className="paused-checkpoints-banner" role="alert" data-testid="stale-review-notice">
+          <span className="paused-checkpoints-message">
+            <span>{staleReviewNotice}</span>
+          </span>
+          <div className="paused-checkpoints-actions">
+            <button type="button" className="button ghost small" onClick={dismissStaleReviewNotice}>
+              <X size={13} aria-hidden="true" /> Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {session.tenantInactive && (
         <div className="error-banner page-banner" role="alert">

@@ -12,7 +12,6 @@ import {
   QUEUE_ENVELOPE_VERSION,
   QueueKeyMismatchError,
   RPC_CHUNK_PLAINTEXT_BYTES,
-  computeDeviceJoinKUserProof,
   createConfidentialChannel,
   decryptQueueEnvelope,
   encryptQueueEnvelope,
@@ -437,12 +436,6 @@ export class ConfidentialTransport {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
-  private pendingJoin?: {
-    requestId: string;
-    resolve: (reply: Record<string, unknown>) => void;
-    reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  };
   private eventListeners = new Set<(event: { topic: string; detail?: unknown }) => void>();
   private closeListeners = new Set<(owner?: string) => void>();
   private pausedCheckpointListeners = new Set<(items: Array<Record<string, unknown>>) => void>();
@@ -453,6 +446,8 @@ export class ConfidentialTransport {
   private readonly resumeRetryDelayMs: number;
   private recvQueue: Promise<void> = Promise.resolve();
   private sendChain: Promise<void> = Promise.resolve();
+  private attemptGen = 0;
+  private activeHandshakeAbort?: AbortController;
 
   constructor(deps: ConfidentialTransportDeps = {}) {
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
@@ -570,11 +565,18 @@ export class ConfidentialTransport {
     const url = this.relayUrl(apiPath);
     const method = (init.method ?? 'GET').toUpperCase();
     assertConfidentialUrlAllowed(url, method);
+    const normalizedPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+    const isV1 = normalizedPath.startsWith('/v1/');
     const headers = new Headers(init.headers);
     for (const [key, value] of Object.entries(this.authHeadersProvider())) {
+      if (isV1 && key.toLowerCase() === 'x-enbox-owner') continue;
       if (!headers.has(key)) headers.set(key, value);
     }
-    if (expectedOwner && !apiPath.startsWith('/v1/')) headers.set('X-Enbox-Owner', expectedOwner);
+    if (isV1) {
+      headers.delete('X-Enbox-Owner');
+    } else if (expectedOwner) {
+      headers.set('X-Enbox-Owner', expectedOwner);
+    }
     return this.fetchImpl(url, {
       credentials: getConfidentialApiOrigin() ? 'omit' : 'same-origin',
       ...init,
@@ -687,30 +689,51 @@ export class ConfidentialTransport {
     if (typeof reply.keyLockerOptOut === 'boolean') {
       writeStoredKeyLockerOptOut(ownerDid, reply.keyLockerOptOut);
     }
+    void this.reconcilePendingCheckpoints(ownerDid).catch(() => {});
     return reply;
   }
 
-  private async fetchPendingCheckpoints(ownerDid: string): Promise<Array<Record<string, unknown>>> {
+  private async fetchPendingCheckpoints(ownerDid: string): Promise<EncryptedQueueEnvelope[]> {
     try {
       const response = await this.relayFetch('/v1/queue/jobs?hasCheckpoint=1', {}, ownerDid);
       if (!response.ok) return [];
       const body = (await response.json().catch(() => ({}))) as { jobs?: unknown };
       if (!Array.isArray(body.jobs)) return [];
-      const items: Array<Record<string, unknown>> = [];
+      const envelopes: EncryptedQueueEnvelope[] = [];
       for (const entry of body.jobs) {
         if (!entry || typeof entry !== 'object') continue;
-        const job = entry as { jobId?: unknown; checkpoint_ct?: unknown; checkpointSeq?: unknown };
-        if (!job.checkpoint_ct || typeof job.checkpoint_ct !== 'object') continue;
-        items.push({
-          ...(typeof job.jobId === 'string' ? { jobId: job.jobId } : {}),
-          ...(typeof job.checkpointSeq === 'number' ? { checkpointSeq: job.checkpointSeq } : {}),
-          checkpoint_ct: job.checkpoint_ct,
-        });
+        const ct = (entry as { checkpoint_ct?: unknown }).checkpoint_ct;
+        if (!ct || typeof ct !== 'object') continue;
+        const candidate = ct as Partial<EncryptedQueueEnvelope>;
+        if (
+          typeof candidate.workspace === 'string' &&
+          typeof candidate.jobId === 'string' &&
+          typeof candidate.keyId === 'string' &&
+          typeof candidate.field === 'string' &&
+          typeof candidate.direction === 'string' &&
+          typeof candidate.nonce === 'string' &&
+          typeof candidate.ciphertext === 'string' &&
+          candidate.version === QUEUE_ENVELOPE_VERSION
+        ) {
+          envelopes.push(candidate as EncryptedQueueEnvelope);
+        }
       }
-      return items;
+      return envelopes;
     } catch {
       return [];
     }
+  }
+
+  async reconcilePendingCheckpoints(ownerDid: string): Promise<void> {
+    const ws = this.ws;
+    const channel = this.channel;
+    const activeSessionId = this.sessionId;
+    if (!ws || !channel || !activeSessionId || !this.isSessionOpen(ownerDid)) return;
+    const envelopes = await this.fetchPendingCheckpoints(ownerDid);
+    if (envelopes.length === 0 || !this.isSessionOpen(ownerDid) || this.ws !== ws || this.channel !== channel) return;
+    await this.sealAndSend(ws, channel, activeSessionId, this.connectionId || this.deviceId, 'reconcile_checkpoints', {
+      envelopes,
+    });
   }
 
   private async probeSessionStatus(
@@ -812,6 +835,16 @@ export class ConfidentialTransport {
     forceNew = false,
     hasRetriedFresh = false,
   ): Promise<ConfidentialSessionInitResult> {
+    this.activeHandshakeAbort?.abort();
+    const handshakeAbort = new AbortController();
+    this.activeHandshakeAbort = handshakeAbort;
+    const gen = ++this.attemptGen;
+    const assertCurrent = () => {
+      if (gen !== this.attemptGen || handshakeAbort.signal.aborted) {
+        throw new Error('Private workspace connection attempt was superseded.');
+      }
+    };
+
     this.owner = ownerDid;
     verificationStore.publish({ phase: 'verifying' });
     const releaseWakeLock = acquireScreenWakeLock();
@@ -820,6 +853,7 @@ export class ConfidentialTransport {
 
     try {
       let session = await this.allocateOrResumeSession(ownerDid, !forceNew, forceNew);
+      assertCurrent();
       let deadlineAt = Date.now() + HANDSHAKE_TIMEOUT_MS;
       let reallocated = false;
 
@@ -900,17 +934,20 @@ export class ConfidentialTransport {
           if (!(err instanceof HandshakeWsClosedError)) {
             throw err;
           }
+          assertCurrent();
 
           // Pause while tab/device is asleep so hidden time never triggers a false Retry failure.
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
             const hiddenStart = Date.now();
             await waitUntilDocumentVisible();
+            assertCurrent();
             deadlineAt += Date.now() - hiddenStart;
           } else {
             const delayMs = Math.min(this.resumeRetryDelayMs, Math.max(0, deadlineAt - Date.now()));
             if (delayMs > 0) {
               await new Promise(resolve => setTimeout(resolve, delayMs));
             }
+            assertCurrent();
           }
 
           if (Date.now() >= deadlineAt) {
@@ -918,6 +955,7 @@ export class ConfidentialTransport {
           }
 
           const status = await this.probeSessionStatus(ownerDid, session.sessionId);
+          assertCurrent();
           if (status.kind === 'live') {
             session = {
               sessionId: session.sessionId,
@@ -943,6 +981,7 @@ export class ConfidentialTransport {
       }
 
       const sessionId = session.sessionId;
+      assertCurrent();
       const evidencePayload = (evidenceMsg.evidence ?? evidenceMsg) as AttestationEvidenceBundle;
       const verified = await verifyWorkerAttestation({
         evidence: evidencePayload,
@@ -953,6 +992,7 @@ export class ConfidentialTransport {
         expectedChannel: getExpectedReleaseChannel(),
         requireCcel: true,
       });
+      assertCurrent();
       if (!verified.ok) {
         stopAttemptPing();
         clearSavedConfidentialSession(ownerDid);
@@ -968,6 +1008,7 @@ export class ConfidentialTransport {
         localPrivateKey: browserKeys.privateKey,
         isInitiator: true,
       });
+      assertCurrent();
 
       this.sessionId = sessionId;
       this.ws = ws;
@@ -984,11 +1025,14 @@ export class ConfidentialTransport {
         type: 'ciphertext_frame';
         frame: ConfidentialChannelFrame;
       }>(ws, msg => msg?.type === 'ciphertext_frame' && msg?.frame, HANDSHAKE_TIMEOUT_MS);
+      peerConfirmPromise.catch(() => {});
       await this.sealAndSend(ws, channel, sessionId, this.connectionId, 'confirm', {
         confirmTag: await channel.confirmTag(),
       });
       const peerConfirmMsg = await peerConfirmPromise;
+      assertCurrent();
       const openedConfirm = await channel.openFrame<{ confirmTag?: string }>(peerConfirmMsg.frame);
+      assertCurrent();
       if (
         openedConfirm.type !== 'confirm' ||
         typeof openedConfirm.payload?.confirmTag !== 'string' ||
@@ -1009,9 +1053,11 @@ export class ConfidentialTransport {
 
       // Fetch pending encrypted write checkpoints before sealing credentials so worker can reconcile on reconnect.
       const pendingCheckpoints = await this.fetchPendingCheckpoints(ownerDid);
+      assertCurrent();
 
       // Silently HPKE-seal delegated DWN session + singleton K_user directly to verified PK_W.
       const creds = await getCredentialsToSeal();
+      assertCurrent();
       const rawScopeProtocols = (creds.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
       const allowedProtocols =
         Array.isArray(rawScopeProtocols) &&
@@ -1028,6 +1074,7 @@ export class ConfidentialTransport {
         ...(allowedProtocols ? { allowedProtocols } : {}),
         ...(pendingCheckpoints.length > 0 ? { pendingCheckpoints } : {}),
       });
+      assertCurrent();
 
       try {
         const initReply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
@@ -1038,6 +1085,7 @@ export class ConfidentialTransport {
           },
           60_000,
         );
+        assertCurrent();
         if (Array.isArray(initReply.modules)) {
           this.authorizedModules = [...initReply.modules];
         }
@@ -1049,49 +1097,13 @@ export class ConfidentialTransport {
         }
         return initReply;
       } catch (sealErr) {
+        assertCurrent();
         const sealStatus = (sealErr as { status?: number })?.status;
         const sealCode = (sealErr as { code?: string })?.code;
         if (sealStatus !== 409 && sealCode !== 'ALREADY_BOUND') {
           throw sealErr;
         }
-        const delegateDid =
-          creds.delegateDid ??
-          (creds.delegatedDwnSession as { delegatePortableDid?: { uri?: string } })?.delegatePortableDid?.uri;
-        if (delegateDid) {
-          try {
-            const rawKUser = fromBase64Url(creds.userKey.kUser);
-            let kUserProof: string;
-            try {
-              kUserProof = await computeDeviceJoinKUserProof(rawKUser, {
-                sessionId,
-                deviceId: this.connectionId,
-                challengeB,
-                pkB: binding.pkB,
-                pkW: binding.pkW,
-                delegateDid,
-              });
-            } finally {
-              rawKUser.fill(0);
-            }
-            const joinReply = await this.sendDeviceJoin(ws, channel, sessionId, {
-              deviceId: this.connectionId,
-              ownerDid,
-              delegateDid,
-              keyId: creds.userKey.keyId,
-              kUserProof,
-              delegatedDwnSession: creds.delegatedDwnSession,
-              allowedProtocols: allowedProtocols ?? [],
-              peerTimeSeconds: Math.floor(Date.now() / 1000),
-            });
-            const joinedModules = Array.isArray(joinReply.modules)
-              ? (joinReply.modules as string[])
-              : (allowedProtocols ?? []);
-            this.authorizedModules = [...joinedModules];
-            return { ready: true, modules: [...joinedModules] };
-          } catch {
-            // Fall through to transparent single fresh warm-VM retry below.
-          }
-        }
+        // On 409 ALREADY_BOUND the worker channel may already be zeroized; go straight to a fresh warm VM.
         if (!forceNew && !hasRetriedFresh) {
           clearSavedConfidentialSession(ownerDid);
           this.close(false);
@@ -1106,18 +1118,23 @@ export class ConfidentialTransport {
       } catch {
         /* ignore close errors */
       }
-      const current = verificationStore.getSnapshot();
-      if (current.phase !== 'failed') {
-        verificationStore.publish({
-          phase: 'failed',
-          sessionId: this.sessionId,
-          error: err instanceof Error ? err.message : 'Private workspace verification failed.',
-          errorCode: (err as { code?: string })?.code ?? 'HANDSHAKE_FAILED',
-        });
+      if (gen === this.attemptGen) {
+        const current = verificationStore.getSnapshot();
+        if (current.phase !== 'failed') {
+          verificationStore.publish({
+            phase: 'failed',
+            sessionId: this.sessionId,
+            error: err instanceof Error ? err.message : 'Private workspace verification failed.',
+            errorCode: (err as { code?: string })?.code ?? 'HANDSHAKE_FAILED',
+          });
+        }
+        this.close(false);
       }
-      this.close(false);
       throw err;
     } finally {
+      if (this.activeHandshakeAbort === handshakeAbort) {
+        this.activeHandshakeAbort = undefined;
+      }
       releaseWakeLock();
     }
   }
@@ -1161,132 +1178,9 @@ export class ConfidentialTransport {
         const frame =
           parsed.type === 'ciphertext_frame' ? parsed.frame : (parsed as unknown as ConfidentialChannelFrame);
         if (!frame || typeof frame !== 'object' || !('ciphertext' in frame)) return;
+        let opened: { type: string; payload: Record<string, unknown> };
         try {
-          const opened = await channel.openFrame<Record<string, unknown>>(frame);
-          if (opened.type === 'rpc.response') {
-            const response = opened.payload as unknown as EncryptedRpcResponse;
-            const pending = this.pendingRpcs.get(response.requestId);
-            if (pending) {
-              this.pendingRpcs.delete(response.requestId);
-              clearTimeout(pending.timer);
-              pending.resolve(response);
-            }
-          } else if (opened.type === 'rpc.response.chunk') {
-            const chunk = opened.payload as {
-              requestId?: unknown;
-              chunkIndex?: unknown;
-              totalChunks?: unknown;
-              data?: unknown;
-            };
-            const reqId = typeof chunk.requestId === 'string' ? chunk.requestId : '';
-            const idx = chunk.chunkIndex;
-            const total = chunk.totalChunks;
-            const data = chunk.data;
-            if (
-              !reqId ||
-              typeof data !== 'string' ||
-              typeof total !== 'number' ||
-              !Number.isInteger(total) ||
-              total < 1 ||
-              typeof idx !== 'number' ||
-              !Number.isInteger(idx) ||
-              idx < 0 ||
-              idx >= total
-            ) {
-              return;
-            }
-            let entry = this.responseChunks.get(reqId);
-            if (!entry) {
-              const timer = setTimeout(() => {
-                this.responseChunks.delete(reqId);
-              }, RPC_TIMEOUT_MS);
-              entry = {
-                totalChunks: total,
-                parts: new Array<string | undefined>(total),
-                receivedCount: 0,
-                totalBytes: 0,
-                timer,
-              };
-              this.responseChunks.set(reqId, entry);
-            }
-            if (entry.totalChunks !== total || entry.parts[idx] !== undefined) return;
-            entry.totalBytes += utf8Encoder.encode(data).byteLength;
-            if (entry.totalBytes > MAX_RPC_REASSEMBLED_BYTES) {
-              clearTimeout(entry.timer);
-              this.responseChunks.delete(reqId);
-              const pending = this.pendingRpcs.get(reqId);
-              if (pending) {
-                this.pendingRpcs.delete(reqId);
-                clearTimeout(pending.timer);
-                pending.reject(new Error('Encrypted response exceeded maximum allowed size (8 MiB).'));
-              }
-              return;
-            }
-            entry.parts[idx] = data;
-            entry.receivedCount += 1;
-            if (entry.receivedCount === entry.totalChunks) {
-              clearTimeout(entry.timer);
-              this.responseChunks.delete(reqId);
-              const response = JSON.parse(entry.parts.join('')) as EncryptedRpcResponse;
-              const pending = this.pendingRpcs.get(reqId);
-              if (pending) {
-                this.pendingRpcs.delete(reqId);
-                clearTimeout(pending.timer);
-                pending.resolve(response);
-              }
-            }
-          } else if (opened.type === 'session.ready') {
-            const requestId = String(opened.payload.requestId ?? '');
-            const pending = this.pendingRpcs.get(requestId);
-            if (pending) {
-              this.pendingRpcs.delete(requestId);
-              clearTimeout(pending.timer);
-              pending.resolve({ requestId, status: 200, body: opened.payload });
-            }
-          } else if (opened.type === 'checkpoint_reconciled') {
-            const outcomes = Array.isArray(opened.payload.outcomes)
-              ? (opened.payload.outcomes as Array<Record<string, unknown>>)
-              : [];
-            const paused = outcomes.filter(item => {
-              const status =
-                typeof item.status === 'string' ? item.status : typeof item.outcome === 'string' ? item.outcome : '';
-              return status.startsWith('paused_');
-            });
-            if (paused.length > 0 || this.pausedCheckpoints.length > 0) {
-              this.pausedCheckpoints = paused;
-              for (const listener of this.pausedCheckpointListeners) listener([...paused]);
-            }
-            for (const listener of this.eventListeners) {
-              listener({ topic: 'checkpoints', detail: opened.payload });
-            }
-          } else if (opened.type === 'join_accepted' || opened.type === 'join_rejected') {
-            const reqId = typeof opened.payload.requestId === 'string' ? opened.payload.requestId : undefined;
-            const pendingJoin = this.pendingJoin;
-            if (pendingJoin && (!reqId || reqId === pendingJoin.requestId)) {
-              this.pendingJoin = undefined;
-              clearTimeout(pendingJoin.timer);
-              if (opened.type === 'join_accepted') {
-                pendingJoin.resolve(opened.payload);
-              } else {
-                const code = typeof opened.payload.code === 'string' ? opened.payload.code : 'JOIN_REJECTED';
-                const err = new Error(
-                  typeof opened.payload.error === 'string' && opened.payload.error
-                    ? opened.payload.error
-                    : `Could not join existing private workspace (${code}).`,
-                ) as Error & { code?: string };
-                err.code = code;
-                pendingJoin.reject(err);
-              }
-            }
-          } else if (opened.type === 'event') {
-            const topic = String(opened.payload.topic ?? '');
-            if (topic) {
-              for (const listener of this.eventListeners) listener({ topic, detail: opened.payload.detail });
-            }
-          } else if (opened.type === 'shared.collection') {
-            const mod = String(opened.payload.module ?? '');
-            if (mod) markCollectionSharedWithStandard(mod, opened.payload.shared === true);
-          }
+          opened = await channel.openFrame<Record<string, unknown>>(frame);
         } catch {
           // Sequence, direction, or AEAD failure terminates the compromised channel immediately.
           if (this.owner === ownerDid) {
@@ -1299,6 +1193,150 @@ export class ConfidentialTransport {
           }
           this.close(false);
           this.notifyClose(ownerDid);
+          return;
+        }
+        if (opened.type === 'rpc.response') {
+          const response = opened.payload as unknown as EncryptedRpcResponse;
+          const pending = this.pendingRpcs.get(response.requestId);
+          if (pending) {
+            this.pendingRpcs.delete(response.requestId);
+            clearTimeout(pending.timer);
+            pending.resolve(response);
+          }
+        } else if (opened.type === 'rpc.response.chunk') {
+          const chunk = opened.payload as {
+            requestId?: unknown;
+            chunkIndex?: unknown;
+            totalChunks?: unknown;
+            data?: unknown;
+          };
+          const reqId = typeof chunk.requestId === 'string' ? chunk.requestId : '';
+          const idx = chunk.chunkIndex;
+          const total = chunk.totalChunks;
+          const data = chunk.data;
+          if (
+            !reqId ||
+            typeof data !== 'string' ||
+            typeof total !== 'number' ||
+            !Number.isInteger(total) ||
+            total < 1 ||
+            typeof idx !== 'number' ||
+            !Number.isInteger(idx) ||
+            idx < 0 ||
+            idx >= total
+          ) {
+            return;
+          }
+          let entry = this.responseChunks.get(reqId);
+          if (!entry) {
+            const timer = setTimeout(() => {
+              this.responseChunks.delete(reqId);
+            }, RPC_TIMEOUT_MS);
+            entry = {
+              totalChunks: total,
+              parts: new Array<string | undefined>(total),
+              receivedCount: 0,
+              totalBytes: 0,
+              timer,
+            };
+            this.responseChunks.set(reqId, entry);
+          }
+          if (entry.totalChunks !== total || entry.parts[idx] !== undefined) return;
+          entry.totalBytes += utf8Encoder.encode(data).byteLength;
+          if (entry.totalBytes > MAX_RPC_REASSEMBLED_BYTES) {
+            clearTimeout(entry.timer);
+            this.responseChunks.delete(reqId);
+            const pending = this.pendingRpcs.get(reqId);
+            if (pending) {
+              this.pendingRpcs.delete(reqId);
+              clearTimeout(pending.timer);
+              pending.reject(new Error('Encrypted response exceeded maximum allowed size (8 MiB).'));
+            }
+            return;
+          }
+          entry.parts[idx] = data;
+          entry.receivedCount += 1;
+          if (entry.receivedCount === entry.totalChunks) {
+            clearTimeout(entry.timer);
+            this.responseChunks.delete(reqId);
+            const pending = this.pendingRpcs.get(reqId);
+            try {
+              const response = JSON.parse(entry.parts.join('')) as EncryptedRpcResponse;
+              if (pending) {
+                this.pendingRpcs.delete(reqId);
+                clearTimeout(pending.timer);
+                pending.resolve(response);
+              }
+            } catch (parseErr) {
+              if (pending) {
+                this.pendingRpcs.delete(reqId);
+                clearTimeout(pending.timer);
+                pending.reject(
+                  parseErr instanceof Error ? parseErr : new Error('Malformed chunked encrypted response.'),
+                );
+              }
+            }
+          }
+        } else if (opened.type === 'session.ready') {
+          const requestId = String(opened.payload.requestId ?? '');
+          const pending = this.pendingRpcs.get(requestId);
+          if (pending) {
+            this.pendingRpcs.delete(requestId);
+            clearTimeout(pending.timer);
+            pending.resolve({ requestId, status: 200, body: opened.payload });
+          }
+        } else if (opened.type === 'checkpoint_reconciled') {
+          const outcomes = Array.isArray(opened.payload.outcomes)
+            ? (opened.payload.outcomes as Array<Record<string, unknown>>)
+            : [];
+          const paused = outcomes.filter(item => {
+            const state =
+              typeof item.state === 'string'
+                ? item.state
+                : typeof item.status === 'string'
+                  ? item.status
+                  : typeof item.outcome === 'string'
+                    ? item.outcome
+                    : '';
+            return state.startsWith('paused_');
+          });
+          if (paused.length > 0 || this.pausedCheckpoints.length > 0) {
+            this.pausedCheckpoints = paused;
+            for (const listener of this.pausedCheckpointListeners) {
+              try {
+                listener([...paused]);
+              } catch {
+                /* Isolate listener errors so active TDX session stays healthy. */
+              }
+            }
+          }
+          for (const listener of this.eventListeners) {
+            try {
+              listener({ topic: 'checkpoints', detail: opened.payload });
+            } catch {
+              /* Isolate listener errors so active TDX session stays healthy. */
+            }
+          }
+        } else if (opened.type === 'event') {
+          const topic = String(opened.payload.topic ?? '');
+          if (topic) {
+            for (const listener of this.eventListeners) {
+              try {
+                listener({ topic, detail: opened.payload.detail });
+              } catch {
+                /* Isolate listener errors so active TDX session stays healthy. */
+              }
+            }
+          }
+        } else if (opened.type === 'shared.collection') {
+          const mod = String(opened.payload.module ?? '');
+          if (mod) {
+            try {
+              markCollectionSharedWithStandard(mod, opened.payload.shared === true);
+            } catch {
+              /* Isolate listener errors so active TDX session stays healthy. */
+            }
+          }
         }
       });
     };
@@ -1310,7 +1348,8 @@ export class ConfidentialTransport {
       this.notifyClose(closedOwner);
     };
 
-    const onPageHide = () => {
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) return;
       if (this.ws === ws && ws.readyState === WS_OPEN && this.sessionId) {
         try {
           ws.send(
@@ -1324,6 +1363,7 @@ export class ConfidentialTransport {
         } catch {
           /* Best-effort detach hint; worker finishes accepted jobs either way. */
         }
+        this.close(false);
       }
     };
 
@@ -1333,32 +1373,6 @@ export class ConfidentialTransport {
       window.addEventListener('pagehide', onPageHide);
       this.cleanupPageHide = () => window.removeEventListener('pagehide', onPageHide);
     }
-  }
-
-  private sendDeviceJoin(
-    ws: WebSocketLike,
-    channel: ConfidentialChannel,
-    sessionId: string,
-    payload: Record<string, unknown>,
-    timeoutMs = 30_000,
-  ): Promise<Record<string, unknown>> {
-    const requestId = crypto.randomUUID();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pendingJoin?.requestId === requestId) this.pendingJoin = undefined;
-        reject(new Error('Timed out waiting for workspace device join approval.'));
-      }, timeoutMs);
-      this.pendingJoin = { requestId, resolve, reject, timer };
-      void this.sealAndSend(ws, channel, sessionId, this.connectionId || this.deviceId, 'device_join', {
-        ...payload,
-        requestId,
-      }).catch(err => {
-        if (this.pendingJoin?.requestId !== requestId) return;
-        this.pendingJoin = undefined;
-        clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      });
-    });
   }
 
   private sendChannelRpc<T>(
@@ -1412,6 +1426,9 @@ export class ConfidentialTransport {
 
   /** Sends an arbitrary Briand API call encrypted inside the verified TDX channel. */
   async encryptedFetch(apiPath: string, init: RequestInit = {}, timeoutMs = RPC_TIMEOUT_MS): Promise<Response> {
+    if (init.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
     const channel = this.channel;
     const ws = this.ws;
     if (!channel || !ws || ws.readyState !== WS_OPEN) {
@@ -1524,6 +1541,9 @@ export class ConfidentialTransport {
     });
 
     const responseHeaders = new Headers(rpcResponse.headers ?? {});
+    if (rpcResponse.status === 204 || rpcResponse.status === 205 || rpcResponse.status === 304) {
+      return new Response(null, { status: rpcResponse.status, headers: responseHeaders });
+    }
     if (rpcResponse.bodyBase64 !== undefined) {
       const bytes = bytesFromBase64(rpcResponse.bodyBase64);
       return new Response(bytes as BodyInit, { status: rpcResponse.status, headers: responseHeaders });
@@ -1590,13 +1610,34 @@ export class ConfidentialTransport {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const upstreamReader = upstream.body.getReader();
+    let closed = false;
+    let stopUnsub = () => {};
+    let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+    const cleanupStream = () => {
+      if (closed) return;
+      closed = true;
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = undefined;
+      }
+      stopUnsub();
+    };
 
     const stream = new ReadableStream<Uint8Array>({
       start: async controller => {
-        const pushFrame = (event: string, data: unknown) => {
-          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        const safeEnqueue = (chunk: string) => {
+          if (closed || signal.aborted) return;
+          try {
+            controller.enqueue(encoder.encode(chunk));
+          } catch {
+            /* stream already closed */
+          }
         };
-        const stopUnsub = this.subscribeEvents(ev => {
+        const pushFrame = (event: string, data: unknown) => {
+          safeEnqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        stopUnsub = this.subscribeEvents(ev => {
           pushFrame('change', { topic: ev.topic, ...(ev.detail && typeof ev.detail === 'object' ? ev.detail : {}) });
         });
         let readySent = false;
@@ -1606,51 +1647,64 @@ export class ConfidentialTransport {
           pushFrame('ready', { encrypted: true });
         };
         pushReady();
+        keepaliveTimer = setInterval(() => {
+          safeEnqueue(': keepalive\n\n');
+        }, 25_000);
         let buffer = '';
         try {
           for (;;) {
             const { value, done } = await upstreamReader.read();
-            if (done || signal.aborted) break;
+            if (done || closed || signal.aborted) break;
             buffer += decoder.decode(value, { stream: true });
             for (let end = buffer.indexOf('\n\n'); end >= 0; end = buffer.indexOf('\n\n')) {
               const frame = buffer.slice(0, end);
               buffer = buffer.slice(end + 2);
+              if (frame.trimStart().startsWith(':')) {
+                safeEnqueue(': keepalive\n\n');
+                continue;
+              }
               const event = /^event: (.+)$/m.exec(frame)?.[1];
               const data = /^data: (.+)$/m.exec(frame)?.[1];
               if (event === 'ready') {
                 pushReady();
+              } else if (event === 'ping' || event === 'keepalive') {
+                safeEnqueue(': keepalive\n\n');
               } else if (event === 'job_event' && data) {
-                const payload = JSON.parse(data) as {
-                  jobId?: string;
-                  envelope?: EncryptedQueueEnvelope;
-                };
-                const envelope = payload.envelope;
-                if (!envelope) continue;
-                let decrypted: { topic?: string; [key: string]: unknown } | undefined;
                 try {
-                  const key = await getUserKey();
-                  decrypted = await decryptQueueEnvelope(key.rawBytes, envelope, {
-                    workspace: opaqueWorkspace,
-                    jobId: payload.jobId ?? envelope.jobId,
-                    keyId: key.record.keyId,
-                    field: envelope.field,
-                    direction: envelope.direction,
-                    version: QUEUE_ENVELOPE_VERSION,
-                  });
-                } catch (err) {
-                  if (err instanceof QueueKeyMismatchError) {
-                    const refreshed = await getUserKey({ forceRemoteRefresh: true });
-                    decrypted = await decryptQueueEnvelope(refreshed.rawBytes, envelope, {
+                  const payload = JSON.parse(data) as {
+                    jobId?: string;
+                    envelope?: EncryptedQueueEnvelope;
+                  };
+                  const envelope = payload.envelope;
+                  if (!envelope) continue;
+                  let decrypted: { topic?: string; [key: string]: unknown } | undefined;
+                  try {
+                    const key = await getUserKey();
+                    decrypted = await decryptQueueEnvelope(key.rawBytes, envelope, {
                       workspace: opaqueWorkspace,
                       jobId: payload.jobId ?? envelope.jobId,
-                      keyId: refreshed.record.keyId,
+                      keyId: key.record.keyId,
                       field: envelope.field,
                       direction: envelope.direction,
                       version: QUEUE_ENVELOPE_VERSION,
                     });
+                  } catch (err) {
+                    if (err instanceof QueueKeyMismatchError) {
+                      const refreshed = await getUserKey({ forceRemoteRefresh: true });
+                      decrypted = await decryptQueueEnvelope(refreshed.rawBytes, envelope, {
+                        workspace: opaqueWorkspace,
+                        jobId: payload.jobId ?? envelope.jobId,
+                        keyId: refreshed.record.keyId,
+                        field: envelope.field,
+                        direction: envelope.direction,
+                        version: QUEUE_ENVELOPE_VERSION,
+                      });
+                    }
                   }
+                  if (decrypted?.topic) pushFrame('change', decrypted);
+                } catch {
+                  /* Ignore malformed or undecryptable SSE frames so live stream survives. */
                 }
-                if (decrypted?.topic) pushFrame('change', decrypted);
               } else if (event === 'job_state' || event === 'job_deleted' || event === 'queue_purged') {
                 pushFrame('change', { topic: 'jobs' });
               }
@@ -1659,7 +1713,7 @@ export class ConfidentialTransport {
         } catch {
           /* Stream aborted or disconnected; ChangeStream handles reconnect. */
         } finally {
-          stopUnsub();
+          cleanupStream();
           try {
             controller.close();
           } catch {
@@ -1668,6 +1722,7 @@ export class ConfidentialTransport {
         }
       },
       cancel: () => {
+        cleanupStream();
         void upstreamReader.cancel().catch(() => {});
       },
     });
@@ -1692,12 +1747,18 @@ export class ConfidentialTransport {
   }
 
   async setKeyLockerOptOut(ownerDid: string, optOut: boolean): Promise<boolean> {
+    const prev = readStoredKeyLockerOptOut(ownerDid);
     writeStoredKeyLockerOptOut(ownerDid, optOut);
-    await this.relayJson(
-      '/v1/account/key-locker-policy',
-      { method: 'PUT', body: JSON.stringify({ zeroStorageOptOut: optOut }) },
-      ownerDid,
-    );
+    try {
+      await this.relayJson(
+        '/v1/account/key-locker-policy',
+        { method: 'PUT', body: JSON.stringify({ zeroStorageOptOut: optOut }) },
+        ownerDid,
+      );
+    } catch (err) {
+      writeStoredKeyLockerOptOut(ownerDid, prev);
+      throw err;
+    }
     if (this.isSessionOpen(ownerDid)) {
       await this.encryptedFetch('/confidential/key-locker', {
         method: 'PUT',
@@ -1744,6 +1805,9 @@ export class ConfidentialTransport {
   }
 
   close(resetBadge = true): void {
+    this.attemptGen += 1;
+    this.activeHandshakeAbort?.abort();
+    this.activeHandshakeAbort = undefined;
     const ws = this.ws;
     const channel = this.channel;
     const stopPing = this.stopPing;
@@ -1762,11 +1826,6 @@ export class ConfidentialTransport {
       clearTimeout(chunk.timer);
       this.responseChunks.delete(id);
     }
-    if (this.pendingJoin) {
-      clearTimeout(this.pendingJoin.timer);
-      this.pendingJoin.reject(new Error('Private workspace channel closed.'));
-      this.pendingJoin = undefined;
-    }
     for (const [id, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       pending.reject(new Error('Private workspace channel closed.'));
@@ -1778,7 +1837,9 @@ export class ConfidentialTransport {
     } catch {
       /* ignore close errors */
     }
-    if (resetBadge) verificationStore.reset();
+    if (resetBadge || verificationStore.getSnapshot().phase === 'active') {
+      verificationStore.reset();
+    }
   }
 }
 
@@ -1793,17 +1854,19 @@ function waitForWebSocketOpen(ws: WebSocketLike, timeoutMs: number): Promise<voi
       cleanup();
       resolve();
     };
-    const onError = () => {
+    const onClosed = () => {
       cleanup();
-      reject(new Error('Could not connect to private workspace relay.'));
+      reject(new HandshakeWsClosedError('Could not connect to private workspace relay.'));
     };
     const cleanup = () => {
       clearTimeout(timer);
       ws.removeEventListener('open', onOpen);
-      ws.removeEventListener('error', onError);
+      ws.removeEventListener('error', onClosed);
+      ws.removeEventListener('close', onClosed);
     };
     ws.addEventListener('open', onOpen, { once: true });
-    ws.addEventListener('error', onError, { once: true });
+    ws.addEventListener('error', onClosed, { once: true });
+    ws.addEventListener('close', onClosed, { once: true });
   });
 }
 
@@ -1816,6 +1879,9 @@ function waitForAttestationOrTerminal(
     evidence?: AttestationEvidenceBundle;
   } & Partial<AttestationEvidenceBundle>
 > {
+  if (ws.readyState !== WS_OPEN) {
+    return Promise.reject(new HandshakeWsClosedError());
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
@@ -1884,6 +1950,9 @@ function waitForAttestationOrTerminal(
 }
 
 function waitForWsMessage<T>(ws: WebSocketLike, predicate: (msg: any) => boolean, timeoutMs: number): Promise<T> {
+  if (ws.readyState !== WS_OPEN) {
+    return Promise.reject(new Error('Private workspace connection closed before verification completed.'));
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();

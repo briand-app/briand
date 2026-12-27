@@ -38,7 +38,7 @@ export function getActiveInternalWorkspaceBundle(uri: string): ProtocolBundle | 
   if (isConfidentialMode()) {
     return privateInternalWorkspaceBundle(uri) ?? undefined;
   }
-  return internalWorkspaceBundle(uri) ?? privateInternalWorkspaceBundle(uri);
+  return internalWorkspaceBundle(uri);
 }
 
 export function isActiveCoreBriandModule(uri: string): boolean {
@@ -48,6 +48,7 @@ export function isActiveCoreBriandModule(uri: string): boolean {
 
 // Per-owner in-memory cache of the singleton `K_user` record (never persisted to localStorage).
 const cachedUserKeys = new Map<string, { record: WorkspaceUserKeyRecord; rawBytes: Uint8Array }>();
+const inFlightUserKeyLookups = new Map<string, Promise<{ record: WorkspaceUserKeyRecord; rawBytes: Uint8Array }>>();
 
 export function clearCachedWorkspaceUserKey(ownerDid?: string): void {
   if (ownerDid) {
@@ -117,88 +118,109 @@ export async function ensureWorkspaceUserKey(
   const cached = cachedUserKeys.get(ownerDid);
   if (cached && !options?.forceRemoteRefresh) return cached;
 
-  let remoteOk = false;
-  let remoteBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
-  let remoteError: unknown;
-  try {
-    remoteBefore = await readUserKeyRecords(api, ownerDid, true);
-    remoteOk = true;
-  } catch (err) {
-    remoteError = err;
-  }
+  const lookupKey = `${ownerDid}:${options?.forceRemoteRefresh ? 'refresh' : 'init'}`;
+  const inFlight = inFlightUserKeyLookups.get(lookupKey);
+  if (inFlight) return inFlight;
 
-  let localOk = false;
-  let localBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
-  let localError: unknown;
-  try {
-    localBefore = await readUserKeyRecords(api, ownerDid, false);
-    localOk = true;
-  } catch (err) {
-    localError = err;
-  }
+  const operation = (async () => {
+    const storeEntry = (record: WorkspaceUserKeyRecord, rawBytes: Uint8Array) => {
+      const previous = cachedUserKeys.get(ownerDid);
+      if (previous && previous.rawBytes !== rawBytes) {
+        previous.rawBytes.fill(0);
+      }
+      const entry = { record, rawBytes };
+      cachedUserKeys.set(ownerDid, entry);
+      return entry;
+    };
 
-  const beforeAll = [...remoteBefore.candidates, ...localBefore.candidates];
-  const existing = selectCanonicalUserKeyRecord(beforeAll);
-  if (existing) {
-    for (const candidate of beforeAll) {
-      if (candidate !== existing) candidate.rawBytes.fill(0);
+    let remoteOk = false;
+    let remoteBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
+    let remoteError: unknown;
+    try {
+      remoteBefore = await readUserKeyRecords(api, ownerDid, true);
+      remoteOk = true;
+    } catch (err) {
+      remoteError = err;
     }
-    const entry = { record: existing.data, rawBytes: existing.rawBytes };
-    cachedUserKeys.set(ownerDid, entry);
-    return entry;
-  }
 
-  if (!remoteOk || !localOk) {
-    const cause = remoteError ?? localError;
-    throw new Error(
-      `Could not verify existing workspace encryption key (K_user) due to a storage error. Please retry.`,
-      { cause },
-    );
-  }
-  if (remoteBefore.unreadableCount > 0 || localBefore.unreadableCount > 0) {
-    throw new Error(
-      'Found an unreadable workspace encryption key record (K_user). Refusing to overwrite existing workspace key.',
-    );
-  }
+    let localOk = false;
+    let localBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
+    let localError: unknown;
+    try {
+      localBefore = await readUserKeyRecords(api, ownerDid, false);
+      localOk = true;
+    } catch (err) {
+      localError = err;
+    }
 
-  // Authoritative empty state on both remote and local — create a fresh 32-byte K_user and converge.
-  const fresh = await generateWorkspaceUserKey();
-  fresh.keyBytes.fill(0);
-  try {
-    await api.using(WorkspaceSecretsProtocol).records.create('userKey', {
-      from: ownerDid,
-      data: fresh.record,
-    });
-  } catch {
-    // Another device may have just won the `$recordLimit: { max: 1 }` race; re-read below.
-  }
+    const beforeAll = [...remoteBefore.candidates, ...localBefore.candidates];
+    const existing = selectCanonicalUserKeyRecord(beforeAll);
+    if (existing) {
+      for (const candidate of beforeAll) {
+        if (candidate !== existing) candidate.rawBytes.fill(0);
+      }
+      return storeEntry(existing.data, existing.rawBytes);
+    }
 
-  const afterAll: StoredKeyCandidate[] = [];
-  let afterReadError: unknown;
+    if (!remoteOk || !localOk) {
+      const cause = remoteError ?? localError;
+      throw new Error(
+        `Could not verify existing workspace encryption key (K_user) due to a storage error. Please retry.`,
+        { cause },
+      );
+    }
+    if (remoteBefore.unreadableCount > 0 || localBefore.unreadableCount > 0) {
+      throw new Error(
+        'Found an unreadable workspace encryption key record (K_user). Refusing to overwrite existing workspace key.',
+      );
+    }
+
+    // Authoritative empty state on both remote and local — create a fresh 32-byte K_user and converge.
+    const fresh = await generateWorkspaceUserKey();
+    fresh.keyBytes.fill(0);
+    try {
+      await api.using(WorkspaceSecretsProtocol).records.create('userKey', {
+        from: ownerDid,
+        data: fresh.record,
+      });
+    } catch {
+      // Another device may have just won the `$recordLimit: { max: 1 }` race; re-read below.
+    }
+
+    const afterAll: StoredKeyCandidate[] = [];
+    let afterReadError: unknown;
+    try {
+      const remoteAfter = await readUserKeyRecords(api, ownerDid, true);
+      afterAll.push(...remoteAfter.candidates);
+    } catch (err) {
+      afterReadError = err;
+    }
+    try {
+      const localAfter = await readUserKeyRecords(api, ownerDid, false);
+      afterAll.push(...localAfter.candidates);
+    } catch (err) {
+      afterReadError ??= err;
+    }
+    const winner = selectCanonicalUserKeyRecord(afterAll);
+    if (!winner) {
+      throw new Error('Could not initialize or converge workspace encryption key (K_user).', {
+        ...(afterReadError ? { cause: afterReadError } : {}),
+      });
+    }
+    for (const candidate of afterAll) {
+      if (candidate !== winner) candidate.rawBytes.fill(0);
+    }
+    return storeEntry(winner.data, winner.rawBytes);
+  })();
+
+  inFlightUserKeyLookups.set(lookupKey, operation);
   try {
-    const remoteAfter = await readUserKeyRecords(api, ownerDid, true);
-    afterAll.push(...remoteAfter.candidates);
-  } catch (err) {
-    afterReadError = err;
+    return await operation;
+  } finally {
+    if (inFlightUserKeyLookups.get(lookupKey) === operation) {
+      inFlightUserKeyLookups.delete(lookupKey);
+    }
   }
-  try {
-    const localAfter = await readUserKeyRecords(api, ownerDid, false);
-    afterAll.push(...localAfter.candidates);
-  } catch (err) {
-    afterReadError ??= err;
-  }
-  const winner = selectCanonicalUserKeyRecord(afterAll);
-  if (!winner) {
-    throw new Error('Could not initialize or converge workspace encryption key (K_user).', {
-      ...(afterReadError ? { cause: afterReadError } : {}),
-    });
-  }
-  for (const candidate of afterAll) {
-    if (candidate !== winner) candidate.rawBytes.fill(0);
-  }
-  const entry = { record: winner.data, rawBytes: winner.rawBytes };
-  cachedUserKeys.set(ownerDid, entry);
-  return entry;
 }
 
 export async function refreshWorkspaceUserKeyOnMismatch(
@@ -226,6 +248,13 @@ export function subscribeSharedCollectionWarnings(listener: () => void): () => v
 
 function emitSharedWarnings(): void {
   for (const listener of sharedWarningListeners) listener();
+}
+
+export function clearSharedCollectionState(): void {
+  const changed = sharedCollectionOverride.size > 0 || knownStandardGrantedModules.size > 0;
+  sharedCollectionOverride.clear();
+  knownStandardGrantedModules = new Set<string>();
+  if (changed) emitSharedWarnings();
 }
 
 export function getKnownStandardGrantedModules(): ReadonlySet<string> {

@@ -52,6 +52,29 @@ const accepted = new Map<string, { updatedAt: string; verdict: Verdict }>();
 const failed = new Map<string, string>();
 const watchers = new Set<() => void>();
 let revision = 0;
+let staleReviewNotice: string | undefined;
+const staleNoticeWatchers = new Set<() => void>();
+
+function notifyStaleNotice() {
+  for (const watcher of staleNoticeWatchers) watcher();
+}
+
+export function getStaleReviewNotice(): string | undefined {
+  return staleReviewNotice;
+}
+
+export function dismissStaleReviewNotice(): void {
+  if (!staleReviewNotice) return;
+  staleReviewNotice = undefined;
+  notifyStaleNotice();
+}
+
+export function subscribeStaleReviewNotice(watcher: () => void): () => void {
+  staleNoticeWatchers.add(watcher);
+  return () => {
+    staleNoticeWatchers.delete(watcher);
+  };
+}
 
 function changed() {
   revision++;
@@ -81,6 +104,10 @@ export function resetReviewStoreState(): void {
   inFlight.clear();
   accepted.clear();
   failed.clear();
+  if (staleReviewNotice) {
+    staleReviewNotice = undefined;
+    notifyStaleNotice();
+  }
   if (hadEntries) changed();
 }
 
@@ -265,7 +292,6 @@ export async function submitReviewDecisions({
     onDecided();
   } catch (problem) {
     if (browserData.getSnapshot().did === owner) {
-      const status = problem instanceof ApiError ? problem.status : (problem as { status?: number })?.status;
       const code =
         problem instanceof ApiError
           ? problem.code
@@ -274,11 +300,16 @@ export async function submitReviewDecisions({
             : undefined;
       const msg = problem instanceof Error ? problem.message : String(problem ?? '');
       const isStaleConfidentialReview =
+        submittedReviews &&
         isConfidentialMode() &&
-        (status === 404 || /REVIEW_NOT_FOUND|review.*not found|not found/i.test(`${code ?? ''} ${msg}`));
+        (code === 'REVIEW_NOT_FOUND' || /review(?: item)? not found/i.test(msg));
       const displayError = isStaleConfidentialReview
         ? 'Your private session reset while idle, so this pending save expired — ask Briand to save it again.'
         : errorText(problem);
+      if (isStaleConfidentialReview) {
+        staleReviewNotice = displayError;
+        notifyStaleNotice();
+      }
       for (const review of deciding) failed.set(review.reviewId, displayError);
       // Even when POST /reviews fails partway through a batch (or expires after an idle reset), refresh so list updates.
       if (submittedReviews || isStaleConfidentialReview) onDecided();
