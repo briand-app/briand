@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { constants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -927,6 +927,27 @@ export async function executeViaSandboxDaemon(
  * bounded stdout/stderr, process-group cleanup, and wall-clock timeout.
  * Retained for compatibility with existing non-TDX callers (`code-sandbox.ts`, `microapp-artifacts.ts`).
  */
+/**
+ * Opens and reads a regular file without following symlinks or blocking on FIFOs.
+ * Rejects symlinks, directories, special files, and files exceeding `maxBytes`.
+ */
+export async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
+  const handle = await open(filePath, flags);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new WorkerSandboxSecurityError('Sandbox output must be a regular file.', 'SANDBOX_OUTPUT_NOT_REGULAR', 403);
+    }
+    if (maxBytes !== undefined && st.size > maxBytes) {
+      throw new WorkerSandboxSecurityError('Sandbox output exceeded size limit.', 'SANDBOX_OUTPUT_OVERFLOW', 413);
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function executeSandboxedCommand(
   workDir: string,
   command: readonly string[],

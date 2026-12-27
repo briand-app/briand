@@ -23,7 +23,7 @@ import {
 } from './microapps/screenshots/index.js';
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { executeHardenedSandbox, executeSandboxedCommand } from './worker-sandbox.js';
+import { executeHardenedSandbox, executeSandboxedCommand, readRegularFileNoFollow } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -510,7 +510,10 @@ export class MicroAppArtifactStore {
           'APP_BUILD_INVALID',
         );
       const rawFiles = await Promise.all(
-        distFiles.map(async name => ({ path: name, bytes: await readFile(join(workDir, 'dist', name)) })),
+        distFiles.map(async name => ({
+          path: name,
+          bytes: await readRegularFileNoFollow(join(workDir, 'dist', name)),
+        })),
       );
       const total = rawFiles.reduce((sum, file) => sum + file.bytes.length, 0);
       const oversizedFile = rawFiles.find(file => file.bytes.length > MAX_ARTIFACT_FILE_BYTES);

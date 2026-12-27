@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -12,6 +12,7 @@ import {
   checkUserNamespacesDisabled,
   executeHardenedSandbox,
   executeSandboxedCommand,
+  readRegularFileNoFollow,
   verifyToolAllowed,
   type HardenedSandboxLaunchPlan,
 } from './worker-sandbox.js';
@@ -248,6 +249,32 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       );
       assert.equal(existsSync(join(stagingDir, 'gvisor')), false);
       assert.equal(existsSync(join(stagingDir, 'ns')), false);
+    } finally {
+      await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('readRegularFileNoFollow rejects symlinks, directories, and oversized files', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'enbox-nofollow-'));
+    try {
+      const regular = join(tempBase, 'ok.txt');
+      const link = join(tempBase, 'link.txt');
+      await writeFile(regular, 'hello');
+      await symlink(regular, link);
+
+      assert.equal((await readRegularFileNoFollow(regular, 10)).toString('utf8'), 'hello');
+      await assert.rejects(
+        () => readRegularFileNoFollow(regular, 4),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW',
+      );
+      await assert.rejects(
+        () => readRegularFileNoFollow(link),
+        err => (err as NodeJS.ErrnoException).code === 'ELOOP',
+      );
+      await assert.rejects(
+        () => readRegularFileNoFollow(tempBase),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_NOT_REGULAR',
+      );
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }
