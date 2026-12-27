@@ -29,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Check script and helper syntax
@@ -44,12 +45,12 @@ jobs:
 
       - name: Double-build bit-for-bit reproducibility check
         run: |
-          ./infra/tdx-image/verify-repro.sh --ref "${{ github.sha }}" --out-dir ./tdx-artifacts
+          ./infra/tdx-image/verify-repro.sh --ref "${{ github.event.pull_request.head.sha || github.sha }}" --out-dir ./tdx-artifacts
 
       - name: Upload reproducibility provenance
         uses: actions/upload-artifact@v4
         with:
-          name: tdx-repro-provenance-${{ github.sha }}
+          name: tdx-repro-provenance-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             tdx-artifacts/SHA256SUMS
             tdx-artifacts/build-provenance.json

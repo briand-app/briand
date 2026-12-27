@@ -173,7 +173,6 @@ printf '%s  initrd.img-%s\n' "$INITRD_SHA256" "$KERNEL_VERSION" > "$MEMDISK/boot
 cat > "$MEMDISK/boot/grub/grub.cfg" <<EOF
 set timeout=0
 set default=0
-set superusers="briand-locked"
 terminal_output console
 if ! search --no-floppy --fs-uuid --set=root 1234-ABCD; then
   echo "BRIAND_BOOT_ERR: ESP not found"

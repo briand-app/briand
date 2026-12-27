@@ -2,7 +2,7 @@
 // Disposable debug-only proof helper (installed ONLY when DEBUG_SERIAL=1).
 // Generates a real hardware Intel TDX quote via /run/briand-tdx-quote.sock using
 // a fixed public test 64-byte reportData, checks guest hardening invariants, and
-// emits a single-line JSON record between BRIAND_PROOF_BEGIN and BRIAND_PROOF_END.
+// emits gzipped, SHA-256-framed base64 chunks (BRIAND_PROOF_GZ_BEGIN/CHUNK/END).
 'use strict';
 
 const crypto = require('node:crypto');
@@ -111,7 +111,8 @@ async function main() {
   const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 9 });
   const gzSha256 = crypto.createHash('sha256').update(gz).digest('hex');
   const b64 = gz.toString('base64');
-  const chunkSize = 512;
+  // Keep chunk lines short so serial console / Cloud Logging never wraps mid-chunk.
+  const chunkSize = 200;
   process.stdout.write(`\nBRIAND_PROOF_GZ_BEGIN:${gzSha256}\n`);
   for (let i = 0; i < b64.length; i += chunkSize) {
     process.stdout.write(`BRIAND_PROOF_GZ_CHUNK:${b64.slice(i, i + chunkSize)}\n`);

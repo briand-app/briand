@@ -11,7 +11,9 @@ All external inputs are strictly pinned inside [`Dockerfile`](Dockerfile):
 - **Kernel:** `linux-image-7.0.0-1022-gcp`
 - **Node 24 LTS runtime:** `node-v24.24.0-linux-x64.tar.xz` (SHA-256 verified)
 - **Bun (build stage only):** `bun-v1.3.14` (SHA-256 verified, not copied into guest rootfs)
-- **Source tree:** Clean `git archive <commit>` export with `SOURCE_DATE_EPOCH` set to the commit timestamp
+- **Source tree:** Clean `git archive <commit>` export with `SOURCE_DATE_EPOCH` set to the commit timestamp (canonicalized by `build.sh` to its 7-character lowercase short SHA so `--ref <short>` and `--ref <full>` produce identical artifacts)
+
+> **External availability note:** Exact future reproduction depends on `snapshot.ubuntu.com` retaining the pinned `20261226T000000Z` archive and `npmjs.org` retaining the packages referenced by `bun.lock` (`bun install --frozen-lockfile --ignore-scripts` verifies `bun.lock` integrity hashes against the live registry).
 
 ## Boot & Custom UEFI Secure Boot Architecture
 
@@ -35,7 +37,7 @@ Verify that two independent `--no-cache` builds produce identical SHA-256 digest
 ./infra/tdx-image/verify-repro.sh --ref <commit-sha>
 ```
 
-Or run a single unsigned build and inspect `build-provenance.json` + `SHA256SUMS`:
+Or run a single unsigned build and inspect `build-provenance.json` + `SHA256SUMS` (`--ref` is canonicalized to its 7-character lowercase short SHA):
 
 ```bash
 ./infra/tdx-image/build.sh --ref <commit-sha> --out-dir ./tdx-out

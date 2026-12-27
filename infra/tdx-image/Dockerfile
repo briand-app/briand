@@ -22,23 +22,32 @@ ARG SOURCE_DATE_EPOCH=1766707200
 ARG DEBUG_SERIAL=0
 
 # ------------------------------------------------------------------------------
-# Stage 1: Fetch and SHA-256-verify Node 24 LTS and Bun binaries
+# Stage 0: Shared base pinned strictly to snapshot.ubuntu.com
 # ------------------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS tool-fetch
+FROM ${BASE_IMAGE} AS snapshot-base
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG UBUNTU_SNAPSHOT
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+# Bootstrap ca-certificates from GA noble (GPG-verified), then pin all repos to snapshot.ubuntu.com.
+RUN set -euo pipefail \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update -qq \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends --reinstall ca-certificates >/dev/null
+
+# ------------------------------------------------------------------------------
+# Stage 1: Fetch and SHA-256-verify Node 24 LTS and Bun binaries
+# ------------------------------------------------------------------------------
+FROM snapshot-base AS tool-fetch
 ARG NODE_VERSION
 ARG NODE_SHA256
 ARG BUN_VERSION
 ARG BUN_SHA256
-ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 
 RUN set -euo pipefail \
- && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends ca-certificates curl unzip xz-utils >/dev/null \
- && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get -o Acquire::Check-Valid-Until=false update -qq \
- && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends curl unzip xz-utils >/dev/null \
  && mkdir -p /tools/node /tools/bun \
  && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
@@ -114,22 +123,13 @@ RUN set -euo pipefail \
 # ------------------------------------------------------------------------------
 # Stage 3: Minimal hardened guest OS root filesystem
 # ------------------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS guest-rootfs
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-ARG UBUNTU_SNAPSHOT
+FROM snapshot-base AS guest-rootfs
 ARG KERNEL_VERSION
 ARG BRIAND_REF
 ARG SOURCE_DATE_EPOCH
 ARG DEBUG_SERIAL
-ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 
-# Bootstrap ca-certificates from GA noble (GPG-verified), then pin all repos to snapshot.ubuntu.com.
 RUN set -euo pipefail \
- && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
- && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get -o Acquire::Check-Valid-Until=false update -qq \
- && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends --reinstall ca-certificates >/dev/null \
  && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
       curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs \
       libstdc++6 systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
@@ -165,8 +165,7 @@ RUN set -euo pipefail \
 # ------------------------------------------------------------------------------
 # Stage 4: Assemble unsigned reproducible artifacts (squashfs, verity, GRUB EFI, GPT raw disk)
 # ------------------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS image-assembler
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+FROM snapshot-base AS image-assembler
 ARG UBUNTU_SNAPSHOT
 ARG KERNEL_VERSION
 ARG NODE_VERSION
@@ -176,15 +175,10 @@ ARG BUN_SHA256
 ARG BRIAND_REF
 ARG SOURCE_DATE_EPOCH
 ARG DEBUG_SERIAL
-ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 
 RUN set -euo pipefail \
- && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
- && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get -o Acquire::Check-Valid-Until=false update -qq \
  && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
-      ca-certificates coreutils cpio cryptsetup-bin dosfstools gdisk grub-efi-amd64-bin \
+      coreutils cpio cryptsetup-bin dosfstools gdisk grub-efi-amd64-bin \
       gzip initramfs-tools mtools python3 sbsigntool squashfs-tools tar zstd >/dev/null
 
 COPY --from=guest-rootfs / /rootfs

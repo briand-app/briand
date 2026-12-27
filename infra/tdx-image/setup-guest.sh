@@ -29,10 +29,6 @@ sh -n /usr/local/bin/briand-lease-watchdog
 sh -n /usr/local/bin/briand-fetch-meta-and-lock
 sh -n /etc/initramfs-tools/hooks/briand-verity-root
 sh -n /etc/initramfs-tools/scripts/local-top/briand-verity-root
-# Note: nft -c requires CAP_NET_ADMIN (unavailable in unprivileged Docker builds); syntax is enforced at live boot.
-if command -v nft >/dev/null 2>&1; then
-  nft -c -f /etc/nftables.d/metadata-block.nft >/dev/null 2>&1 || true
-fi
 grep -q 'oifname "lo" accept' /etc/nftables.d/metadata-block.nft
 grep -q 'policy drop;' /etc/nftables.d/metadata-block.nft
 grep -q '/run/briand-worker/lease-deadline' /usr/local/bin/briand-lease-watchdog
@@ -82,7 +78,7 @@ cat > /etc/systemd/system/briand-block-metadata.service <<EOF
 Description=Fetch public instance provenance then permanently block 169.254.169.254
 After=network-online.target systemd-networkd.service
 Wants=network-online.target
-Before=briand-worker.service briand-lease-watchdog.service briand-tdx-quote.service briand-debug-proof.service
+Before=briand-worker.service briand-lease-watchdog.service briand-tdx-quote.service
 OnFailure=poweroff.target
 
 [Service]
@@ -101,7 +97,7 @@ cat > /etc/systemd/system/briand-tdx-quote.service <<EOF
 Description=Briand Root-Owned TDX Quote Helper (configfs-tsm Unix socket)
 After=local-fs.target briand-block-metadata.service
 Requires=briand-block-metadata.service
-Before=briand-worker.service briand-debug-proof.service
+Before=briand-worker.service
 OnFailure=poweroff.target
 
 [Service]

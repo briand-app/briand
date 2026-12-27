@@ -33,11 +33,15 @@ if [[ -z "$OUT_DIR" ]]; then
 fi
 
 if [[ -z "$BRIAND_REF" ]]; then
-  BRIAND_REF="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+  COMMIT_FULL="$(git -C "$REPO_ROOT" rev-parse --verify HEAD^{commit})"
+else
+  COMMIT_FULL="$(git -C "$REPO_ROOT" rev-parse --verify "${BRIAND_REF}^{commit}")"
 fi
+# Canonicalize to 7-char lowercase short SHA so 7-char and 40-char builds of the same commit match bit-for-bit.
+BRIAND_REF="$(git -C "$REPO_ROOT" rev-parse --short=7 "$COMMIT_FULL")"
 
 if [[ -z "$SOURCE_DATE_EPOCH" ]]; then
-  SOURCE_DATE_EPOCH="$(git -C "$REPO_ROOT" show -s --format=%ct "$BRIAND_REF" 2>/dev/null || git -C "$REPO_ROOT" show -s --format=%ct HEAD)"
+  SOURCE_DATE_EPOCH="$(git -C "$REPO_ROOT" show -s --format=%ct "$COMMIT_FULL")"
 fi
 
 CONTEXT_DIR="$(mktemp -d)"
@@ -60,8 +64,8 @@ else
     echo "ERROR: working tree has uncommitted changes (commit first or pass --allow-dirty)" >&2
     exit 1
   fi
-  echo "=== Exporting clean git archive for ref=$BRIAND_REF (SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH) ==="
-  git -C "$REPO_ROOT" archive "$BRIAND_REF" | tar -x -C "$CONTEXT_DIR"
+  echo "=== Exporting clean git archive for ref=$BRIAND_REF (commit=$COMMIT_FULL, SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH) ==="
+  git -C "$REPO_ROOT" archive "$COMMIT_FULL" | tar -x -C "$CONTEXT_DIR"
 fi
 
 # Place Dockerfile.dockerignore inside the exported context as .dockerignore for BuildKit.
