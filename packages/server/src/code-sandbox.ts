@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -10,7 +10,8 @@ import { SANDBOX_RUNNER_SCRIPT } from './code-sandbox/vm-bootstrap.js';
 import {
   executeHardenedSandbox,
   executeSandboxedCommand,
-  readRegularFileNoFollow,
+  readdirInsideDirNoFollow,
+  readRegularFileInsideDirNoFollow,
   WorkerSandboxSecurityError,
 } from './worker-sandbox.js';
 
@@ -163,10 +164,13 @@ export async function executeCodeLocally(
       throw err;
     }
 
-    const outputsDir = join(workDir, 'outputs');
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
     try {
-      const resultBytes = await readRegularFileNoFollow(join(outputsDir, '_result.json'), MAX_OUTPUT_FILE_BYTES);
+      const resultBytes = await readRegularFileInsideDirNoFollow(
+        workDir,
+        ['outputs', '_result.json'],
+        MAX_OUTPUT_FILE_BYTES,
+      );
       parsedResult = JSON.parse(resultBytes.toString('utf8')) as {
         ok?: boolean;
         result?: unknown;
@@ -193,9 +197,11 @@ export async function executeCodeLocally(
 
     const outputFiles: CodeSandboxOutputFile[] = [];
     if (parsedResult.ok) {
-      const names = (await readdir(outputsDir)).filter(name => name !== '_result.json').slice(0, MAX_OUTPUT_FILES);
+      const names = (await readdirInsideDirNoFollow(workDir, ['outputs']))
+        .filter(name => name !== '_result.json')
+        .slice(0, MAX_OUTPUT_FILES);
       for (const name of names) {
-        const bytes = await readRegularFileNoFollow(join(outputsDir, name), MAX_OUTPUT_FILE_BYTES);
+        const bytes = await readRegularFileInsideDirNoFollow(workDir, ['outputs', name], MAX_OUTPUT_FILE_BYTES);
         if (!bytes.byteLength) continue;
         const validatedMime = validateBackgroundTextAttachment(bytes, 'application/octet-stream', name);
         if (!validatedMime || !(ALLOWED_BACKGROUND_TEXT_MIMES as readonly string[]).includes(validatedMime)) {

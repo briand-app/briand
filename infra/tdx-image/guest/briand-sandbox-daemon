@@ -205,7 +205,8 @@ function validateRequest(raw, options = {}) {
       if (!bind || typeof bind !== 'object' || typeof bind.source !== 'string' || typeof bind.destination !== 'string') {
         return { ok: false, code: 'INVALID_RO_BINDS', error: 'Malformed roBind entry.' };
       }
-      if (!/^\/deps\/[a-zA-Z0-9._-]+$/.test(bind.destination)) {
+      const destMatch = /^\/deps\/([a-zA-Z0-9][a-zA-Z0-9._-]*)$/.exec(bind.destination);
+      if (!destMatch || destMatch[1] === '.' || destMatch[1] === '..') {
         return { ok: false, code: 'INVALID_RO_BINDS', error: 'Invalid roBind destination.' };
       }
       const sourceReal = safeRealpath(bind.source);
@@ -351,11 +352,11 @@ function removeWorkTreeFd(dirFd) {
   }
 }
 
-function buildOciConfig(req, rootfsDir) {
+function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
   const mounts = [
     { destination: '/proc', type: 'proc', source: 'proc', options: ['nosuid', 'noexec', 'nodev'] },
     { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
-    { destination: '/work', type: 'bind', source: req.workDir, options: ['rbind', 'nosuid', 'nodev'] },
+    { destination: '/work', type: 'bind', source: workSource, options: ['rbind', 'nosuid', 'nodev'] },
   ];
   for (const hostDir of DEFAULT_HOST_RO_DIRS) {
     if (!fs.existsSync(hostDir)) continue;
@@ -373,8 +374,13 @@ function buildOciConfig(req, rootfsDir) {
       options: ['rbind', 'ro', 'nosuid', 'nodev'],
     });
   }
+  const depsRoot = path.join(rootfsDir, 'deps');
   for (const bind of req.roBinds) {
-    fs.mkdirSync(path.join(rootfsDir, bind.destination.slice(1)), { recursive: true, mode: 0o755 });
+    const dstDir = path.resolve(rootfsDir, bind.destination.slice(1));
+    if (!isStrictlyInside(dstDir, depsRoot)) {
+      throw new Error('INVALID_RO_BINDS');
+    }
+    fs.mkdirSync(dstDir, { recursive: true, mode: 0o755 });
     mounts.push({
       destination: bind.destination,
       type: 'bind',
@@ -450,14 +456,16 @@ function buildRunscArgs(bundleDir, containerId) {
   ];
 }
 
-function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run') {
+function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run', hooks = {}) {
   const started = Date.now();
   const containerId = `briand-${req.profile}-${crypto.randomBytes(6).toString('hex')}`;
   const stagingDir = fs.mkdtempSync(path.join(stagingParent, 'briand-sbx-'));
   const rootfsDir = path.join(stagingDir, 'rootfs');
+  const workMountDir = path.join(stagingDir, 'work');
   fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
   let chowned = false;
   let runscStarted = false;
+  let workMounted = false;
   let pinned = null;
   let cleanedFds = false;
 
@@ -474,6 +482,30 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
       } catch {
         // ignore
+      }
+    }
+    let safeToRemoveStaging = true;
+    if (workMounted) {
+      let unmounted = false;
+      if (typeof hooks.umountWorkDir === 'function') {
+        try {
+          unmounted = hooks.umountWorkDir(workMountDir) !== false;
+        } catch {
+          unmounted = false;
+        }
+      } else {
+        const u1 = spawnSync('umount', ['--no-canonicalize', workMountDir], { stdio: 'ignore', timeout: 5_000 });
+        if (!u1.error && u1.status === 0) {
+          unmounted = true;
+        } else {
+          const u2 = spawnSync('umount', ['--no-canonicalize', '-l', workMountDir], { stdio: 'ignore', timeout: 5_000 });
+          unmounted = !u2.error && u2.status === 0;
+        }
+      }
+      if (unmounted) {
+        workMounted = false;
+      } else {
+        safeToRemoveStaging = false;
       }
     }
     if (pinned && !cleanedFds) {
@@ -508,10 +540,15 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
       }
       closePinnedFds();
     }
-    try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
-    } catch {
-      // ignore
+    if (safeToRemoveStaging) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    } else {
+      try { fs.rmSync(path.join(stagingDir, 'config.json'), { force: true }); } catch {}
+      try { fs.rmSync(rootfsDir, { recursive: true, force: true }); } catch {}
     }
   };
 
@@ -528,7 +565,28 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         chownWorkTreeFd(pinned.workFd, SANDBOX_UID, SANDBOX_GID, true);
         chowned = true;
       }
-      const config = buildOciConfig(req, rootfsDir);
+      const useBindMount =
+        typeof hooks.bindMountWorkDir === 'function' ||
+        (typeof process.getuid === 'function' && process.getuid() === 0);
+      let workSource = req.workDir;
+      if (useBindMount) {
+        fs.mkdirSync(workMountDir, { mode: 0o700 });
+        const fdPath = `/proc/${process.pid}/fd/${pinned.workFd}`;
+        if (typeof hooks.bindMountWorkDir === 'function') {
+          hooks.bindMountWorkDir(fdPath, workMountDir);
+        } else {
+          const m = spawnSync('mount', ['--no-canonicalize', '--bind', fdPath, workMountDir], {
+            stdio: 'ignore',
+            timeout: 5_000,
+          });
+          if (m.error || m.status !== 0) {
+            throw new Error('SANDBOX_MOUNT_FAILED');
+          }
+        }
+        workMounted = true;
+        workSource = workMountDir;
+      }
+      const config = buildOciConfig(req, rootfsDir, workSource);
       fs.writeFileSync(path.join(stagingDir, 'config.json'), JSON.stringify(config), { mode: 0o600 });
     } catch (err) {
       cleanup(Boolean(signal && signal.aborted));
@@ -649,6 +707,10 @@ function createDaemonServer(options = {}) {
   const maxConcurrent = options.maxConcurrent || MAX_CONCURRENT;
   const validateOptions = options.validateOptions || {};
   const stagingParent = options.stagingParent || '/run';
+  const runHooks = {
+    bindMountWorkDir: options.bindMountWorkDir,
+    umountWorkDir: options.umountWorkDir,
+  };
   let active = 0;
   let shuttingDown = false;
   const sockets = new Set();
@@ -698,7 +760,7 @@ function createDaemonServer(options = {}) {
         return;
       }
       active++;
-      runWithRunsc(checked.value, runscPath, abortController.signal, stagingParent)
+      runWithRunsc(checked.value, runscPath, abortController.signal, stagingParent, runHooks)
         .then(result => {
           if (!result.ok) logEvent('sandbox_failed', result.code, checked.value.profile);
           respond(result);

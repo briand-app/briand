@@ -46,6 +46,8 @@ const daemon = daemonMod.exports as {
     runscPath?: string;
     maxConcurrent?: number;
     stagingParent?: string;
+    bindMountWorkDir?: (fdPath: string, mountDir: string) => void;
+    umountWorkDir?: (mountDir: string) => boolean | void;
     validateOptions?: {
       enforceUserNs?: boolean;
       allowedWorkDirRoots?: string[];
@@ -118,6 +120,20 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
     );
     assert.equal(badBindSrc.ok, false);
     if (!badBindSrc.ok) assert.equal(badBindSrc.code, 'RO_BINDS_DENIED');
+
+    for (const badDest of ['/deps/..', '/deps/.', '/deps/.hidden', '/deps/a/../b']) {
+      const badBindDst = daemon.validateRequest(
+        {
+          profile: 'build_mjs',
+          workDir,
+          command: ['/usr/bin/node', 'build.mjs'],
+          roBinds: [{ source: roSub, destination: badDest }],
+        },
+        opts,
+      );
+      assert.equal(badBindDst.ok, false, `expected ${badDest} to be rejected`);
+      if (!badBindDst.ok) assert.equal(badBindDst.code, 'INVALID_RO_BINDS');
+    }
 
     // OCI config prepares minimal read-only rootfs, usrmerge symlinks, and masks worker secrets.
     assert.equal(okBuild.ok, true);
@@ -462,6 +478,105 @@ echo "ok-${mode}"
   try {
     await runScenario('normal');
     await runScenario('abort');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('briand-sandbox-daemon bind-mounts pinned workDir fd onto stagingDir/work and refuses rmSync if umount fails', async () => {
+  const { statSync } = await import('node:fs');
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-mount-'));
+  const stagingParent = join(dir, 'staging');
+  const sockPath = join(dir, 'sandbox.sock');
+  const victimDir = join(dir, 'victim');
+  const mockRunsc = join(dir, 'mock-runsc');
+  await mkdir(stagingParent, { recursive: true });
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(join(victimDir, 'precious.txt'), 'untouched');
+  await writeFile(
+    mockRunsc,
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "delete" ]]; then exit 0; fi
+BUNDLE=""
+PREV=""
+for arg in "$@"; do
+  if [[ "$PREV" == "--bundle" ]]; then BUNDLE="$arg"; break; fi
+  PREV="$arg"
+done
+node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const cfg = JSON.parse(fs.readFileSync(path.join(process.argv[1], "config.json"), "utf8"));
+  const work = cfg.mounts.find(m => m.destination === "/work");
+  console.log(JSON.stringify({ source: work && work.source }));
+' "$BUNDLE"
+`,
+  );
+  chmodSync(mockRunsc, 0o755);
+
+  const runCase = async (umountOk: boolean) => {
+    const parent = join(dir, `p-${umountOk ? 'ok' : 'fail'}`);
+    const moved = join(dir, `p-${umountOk ? 'ok' : 'fail'}-moved`);
+    const work = join(parent, 'work');
+    await mkdir(work, { recursive: true });
+    const origIno = statSync(work).ino;
+    let seenFdPath = '';
+    let seenMountDir = '';
+    let seenIno = -1;
+    let umountCalled = false;
+
+    const daemonInst = daemon.createDaemonServer({
+      runscPath: mockRunsc,
+      maxConcurrent: 1,
+      stagingParent,
+      validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+      bindMountWorkDir(fdPath, mountDir) {
+        seenFdPath = fdPath;
+        seenMountDir = mountDir;
+        seenIno = statSync(fdPath).ino;
+        // Simulate attacker swapping the parent path after validation and before runsc reads config.json.
+        const { renameSync, symlinkSync } = require('node:fs') as typeof import('node:fs');
+        renameSync(parent, moved);
+        symlinkSync(victimDir, parent);
+        if (!umountOk) {
+          require('node:fs').writeFileSync(join(mountDir, 'still-mounted.txt'), 'keep');
+        }
+      },
+      umountWorkDir(mountDir) {
+        assert.equal(mountDir, seenMountDir);
+        umountCalled = true;
+        return umountOk;
+      },
+    });
+    await new Promise<void>(resolve => daemonInst.server.listen(sockPath, resolve));
+    try {
+      const res = await executeViaSandboxDaemon(sockPath, work, ['/usr/bin/node', '_runner.mjs'], {
+        profile: 'run_code',
+        timeoutMs: 5_000,
+      });
+      assert.equal(res.exitCode, 0);
+      assert.match(seenFdPath, new RegExp(`^/proc/${process.pid}/fd/\\d+$`));
+      assert.equal(seenIno, origIno);
+      assert.equal(umountCalled, true);
+      const parsed = JSON.parse(res.stdout.trim()) as { source: string };
+      assert.equal(parsed.source, seenMountDir);
+      assert.notEqual(parsed.source, work);
+      if (umountOk) {
+        assert.equal(existsSync(seenMountDir), false);
+      } else {
+        assert.equal(existsSync(join(seenMountDir, 'still-mounted.txt')), true);
+      }
+      assert.equal(readFileSync(join(victimDir, 'precious.txt'), 'utf8'), 'untouched');
+    } finally {
+      daemonInst.server.close();
+      await rm(sockPath, { force: true });
+    }
+  };
+
+  try {
+    await runCase(true);
+    await runCase(false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

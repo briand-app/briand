@@ -23,7 +23,12 @@ import {
 } from './microapps/screenshots/index.js';
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { executeHardenedSandbox, executeSandboxedCommand, readRegularFileNoFollow } from './worker-sandbox.js';
+import {
+  assertDirInsideNoFollow,
+  executeHardenedSandbox,
+  executeSandboxedCommand,
+  readRegularFileInsideDirNoFollow,
+} from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -515,7 +520,7 @@ export class MicroAppArtifactStore {
       const rawFiles = await Promise.all(
         distFiles.map(async name => ({
           path: name,
-          bytes: await readRegularFileNoFollow(join(workDir, 'dist', name)),
+          bytes: await readRegularFileInsideDirNoFollow(workDir, ['dist', ...name.split('/').filter(Boolean)]),
         })),
       );
       const total = rawFiles.reduce((sum, file) => sum + file.bytes.length, 0);
@@ -535,6 +540,7 @@ export class MicroAppArtifactStore {
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
       let verification: AppVerificationSummary;
       if (this.options.capturePreviews) {
+        await assertDirInsideNoFollow(workDir, ['dist']);
         const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
           requireWalletUi: input.requireWalletUi,
         });

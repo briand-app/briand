@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -12,6 +12,8 @@ import {
   checkUserNamespacesDisabled,
   executeHardenedSandbox,
   executeSandboxedCommand,
+  readdirInsideDirNoFollow,
+  readRegularFileInsideDirNoFollow,
   readRegularFileNoFollow,
   verifyToolAllowed,
   type HardenedSandboxLaunchPlan,
@@ -291,6 +293,43 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       );
     } finally {
       await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('readRegularFileInsideDirNoFollow and readdirInsideDirNoFollow block symlinked ancestor dirs and traversal', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'enbox-anc-work-'));
+    const outsideDir = await mkdtemp(join(tmpdir(), 'enbox-anc-out-'));
+    try {
+      await mkdir(join(workDir, 'outputs'), { recursive: true });
+      await writeFile(join(workDir, 'outputs', 'ok.txt'), 'safe');
+      await symlink(outsideDir, join(workDir, 'outputs', 'link.txt'));
+      await writeFile(join(outsideDir, 'secret.txt'), 'HOST_SECRET');
+      await symlink(outsideDir, join(workDir, 'dist'));
+
+      assert.equal(
+        (await readRegularFileInsideDirNoFollow(workDir, ['outputs', 'ok.txt'], 10)).toString('utf8'),
+        'safe',
+      );
+      assert.ok((await readdirInsideDirNoFollow(workDir, ['outputs'])).includes('ok.txt'));
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'ok.txt'], 2),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['dist', 'secret.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readdirInsideDirNoFollow(workDir, ['dist']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', '..', 'outputs', 'ok.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

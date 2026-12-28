@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { constants, existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -957,6 +957,150 @@ export async function readRegularFileNoFollow(filePath: string, maxBytes?: numbe
     return await handle.readFile();
   } finally {
     await handle.close();
+  }
+}
+
+function assertSafePathSegment(segment: string): void {
+  if (
+    !segment ||
+    segment === '.' ||
+    segment === '..' ||
+    segment.includes('/') ||
+    segment.includes('\\') ||
+    segment.includes('\u0000')
+  ) {
+    throw new WorkerSandboxSecurityError('Invalid sandbox output path segment.', 'SANDBOX_SYMLINK_ESCAPE', 403);
+  }
+}
+
+async function openDirInsideNoFollow(rootDir: string, relativeDirSegments: readonly string[]) {
+  const dirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+  let curPath = resolve(rootDir);
+  let cur = await open(curPath, dirFlags).catch(err => {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      throw new WorkerSandboxSecurityError(
+        'Sandbox output path traversed a symlink or non-directory.',
+        'SANDBOX_SYMLINK_ESCAPE',
+        403,
+      );
+    }
+    throw err;
+  });
+  try {
+    for (const segment of relativeDirSegments) {
+      assertSafePathSegment(segment);
+      const next =
+        process.platform === 'linux'
+          ? await open(`/proc/self/fd/${cur.fd}/${segment}`, dirFlags)
+          : await (async () => {
+              const nextPath = join(curPath, segment);
+              const st = await lstat(nextPath);
+              if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new WorkerSandboxSecurityError(
+                  'Sandbox output path traversed a symlink or non-directory.',
+                  'SANDBOX_SYMLINK_ESCAPE',
+                  403,
+                );
+              }
+              curPath = nextPath;
+              return open(nextPath, dirFlags);
+            })();
+      await cur.close();
+      cur = next;
+      if (process.platform === 'linux') curPath = join(curPath, segment);
+    }
+    return { handle: cur, path: curPath };
+  } catch (err) {
+    await cur.close().catch(() => {});
+    if (err instanceof WorkerSandboxSecurityError) throw err;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      throw new WorkerSandboxSecurityError(
+        'Sandbox output path traversed a symlink or non-directory.',
+        'SANDBOX_SYMLINK_ESCAPE',
+        403,
+      );
+    }
+    throw err;
+  }
+}
+
+/** Verifies every directory segment under `rootDir` is a real directory without traversing symlinks. */
+export async function assertDirInsideNoFollow(rootDir: string, relativeDirSegments: readonly string[]): Promise<void> {
+  const dir = await openDirInsideNoFollow(rootDir, relativeDirSegments);
+  await dir.handle.close();
+}
+
+/** Lists entries inside a nested directory under `rootDir`, rejecting any symlinked ancestor component. */
+export async function readdirInsideDirNoFollow(
+  rootDir: string,
+  relativeDirSegments: readonly string[],
+): Promise<string[]> {
+  const dir = await openDirInsideNoFollow(rootDir, relativeDirSegments);
+  try {
+    return await readdir(process.platform === 'linux' ? `/proc/self/fd/${dir.handle.fd}` : dir.path);
+  } finally {
+    await dir.handle.close();
+  }
+}
+
+/**
+ * Reads a regular file beneath `rootDir` by walking every path segment with
+ * `O_DIRECTORY | O_NOFOLLOW` so a sandbox-created symlink on an intermediate directory
+ * (e.g. `outputs` or `dist`) cannot redirect reads onto the host filesystem.
+ */
+export async function readRegularFileInsideDirNoFollow(
+  rootDir: string,
+  relativeSegments: readonly string[],
+  maxBytes?: number,
+): Promise<Buffer> {
+  if (relativeSegments.length < 1) {
+    throw new WorkerSandboxSecurityError('Invalid sandbox output path segment.', 'SANDBOX_SYMLINK_ESCAPE', 403);
+  }
+  const fileName = relativeSegments[relativeSegments.length - 1]!;
+  assertSafePathSegment(fileName);
+  const dir = await openDirInsideNoFollow(rootDir, relativeSegments.slice(0, -1));
+  try {
+    const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
+    const targetPath =
+      process.platform === 'linux' ? `/proc/self/fd/${dir.handle.fd}/${fileName}` : join(dir.path, fileName);
+    let handle;
+    try {
+      handle = await open(targetPath, fileFlags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw new WorkerSandboxSecurityError(
+          'Sandbox output path traversed a symlink or non-directory.',
+          'SANDBOX_SYMLINK_ESCAPE',
+          403,
+        );
+      }
+      throw err;
+    }
+    try {
+      const st = await handle.stat();
+      if (!st.isFile()) {
+        throw new WorkerSandboxSecurityError(
+          'Sandbox output must be a regular file.',
+          'SANDBOX_OUTPUT_NOT_REGULAR',
+          403,
+        );
+      }
+      if (maxBytes !== undefined && st.size > maxBytes) {
+        throw new WorkerSandboxSecurityError('Sandbox output exceeded size limit.', 'SANDBOX_OUTPUT_OVERFLOW', 413);
+      }
+      const bytes = await handle.readFile();
+      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+        throw new WorkerSandboxSecurityError('Sandbox output exceeded size limit.', 'SANDBOX_OUTPUT_OVERFLOW', 413);
+      }
+      return bytes;
+    } finally {
+      await handle.close();
+    }
+  } finally {
+    await dir.handle.close();
   }
 }
 
