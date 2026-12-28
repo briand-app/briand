@@ -5,14 +5,17 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import {
+  MAX_DRAFT_CHARS,
   clearAllOwnerDrafts,
   clearSavedDraft,
   clearSavedDraftIfMatches,
+  mergeSavedDraft,
   readSavedDraft,
   writeSavedDraft,
 } from '../src/chat/draft-storage';
 import { setConfidentialModeForTesting } from '../src/confidential/config';
 import {
+  canNativeShare,
   computeMobileViewportState,
   consumeLaunchShortcut,
   hapticTap,
@@ -67,7 +70,15 @@ describe('PWA manifest, assets, and helpers', () => {
       expect(privManifest.launch_handler?.client_mode).toBe('focus-existing');
       expect('share_target' in privManifest).toBe(false);
       expect(privManifest.file_handlers?.length).toBeGreaterThan(0);
-      expect(privManifest.file_handlers?.[0]?.accept['application/pdf']).toEqual(['.pdf']);
+      const accept = privManifest.file_handlers?.[0]?.accept ?? {};
+      expect(accept['application/pdf']).toEqual(['.pdf']);
+      expect(accept['text/markdown']).toEqual(['.md', '.markdown']);
+      expect(accept['text/x-markdown']).toEqual(['.md', '.markdown']);
+      expect(accept['text/csv']).toEqual(['.csv']);
+      expect(accept['application/csv']).toEqual(['.csv']);
+      expect(accept['application/vnd.ms-excel']).toEqual(['.csv']);
+      expect(accept['application/json']).toEqual(['.json']);
+      expect(accept['text/json']).toEqual(['.json']);
     } finally {
       if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
       else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
@@ -532,6 +543,7 @@ describe('PWA manifest, assets, and helpers', () => {
     let registered: ((params: { targetURL?: string; files?: Array<{ getFile(): Promise<File> }> }) => void) | null =
       null;
     const receivedFiles: string[] = [];
+    const errors: Array<{ emptyCount: number; failedCount: number }> = [];
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
       value: {
@@ -547,11 +559,13 @@ describe('PWA manifest, assets, and helpers', () => {
       const unsubscribe = subscribeLaunchQueue(
         () => {},
         files => receivedFiles.push(...files.map(f => f.name)),
+        err => errors.push(err),
       );
       registered!({
         files: [
           { getFile: async () => new File(['hello'], 'notes.md', { type: 'text/markdown' }) },
           { getFile: async () => new File([], 'empty.txt', { type: 'text/plain' }) },
+          { getFile: async () => Promise.reject(new Error('Permission denied')) },
         ],
       });
       await new Promise(r => setTimeout(r, 15));
@@ -561,6 +575,7 @@ describe('PWA manifest, assets, and helpers', () => {
       });
       await new Promise(r => setTimeout(r, 15));
       expect(receivedFiles).toEqual(['notes.md']);
+      expect(errors).toEqual([{ emptyCount: 1, failedCount: 1 }]);
     } finally {
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
     }
@@ -610,6 +625,32 @@ describe('PWA manifest, assets, and helpers', () => {
         },
       });
       expect(await nativeShare({ title: 'Test', url: 'https://briand.app' })).toBe('cancelled');
+
+      // InvalidStateError (double-tap while share sheet is open) maps to cancelled without overwriting clipboard.
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          share: async () => {
+            throw new DOMException('Share already in progress', 'InvalidStateError');
+          },
+        },
+      });
+      expect(await nativeShare({ title: 'Test', url: 'https://briand.app' })).toBe('cancelled');
+
+      // canShare() returning false short-circuits before calling navigator.share().
+      let shareCalled = false;
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          canShare: () => false,
+          share: async () => {
+            shareCalled = true;
+          },
+        },
+      });
+      expect(canNativeShare({ title: 'Test', url: 'https://briand.app' })).toBe(false);
+      expect(await nativeShare({ title: 'Test', url: 'https://briand.app' })).toBe('unsupported');
+      expect(shareCalled).toBe(false);
     } finally {
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
@@ -680,6 +721,57 @@ describe('PWA manifest, assets, and helpers', () => {
     expect(readSavedDraft(owner, 'c-4', store)).toBe('');
     expect(readSavedDraft(owner, 'c-5', store)).toBe('draft-5');
     expect(readSavedDraft(owner, 'c-24', store)).toBe('draft-24');
+
+    // Equal updatedAt tie-break must NEVER evict the draft currently being written (even when its key sorts first).
+    const sameTsStore = makeMemoryStorage();
+    Date.now = () => 5000;
+    try {
+      for (let i = 0; i < 20; i++) {
+        writeSavedDraft(owner, `z-${i}`, `existing-${i}`, sameTsStore);
+      }
+      writeSavedDraft(owner, null, 'brand-new-draft', sameTsStore);
+    } finally {
+      Date.now = origNow;
+    }
+    expect(readSavedDraft(owner, null, sameTsStore)).toBe('brand-new-draft');
+    expect(sameTsStore.length).toBe(20);
+
+    // Quota failure during setItem evicts oldest other drafts for the same owner and retries cleanly.
+    const quotaMap = new Map<string, string>();
+    const quotaLimitBytes = 250;
+    const quotaStore: Storage = {
+      get length() {
+        return quotaMap.size;
+      },
+      clear: () => quotaMap.clear(),
+      getItem: k => quotaMap.get(k) ?? null,
+      key: i => [...quotaMap.keys()][i] ?? null,
+      removeItem: k => void quotaMap.delete(k),
+      setItem: (k, v) => {
+        const nextTotal =
+          [...quotaMap.entries()].filter(([ek]) => ek !== k).reduce((sum, [, ev]) => sum + ev.length, 0) + v.length;
+        if (nextTotal > quotaLimitBytes) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        quotaMap.set(k, v);
+      },
+    };
+    let qTick = 100;
+    Date.now = () => ++qTick;
+    try {
+      writeSavedDraft(owner, 'old-1', 'x'.repeat(80), quotaStore);
+      writeSavedDraft(owner, 'old-2', 'y'.repeat(80), quotaStore);
+      writeSavedDraft(owner, 'new-big', 'z'.repeat(150), quotaStore);
+    } finally {
+      Date.now = origNow;
+    }
+    expect(readSavedDraft(owner, 'old-1', quotaStore)).toBe('');
+    expect(readSavedDraft(owner, 'old-2', quotaStore)).toBe('');
+    expect(readSavedDraft(owner, 'new-big', quotaStore)).toBe('z'.repeat(150));
+
+    // Cold-start merge stays within MAX_DRAFT_CHARS while preserving newly typed/shared text.
+    const longSaved = 's'.repeat(MAX_DRAFT_CHARS);
+    const merged = mergeSavedDraft(longSaved, 'fresh shared note');
+    expect(merged.length).toBe(MAX_DRAFT_CHARS);
+    expect(merged.endsWith('\nfresh shared note')).toBe(true);
 
     writeSavedDraft('did:dht:bob', 'b-1', 'keep-bob', store);
     clearAllOwnerDrafts(owner, store);

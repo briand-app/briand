@@ -28,7 +28,13 @@ import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
 import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
-import { clearSavedDraft, clearSavedDraftIfMatches, readSavedDraft, writeSavedDraft } from './draft-storage';
+import {
+  clearSavedDraft,
+  clearSavedDraftIfMatches,
+  mergeSavedDraft,
+  readSavedDraft,
+  writeSavedDraft,
+} from './draft-storage';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
@@ -159,6 +165,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const draftOwnerKey = browser.did ? `${browser.did}:${selected ?? '__new__'}` : null;
   const prevDraftOwnerKeyRef = useRef<string | null>(null);
   const suppressPersistKeyRef = useRef<string | null>(null);
+  const suppressEmptyPersistKeyRef = useRef<string | null>(null);
+  const skipRestoreKeyRef = useRef<string | null>(null);
   const promotingNewConversationIdRef = useRef<string | null>(null);
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
@@ -324,6 +332,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   useEffect(() => {
     if (!draftOwnerKey || !browser.did) {
       prevDraftOwnerKeyRef.current = null;
+      suppressEmptyPersistKeyRef.current = null;
+      skipRestoreKeyRef.current = null;
       promotingNewConversationIdRef.current = null;
       return;
     }
@@ -337,11 +347,15 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       }
       return;
     }
+    suppressEmptyPersistKeyRef.current = null;
+    if (skipRestoreKeyRef.current === draftOwnerKey) {
+      skipRestoreKeyRef.current = null;
+      return;
+    }
     const saved = readSavedDraft(browser.did, selected);
     if (wasNull && draftRef.current.length > 0) {
-      if (saved.trim() && saved.trim() !== draftRef.current.trim() && !draftRef.current.includes(saved.trim())) {
-        setDraft(`${saved.trim()}\n${draftRef.current.trim()}`);
-      }
+      const merged = mergeSavedDraft(saved, draftRef.current);
+      if (merged !== draftRef.current) setDraft(merged);
       return;
     }
     if (saved !== draftRef.current) {
@@ -355,6 +369,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     if (suppressPersistKeyRef.current === draftOwnerKey) {
       suppressPersistKeyRef.current = null;
       return;
+    }
+    if (suppressEmptyPersistKeyRef.current === draftOwnerKey) {
+      if (!draft.trim()) return;
+      suppressEmptyPersistKeyRef.current = null;
     }
     writeSavedDraft(browser.did, selected, draft);
   }, [browser.did, draft, draftOwnerKey, selected]);
@@ -502,6 +520,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       },
     ]);
     if (customMessage === undefined && !sendingDrafts.length) {
+      // Keep the persisted draft until server acceptance (user-message) so reloads/failures don't lose it.
+      suppressEmptyPersistKeyRef.current = draftOwnerKey;
       setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
     }
     const abort = new AbortController();
@@ -559,10 +579,15 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
             submittedUserLogicalId = realUser.logicalId ?? submittedUserLogicalId;
             submittedAttachments = realUser.attachments;
             if (outgoingDraft.current?.ids === logicalIds) outgoingDraft.current = undefined;
-            if (useDraftAttachments) {
-              clearSavedDraftIfMatches(turnOwner, id, typedDraft);
-              if (startedWithoutConversation) clearSavedDraftIfMatches(turnOwner, null, typedDraft);
+            const acceptedKey = `${turnOwner}:${id ?? '__new__'}`;
+            if (
+              suppressEmptyPersistKeyRef.current === acceptedKey ||
+              (startedWithoutConversation && suppressEmptyPersistKeyRef.current === `${turnOwner}:__new__`)
+            ) {
+              suppressEmptyPersistKeyRef.current = null;
             }
+            clearSavedDraftIfMatches(turnOwner, id, typedDraft);
+            if (startedWithoutConversation) clearSavedDraftIfMatches(turnOwner, null, typedDraft);
             if (sameView) {
               setMessages(previous => [
                 ...previous.filter(
@@ -778,6 +803,15 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setDraft(prev => (prev.trim() ? `${prev.trim()}\n${text}` : text));
   }, []);
 
+  function startNewChatWithDraft(prompt: string) {
+    const owner = browserData.getSnapshot().did ?? browser.did;
+    if (owner && selected !== null) {
+      skipRestoreKeyRef.current = `${owner}:__new__`;
+    }
+    void sync.selectConversation(null);
+    setDraft(prompt);
+  }
+
   const clearSelectedChat = useCallback(() => {
     setSelected(null);
     setMessages([]);
@@ -852,6 +886,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     ...derived,
     ...mutations,
     selectConversation: sync.selectConversation,
+    startNewChatWithDraft,
     send,
     stopTurn,
     sendSteering,

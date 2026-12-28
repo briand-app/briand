@@ -32,8 +32,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             onAsk={
               !chat.busy && !chat.draft && !app.attachments.draftAttachments.length && voice.voice.phase === 'idle'
                 ? prompt => {
-                    void chat.selectConversation(null);
-                    chat.setDraft(prompt);
+                    chat.startNewChatWithDraft(prompt);
                     requestAnimationFrame(() => chat.composerRef.current?.focus());
                   }
                 : undefined

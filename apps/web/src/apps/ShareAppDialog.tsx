@@ -232,7 +232,7 @@ export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialo
               </>
             )}
           </button>
-          {canNativeShare() && (
+          {canNativeShare({ title: appName, url: activeUrl }) && (
             <button
               type="button"
               className="button secondary"

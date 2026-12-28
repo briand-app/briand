@@ -246,7 +246,7 @@ export function RoutinesPanel({
                       </small>
                     </div>
                     <div className="job-actions">
-                      {canNativeShare() && (
+                      {canNativeShare({ title: brief.headline, text: brief.markdown }) && (
                         <button
                           type="button"
                           className="icon-button"

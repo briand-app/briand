@@ -105,6 +105,8 @@ export function useWorkspaceApp() {
   chatRef.current = chat;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const setErrorRef = useRef(session.setError);
+  setErrorRef.current = session.setError;
 
   useEffect(() => {
     const initialNormalizedUrl = normalizeLaunchUrl(new URL(window.location.href));
@@ -157,6 +159,21 @@ export function useWorkspaceApp() {
             : `Opened ${files.length} files — press Quick capture or Send when ready.`,
         );
         requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      },
+      ({ emptyCount, failedCount }) => {
+        if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
+        const skipped = emptyCount + failedCount;
+        setErrorRef.current(
+          failedCount > 0 && emptyCount > 0
+            ? `${skipped} opened files could not be attached (empty or unreadable).`
+            : failedCount > 0
+              ? failedCount === 1
+                ? 'Could not read the opened file.'
+                : `Could not read ${failedCount} opened files.`
+              : emptyCount === 1
+                ? 'Could not attach an empty file.'
+                : `Could not attach ${emptyCount} empty files.`,
+        );
       },
     );
     const onSwMessage = (event: MessageEvent) => {

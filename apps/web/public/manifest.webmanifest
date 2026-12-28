@@ -94,8 +94,12 @@
         "application/pdf": [".pdf"],
         "text/plain": [".txt"],
         "text/csv": [".csv"],
-        "text/markdown": [".md"],
+        "application/csv": [".csv"],
+        "application/vnd.ms-excel": [".csv"],
+        "text/markdown": [".md", ".markdown"],
+        "text/x-markdown": [".md", ".markdown"],
         "application/json": [".json"],
+        "text/json": [".json"],
         "image/png": [".png"],
         "image/jpeg": [".jpg", ".jpeg"],
         "image/webp": [".webp"]

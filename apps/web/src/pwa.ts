@@ -137,6 +137,11 @@ export function consumeLaunchShortcut(): { startNewChat: boolean; startVoice: bo
   return { startNewChat, startVoice };
 }
 
+export interface LaunchFilesError {
+  emptyCount: number;
+  failedCount: number;
+}
+
 /**
  * Listens for Launch Handler (focus-existing) target URLs and local-only `file_handlers`
  * launches when the user opens shortcuts or files in an installed PWA.
@@ -144,6 +149,7 @@ export function consumeLaunchShortcut(): { startNewChat: boolean; startVoice: bo
 export function subscribeLaunchQueue(
   onLaunchUrl: (url: URL) => void,
   onLaunchFiles?: (files: File[]) => void,
+  onLaunchFilesError?: (detail: LaunchFilesError) => void,
 ): () => void {
   if (typeof window === 'undefined') return () => {};
   const queue = (window as WindowWithLaunchQueue).launchQueue;
@@ -151,16 +157,29 @@ export function subscribeLaunchQueue(
   let active = true;
   queue.setConsumer(params => {
     if (!active) return;
-    if (params?.files?.length && onLaunchFiles) {
+    if (params?.files?.length && (onLaunchFiles || onLaunchFilesError)) {
       const readable = params.files.filter(handle => typeof handle?.getFile === 'function');
+      let failedCount = params.files.length - readable.length;
       if (readable.length) {
         void Promise.allSettled(readable.map(handle => handle.getFile())).then(results => {
           if (!active) return;
-          const nonEmpty = results
-            .filter((r): r is PromiseFulfilledResult<File> => r.status === 'fulfilled' && r.value.size > 0)
-            .map(r => r.value);
-          if (nonEmpty.length) onLaunchFiles(nonEmpty);
+          const nonEmpty: File[] = [];
+          let emptyCount = 0;
+          for (const r of results) {
+            if (r.status === 'fulfilled') {
+              if (r.value.size > 0) nonEmpty.push(r.value);
+              else emptyCount += 1;
+            } else {
+              failedCount += 1;
+            }
+          }
+          if (nonEmpty.length && onLaunchFiles) onLaunchFiles(nonEmpty);
+          if ((emptyCount > 0 || failedCount > 0) && onLaunchFilesError) {
+            onLaunchFilesError({ emptyCount, failedCount });
+          }
         });
+      } else if (failedCount > 0 && onLaunchFilesError) {
+        onLaunchFilesError({ emptyCount: 0, failedCount });
       }
     }
     if (typeof params?.targetURL === 'string' && params.targetURL) {
@@ -177,26 +196,37 @@ export function subscribeLaunchQueue(
   };
 }
 
-/** Returns true when the browser exposes the Web Share API. */
-export function canNativeShare(): boolean {
-  return typeof navigator !== 'undefined' && typeof navigator.share === 'function';
-}
-
-/** Invokes the OS share sheet when supported, mapping cancellation cleanly without throwing. */
-export async function nativeShare(data: {
+export interface NativeShareData {
   title?: string;
   text?: string;
   url?: string;
-}): Promise<'shared' | 'cancelled' | 'unsupported'> {
-  if (!canNativeShare()) return 'unsupported';
+}
+
+/** Returns true when the browser exposes the Web Share API (and accepts `data` if provided). */
+export function canNativeShare(data?: NativeShareData): boolean {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+  if (data && typeof navigator.canShare === 'function') {
+    try {
+      return navigator.canShare(data);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Invokes the OS share sheet when supported, mapping cancellation and concurrent-share collisions cleanly. */
+export async function nativeShare(data: NativeShareData): Promise<'shared' | 'cancelled' | 'unsupported'> {
+  if (!canNativeShare(data)) return 'unsupported';
   try {
     await navigator.share(data);
     return 'shared';
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') return 'cancelled';
-    if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
-      return 'cancelled';
-    }
+    const name =
+      err instanceof Error || (typeof DOMException !== 'undefined' && err instanceof DOMException)
+        ? err.name
+        : undefined;
+    if (name === 'AbortError' || name === 'InvalidStateError') return 'cancelled';
     return 'unsupported';
   }
 }

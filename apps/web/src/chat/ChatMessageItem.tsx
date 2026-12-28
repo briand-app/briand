@@ -90,7 +90,7 @@ function AssistantMessageTools({
   return (
     <div className="message-tools" role="group" aria-label="Reply actions">
       <CopyButton text={m.content} label="Copy response" compact />
-      {canNativeShare() && Boolean(m.content) && (
+      {Boolean(m.content) && canNativeShare({ title: 'Briand', text: m.content }) && (
         <button
           type="button"
           className="text-button message-action"

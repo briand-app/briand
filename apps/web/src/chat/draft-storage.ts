@@ -1,7 +1,7 @@
 import { isConfidentialMode } from '../confidential/config';
 
 const DRAFT_PREFIX = 'briand:draft:v1:';
-const MAX_DRAFT_CHARS = 24_000;
+export const MAX_DRAFT_CHARS = 24_000;
 const MAX_DRAFTS_PER_OWNER = 20;
 
 interface StoredDraftEntry {
@@ -52,6 +52,17 @@ export function readSavedDraft(owner: string, conversationId: string | null, sto
   }
 }
 
+/** Merges a previously saved draft with newly typed/shared cold-start text while staying within MAX_DRAFT_CHARS. */
+export function mergeSavedDraft(saved: string, incoming: string): string {
+  const savedTrim = saved.trim();
+  const incomingTrim = incoming.trim();
+  if (!savedTrim || savedTrim === incomingTrim || incomingTrim.includes(savedTrim)) return incoming;
+  const combined = `${savedTrim}\n${incomingTrim}`;
+  if (combined.length <= MAX_DRAFT_CHARS) return combined;
+  if (incomingTrim.length >= MAX_DRAFT_CHARS) return incomingTrim.slice(0, MAX_DRAFT_CHARS);
+  return `${savedTrim.slice(0, MAX_DRAFT_CHARS - incomingTrim.length - 1)}\n${incomingTrim}`;
+}
+
 /** Persists a composer draft, deleting empty drafts and pruning beyond 20 drafts per owner. */
 export function writeSavedDraft(
   owner: string,
@@ -66,20 +77,45 @@ export function writeSavedDraft(
       storage.removeItem(key);
       return;
     }
-    const entry: StoredDraftEntry = { text: text.slice(0, MAX_DRAFT_CHARS), updatedAt: Date.now() };
-    storage.setItem(key, JSON.stringify(entry));
-
     const prefix = ownerPrefix(owner);
-    const matchingKeys: string[] = [];
+    const otherKeys: string[] = [];
     for (let i = 0; i < storage.length; i++) {
       const k = storage.key(i);
-      if (k && k.startsWith(prefix)) matchingKeys.push(k);
+      if (k && k.startsWith(prefix) && k !== key) otherKeys.push(k);
     }
-    if (matchingKeys.length > MAX_DRAFTS_PER_OWNER) {
-      const entries = matchingKeys.map(k => ({ key: k, updatedAt: parseEntry(storage.getItem(k))?.updatedAt ?? 0 }));
-      entries.sort((a, b) => a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
-      for (let i = 0; i < entries.length - MAX_DRAFTS_PER_OWNER; i++) {
-        storage.removeItem(entries[i]!.key);
+    let rankedOthers: Array<{ key: string; updatedAt: number }> | undefined;
+    const getRankedOthers = () => {
+      if (!rankedOthers) {
+        rankedOthers = otherKeys.map(k => ({ key: k, updatedAt: parseEntry(storage.getItem(k))?.updatedAt ?? 0 }));
+        rankedOthers.sort((a, b) => a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
+      }
+      return rankedOthers;
+    };
+    // Prune excess OTHER drafts before setItem so quota pressure cannot prevent eviction
+    // and equal updatedAt timestamps can never evict the draft being written.
+    if (otherKeys.length >= MAX_DRAFTS_PER_OWNER) {
+      const ranked = getRankedOthers();
+      const excess = ranked.length - (MAX_DRAFTS_PER_OWNER - 1);
+      for (let i = 0; i < excess; i++) {
+        storage.removeItem(ranked[i]!.key);
+      }
+      ranked.splice(0, excess);
+    }
+    const entry: StoredDraftEntry = { text: text.slice(0, MAX_DRAFT_CHARS), updatedAt: Date.now() };
+    const payload = JSON.stringify(entry);
+    try {
+      storage.setItem(key, payload);
+    } catch {
+      const ranked = getRankedOthers();
+      while (ranked.length > 0) {
+        const oldest = ranked.shift()!;
+        storage.removeItem(oldest.key);
+        try {
+          storage.setItem(key, payload);
+          return;
+        } catch {
+          // Keep evicting older drafts until the write fits or none remain.
+        }
       }
     }
   } catch {
