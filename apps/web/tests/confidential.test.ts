@@ -4202,15 +4202,30 @@ describe('private static build headers & manifest', () => {
     const origAccess = spyOn(browserData, 'access').mockResolvedValue({ delegateDid: 'did:key:del' } as any);
     const origLocal = spyOn(browserData, 'localAccess').mockResolvedValue({} as any);
     const origEnsureInf = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue(undefined as any);
-    const origEnsureSession = spyOn(confidentialTransport, 'ensureSession').mockRejectedValueOnce(
-      new Error('connect failed'),
+    let rejectFirstConnect!: (err: Error) => void;
+    let markConnectStarted!: () => void;
+    const connectStarted = new Promise<void>(resolve => {
+      markConnectStarted = resolve;
+    });
+    const origEnsureSession = spyOn(confidentialTransport, 'ensureSession').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectFirstConnect = reject;
+          markConnectStarted();
+        }),
     );
     try {
       // 1. Start disable() (paused on stopWorker), then start a failing connect() while stopped.
       const disablePromise = browserBackground.disable();
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
 
-      await expect(browserBackground.ensureReady()).rejects.toThrow(/connect failed/i);
+      const failingConnect = browserBackground.ensureReady();
+      await connectStarted;
+      // While a connect is pending, pages must NOT report the workspace as stopped.
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+
+      rejectFirstConnect(new Error('connect failed'));
+      await expect(failingConnect).rejects.toThrow(/connect failed/i);
       // Failed connect() must NOT clear explicitlyStoppedOwner before reaching ready.
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
 

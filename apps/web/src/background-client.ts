@@ -133,7 +133,8 @@ class BrowserBackgroundClient {
   private explicitlyStoppedOwner?: string;
   private readonly listeners = new Set<() => void>();
   getSnapshot = () => this.snapshot;
-  isExplicitlyStopped = (owner?: string): boolean => Boolean(owner && this.explicitlyStoppedOwner === owner);
+  isExplicitlyStopped = (owner?: string): boolean =>
+    Boolean(owner && this.explicitlyStoppedOwner === owner && this.pending?.owner !== owner);
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
