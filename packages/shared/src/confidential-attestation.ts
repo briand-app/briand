@@ -384,11 +384,6 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
   return undefined;
 }
 
-/**
- * Verifies a `SignedReleaseManifest` strictly against caller-pinned Ed25519 public keys.
- * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, manifest expiry,
- * and full production policy whenever `private-experimental` is active or expected.
- */
 function constantTimeEqualStr(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -398,6 +393,11 @@ function constantTimeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Verifies a `SignedReleaseManifest` strictly against caller-pinned Ed25519 public keys.
+ * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, manifest expiry,
+ * and full production policy whenever `private-experimental` is active or expected.
+ */
 export async function verifySignedReleaseManifest(
   manifest: SignedReleaseManifest,
   pinnedPublicKeys: readonly PinnedManifestPublicKey[],
