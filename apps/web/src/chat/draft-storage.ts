@@ -56,6 +56,7 @@ export function readSavedDraft(owner: string, conversationId: string | null, sto
 export function mergeSavedDraft(saved: string, incoming: string): string {
   const savedTrim = saved.trim();
   const incomingTrim = incoming.trim();
+  if (!incomingTrim) return saved;
   if (!savedTrim || savedTrim === incomingTrim || incomingTrim.includes(savedTrim)) return incoming;
   const combined = `${savedTrim}\n${incomingTrim}`;
   if (combined.length <= MAX_DRAFT_CHARS) return combined;
@@ -144,7 +145,7 @@ export function clearSavedDraftIfMatches(
   const key = draftKey(owner, conversationId);
   try {
     const stored = parseEntry(storage.getItem(key))?.text;
-    if (stored === expectedText.slice(0, MAX_DRAFT_CHARS)) {
+    if (stored !== undefined && stored.trim() === expectedText.slice(0, MAX_DRAFT_CHARS).trim()) {
       storage.removeItem(key);
     }
   } catch {

@@ -692,11 +692,19 @@ describe('PWA manifest, assets, and helpers', () => {
     expect(getItemCalls).toBe(0);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('hello world');
 
-    // clearSavedDraftIfMatches preserves newer edits and clears matching sent drafts.
+    // clearSavedDraftIfMatches preserves newer edits and clears matching sent drafts (including trimmed retries).
     clearSavedDraftIfMatches(owner, 'conv-1', 'different draft', store);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('hello world');
     clearSavedDraftIfMatches(owner, 'conv-1', 'hello world', store);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
+
+    writeSavedDraft(owner, 'conv-1', 'hello world ', store);
+    clearSavedDraftIfMatches(owner, 'conv-1', 'hello world', store);
+    expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
+
+    // mergeSavedDraft preserves existing new-chat drafts when Ask Briand supplies a prompt.
+    expect(mergeSavedDraft('unsent note', 'Tell me about this item')).toBe('unsent note\nTell me about this item');
+    expect(mergeSavedDraft('unsent note', '   ')).toBe('unsent note');
 
     writeSavedDraft(owner, 'conv-1', 'hello world', store);
     writeSavedDraft(owner, 'conv-1', '   ', store);

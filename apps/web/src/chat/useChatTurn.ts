@@ -805,11 +805,17 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
 
   function startNewChatWithDraft(prompt: string) {
     const owner = browserData.getSnapshot().did ?? browser.did;
+    const existingNewDraft =
+      selected === null
+        ? draftRef.current || (owner ? readSavedDraft(owner, null) : '')
+        : owner
+          ? readSavedDraft(owner, null)
+          : '';
     if (owner && selected !== null) {
       skipRestoreKeyRef.current = `${owner}:__new__`;
     }
     void sync.selectConversation(null);
-    setDraft(prompt);
+    setDraft(mergeSavedDraft(existingNewDraft, prompt));
   }
 
   const clearSelectedChat = useCallback(() => {
