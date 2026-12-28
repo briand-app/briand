@@ -58,6 +58,7 @@ export function mergeSavedDraft(saved: string, incoming: string): string {
   const incomingTrim = incoming.trim();
   if (!incomingTrim) return saved;
   if (!savedTrim || savedTrim === incomingTrim || incomingTrim.includes(savedTrim)) return incoming;
+  if (savedTrim.endsWith(`\n${incomingTrim}`)) return saved;
   const combined = `${savedTrim}\n${incomingTrim}`;
   if (combined.length <= MAX_DRAFT_CHARS) return combined;
   if (incomingTrim.length >= MAX_DRAFT_CHARS) return incomingTrim.slice(0, MAX_DRAFT_CHARS);

@@ -702,8 +702,11 @@ describe('PWA manifest, assets, and helpers', () => {
     clearSavedDraftIfMatches(owner, 'conv-1', 'hello world', store);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
 
-    // mergeSavedDraft preserves existing new-chat drafts when Ask Briand supplies a prompt.
+    // mergeSavedDraft preserves existing new-chat drafts when Ask Briand supplies a prompt without duplicating repeats.
     expect(mergeSavedDraft('unsent note', 'Tell me about this item')).toBe('unsent note\nTell me about this item');
+    expect(mergeSavedDraft('unsent note\nTell me about this item', 'Tell me about this item')).toBe(
+      'unsent note\nTell me about this item',
+    );
     expect(mergeSavedDraft('unsent note', '   ')).toBe('unsent note');
 
     writeSavedDraft(owner, 'conv-1', 'hello world', store);
