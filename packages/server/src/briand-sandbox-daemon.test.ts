@@ -383,3 +383,86 @@ sleep 30
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('briand-sandbox-daemon pinned workDir fds resist mid-run parent symlink swaps on both restore and abort', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-swap-'));
+  const stagingParent = join(dir, 'staging');
+  const sockPath = join(dir, 'sandbox.sock');
+  const victimDir = join(dir, 'victim');
+  const mockRunsc = join(dir, 'mock-runsc');
+  await mkdir(stagingParent, { recursive: true });
+  await mkdir(victimDir, { recursive: true });
+  await writeFile(join(victimDir, 'precious.txt'), 'keep-me');
+  await symlink(victimDir, join(victimDir, 'work'));
+
+  const runScenario = async (mode: 'normal' | 'abort') => {
+    const parent = join(dir, `parent-${mode}`);
+    const moved = join(dir, `parent-${mode}-moved`);
+    const work = join(parent, 'work');
+    await mkdir(join(work, 'sub'), { recursive: true });
+    await writeFile(join(work, 'sub', 'secret.txt'), `secret-${mode}`);
+    const readyFile = join(dir, `ready-${mode}`);
+    await writeFile(
+      mockRunsc,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "delete" ]]; then exit 0; fi
+mv "${parent}" "${moved}"
+ln -s "${victimDir}" "${parent}"
+touch "${readyFile}"
+if [[ "${mode}" == "abort" ]]; then sleep 30; fi
+echo "ok-${mode}"
+`,
+    );
+    chmodSync(mockRunsc, 0o755);
+
+    const daemonInst = daemon.createDaemonServer({
+      runscPath: mockRunsc,
+      maxConcurrent: 2,
+      stagingParent,
+      validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+    });
+    await new Promise<void>(resolve => daemonInst.server.listen(sockPath, resolve));
+    try {
+      const ac = new AbortController();
+      const promise = executeViaSandboxDaemon(sockPath, work, ['/usr/bin/node', '_runner.mjs'], {
+        profile: 'run_code',
+        timeoutMs: 10_000,
+        signal: ac.signal,
+      });
+      if (mode === 'abort') {
+        const start = Date.now();
+        while (!existsSync(readyFile) && Date.now() - start < 2_000) {
+          await new Promise(r => setTimeout(r, 15));
+        }
+        assert.equal(existsSync(readyFile), true);
+        ac.abort();
+        await assert.rejects(() => promise, { code: 'SANDBOX_ABORTED' });
+        const wait = Date.now();
+        while (daemonInst.getActive() > 0 && Date.now() - wait < 3_000) {
+          await new Promise(r => setTimeout(r, 15));
+        }
+        assert.equal(daemonInst.getActive(), 0);
+        // Pinned workDir was removed inside parent-abort-moved; victim is completely untouched.
+        assert.equal(existsSync(join(moved, 'work')), false);
+      } else {
+        const res = await promise;
+        assert.equal(res.exitCode, 0);
+        assert.equal(res.stdout.trim(), 'ok-normal');
+        assert.equal(existsSync(join(moved, 'work', 'sub', 'secret.txt')), true);
+      }
+      assert.equal(existsSync(join(victimDir, 'precious.txt')), true);
+      assert.equal(readFileSync(join(victimDir, 'precious.txt'), 'utf8'), 'keep-me');
+    } finally {
+      daemonInst.server.close();
+      await rm(sockPath, { force: true });
+    }
+  };
+
+  try {
+    await runScenario('normal');
+    await runScenario('abort');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
