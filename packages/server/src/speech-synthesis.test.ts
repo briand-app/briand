@@ -468,3 +468,53 @@ test('TinfoilEhbpSpeechSynthesizer enforces custom maxAudioBytes for declared an
     await server.stop();
   }
 });
+
+test('TinfoilEhbpSpeechSynthesizer dynamically redacts rotated protectedValues secrets before sealing', async () => {
+  const seenInputs: string[] = [];
+  let activeProxyToken = 'worker-proxy-tts-initial-0001';
+  let activeBraveKey: string | undefined = 'brave-tts-secret-initial-0001';
+  const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary');
+  const server = await LocalEhbpMockServer.start({
+    expectedProxyToken: activeProxyToken,
+    behavior: {
+      handle: async req => {
+        if (typeof req.json?.input === 'string') seenInputs.push(req.json.input);
+        return { contentType: 'audio/wav', body: wavBytes };
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: activeProxyToken, allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({
+      transport,
+      protectedValues: () => [activeProxyToken, activeBraveKey],
+    });
+    const r1 = await synth.synthesize(
+      { text: `Say ${activeProxyToken} and ${activeBraveKey}` },
+      { signal: new AbortController().signal },
+    );
+    await readStream(r1.audio);
+    assert.equal(seenInputs[0]?.includes(activeProxyToken), false);
+    assert.equal(seenInputs[0]?.includes(activeBraveKey), false);
+
+    // Rotate secrets without rebuilding synthesizer.
+    activeProxyToken = 'worker-proxy-tts-rotated-0002';
+    activeBraveKey = 'brave-tts-secret-rotated-0002';
+    const r2 = await synth.synthesize(
+      { text: `Say ${activeProxyToken} and ${activeBraveKey} cleanly` },
+      { signal: new AbortController().signal },
+    );
+    await readStream(r2.audio);
+    assert.equal(seenInputs[1]?.includes(activeProxyToken), false);
+    assert.equal(seenInputs[1]?.includes(activeBraveKey), false);
+    assert.match(seenInputs[1] ?? '', /\[redacted\].*\[redacted\].*cleanly$/);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});

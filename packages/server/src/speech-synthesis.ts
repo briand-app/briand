@@ -310,7 +310,7 @@ export interface TinfoilEhbpSpeechSynthesizerOptions {
   defaultVoice?: string;
   timeoutMs?: number;
   maxAudioBytes?: number;
-  protectedValues?: readonly string[];
+  protectedValues?: readonly (string | undefined)[] | (() => readonly (string | undefined)[]);
 }
 
 /**
@@ -322,7 +322,8 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
   readonly defaultVoice: string;
   readonly voices: readonly SpeechVoiceOption[];
   private readonly allowedVoices?: ReadonlySet<string>;
-  private readonly expandedSecrets: string[];
+  private readonly staticExpandedSecrets: string[];
+  private readonly getProtectedValues?: () => readonly (string | undefined)[];
   private readonly maxAudioBytes: number;
 
   constructor(private readonly options: TinfoilEhbpSpeechSynthesizerOptions) {
@@ -331,11 +332,20 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     this.voices = catalog.voices;
     this.defaultVoice = catalog.defaultVoice;
     this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
-    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    if (typeof options.protectedValues === 'function') {
+      this.staticExpandedSecrets = [];
+      this.getProtectedValues = options.protectedValues;
+    } else {
+      this.staticExpandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    }
     this.maxAudioBytes =
       typeof options.maxAudioBytes === 'number' && Number.isFinite(options.maxAudioBytes) && options.maxAudioBytes > 0
         ? Math.min(MAX_TTS_AUDIO_BYTES, Math.floor(options.maxAudioBytes))
         : MAX_TTS_AUDIO_BYTES;
+  }
+
+  private resolveExpandedSecrets(): readonly string[] {
+    return this.getProtectedValues ? expandProtectedSecrets(this.getProtectedValues()) : this.staticExpandedSecrets;
   }
 
   async synthesize(
@@ -346,7 +356,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     const validated = validateSpeechSynthesisInput(input, {
       defaultVoice: this.defaultVoice,
       allowedVoices: this.allowedVoices,
-      expandedSecrets: this.expandedSecrets,
+      expandedSecrets: this.resolveExpandedSecrets(),
     });
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
 

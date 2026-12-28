@@ -34,6 +34,7 @@ import {
 } from './confidential-channel.js';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
+  ConfidentialSecurityError,
   OPEN_TAB_IDLE_DEFAULT_MS,
   OPEN_TAB_IDLE_MAX_MS,
   OPEN_TAB_IDLE_MIN_MS,
@@ -59,6 +60,9 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { signReleaseManifest, type PinnedManifestPublicKey } from '@briand/shared/confidential-attestation';
 import { createBackgroundRouter } from './background-routes.js';
+import { mountSpeechRoutes } from './app/speech-routes.js';
+import { SpeechSynthesisError } from './speech-synthesis.js';
+import { SpeechTranscriptionError } from './speech-transcription.js';
 import { requiredFileAccess } from './capture/policy-helpers.js';
 import { executeCodeLocally } from './code-sandbox.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
@@ -66,12 +70,16 @@ import { TurnError } from './http-error.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import type { InferenceAuth } from './inference-auth.js';
 import {
+  LOOPBACK_SECRET_HEADER,
+  LazyTinfoilSuite,
   buildTinfoilTransportOptions,
   createBoundConfidentialDwnBackend,
   createLoopbackAuth,
   createLoopbackErrorHandler,
+  createLoopbackSecretMiddleware,
   loadSignedReleaseManifest,
   normalizeLoopbackRpcPath,
+  readLoopbackBinaryRpcResponse,
 } from './confidential-worker-main.js';
 import { ConfidentialBraveWebSearch, MAX_SEARCHES } from './confidential-web-search.js';
 import { InferenceToolError } from './inference.js';
@@ -4624,6 +4632,532 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       assert.equal(textResp.payload.status, 413);
       assert.equal(textResp.payload.body.code, 'RESPONSE_TOO_LARGE');
       assert.deepEqual(seenRequestIds, ['req-big-json', 'req-big-text']);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('maps speech errors in createLoopbackErrorHandler and enforces loopback secret middleware', async () => {
+    const secret = 'test-loopback-secret-0123456789abcdef';
+    const app = express();
+    app.use(createLoopbackSecretMiddleware(secret));
+    app.get('/stt-invalid', (_req, _res, next) => next(new SpeechTranscriptionError('invalid-input')));
+    app.get('/stt-cancelled', (_req, _res, next) => next(new SpeechTranscriptionError('cancelled')));
+    app.get('/stt-unavailable', (_req, _res, next) => next(new SpeechTranscriptionError('unavailable')));
+    app.get('/tts-voice', (_req, _res, next) => next(new SpeechSynthesisError('unsupported-voice')));
+    app.get('/tts-cancelled', (_req, _res, next) => next(new SpeechSynthesisError('cancelled')));
+    app.get('/tts-unavailable', (_req, _res, next) => next(new SpeechSynthesisError('unavailable')));
+    app.get('/sec-err', (_req, _res, next) => next(new ConfidentialSecurityError('Not ready.', 'NOT_READY', 503)));
+    app.get('/ok', (_req, res) => res.json({ ok: true }));
+    app.use(createLoopbackErrorHandler());
+
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // Missing, wrong-length, and same-length wrong secrets are all rejected with 401.
+      const badHeaderCases: Array<Record<string, string>> = [
+        {},
+        { [LOOPBACK_SECRET_HEADER]: 'short' },
+        { [LOOPBACK_SECRET_HEADER]: 'x'.repeat(secret.length) },
+      ];
+      for (const badHeaders of badHeaderCases) {
+        const denied = await fetch(`${base}/ok`, { headers: badHeaders });
+        assert.equal(denied.status, 401);
+        assert.equal(((await denied.json()) as { code?: string }).code, 'UNAUTHENTICATED');
+      }
+
+      const authHeaders = { [LOOPBACK_SECRET_HEADER]: secret };
+      const ok = await fetch(`${base}/ok`, { headers: authHeaders });
+      assert.equal(ok.status, 200);
+
+      const cases: Array<[string, number, string]> = [
+        ['/stt-invalid', 400, 'invalid-input'],
+        ['/stt-cancelled', 408, 'cancelled'],
+        ['/stt-unavailable', 503, 'unavailable'],
+        ['/tts-voice', 400, 'unsupported-voice'],
+        ['/tts-cancelled', 408, 'cancelled'],
+        ['/tts-unavailable', 503, 'unavailable'],
+        ['/sec-err', 503, 'NOT_READY'],
+      ];
+      for (const [path, expectedStatus, expectedCode] of cases) {
+        const res = await fetch(`${base}${path}`, { headers: authHeaders });
+        assert.equal(res.status, expectedStatus, `unexpected status for ${path}`);
+        const body = (await res.json()) as { code?: string };
+        assert.equal(body.code, expectedCode, `unexpected code for ${path}`);
+      }
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+  });
+
+  it('LazyTinfoilSuite fails closed before setRelayGrant with zero OpenRouter fallback', async () => {
+    const prevKey = process.env.OPENROUTER_API_KEY;
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-should-never-be-used-in-confidential';
+    try {
+      const suite = new LazyTinfoilSuite('sess-no-fallback');
+      const isUnavailable = (err: unknown) =>
+        err instanceof ConfidentialSecurityError &&
+        err.code === 'CONFIDENTIAL_INFERENCE_UNAVAILABLE' &&
+        err.status === 503;
+
+      await assert.rejects(
+        () =>
+          suite
+            .asSpeechTranscriber()
+            .transcribe({ audio: 'AAAA', format: 'wav' }, { signal: new AbortController().signal }),
+        isUnavailable,
+      );
+      await assert.rejects(
+        () => suite.asSpeechSynthesizer().synthesize({ text: 'Hello' }, { signal: new AbortController().signal }),
+        isUnavailable,
+      );
+      await assert.rejects(() => suite.asInferenceProvider().generate({ system: 'sys', prompt: 'hi' }), isUnavailable);
+      await suite.close();
+    } finally {
+      if (prevKey === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = prevKey;
+    }
+  });
+
+  it('aborts speech routes via abortRpc (trimmed) and abortAll, and maps mid-stream loopback destroy to 503/413', async () => {
+    const ownerDid = 'did:dht:loopbackspeech01';
+    const secret = 'loopback-speech-secret-1234567890';
+    let sttAborted = false;
+    let ttsAborted = false;
+    let sttStarted!: () => void;
+    let ttsStarted!: () => void;
+    const sttStartedP = new Promise<void>(r => {
+      sttStarted = r;
+    });
+    const ttsStartedP = new Promise<void>(r => {
+      ttsStarted = r;
+    });
+
+    const app = express();
+    app.use(createLoopbackSecretMiddleware(secret));
+    const speechControl = mountSpeechRoutes(app, {
+      auth: createLoopbackAuth(() => ownerDid) as InferenceAuth,
+      speechTranscriber: {
+        transcribe: async (_input, { signal }) => {
+          sttStarted();
+          await new Promise<void>(resolve => {
+            if (signal.aborted) {
+              sttAborted = true;
+              resolve();
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => {
+                sttAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          throw new SpeechTranscriptionError('cancelled');
+        },
+      },
+      speechSynthesizer: {
+        model: 'voxtral-tts',
+        defaultVoice: 'neutral_female',
+        voices: [{ id: 'neutral_female', label: 'Neutral Female' }],
+        synthesize: async (input, { signal }) => {
+          if (input.text === 'oversized-stream') {
+            let sentFirst = false;
+            return {
+              model: 'voxtral-tts',
+              voice: 'neutral_female',
+              contentType: 'audio/wav',
+              audio: new ReadableStream<Uint8Array>({
+                async pull(controller) {
+                  if (!sentFirst) {
+                    sentFirst = true;
+                    controller.enqueue(Buffer.alloc(256, 0x41));
+                    return;
+                  }
+                  await new Promise(r => setTimeout(r, 15));
+                  controller.error(new SpeechSynthesisError('unavailable'));
+                },
+              }),
+            };
+          }
+          ttsStarted();
+          await new Promise<void>(resolve => {
+            if (signal.aborted) {
+              ttsAborted = true;
+              resolve();
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => {
+                ttsAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          throw new SpeechSynthesisError('cancelled');
+        },
+      },
+    });
+    app.get('/api/big-bin', (_req, res) => {
+      res.status(200).setHeader('Content-Type', 'application/octet-stream');
+      res.write(Buffer.alloc(1024, 0x42));
+      res.end();
+    });
+    app.get('/api/drop-bin', (_req, res) => {
+      res.status(200).setHeader('Content-Type', 'application/octet-stream');
+      res.write(Buffer.alloc(64, 0x43));
+      setTimeout(() => res.destroy(), 15);
+    });
+    app.use(createLoopbackErrorHandler());
+
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // 1. abortRpc trims rpcId and immediately releases the TTS admission slot.
+      const ttsReq = fetch(`${base}/api/inference/speak`, {
+        method: 'POST',
+        headers: {
+          [LOOPBACK_SECRET_HEADER]: secret,
+          'content-type': 'application/json',
+          'x-briand-loopback-rpc-id': '  req-tts-trim  ',
+        },
+        body: JSON.stringify({ text: 'hold open' }),
+      });
+      await ttsStartedP;
+      assert.equal(speechControl.activeInFlightCount(), 1);
+      speechControl.abortRpc?.(ownerDid, '  req-tts-trim  ');
+      assert.equal(speechControl.activeInFlightCount(), 0);
+      assert.equal(ttsAborted, true);
+      const ttsRes = await ttsReq;
+      assert.equal(ttsRes.status, 408);
+
+      // 2. abortAll (invoked on poweroff) aborts active STT requests and releases slots.
+      const sttReq = fetch(`${base}/api/inference/transcribe`, {
+        method: 'POST',
+        headers: {
+          [LOOPBACK_SECRET_HEADER]: secret,
+          'content-type': 'application/json',
+          'x-briand-loopback-rpc-id': 'req-stt-poweroff',
+        },
+        body: JSON.stringify({ audio: 'UklGRg==', format: 'wav' }),
+      });
+      await sttStartedP;
+      assert.equal(speechControl.activeInFlightCount(), 1);
+      speechControl.abortAll();
+      assert.equal(sttAborted, true);
+      const sttRes = await sttReq;
+      assert.equal(sttRes.status, 408);
+      assert.equal(speechControl.activeInFlightCount(), 0);
+
+      // 3. Oversized streamed TTS triggering res.destroy() after 200 maps to 503 unavailable (not 500).
+      const speakDropRes = await fetch(`${base}/api/inference/speak`, {
+        method: 'POST',
+        headers: { [LOOPBACK_SECRET_HEADER]: secret, 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'oversized-stream' }),
+      });
+      assert.equal(speakDropRes.status, 200);
+      const speakMapped = await readLoopbackBinaryRpcResponse(
+        { requestId: 'req-speak-drop', path: '/inference/speak' },
+        speakDropRes,
+        { 'content-type': 'audio/wav' },
+      );
+      assert.equal(speakMapped.status, 503);
+      assert.deepEqual(speakMapped.body, {
+        code: 'unavailable',
+        error: 'Voice synthesis is temporarily unavailable. Please try again.',
+      });
+
+      // 4. Oversized binary response maps to 413 RESPONSE_TOO_LARGE; non-speech drop maps to 503 STREAM_INTERRUPTED.
+      const bigBinRes = await fetch(`${base}/api/big-bin`, { headers: { [LOOPBACK_SECRET_HEADER]: secret } });
+      const bigMapped = await readLoopbackBinaryRpcResponse(
+        { requestId: 'req-big-bin', path: '/api/big-bin' },
+        bigBinRes,
+        { 'content-type': 'application/octet-stream' },
+        { maxBytes: 512 },
+      );
+      assert.equal(bigMapped.status, 413);
+      assert.equal((bigMapped.body as { code?: string }).code, 'RESPONSE_TOO_LARGE');
+
+      const dropBinRes = await fetch(`${base}/api/drop-bin`, { headers: { [LOOPBACK_SECRET_HEADER]: secret } });
+      const dropMapped = await readLoopbackBinaryRpcResponse(
+        { requestId: 'req-drop-bin', path: '/api/drop-bin' },
+        dropBinRes,
+        { 'content-type': 'application/octet-stream' },
+      );
+      assert.equal(dropMapped.status, 503);
+      assert.equal((dropMapped.body as { code?: string }).code, 'STREAM_INTERRUPTED');
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+  });
+
+  it('stops chunked RPC response on cancel, enforces MAX_IN_FLIGHT_RPCS, and rejects bad/mismatched requestIds', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-rpc-hardening-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:rpcharden001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenPaths: string[] = [];
+    const pendingResolvers = new Map<string, () => void>();
+    let cancelledChunkId: string | undefined;
+    let cancelFrameToDeliver: RelayToWorkerMessage | undefined;
+    let onCancelDelivered: (() => void) | undefined;
+
+    // Intercept outgoing ciphertext_frames to deliver a pre-sealed rpc.cancel immediately on chunk 0.
+    const InterceptWs = class {
+      constructor(url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+        const inner = new harness.FakeWebSocket(url, opts) as unknown as WebSocketLike;
+        const origSend = inner.send.bind(inner);
+        inner.send = (data: string) => {
+          origSend(data);
+          if (cancelFrameToDeliver) {
+            const parsed = JSON.parse(data) as WorkerToRelayMessage;
+            if (parsed.type === 'ciphertext_frame' && cancelledChunkId) {
+              const frame = cancelFrameToDeliver;
+              cancelFrameToDeliver = undefined;
+              harness.deliver(frame);
+              onCancelDelivered?.();
+            }
+          }
+        };
+        return inner as unknown as InstanceType<typeof InterceptWs>;
+      }
+    };
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-rpc-hardening-1',
+      instanceId: 'bw-rpcharden01',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-rpc-hardening-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
+      onEncryptedRpc: async (req, signal) => {
+        seenPaths.push(`${req.requestId}:${req.path}`);
+        if (req.path === '/api/chunked-cancel') {
+          return { requestId: req.requestId, status: 200, body: { blob: 'z'.repeat(12 * RPC_CHUNK_PLAINTEXT_BYTES) } };
+        }
+        if (req.path === '/api/hold') {
+          await new Promise<void>(resolve => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            const done = () => {
+              pendingResolvers.delete(req.requestId);
+              resolve();
+            };
+            pendingResolvers.set(req.requestId, done);
+            signal?.addEventListener('abort', done, { once: true });
+          });
+          return { requestId: req.requestId, status: 200, body: { released: req.requestId } };
+        }
+        return { requestId: req.requestId, status: 200, body: { ok: true } };
+      },
+      webSocketCtor: InterceptWs as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-rpc-hardening-1', 'dv_harden_1', true);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 1)).frame);
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:harden1' }, ok: true },
+        userKey: { keyId, kUser: encodeBase64Url(kUser) },
+        peerTimeSeconds: Math.floor(NOW_MS / 1000),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-1', envelope: sealed }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 2)).frame);
+
+      // 1. Mid-chunk cancellation stops remaining rpc.response.chunk frames from transmitting.
+      const reqFrame = await dev.channel.sealFrame('rpc.request', {
+        requestId: 'req-chunk-abort',
+        method: 'GET',
+        path: '/api/chunked-cancel',
+      });
+      const cancelFrame = await dev.channel.sealFrame('rpc.cancel', { requestId: 'req-chunk-abort' });
+      const sentBeforeChunk = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      const cancelDeliveredP = new Promise<void>(resolve => {
+        onCancelDelivered = resolve;
+      });
+      cancelledChunkId = 'req-chunk-abort';
+      cancelFrameToDeliver = {
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: cancelFrame,
+      };
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: reqFrame,
+      });
+      // Wait for pre-sealed rpc.cancel (seq N+1) to be delivered before sending seq N+2.
+      await cancelDeliveredP;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-after-chunk-cancel',
+          method: 'GET',
+          path: '/api/ping',
+        }),
+      });
+      let sawAfterCancel = false;
+      let chunkFramesForCancelled = 0;
+      let openedCount = sentBeforeChunk;
+      for (let attempt = 0; attempt < 80 && !sawAfterCancel; attempt += 1) {
+        const allFrames = harness.sent.filter(
+          (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> => m.type === 'ciphertext_frame',
+        );
+        while (openedCount < allFrames.length) {
+          const opened = await dev.channel.openFrame<{ requestId?: string; totalChunks?: number }>(
+            allFrames[openedCount]!.frame,
+          );
+          openedCount += 1;
+          if (opened.type === 'rpc.response.chunk' && opened.payload.requestId === 'req-chunk-abort') {
+            chunkFramesForCancelled += 1;
+          } else if (opened.type === 'rpc.response' && opened.payload.requestId === 'req-after-chunk-cancel') {
+            sawAfterCancel = true;
+          }
+        }
+        if (!sawAfterCancel) await new Promise(r => setTimeout(r, 15));
+      }
+      assert.equal(sawAfterCancel, true);
+      assert.ok(
+        chunkFramesForCancelled >= 1 && chunkFramesForCancelled < 12,
+        `expected mid-chunk cancellation (< 12 chunks), got ${chunkFramesForCancelled}`,
+      );
+
+      // 2. Loose/malformed requestIds and chunk inner/outer requestId mismatch are rejected.
+      for (const badId of [' req-padded ', 'req\r\nInject: 1', 'req\0null', 'req with space']) {
+        harness.deliver({
+          type: 'ciphertext_frame',
+          v: 1,
+          sessionId: 'sess-rpc-hardening-1',
+          deviceId: 'dv_harden_1',
+          frame: await dev.channel.sealFrame('rpc.request', {
+            requestId: badId,
+            method: 'GET',
+            path: '/api/should-never-run',
+          }),
+        });
+      }
+      const mismatchedPayload = JSON.stringify({
+        requestId: 'req-inner-mismatch',
+        method: 'GET',
+        path: '/api/should-never-run',
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: await dev.channel.sealFrame('rpc.request.chunk', {
+          requestId: 'req-outer-mismatch',
+          chunkIndex: 0,
+          totalChunks: 1,
+          data: mismatchedPayload,
+        }),
+      });
+      const mismatchResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { code?: string };
+      }>((await harness.waitForSent('ciphertext_frame', openedCount + 1)).frame);
+      openedCount += 1;
+      assert.equal(mismatchResp.payload.requestId, 'req-outer-mismatch');
+      assert.equal(mismatchResp.payload.status, 400);
+      assert.equal(mismatchResp.payload.body.code, 'INVALID_RPC_CHUNK');
+      assert.equal(
+        seenPaths.some(entry => entry.includes('/api/should-never-run')),
+        false,
+      );
+
+      // 3. MAX_IN_FLIGHT_RPCS (32) rejects the 33rd concurrent RPC with 429 TOO_MANY_CONCURRENT_RPCS.
+      for (let i = 0; i < 32; i += 1) {
+        harness.deliver({
+          type: 'ciphertext_frame',
+          v: 1,
+          sessionId: 'sess-rpc-hardening-1',
+          deviceId: 'dv_harden_1',
+          frame: await dev.channel.sealFrame('rpc.request', {
+            requestId: `req-hold-${i}`,
+            method: 'GET',
+            path: '/api/hold',
+          }),
+        });
+      }
+      for (let attempt = 0; attempt < 80 && pendingResolvers.size < 32; attempt += 1) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      assert.equal(pendingResolvers.size, 32);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-hardening-1',
+        deviceId: 'dv_harden_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-hold-overflow',
+          method: 'GET',
+          path: '/api/ping',
+        }),
+      });
+      const overflowResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { code?: string };
+      }>((await harness.waitForSent('ciphertext_frame', openedCount + 1)).frame);
+      assert.equal(overflowResp.payload.requestId, 'req-hold-overflow');
+      assert.equal(overflowResp.payload.status, 429);
+      assert.equal(overflowResp.payload.body.code, 'TOO_MANY_CONCURRENT_RPCS');
+
+      for (const release of [...pendingResolvers.values()]) release();
     } finally {
       await runtime.initiateShutdown('explicit_stop');
       await rm(workDir, { recursive: true, force: true });

@@ -271,7 +271,8 @@ export function mountSpeechRoutes(
   return {
     activeInFlightCount,
     abortRpc: (owner: string, rpcId: string) => {
-      activeByRpcKey.get(`${owner}\0${rpcId}`)?.();
+      const trimmed = rpcId.trim();
+      if (trimmed) activeByRpcKey.get(`${owner}\0${trimmed}`)?.();
     },
     abortAll: () => {
       activeByRpcKey.clear();

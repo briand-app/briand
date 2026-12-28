@@ -231,7 +231,7 @@ export interface TinfoilEhbpSpeechTranscriberOptions {
   transport: TinfoilEhbpTransport;
   model?: string;
   timeoutMs?: number;
-  protectedValues?: readonly string[];
+  protectedValues?: readonly (string | undefined)[] | (() => readonly (string | undefined)[]);
 }
 
 /**
@@ -240,11 +240,21 @@ export interface TinfoilEhbpSpeechTranscriberOptions {
  */
 export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider {
   readonly model: string;
-  private readonly expandedSecrets: string[];
+  private readonly staticExpandedSecrets: string[];
+  private readonly getProtectedValues?: () => readonly (string | undefined)[];
 
   constructor(private readonly options: TinfoilEhbpSpeechTranscriberOptions) {
     this.model = options.model?.trim() || options.transport.models.speechTranscription;
-    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    if (typeof options.protectedValues === 'function') {
+      this.staticExpandedSecrets = [];
+      this.getProtectedValues = options.protectedValues;
+    } else {
+      this.staticExpandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    }
+  }
+
+  private resolveExpandedSecrets(): readonly string[] {
+    return this.getProtectedValues ? expandProtectedSecrets(this.getProtectedValues()) : this.staticExpandedSecrets;
   }
 
   /** Explicitly fails closed: `/v1/realtime` WS is gated in confidential blind-proxy mode. */
@@ -295,7 +305,7 @@ export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider
         throw new Error('Invalid confidential transcription response');
       }
       usage = usageOf(body.usage);
-      const text = sanitizeTranscript(body.text, this.expandedSecrets);
+      const text = sanitizeTranscript(body.text, this.resolveExpandedSecrets());
       const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
       const durationSeconds =
         typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;

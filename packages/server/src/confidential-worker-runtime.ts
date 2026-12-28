@@ -94,7 +94,13 @@ export type DeviceJoinProofBindingInput = DeviceJoinProofInput;
 const RPC_CHUNK_TIMEOUT_MS = 60_000;
 const MAX_PENDING_RPC_CHUNKS = 32;
 const MAX_RPC_TOTAL_CHUNKS = 256;
+const MAX_IN_FLIGHT_RPCS = 32;
 const MAX_ACTIVE_DEVICES = 16;
+const RPC_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,160}$/;
+
+function isValidRpcRequestId(value: unknown): value is string {
+  return typeof value === 'string' && RPC_REQUEST_ID_RE.test(value);
+}
 
 function extractDelegateDidFromSession(session: Record<string, unknown> | undefined): string | undefined {
   const raw = (session as { delegatePortableDid?: { uri?: unknown } } | undefined)?.delegatePortableDid?.uri;
@@ -1608,8 +1614,8 @@ export class ConfidentialWorkerRuntime {
   }
 
   private handleRpcCancel(dev: ActiveDeviceSession, payload: { requestId?: unknown } | undefined): void {
-    const requestId = typeof payload?.requestId === 'string' ? payload.requestId : '';
-    if (!requestId || requestId.length > 160) return;
+    const requestId = payload?.requestId;
+    if (!isValidRpcRequestId(requestId)) return;
     const key = `${dev.deviceId}\0${requestId}`;
     const pendingChunk = this.pendingRpcChunks.get(key);
     if (pendingChunk) {
@@ -1627,9 +1633,7 @@ export class ConfidentialWorkerRuntime {
     if (
       dev.zeroized ||
       this.shuttingDown ||
-      typeof rpcReq?.requestId !== 'string' ||
-      rpcReq.requestId.length === 0 ||
-      rpcReq.requestId.length > 160 ||
+      !isValidRpcRequestId(rpcReq?.requestId) ||
       typeof rpcReq?.path !== 'string'
     ) {
       return;
@@ -1639,6 +1643,13 @@ export class ConfidentialWorkerRuntime {
     if (existing) {
       this.inFlightRpcs.delete(key);
       existing.controller.abort();
+    } else if (this.inFlightRpcs.size >= MAX_IN_FLIGHT_RPCS) {
+      await this.sendRpcResponse(dev, {
+        requestId: rpcReq.requestId,
+        status: 429,
+        body: { code: 'TOO_MANY_CONCURRENT_RPCS', error: 'Too many concurrent requests.' },
+      });
+      return;
     }
     const controller = new AbortController();
     this.inFlightRpcs.set(key, { deviceId: dev.deviceId, path: rpcReq.path ?? '', controller });
@@ -1648,29 +1659,37 @@ export class ConfidentialWorkerRuntime {
         const hydrated = await this.stateSync.ensureHydrated();
         if (controller.signal.aborted || dev.zeroized || this.shuttingDown) return;
         if (!hydrated) {
-          await this.sendRpcResponse(dev, {
-            requestId: rpcReq.requestId,
-            status: 503,
-            body: {
-              code: 'STATE_SYNC_UNHYDRATED',
-              error: 'Could not load your saved settings from your Enbox Node yet. Please try again in a moment.',
+          await this.sendRpcResponse(
+            dev,
+            {
+              requestId: rpcReq.requestId,
+              status: 503,
+              body: {
+                code: 'STATE_SYNC_UNHYDRATED',
+                error: 'Could not load your saved settings from your Enbox Node yet. Please try again in a moment.',
+              },
             },
-          });
+            controller.signal,
+          );
           return;
         }
         const method = (rpcReq.method || 'GET').toUpperCase();
         if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
           const domain = stateSyncDomainForRpcPath(rpcReq.path);
           if (domain && this.stateSync.isDomainBlocked(domain)) {
-            await this.sendRpcResponse(dev, {
-              requestId: rpcReq.requestId,
-              status: 409,
-              body: {
-                code: 'STATE_SYNC_SCHEMA_UNSUPPORTED',
-                error:
-                  'Your saved settings use a newer or unreadable format. Update Private Briand before changing them.',
+            await this.sendRpcResponse(
+              dev,
+              {
+                requestId: rpcReq.requestId,
+                status: 409,
+                body: {
+                  code: 'STATE_SYNC_SCHEMA_UNSUPPORTED',
+                  error:
+                    'Your saved settings use a newer or unreadable format. Update Private Briand before changing them.',
+                },
               },
-            });
+              controller.signal,
+            );
             return;
           }
         }
@@ -1706,7 +1725,7 @@ export class ConfidentialWorkerRuntime {
         };
       }
       if (controller.signal.aborted || dev.zeroized || this.shuttingDown) return;
-      await this.sendRpcResponse(dev, response);
+      await this.sendRpcResponse(dev, response, controller.signal);
     } finally {
       if (this.inFlightRpcs.get(key)?.controller === controller) {
         this.inFlightRpcs.delete(key);
@@ -1715,10 +1734,16 @@ export class ConfidentialWorkerRuntime {
     }
   }
 
-  private async sendRpcResponse(dev: ActiveDeviceSession, response: EncryptedRpcResponse): Promise<void> {
+  private async sendRpcResponse(
+    dev: ActiveDeviceSession,
+    response: EncryptedRpcResponse,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted || dev.zeroized || this.shuttingDown) return;
     const serialized = JSON.stringify(response);
     const serializedBytes = Buffer.byteLength(serialized, 'utf8');
     if (serializedBytes > MAX_RPC_REASSEMBLED_BYTES) {
+      if (signal?.aborted || dev.zeroized || this.shuttingDown) return;
       await this.sendToDevice(dev, 'rpc.response', {
         requestId: response.requestId,
         status: 413,
@@ -1727,11 +1752,13 @@ export class ConfidentialWorkerRuntime {
       return;
     }
     if (serializedBytes <= RPC_CHUNK_PLAINTEXT_BYTES) {
+      if (signal?.aborted || dev.zeroized || this.shuttingDown) return;
       await this.sendToDevice(dev, 'rpc.response', response);
       return;
     }
     const chunks = splitUtf8Chunks(serialized, RPC_CHUNK_PLAINTEXT_BYTES);
     for (let i = 0; i < chunks.length; i += 1) {
+      if (signal?.aborted || dev.zeroized || this.shuttingDown) return;
       await this.sendToDevice(dev, 'rpc.response.chunk', {
         requestId: response.requestId,
         chunkIndex: i,
@@ -1742,13 +1769,12 @@ export class ConfidentialWorkerRuntime {
   }
 
   private async handleRpcRequestChunk(dev: ActiveDeviceSession, payload: Record<string, unknown>): Promise<void> {
-    const requestId = typeof payload?.requestId === 'string' ? payload.requestId : '';
+    const requestId = isValidRpcRequestId(payload?.requestId) ? payload.requestId : '';
     const chunkIndex = payload?.chunkIndex;
     const totalChunks = payload?.totalChunks;
     const data = payload?.data;
     if (
       !requestId ||
-      requestId.length > 160 ||
       typeof chunkIndex !== 'number' ||
       !Number.isInteger(chunkIndex) ||
       typeof totalChunks !== 'number' ||
@@ -1839,6 +1865,14 @@ export class ConfidentialWorkerRuntime {
         requestId,
         status: 400,
         body: { code: 'INVALID_RPC_JSON', error: 'Reassembled RPC request was not valid JSON.' },
+      });
+      return;
+    }
+    if (!rpcReq || typeof rpcReq !== 'object' || rpcReq.requestId !== requestId || typeof rpcReq.path !== 'string') {
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId,
+        status: 400,
+        body: { code: 'INVALID_RPC_CHUNK', error: 'Reassembled RPC request did not match chunk metadata.' },
       });
       return;
     }

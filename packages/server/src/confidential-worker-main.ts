@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { join } from 'node:path';
@@ -294,12 +295,12 @@ export class LazyTinfoilSuite {
             media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
             speechTranscriber: new TinfoilEhbpSpeechTranscriber({
               transport,
-              protectedValues: [this.token, this.getBraveApiKey()].filter((v): v is string => Boolean(v)),
+              protectedValues: () => [this.token, this.getBraveApiKey()],
             }),
             speechSynthesizer: new TinfoilEhbpSpeechSynthesizer({
               transport,
               maxAudioBytes: MAX_CONFIDENTIAL_BINARY_RPC_BYTES,
-              protectedValues: [this.token, this.getBraveApiKey()].filter((v): v is string => Boolean(v)),
+              protectedValues: () => [this.token, this.getBraveApiKey()],
             }),
           };
         })
@@ -416,6 +417,96 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
       return;
     }
     res.status(500).json({ error: 'Internal worker request failed.', code: 'INTERNAL_ERROR' });
+  };
+}
+
+export const LOOPBACK_SECRET_HEADER = 'x-briand-loopback-secret';
+
+export function createLoopbackSecretMiddleware(secret: string): express.RequestHandler {
+  const expected = Buffer.from(secret, 'utf8');
+  return (req, res, next) => {
+    const presentedRaw = req.get(LOOPBACK_SECRET_HEADER);
+    if (!presentedRaw) {
+      res.status(401).json({ error: 'Unauthorized loopback request.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+    const presented = Buffer.from(presentedRaw, 'utf8');
+    if (presented.byteLength !== expected.byteLength || !timingSafeEqual(presented, expected)) {
+      res.status(401).json({ error: 'Unauthorized loopback request.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+    next();
+  };
+}
+
+export async function readLoopbackBinaryRpcResponse(
+  req: Pick<EncryptedRpcRequest, 'requestId' | 'path'>,
+  res: globalThis.Response,
+  respHeaders: Record<string, string>,
+  options: {
+    maxBytes?: number;
+    rpcSignal?: AbortSignal;
+  } = {},
+): Promise<EncryptedRpcResponse> {
+  const maxBytes = options.maxBytes ?? MAX_CONFIDENTIAL_BINARY_RPC_BYTES;
+  const normalizedPath = normalizeLoopbackRpcPath(req.path);
+  const isSpeakRoute = /^\/api\/inference\/speak(?:\?|$)/.test(normalizedPath);
+  if (!res.body) {
+    return {
+      requestId: req.requestId,
+      status: res.status,
+      headers: respHeaders,
+      bodyBase64: '',
+    };
+  }
+  const rawContentLength = res.headers.get('content-length');
+  const declaredLength = rawContentLength ? Number(rawContentLength) : Number.NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await res.body.cancel().catch(() => {});
+    return {
+      requestId: req.requestId,
+      status: 413,
+      body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+    };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      if (!part.value || part.value.byteLength === 0) continue;
+      totalBytes += part.value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          requestId: req.requestId,
+          status: 413,
+          body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+        };
+      }
+      chunks.push(part.value);
+    }
+  } catch (err) {
+    if (options.rpcSignal?.aborted) throw err;
+    return {
+      requestId: req.requestId,
+      status: 503,
+      body: isSpeakRoute
+        ? { code: 'unavailable', error: 'Voice synthesis is temporarily unavailable. Please try again.' }
+        : { code: 'STREAM_INTERRUPTED', error: 'Response stream was interrupted.' },
+    };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  return {
+    requestId: req.requestId,
+    status: res.status,
+    headers: respHeaders,
+    bodyBase64: Buffer.concat(chunks, totalBytes).toString('base64'),
   };
 }
 
@@ -750,6 +841,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   });
 
   let speechControl: SpeechRouteControl | undefined;
+  let loopbackSecret: string | undefined;
   let loopbackInitPromise: Promise<string> | undefined;
   const ensureLoopbackRouter = async (runtime: ConfidentialWorkerRuntime): Promise<string> => {
     if (loopbackUrl) return loopbackUrl;
@@ -759,7 +851,9 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       if (!workspace) {
         throw new ConfidentialSecurityError('Workspace not initialized.', 'NOT_READY', 503);
       }
+      const secret = randomBytes(32).toString('base64url');
       const app = express();
+      app.use(createLoopbackSecretMiddleware(secret));
       const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth;
       // Mount turn-based voice routes BEFORE broad JSON parsing so admitInFlight guards body allocation.
       speechControl = mountSpeechRoutes(app, {
@@ -788,6 +882,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         srv.close();
         throw new ConfidentialSecurityError('Failed to bind internal loopback router.', 'LOOPBACK_BIND_FAILED', 500);
       }
+      loopbackSecret = secret;
       loopbackServer = srv;
       loopbackUrl = `http://127.0.0.1:${addr.port}`;
       return loopbackUrl;
@@ -848,9 +943,13 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       const targetUrl = `${base}${normalizeLoopbackRpcPath(req.path)}`;
       const headers: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers ?? {})) {
-        if (k.toLowerCase() !== 'x-briand-loopback-rpc-id') headers[k] = v;
+        const lower = k.toLowerCase();
+        if (lower !== 'x-briand-loopback-rpc-id' && lower !== LOOPBACK_SECRET_HEADER) {
+          headers[k] = v;
+        }
       }
       headers['x-briand-loopback-rpc-id'] = req.requestId;
+      if (loopbackSecret) headers[LOOPBACK_SECRET_HEADER] = loopbackSecret;
       const rpcOwner = runtime.getOwnerDid();
       const onRpcAbort = () => {
         if (rpcOwner) speechControl?.abortRpc?.(rpcOwner, req.requestId);
@@ -889,20 +988,17 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         if (ct.startsWith('text/')) {
           return { requestId: req.requestId, status: res.status, headers: respHeaders, body: await res.text() };
         }
-        const bytes = Buffer.from(await res.arrayBuffer());
-        if (bytes.byteLength > MAX_CONFIDENTIAL_BINARY_RPC_BYTES) {
+        return await readLoopbackBinaryRpcResponse(req, res, respHeaders, { rpcSignal });
+      } catch (err) {
+        if (rpcSignal?.aborted) throw err;
+        if (/^\/api\/inference\/speak(?:\?|$)/.test(normalizeLoopbackRpcPath(req.path))) {
           return {
             requestId: req.requestId,
-            status: 413,
-            body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+            status: 503,
+            body: { code: 'unavailable', error: 'Voice synthesis is temporarily unavailable. Please try again.' },
           };
         }
-        return {
-          requestId: req.requestId,
-          status: res.status,
-          headers: respHeaders,
-          bodyBase64: bytes.toString('base64'),
-        };
+        throw err;
       } finally {
         rpcSignal?.removeEventListener('abort', onRpcAbort);
       }
@@ -911,6 +1007,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     poweroff: async () => {
       clearInterval(keepAliveTimer);
       braveApiKey = undefined;
+      loopbackSecret = undefined;
       speechControl?.abortAll();
       await tinfoil.close();
       loopbackServer?.closeAllConnections?.();
