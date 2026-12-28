@@ -4497,4 +4497,136 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects oversized JSON/text RPC responses with 413 and ignores invalid rpc.request requestId values', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-rpc-bounds-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:rpcbounds001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenRequestIds: string[] = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-rpc-bounds-1',
+      instanceId: 'bw-rpcbounds01',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-rpc-bounds-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
+      onEncryptedRpc: async req => {
+        seenRequestIds.push(String(req.requestId));
+        if (req.path === '/api/big-json') {
+          return { requestId: req.requestId, status: 200, body: { blob: 'x'.repeat(8 * 1024 * 1024 + 1024) } };
+        }
+        if (req.path === '/api/big-text') {
+          return { requestId: req.requestId, status: 200, body: 'y'.repeat(8 * 1024 * 1024 + 1024) };
+        }
+        return { requestId: req.requestId, status: 200, body: { ok: true } };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-rpc-bounds-1', 'dv_bounds_1', true);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-bounds-1',
+        deviceId: 'dv_bounds_1',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 1)).frame);
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:bounds1' }, ok: true },
+        userKey: { keyId, kUser: encodeBase64Url(kUser) },
+        peerTimeSeconds: Math.floor(NOW_MS / 1000),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-bounds-1',
+        deviceId: 'dv_bounds_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-1', envelope: sealed }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 2)).frame);
+
+      // Invalid requestIds must be dropped without reaching onEncryptedRpc.
+      for (const badId of [123, '', 'a'.repeat(161)]) {
+        harness.deliver({
+          type: 'ciphertext_frame',
+          v: 1,
+          sessionId: 'sess-rpc-bounds-1',
+          deviceId: 'dv_bounds_1',
+          frame: await dev.channel.sealFrame('rpc.request', {
+            requestId: badId,
+            method: 'GET',
+            path: '/api/should-drop',
+          }),
+        });
+      }
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-bounds-1',
+        deviceId: 'dv_bounds_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-big-json',
+          method: 'GET',
+          path: '/api/big-json',
+        }),
+      });
+      const jsonResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { code?: string };
+      }>((await harness.waitForSent('ciphertext_frame', 3)).frame);
+      assert.equal(jsonResp.payload.requestId, 'req-big-json');
+      assert.equal(jsonResp.payload.status, 413);
+      assert.equal(jsonResp.payload.body.code, 'RESPONSE_TOO_LARGE');
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-bounds-1',
+        deviceId: 'dv_bounds_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-big-text',
+          method: 'GET',
+          path: '/api/big-text',
+        }),
+      });
+      const textResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { code?: string };
+      }>((await harness.waitForSent('ciphertext_frame', 4)).frame);
+      assert.equal(textResp.payload.requestId, 'req-big-text');
+      assert.equal(textResp.payload.status, 413);
+      assert.equal(textResp.payload.body.code, 'RESPONSE_TOO_LARGE');
+      assert.deepEqual(seenRequestIds, ['req-big-json', 'req-big-text']);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

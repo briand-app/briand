@@ -2983,6 +2983,78 @@ describe('private static build headers & manifest', () => {
     wch.zeroize();
   });
 
+  it('sends rpc.cancel and removes the abort listener when encryptedFetch times out', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-rpc-timeout',
+      quoteHash: 'cd'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const seenFrames: Array<{ type: string; payload: { requestId?: string } }> = [];
+    let openChain = Promise.resolve();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        const msg = JSON.parse(raw) as any;
+        if (msg.type === 'ciphertext_frame') {
+          openChain = openChain.then(async () => {
+            const opened = await wch.openFrame<{ requestId?: string }>(msg.frame);
+            seenFrames.push({ type: opened.type, payload: opened.payload });
+          });
+        }
+      },
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-timeout';
+    (t as any).sessionId = 'sess-rpc-timeout';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+
+    const abortController = new AbortController();
+    const pending = t.encryptedFetch(
+      '/inference/speak',
+      {
+        method: 'POST',
+        body: JSON.stringify({ text: 'hello' }),
+        signal: abortController.signal,
+      },
+      25,
+    );
+    await expect(pending).rejects.toThrow('Private workspace did not answer in time');
+    // Later abort must not trigger a duplicate rpc.cancel because the listener was removed.
+    abortController.abort(new Error('late abort'));
+    await openChain;
+    await new Promise(r => setTimeout(r, 10));
+    await openChain;
+
+    expect(seenFrames.map(f => f.type)).toEqual(['rpc.request', 'rpc.cancel']);
+    expect(seenFrames[1]!.payload.requestId).toBe(seenFrames[0]!.payload.requestId);
+    t.close(true);
+    wch.zeroize();
+  });
+
   it('isolates throwing event and paused-checkpoint listeners without closing the channel', async () => {
     setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();

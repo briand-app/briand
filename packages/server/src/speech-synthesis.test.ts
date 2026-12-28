@@ -423,3 +423,48 @@ test('TinfoilEhbpSpeechSynthesizer propagates 402 LLM_CREDITS_REQUIRED as Entitl
     await server.stop();
   }
 });
+
+test('TinfoilEhbpSpeechSynthesizer enforces custom maxAudioBytes for declared and streamed audio', async () => {
+  // 1. Declared Content-Length exceeding maxAudioBytes fails fast before streaming.
+  const fakeTransport = {
+    models: { speechSynthesis: 'voxtral-tts' },
+    postJson: async () =>
+      new Response(streamFromChunks([new Uint8Array(64)]), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav', 'content-length': '2048' },
+      }),
+  } as unknown as TinfoilEhbpTransport;
+  const declaredSynth = new TinfoilEhbpSpeechSynthesizer({ transport: fakeTransport, maxAudioBytes: 512 });
+  await assert.rejects(
+    () => declaredSynth.synthesize({ text: 'Too big declared.' }, { signal: new AbortController().signal }),
+    (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable',
+  );
+
+  // 2. Real EHBP streamed audio exceeding maxAudioBytes without Content-Length errors cleanly.
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 200,
+        contentType: 'audio/wav',
+        streamChunks: [Buffer.alloc(384, 0x41), Buffer.alloc(384, 0x42)],
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport, maxAudioBytes: 512 });
+    const streamed = await synth.synthesize({ text: 'Too big streamed.' }, { signal: new AbortController().signal });
+    await assert.rejects(
+      () => readStream(streamed.audio),
+      (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});

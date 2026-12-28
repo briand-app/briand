@@ -70,6 +70,7 @@ const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
 const DEFAULT_RELEASE_MANIFEST_URL = 'https://private.briand.app/.well-known/briand-release-manifest.json';
 const DEFAULT_LOCAL_MANIFEST_PATH = '/etc/briand/release-manifest.signed.json';
 const DEFAULT_RELAY_ORIGIN = 'wss://private-api.briand.app';
+export const MAX_CONFIDENTIAL_BINARY_RPC_BYTES = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
 
 export const DEFAULT_PINNED_MANIFEST_KEYS: readonly PinnedManifestPublicKey[] = [
   {
@@ -297,6 +298,7 @@ export class LazyTinfoilSuite {
             }),
             speechSynthesizer: new TinfoilEhbpSpeechSynthesizer({
               transport,
+              maxAudioBytes: MAX_CONFIDENTIAL_BINARY_RPC_BYTES,
               protectedValues: [this.token, this.getBraveApiKey()].filter((v): v is string => Boolean(v)),
             }),
           };
@@ -866,8 +868,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         return { requestId: req.requestId, status: res.status, headers: respHeaders, body: await res.text() };
       }
       const bytes = Buffer.from(await res.arrayBuffer());
-      const maxBinaryBytes = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
-      if (bytes.byteLength > maxBinaryBytes) {
+      if (bytes.byteLength > MAX_CONFIDENTIAL_BINARY_RPC_BYTES) {
         return {
           requestId: req.requestId,
           status: 413,

@@ -1774,18 +1774,23 @@ export class ConfidentialTransport {
 
     const activeConnectionId = this.connectionId || this.deviceId;
     const rpcResponse = await new Promise<EncryptedRpcResponse>((resolve, reject) => {
+      const sendRemoteCancel = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.cancel', { requestId }).catch(
+            () => {},
+          );
+        }
+      };
       const timer = setTimeout(() => {
-        this.pendingRpcs.delete(requestId);
+        init.signal?.removeEventListener('abort', onAbort);
+        const wasPending = this.pendingRpcs.delete(requestId);
+        if (wasPending) sendRemoteCancel();
         reject(new Error('Private workspace did not answer in time. Try again.'));
       }, timeoutMs);
       const onAbort = () => {
         clearTimeout(timer);
         const wasPending = this.pendingRpcs.delete(requestId);
-        if (wasPending && ws.readyState === WebSocket.OPEN) {
-          void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.cancel', { requestId }).catch(
-            () => {},
-          );
-        }
+        if (wasPending) sendRemoteCancel();
         reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
       };
       init.signal?.addEventListener('abort', onAbort, { once: true });

@@ -1624,7 +1624,15 @@ export class ConfidentialWorkerRuntime {
   }
 
   private async dispatchEncryptedRpc(dev: ActiveDeviceSession, rpcReq: EncryptedRpcRequest): Promise<void> {
-    if (dev.zeroized || this.shuttingDown || !rpcReq?.requestId) return;
+    if (
+      dev.zeroized ||
+      this.shuttingDown ||
+      typeof rpcReq?.requestId !== 'string' ||
+      rpcReq.requestId.length === 0 ||
+      rpcReq.requestId.length > 160
+    ) {
+      return;
+    }
     const key = `${dev.deviceId}\0${rpcReq.requestId}`;
     const existing = this.inFlightRpcs.get(key);
     if (existing) {
@@ -1708,7 +1716,16 @@ export class ConfidentialWorkerRuntime {
 
   private async sendRpcResponse(dev: ActiveDeviceSession, response: EncryptedRpcResponse): Promise<void> {
     const serialized = JSON.stringify(response);
-    if (Buffer.byteLength(serialized, 'utf8') <= RPC_CHUNK_PLAINTEXT_BYTES) {
+    const serializedBytes = Buffer.byteLength(serialized, 'utf8');
+    if (serializedBytes > MAX_RPC_REASSEMBLED_BYTES) {
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId: response.requestId,
+        status: 413,
+        body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+      });
+      return;
+    }
+    if (serializedBytes <= RPC_CHUNK_PLAINTEXT_BYTES) {
       await this.sendToDevice(dev, 'rpc.response', response);
       return;
     }

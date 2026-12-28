@@ -309,6 +309,7 @@ export interface TinfoilEhbpSpeechSynthesizerOptions {
   model?: string;
   defaultVoice?: string;
   timeoutMs?: number;
+  maxAudioBytes?: number;
   protectedValues?: readonly string[];
 }
 
@@ -322,6 +323,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
   readonly voices: readonly SpeechVoiceOption[];
   private readonly allowedVoices?: ReadonlySet<string>;
   private readonly expandedSecrets: string[];
+  private readonly maxAudioBytes: number;
 
   constructor(private readonly options: TinfoilEhbpSpeechSynthesizerOptions) {
     this.model = options.model?.trim() || options.transport.models.speechSynthesis;
@@ -330,6 +332,10 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     this.defaultVoice = catalog.defaultVoice;
     this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
     this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    this.maxAudioBytes =
+      typeof options.maxAudioBytes === 'number' && Number.isFinite(options.maxAudioBytes) && options.maxAudioBytes > 0
+        ? Math.min(MAX_TTS_AUDIO_BYTES, Math.floor(options.maxAudioBytes))
+        : MAX_TTS_AUDIO_BYTES;
   }
 
   async synthesize(
@@ -370,7 +376,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
       if (
         !response.body ||
         !contentType.startsWith('audio/') ||
-        (Number.isFinite(declaredLength) && declaredLength > MAX_TTS_AUDIO_BYTES)
+        (Number.isFinite(declaredLength) && declaredLength > this.maxAudioBytes)
       ) {
         void response.body?.cancel().catch(() => {});
         throw new Error('Confidential speech synthesis failed');
@@ -389,7 +395,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
           ? error
           : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
       return {
-        audio: boundedStream(response.body, signal, MAX_TTS_AUDIO_BYTES, toSpeechError),
+        audio: boundedStream(response.body, signal, this.maxAudioBytes, toSpeechError),
         contentType: fullContentType,
         model: this.model,
         voice: validated.voice,
