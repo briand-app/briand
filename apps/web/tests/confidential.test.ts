@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -33,6 +33,7 @@ import {
   setConfidentialApiOriginForTesting,
   setConfidentialModeForTesting,
   setExpectedReleaseChannelForTesting,
+  setExpectedTrustRootsSha256ForTesting,
   setImageBuildTimeForTesting,
   setKeyLockerEnabledForTesting,
   setPinnedManifestKeysForTesting,
@@ -3347,6 +3348,8 @@ describe('private static build headers & manifest', () => {
     }
     for (const fault of [
       'BUILD_FINGERPRINT_MISMATCH',
+      'INSECURE_BOOT_MODE',
+      'TRUST_ROOTS_MISMATCH',
       'MANIFEST_SIGNATURE_INVALID',
       'MR_TD_MISMATCH',
       'RT_MR_MISMATCH',
@@ -3901,5 +3904,10 @@ describe('private static build headers & manifest', () => {
       else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  afterAll(() => {
+    setConfidentialModeForTesting(undefined);
+    setExpectedTrustRootsSha256ForTesting(undefined);
   });
 });

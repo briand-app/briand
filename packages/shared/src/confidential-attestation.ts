@@ -416,6 +416,22 @@ export async function verifySignedReleaseManifest(
   if (shapeErr) {
     return { ok: false, code: 'INVALID_MANIFEST', reason: shapeErr };
   }
+  const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
+  if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
+    return { ok: false, code: 'MANIFEST_KEY_UNTRUSTED', reason: `Untrusted manifest keyId: ${manifest.keyId}.` };
+  }
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = decodeBase64Url(manifest.signature, 64);
+  } catch {
+    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
+  }
+  const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
+  const message = serializeReleaseManifestPayload(manifest.payload);
+  const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
+  if (!valid) {
+    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
+  }
   const policy = manifest.payload.tdAttributesPolicy;
   if (
     !policy ||
@@ -469,22 +485,6 @@ export async function verifySignedReleaseManifest(
         reason: 'Release manifest trustRootsSha256 does not match the pinned trust roots digest.',
       };
     }
-  }
-  const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
-  if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
-    return { ok: false, code: 'MANIFEST_KEY_UNTRUSTED', reason: `Untrusted manifest keyId: ${manifest.keyId}.` };
-  }
-  let sigBytes: Uint8Array;
-  try {
-    sigBytes = decodeBase64Url(manifest.signature, 64);
-  } catch {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
-  }
-  const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
-  const message = serializeReleaseManifestPayload(manifest.payload);
-  const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
-  if (!valid) {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
   }
   if (!options?.skipExpiryCheck) {
     const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);

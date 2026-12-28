@@ -125,6 +125,19 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   assert.equal(sbOff.ok, false);
   if (!sbOff.ok) assert.equal(sbOff.code, 'INSECURE_BOOT_MODE');
 
+  // Forged/invalid signature must fail on signature before policy codes (INSECURE_BOOT_MODE / TRUST_ROOTS_MISMATCH)
+  const forgedBadPolicy = await verifySignedReleaseManifest(
+    { ...sbOffSigned, signature: encodeBase64Url(new Uint8Array(64)) },
+    [pinned],
+    {
+      nowSeconds: NOW_TS,
+      expectedChannel: 'private-experimental',
+      expectedTrustRootsSha256: 'ff'.repeat(32),
+    },
+  );
+  assert.equal(forgedBadPolicy.ok, false);
+  if (!forgedBadPolicy.ok) assert.equal(forgedBadPolicy.code, 'MANIFEST_SIGNATURE_INVALID');
+
   // Untrusted keyId
   const wrongKey = await verifySignedReleaseManifest(signed, [{ ...pinned, keyId: 'other-key' }], {
     nowSeconds: NOW_TS,

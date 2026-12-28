@@ -186,6 +186,7 @@ Environment=TMPDIR=/tmp
 Environment=BRIAND_RAM_ONLY=1
 Environment=BRIAND_DISABLE_SERIAL=1
 Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
+Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6
 Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
 Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
 ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/server/src/confidential-worker-main.ts
