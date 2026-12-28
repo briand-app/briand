@@ -250,8 +250,8 @@
     border: none;
     box-shadow: none;
     padding: 0;
-    width: 38px;
-    min-height: 40px;
+    width: 34px;
+    min-height: 36px;
   }
   .thread-topbar.with-search { gap: 2px; }
   .thread-topbar .topbar-rename { min-height: 40px; }
@@ -278,6 +278,5 @@
 }
 
 @media (max-width: 365px) {
-  .thread-topbar .topbar-rename svg { display: none; }
   .search-field { padding-inline: 12px 8px; gap: 6px; }
 }

@@ -25,6 +25,14 @@
   background: var(--surface-2);
 }
 
+@media (max-width: 760px) {
+  .confidential-badge {
+    padding: 4px 8px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+}
+
 .confidential-badge.is-active {
   border-color: var(--success);
   background: var(--success-soft);
