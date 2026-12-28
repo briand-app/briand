@@ -77,7 +77,13 @@ export function useWorkspaceApp() {
   };
 
   useEffect(() => {
-    syncAppBadge(session.status?.connected ? data.totalPendingInbox : 0);
+    const updateBadge = () => syncAppBadge(session.status?.connected ? data.totalPendingInbox : 0);
+    updateBadge();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') updateBadge();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [session.status?.connected, data.totalPendingInbox]);
 
   const [pendingVoiceShortcutAt, setPendingVoiceShortcutAt] = useState(0);

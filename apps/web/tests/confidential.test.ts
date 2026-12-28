@@ -4118,6 +4118,27 @@ describe('private static build headers & manifest', () => {
     expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
   });
 
+  it('tracks explicit workspace stop in browserBackground and clears it on next ensureReady', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:explicitstop1';
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner } as any);
+    const origStop = spyOn(confidentialTransport, 'stopWorker').mockResolvedValue(undefined);
+    const origLocal = spyOn(browserData, 'localAccess').mockRejectedValue(new Error('stop-before-connect'));
+    const origAccess = spyOn(browserData, 'access').mockRejectedValue(new Error('stop-before-connect'));
+    try {
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+      await browserBackground.disable();
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+      await browserBackground.ensureReady().catch(() => {});
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+    } finally {
+      origGetSnap.mockRestore();
+      origStop.mockRestore();
+      origLocal.mockRestore();
+      origAccess.mockRestore();
+    }
+  });
+
   afterAll(() => {
     setConfidentialModeForTesting(undefined);
     setExpectedTrustRootsSha256ForTesting(undefined);

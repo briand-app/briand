@@ -1,20 +1,22 @@
 import { describe, expect, it } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import { consumeLaunchShortcut, requestPersistentStorage, subscribeLaunchQueue, syncAppBadge } from '../src/pwa';
 
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
 
 describe('PWA manifest, assets, and helpers', () => {
-  it('ships valid icons, maskable icon, launch_handler, and shortcuts in manifest.webmanifest', () => {
+  it('ships valid icons, maskable icon, and shortcuts in manifest.webmanifest and scopes focus-existing to private builds', async () => {
     const manifest = JSON.parse(readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8')) as {
       launch_handler?: { client_mode?: string };
       icons: Array<{ src: string; sizes: string; purpose?: string }>;
       shortcuts: Array<{ name: string; url: string; icons?: Array<{ src: string }> }>;
     };
 
-    expect(manifest.launch_handler?.client_mode).toBe('focus-existing');
+    expect(manifest.launch_handler).toBeUndefined();
     expect(manifest.icons.some(i => i.sizes === '192x192' && i.purpose === 'any')).toBe(true);
     expect(manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'any')).toBe(true);
     expect(manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'maskable')).toBe(true);
@@ -26,6 +28,28 @@ describe('PWA manifest, assets, and helpers', () => {
 
     const urls = manifest.shortcuts.map(s => s.url);
     expect(urls).toEqual(['/?new=1', '/?new=1&voice=1', '/?view=activity', '/?view=search']);
+
+    const dir = mkdtempSync(join(tmpdir(), 'briand-pwa-priv-'));
+    const origPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+    try {
+      writeFileSync(
+        join(dir, 'manifest.webmanifest'),
+        readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8'),
+      );
+      process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
+        '0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6';
+      await finalizePrivateStaticBuild(dir);
+      const privManifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8')) as {
+        launch_handler?: { client_mode?: string };
+        share_target?: unknown;
+      };
+      expect(privManifest.launch_handler?.client_mode).toBe('focus-existing');
+      expect('share_target' in privManifest).toBe(false);
+    } finally {
+      if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+      else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('syncAppBadge calls setAppBadge for positive counts and clearAppBadge for zero', () => {

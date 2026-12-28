@@ -77,10 +77,12 @@ export async function finalizePrivateStaticBuild(output = resolve('dist-private'
   // Emit strict headers isolating frame-src from *.on.briand.app and disabling DNS prefetch.
   await writeFile(resolve(output, '_headers'), PRIVATE_HEADERS_FILE, 'utf8');
 
-  // Rewrite manifest.webmanifest to remove edge-POST share_target (PWA share drafts stay strictly local).
+  // Rewrite manifest.webmanifest to remove edge-POST share_target (PWA share drafts stay strictly local)
+  // and enable single-window focus-existing only on private.briand.app (where share_target is absent).
   const manifestPath = resolve(output, 'manifest.webmanifest');
   const rawManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   delete rawManifest.share_target;
+  rawManifest.launch_handler = { client_mode: 'focus-existing' };
   rawManifest.name = 'Private Briand';
   rawManifest.short_name = 'Private Briand';
   rawManifest.description = 'Confidential AI workspace on Enbox and verified Intel TDX enclaves.';

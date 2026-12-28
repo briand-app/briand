@@ -124,8 +124,10 @@ class BrowserBackgroundClient {
   private snapshot: BackgroundConnection = { phase: 'idle', modules: [] };
   private checkedAt = 0;
   private connectGeneration = 0;
+  private explicitlyStoppedOwner?: string;
   private readonly listeners = new Set<() => void>();
   getSnapshot = () => this.snapshot;
+  isExplicitlyStopped = (owner?: string): boolean => Boolean(owner && this.explicitlyStoppedOwner === owner);
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
@@ -151,6 +153,7 @@ class BrowserBackgroundClient {
         this.connectGeneration++;
         this.pending = undefined;
         this.checkedAt = 0;
+        this.explicitlyStoppedOwner = undefined;
         this.publish({ owner, phase: 'idle', modules: [] });
       }
     });
@@ -202,6 +205,7 @@ class BrowserBackgroundClient {
   ): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
+    this.explicitlyStoppedOwner = undefined;
     if (this.pending?.owner === owner) {
       await this.pending.promise;
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
@@ -414,6 +418,7 @@ class BrowserBackgroundClient {
       await backgroundApi('/session', { method: 'DELETE' });
     }
     if (browserData.getSnapshot().did !== owner) return;
+    this.explicitlyStoppedOwner = owner;
     this.checkedAt = 0;
     this.publish({ owner, phase: 'idle', modules: [] });
   }

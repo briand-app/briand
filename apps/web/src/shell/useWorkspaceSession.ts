@@ -258,6 +258,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         snapshot.did === owner &&
         snapshot.connection !== 'tenant-inactive' &&
         snapshot.connection !== 'definition-outdated' &&
+        !browserBackground.isExplicitlyStopped(owner) &&
         browserBackground.getSnapshot().phase === 'idle' &&
         !confidentialTransport.isSessionOpen(owner)
       ) {
