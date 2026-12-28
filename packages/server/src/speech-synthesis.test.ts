@@ -11,6 +11,7 @@ import {
   resolveTtsVoiceCatalog,
   validateSpeechSynthesisInput,
 } from './speech-synthesis.js';
+import { EntitlementError } from './entitlement-ledger.js';
 import { TinfoilEhbpTransport } from './inference.js';
 import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { UsageLedger } from './usage-ledger.js';
@@ -388,6 +389,34 @@ test('TinfoilEhbpSpeechSynthesizer uses voxtral-tts presets, omits response_form
       () =>
         synth.synthesize({ text: 'Wrong voice.', voice: 'en_paul_neutral' }, { signal: new AbortController().signal }),
       (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unsupported-voice',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('TinfoilEhbpSpeechSynthesizer propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 402,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
+    await assert.rejects(
+      () => synth.synthesize({ text: 'Hello credits.' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
     );
   } finally {
     await transport?.close().catch(() => {});

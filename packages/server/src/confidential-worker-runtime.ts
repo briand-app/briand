@@ -232,7 +232,7 @@ export interface ConfidentialWorkerRuntimeOptions {
     braveApiKey?: string;
   }) => void;
   /** Optional encrypted `rpc.request` dispatcher (mounts real `createBackgroundRouter` on loopback in guest main). */
-  onEncryptedRpc?: (req: EncryptedRpcRequest) => Promise<EncryptedRpcResponse>;
+  onEncryptedRpc?: (req: EncryptedRpcRequest, signal?: AbortSignal) => Promise<EncryptedRpcResponse>;
   /** Optional module list returned inside `session.ready` when browser seals credentials. */
   getAuthorizedModules?: () => readonly string[] | Promise<readonly string[]>;
   /** Optional `AccountQueueDO` HTTP client (created dynamically from `relay_ready.proxyBaseUrl` if omitted). */
@@ -640,6 +640,7 @@ export class ConfidentialWorkerRuntime {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  private readonly inFlightRpcs = new Map<string, { deviceId: string; path: string; controller: AbortController }>();
 
   private coordinator?: ConfidentialWorkerCoordinator;
   private workspace?: BackgroundWorkspace;
@@ -1403,9 +1404,11 @@ export class ConfidentialWorkerRuntime {
     }
 
     if (opened.type === 'rpc.request') {
-      await this.dispatchEncryptedRpc(dev, opened.payload as EncryptedRpcRequest);
+      void this.dispatchEncryptedRpc(dev, opened.payload as EncryptedRpcRequest).catch(() => {});
     } else if (opened.type === 'rpc.request.chunk') {
       await this.handleRpcRequestChunk(dev, opened.payload as Record<string, unknown>);
+    } else if (opened.type === 'rpc.cancel') {
+      this.handleRpcCancel(dev, opened.payload as { requestId?: unknown });
     } else if (opened.type === 'job_submit') {
       const env = opened.payload as EncryptedQueueEnvelope;
       await this.handleEncryptedJobSubmit(dev, env);
@@ -1604,67 +1607,103 @@ export class ConfidentialWorkerRuntime {
     };
   }
 
+  private handleRpcCancel(dev: ActiveDeviceSession, payload: { requestId?: unknown } | undefined): void {
+    const requestId = typeof payload?.requestId === 'string' ? payload.requestId : '';
+    if (!requestId || requestId.length > 160) return;
+    const key = `${dev.deviceId}\0${requestId}`;
+    const pendingChunk = this.pendingRpcChunks.get(key);
+    if (pendingChunk) {
+      clearTimeout(pendingChunk.timer);
+      this.pendingRpcChunks.delete(key);
+    }
+    const inFlight = this.inFlightRpcs.get(key);
+    if (inFlight) {
+      this.inFlightRpcs.delete(key);
+      inFlight.controller.abort();
+    }
+  }
+
   private async dispatchEncryptedRpc(dev: ActiveDeviceSession, rpcReq: EncryptedRpcRequest): Promise<void> {
-    if (this.stateSync && STATE_SYNC_RPC_PATH_RE.test(rpcReq.path)) {
-      const hydrated = await this.stateSync.ensureHydrated();
-      if (!hydrated) {
-        await this.sendRpcResponse(dev, {
-          requestId: rpcReq.requestId,
-          status: 503,
-          body: {
-            code: 'STATE_SYNC_UNHYDRATED',
-            error: 'Could not load your saved settings from your Enbox Node yet. Please try again in a moment.',
-          },
-        });
-        return;
-      }
-      const method = (rpcReq.method || 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-        const domain = stateSyncDomainForRpcPath(rpcReq.path);
-        if (domain && this.stateSync.isDomainBlocked(domain)) {
+    if (dev.zeroized || this.shuttingDown || !rpcReq?.requestId) return;
+    const key = `${dev.deviceId}\0${rpcReq.requestId}`;
+    const existing = this.inFlightRpcs.get(key);
+    if (existing) {
+      this.inFlightRpcs.delete(key);
+      existing.controller.abort();
+    }
+    const controller = new AbortController();
+    this.inFlightRpcs.set(key, { deviceId: dev.deviceId, path: rpcReq.path ?? '', controller });
+    this.clearIdleTimer();
+    try {
+      if (this.stateSync && STATE_SYNC_RPC_PATH_RE.test(rpcReq.path)) {
+        const hydrated = await this.stateSync.ensureHydrated();
+        if (controller.signal.aborted || dev.zeroized || this.shuttingDown) return;
+        if (!hydrated) {
           await this.sendRpcResponse(dev, {
             requestId: rpcReq.requestId,
-            status: 409,
+            status: 503,
             body: {
-              code: 'STATE_SYNC_SCHEMA_UNSUPPORTED',
-              error:
-                'Your saved settings use a newer or unreadable format. Update Private Briand before changing them.',
+              code: 'STATE_SYNC_UNHYDRATED',
+              error: 'Could not load your saved settings from your Enbox Node yet. Please try again in a moment.',
             },
           });
           return;
         }
-      }
-    }
-    let response: EncryptedRpcResponse;
-    if (this.options.onEncryptedRpc) {
-      try {
-        response = await this.options.onEncryptedRpc(rpcReq);
-      } catch (err) {
-        if (err instanceof EntitlementError) {
-          response = {
-            requestId: rpcReq.requestId,
-            status: err.status,
-            body: { error: err.message, code: err.code },
-          };
-        } else {
-          response = {
-            requestId: rpcReq.requestId,
-            status: err instanceof ConfidentialSecurityError ? err.status : 500,
-            body: {
-              error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
-              code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
-            },
-          };
+        const method = (rpcReq.method || 'GET').toUpperCase();
+        if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+          const domain = stateSyncDomainForRpcPath(rpcReq.path);
+          if (domain && this.stateSync.isDomainBlocked(domain)) {
+            await this.sendRpcResponse(dev, {
+              requestId: rpcReq.requestId,
+              status: 409,
+              body: {
+                code: 'STATE_SYNC_SCHEMA_UNSUPPORTED',
+                error:
+                  'Your saved settings use a newer or unreadable format. Update Private Briand before changing them.',
+              },
+            });
+            return;
+          }
         }
       }
-    } else {
-      response = {
-        requestId: rpcReq.requestId,
-        status: 404,
-        body: { error: 'Not found.', code: 'RPC_ROUTE_UNAVAILABLE' },
-      };
+      let response: EncryptedRpcResponse;
+      if (this.options.onEncryptedRpc) {
+        try {
+          response = await this.options.onEncryptedRpc(rpcReq, controller.signal);
+        } catch (err) {
+          if (controller.signal.aborted || dev.zeroized || this.shuttingDown) return;
+          if (err instanceof EntitlementError) {
+            response = {
+              requestId: rpcReq.requestId,
+              status: err.status,
+              body: { error: err.message, code: err.code },
+            };
+          } else {
+            response = {
+              requestId: rpcReq.requestId,
+              status: err instanceof ConfidentialSecurityError ? err.status : 500,
+              body: {
+                error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
+                code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
+              },
+            };
+          }
+        }
+      } else {
+        response = {
+          requestId: rpcReq.requestId,
+          status: 404,
+          body: { error: 'Not found.', code: 'RPC_ROUTE_UNAVAILABLE' },
+        };
+      }
+      if (controller.signal.aborted || dev.zeroized || this.shuttingDown) return;
+      await this.sendRpcResponse(dev, response);
+    } finally {
+      if (this.inFlightRpcs.get(key)?.controller === controller) {
+        this.inFlightRpcs.delete(key);
+      }
+      this.rescheduleIdleTimer();
     }
-    await this.sendRpcResponse(dev, response);
   }
 
   private async sendRpcResponse(dev: ActiveDeviceSession, response: EncryptedRpcResponse): Promise<void> {
@@ -1785,7 +1824,7 @@ export class ConfidentialWorkerRuntime {
       });
       return;
     }
-    await this.dispatchEncryptedRpc(dev, rpcReq);
+    void this.dispatchEncryptedRpc(dev, rpcReq).catch(() => {});
   }
 
   private async activateCredentials(
@@ -2394,6 +2433,12 @@ export class ConfidentialWorkerRuntime {
         this.pendingRpcChunks.delete(key);
       }
     }
+    for (const [key, entry] of this.inFlightRpcs.entries()) {
+      if (entry.deviceId === deviceId && entry.path.startsWith('/api/inference/')) {
+        this.inFlightRpcs.delete(key);
+        entry.controller.abort();
+      }
+    }
     const closed = this.devices.get(deviceId);
     if (closed) {
       closed.zeroized = true;
@@ -2414,7 +2459,7 @@ export class ConfidentialWorkerRuntime {
   }
 
   private hasActiveWork(): boolean {
-    return Boolean(this.coordinator?.hasActiveJobs());
+    return Boolean(this.coordinator?.hasActiveJobs()) || this.inFlightRpcs.size > 0;
   }
 
   private clearIdleTimer(): void {
@@ -2501,6 +2546,10 @@ export class ConfidentialWorkerRuntime {
       clearTimeout(pending.timer);
     }
     this.pendingRpcChunks.clear();
+    for (const inFlight of this.inFlightRpcs.values()) {
+      inFlight.controller.abort();
+    }
+    this.inFlightRpcs.clear();
     this.pendingCheckpoints.clear();
     this.checkpointSeqByOp.clear();
 
