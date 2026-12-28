@@ -4360,4 +4360,141 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('aborts in-flight rpc.request immediately on rpc.cancel without blocking recvChain', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-rpc-cancel-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:rpccancel001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let slowStarted!: () => void;
+    const slowStartedPromise = new Promise<void>(r => {
+      slowStarted = r;
+    });
+    let slowAborted = false;
+    const seenResponses: string[] = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-rpc-cancel-1',
+      instanceId: 'bw-rpccancel01',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-rpc-cancel-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
+      onEncryptedRpc: async (req, signal) => {
+        if (req.requestId === 'req-slow-voice') {
+          slowStarted();
+          await new Promise<void>(resolve => {
+            if (signal?.aborted) {
+              slowAborted = true;
+              resolve();
+              return;
+            }
+            signal?.addEventListener(
+              'abort',
+              () => {
+                slowAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          throw new Error('aborted');
+        }
+        return { requestId: req.requestId, status: 200, body: { ok: true } };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-rpc-cancel-1', 'dv_cancel_1', true);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-cancel-1',
+        deviceId: 'dv_cancel_1',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      const cResp = await harness.waitForSent('ciphertext_frame', 1);
+      await dev.channel.openFrame(cResp.frame);
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:cancel1' }, ok: true },
+        userKey: { keyId, kUser: encodeBase64Url(kUser) },
+        peerTimeSeconds: Math.floor(NOW_MS / 1000),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-cancel-1',
+        deviceId: 'dv_cancel_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-1', envelope: sealed }),
+      });
+      const sResp = await harness.waitForSent('ciphertext_frame', 2);
+      await dev.channel.openFrame(sResp.frame);
+
+      // Start slow voice RPC.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-cancel-1',
+        deviceId: 'dv_cancel_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-slow-voice',
+          method: 'POST',
+          path: '/api/inference/speak',
+          body: { text: 'hello' },
+        }),
+      });
+      await slowStartedPromise;
+
+      // Cancel slow voice RPC AND issue a quick ping-style RPC right behind it.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-cancel-1',
+        deviceId: 'dv_cancel_1',
+        frame: await dev.channel.sealFrame('rpc.cancel', { requestId: 'req-slow-voice' }),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rpc-cancel-1',
+        deviceId: 'dv_cancel_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-fast-check',
+          method: 'GET',
+          path: '/api/background/status',
+        }),
+      });
+
+      const fastResp = await harness.waitForSent('ciphertext_frame', 3);
+      const fastOpened = await dev.channel.openFrame<{ requestId: string; status: number }>(fastResp.frame);
+      seenResponses.push(fastOpened.payload.requestId);
+      assert.equal(slowAborted, true);
+      assert.deepEqual(seenResponses, ['req-fast-check']);
+      assert.equal(fastOpened.payload.status, 200);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

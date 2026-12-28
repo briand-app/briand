@@ -1,6 +1,6 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
-import type { TinfoilEhbpTransport } from './inference.js';
+import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
 import { boundedStream, postOpenRouter } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
@@ -360,10 +360,14 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
         { signal },
       );
 
+      if (!response.ok) {
+        await maybeThrowTinfoilEntitlementError(response);
+        void response.body?.cancel().catch(() => {});
+        throw new Error('Confidential speech synthesis failed');
+      }
       const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       const declaredLength = Number(response.headers.get('content-length'));
       if (
-        !response.ok ||
         !response.body ||
         !contentType.startsWith('audio/') ||
         (Number.isFinite(declaredLength) && declaredLength > MAX_TTS_AUDIO_BYTES)

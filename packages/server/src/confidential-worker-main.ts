@@ -829,7 +829,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       }
     },
     getAuthorizedModules: () => currentAllowed,
-    onEncryptedRpc: async (req: EncryptedRpcRequest): Promise<EncryptedRpcResponse> => {
+    onEncryptedRpc: async (req: EncryptedRpcRequest, rpcSignal?: AbortSignal): Promise<EncryptedRpcResponse> => {
       const base = await ensureLoopbackRouter(runtime);
       const targetUrl = `${base}${normalizeLoopbackRpcPath(req.path)}`;
       const headers: Record<string, string> = { ...(req.headers ?? {}) };
@@ -851,7 +851,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         headers,
         ...(body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: body as BodyInit } : {}),
         redirect: 'manual',
-        signal: AbortSignal.timeout(120_000),
+        signal: rpcSignal ? AbortSignal.any([rpcSignal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
       });
       const respHeaders: Record<string, string> = {};
       res.headers.forEach((v, k) => {

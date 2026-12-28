@@ -1,6 +1,11 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { hasOnlyKeys } from './app/types.js';
-import { TINFOIL_REALTIME_WS_GATE, type TinfoilEhbpTransport, type Usage } from './inference.js';
+import {
+  maybeThrowTinfoilEntitlementError,
+  TINFOIL_REALTIME_WS_GATE,
+  type TinfoilEhbpTransport,
+  type Usage,
+} from './inference.js';
 
 export { TINFOIL_REALTIME_WS_GATE };
 import { EntitlementError } from './entitlement-ledger.js';
@@ -275,6 +280,7 @@ export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider
         signal,
       });
       if (!response.ok) {
+        await maybeThrowTinfoilEntitlementError(response);
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential transcription failed');
       }

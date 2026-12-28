@@ -1780,7 +1780,12 @@ export class ConfidentialTransport {
       }, timeoutMs);
       const onAbort = () => {
         clearTimeout(timer);
-        this.pendingRpcs.delete(requestId);
+        const wasPending = this.pendingRpcs.delete(requestId);
+        if (wasPending && ws.readyState === WebSocket.OPEN) {
+          void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.cancel', { requestId }).catch(
+            () => {},
+          );
+        }
         reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
       };
       init.signal?.addEventListener('abort', onAbort, { once: true });

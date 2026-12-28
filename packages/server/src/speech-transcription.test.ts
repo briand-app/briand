@@ -5,8 +5,11 @@ import {
   MAX_SPEECH_BYTES,
   OpenRouterSpeechTranscriber,
   SpeechTranscriptionError,
+  TinfoilEhbpSpeechTranscriber,
   validateSpeechInput,
 } from './speech-transcription.js';
+import { TinfoilEhbpTransport } from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { EntitlementError } from './entitlement-ledger.js';
 
 function makeWavBytes(sampleCount = 160): Buffer {
@@ -167,4 +170,33 @@ test('OpenRouterSpeechTranscriber propagates EntitlementError and maps aborts/pr
     () => failingTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: aborted.signal }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'cancelled' && err.status === 408,
   );
+});
+
+test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+  const wavBase64 = makeWavBytes(80).toString('base64');
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 402,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const transcriber = new TinfoilEhbpSpeechTranscriber({ transport });
+    await assert.rejects(
+      () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
 });
