@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, LoaderCircle, Trash2 } from 'lucide-react';
+import { Bell, Download, LoaderCircle, Trash2 } from 'lucide-react';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   type NotificationPreferences,
@@ -15,6 +15,7 @@ import {
   unsubscribePushDevice,
   updateNotificationPreferences,
 } from '../push-client';
+import { usePwaInstall } from '../pwa';
 import { errorText } from '../shared/ui';
 
 const NOTIFICATION_TOGGLES = [
@@ -42,6 +43,7 @@ export function NotificationsSection({
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
   const [pushError, setPushError] = useState('');
+  const pwa = usePwaInstall();
 
   const prefsGenRef = useRef(0);
 
@@ -87,14 +89,38 @@ export function NotificationsSection({
         {!connected ? (
           <p className="field-hint">Connect your wallet to manage push notifications.</p>
         ) : !isWebPushSupported() ? (
-          <p className="field-hint">
-            This browser can’t show notifications. You’ll still find briefings in your Inbox.
-          </p>
+          <>
+            <p className="field-hint">
+              {pwa.isIosSafari
+                ? 'On iPhone and iPad, tap Share → Add to Home Screen, then reopen Briand from your Home Screen to enable push notifications.'
+                : 'This browser can’t show notifications. You’ll still find briefings in your Inbox.'}
+            </p>
+            {pwa.canPrompt && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={pwa.installing}
+                onClick={() => void pwa.promptInstall()}
+              >
+                <Download size={13} /> Install app
+              </button>
+            )}
+          </>
         ) : (
           <>
             {pushError && <p className="inline-error">{pushError}</p>}
             {pushNotice && <p className="field-hint">{pushNotice}</p>}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {pwa.canPrompt && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  disabled={pwa.installing}
+                  onClick={() => void pwa.promptInstall()}
+                >
+                  <Download size={13} /> Install app
+                </button>
+              )}
               <button
                 type="button"
                 className="button secondary small"

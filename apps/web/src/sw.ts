@@ -78,18 +78,27 @@ const isConfidentialSw =
   import.meta.env.VITE_CONFIDENTIAL_MODE === 'true' ||
   CONFIDENTIAL_SW_HOST_RE.test(self.location.hostname);
 
+function setSwAppBadge(): Promise<void> {
+  const nav = self.navigator as Navigator & { setAppBadge?: (count?: number) => Promise<void> };
+  if (typeof nav.setAppBadge !== 'function') return Promise.resolve();
+  return nav.setAppBadge().catch(() => {});
+}
+
 self.addEventListener('push', event => {
   // In confidential mode, never render raw server-pushed payload content:
   // only display a generic wake ping so notifications carry zero private metadata.
   if (isConfidentialSw) {
     event.waitUntil(
-      self.registration.showNotification('Private Briand', {
-        body: 'Open Private Briand to check your update.',
-        tag: 'briand-private-wake',
-        icon: '/apple-touch-icon.png',
-        badge: '/favicon.svg',
-        data: { url: '/?view=activity' },
-      }),
+      Promise.allSettled([
+        setSwAppBadge(),
+        self.registration.showNotification('Private Briand', {
+          body: 'Open Private Briand to check your update.',
+          tag: 'briand-private-wake',
+          icon: '/icon-192.png',
+          badge: '/badge-96.png',
+          data: { url: '/?view=activity' },
+        }),
+      ]),
     );
     return;
   }
@@ -111,13 +120,16 @@ self.addEventListener('push', event => {
     if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
   }
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      tag,
-      icon: '/apple-touch-icon.png',
-      badge: '/favicon.svg',
-      data: { url },
-    }),
+    Promise.allSettled([
+      setSwAppBadge(),
+      self.registration.showNotification(title, {
+        body,
+        tag,
+        icon: '/icon-192.png',
+        badge: '/badge-96.png',
+        data: { url },
+      }),
+    ]),
   );
 });
 
@@ -136,7 +148,10 @@ self.addEventListener('notificationclick', event => {
       for (const client of clientList) {
         if (new URL(client.url).origin === self.location.origin) {
           await client.focus();
-          if ('navigate' in client) {
+          if (isConfidentialSw) {
+            // Navigate in-place so tapping a wake notification keeps the live attested enclave session open.
+            client.postMessage({ type: 'briand:navigate', url: targetUrl });
+          } else if ('navigate' in client) {
             try {
               await client.navigate(targetUrl);
             } catch {

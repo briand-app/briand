@@ -79,6 +79,8 @@ export default defineConfig({
           'theme.js',
           isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
           'favicon.svg',
+          'icon-192.png',
+          'badge-96.png',
           'manifest.webmanifest',
         ],
         globIgnores: [

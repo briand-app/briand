@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { isConfidentialMode } from '../confidential/config';
+import { confidentialTransport } from '../confidential/transport';
 import { getActiveBriandProtocolUri, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { api, type Status } from '../api';
 import { browserBackground, describeBackgroundStage, useBackgroundConnection } from '../background-client';
@@ -247,7 +249,20 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       void browserData.syncRemoteGrants().catch(() => {});
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') syncGrants();
+      if (document.visibilityState !== 'visible') return;
+      syncGrants();
+      const snapshot = browserData.getSnapshot();
+      if (
+        isConfidentialMode() &&
+        navigator.onLine !== false &&
+        snapshot.did === owner &&
+        snapshot.connection !== 'tenant-inactive' &&
+        snapshot.connection !== 'definition-outdated' &&
+        browserBackground.getSnapshot().phase === 'idle' &&
+        !confidentialTransport.isSessionOpen(owner)
+      ) {
+        void browserBackground.ensureReady().catch(() => {});
+      }
     };
     window.addEventListener('focus', syncGrants);
     document.addEventListener('visibilitychange', onVisibility);
