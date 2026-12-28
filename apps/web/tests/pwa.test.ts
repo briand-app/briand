@@ -12,6 +12,7 @@ import {
   resolveExternalLaunchAction,
   subscribeLaunchQueue,
   syncAppBadge,
+  updateMobileViewportBaseline,
 } from '../src/pwa';
 import { resolveNotificationClickMode, resolveNotificationClickUrl } from '../src/sw-navigation';
 
@@ -334,6 +335,120 @@ describe('PWA manifest, assets, and helpers', () => {
         activeTagName: 'TEXTAREA',
       }).keyboardOpen,
     ).toBe(false);
+
+    // Text inputs (explicit type or omitted default) and contentEditable elements qualify.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+        activeInputType: 'text',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'DIV',
+        activeContentEditable: true,
+      }).keyboardOpen,
+    ).toBe(true);
+
+    // Exact scale (1.05 vs 1.06) and delta (150 vs 151) boundaries.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 693,
+        viewportOffsetTop: 0,
+        viewportScale: 1.05,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 693,
+        viewportOffsetTop: 0,
+        viewportScale: 1.06,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 694,
+        viewportOffsetTop: 0,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    // Orientation round-trip with keyboard open preserves each width bucket's full baseline.
+    const baseline = { buckets: new Map<number, number>() };
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 844, editableFocused: false })).toBe(
+      844,
+    );
+    expect(updateMobileViewportBaseline(baseline, { width: 667, currentHeight: 375, editableFocused: false })).toBe(
+      375,
+    );
+    // Open keyboard in portrait, rotate to landscape, then rotate back to portrait — both keep cached full baselines.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 520, editableFocused: true })).toBe(844);
+    const landscapeBaseline = updateMobileViewportBaseline(baseline, {
+      width: 667,
+      currentHeight: 190,
+      editableFocused: true,
+    });
+    expect(landscapeBaseline).toBe(375);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 667,
+        innerHeight: 190,
+        viewportHeight: 190,
+        viewportOffsetTop: 0,
+        baselineHeight: landscapeBaseline,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    const portraitReturned = updateMobileViewportBaseline(baseline, {
+      width: 390,
+      currentHeight: 520,
+      editableFocused: true,
+    });
+    expect(portraitReturned).toBe(844);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 520,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        baselineHeight: portraitReturned,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    // Blurring allows baseline to follow browser toolbar chrome shrinkage.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 790, editableFocused: false })).toBe(
+      790,
+    );
+    // Growing while still focused (e.g. keyboard dismissed via hardware back) updates baseline upward.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 844, editableFocused: true })).toBe(844);
   });
 
   it('declares light and dark theme-color meta tags in index.html and preserves media colors in system mode', () => {

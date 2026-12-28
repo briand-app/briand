@@ -898,7 +898,8 @@
   .app-version-toolbar select,
   .app-decision-answer textarea,
   .app-question-custom,
-  .app-question-extra textarea {
+  .app-question-extra textarea,
+  .app-steer-form input {
     font-size: 16px;
   }
 

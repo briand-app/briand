@@ -283,6 +283,28 @@ export function computeMobileViewportState(input: {
   };
 }
 
+export interface MobileViewportBaseline {
+  buckets: Map<number, number>;
+}
+
+/** Tracks per-width-bucket baseline heights so orientation round-trips while the keyboard is open keep full height. */
+export function updateMobileViewportBaseline(
+  state: MobileViewportBaseline,
+  input: { width: number; currentHeight: number; editableFocused: boolean },
+): number {
+  const bucket = Math.round(input.width / 20);
+  const existing = state.buckets.get(bucket);
+  const next =
+    existing === undefined || !input.editableFocused ? input.currentHeight : Math.max(existing, input.currentHeight);
+  state.buckets.delete(bucket);
+  state.buckets.set(bucket, next);
+  if (state.buckets.size > 12) {
+    const oldest = state.buckets.keys().next().value;
+    if (oldest !== undefined) state.buckets.delete(oldest);
+  }
+  return next;
+}
+
 /** Tracks `window.visualViewport` so iOS/Android virtual keyboards shrink `.app-shell` cleanly and hide bottom tabs. */
 export function useMobileViewport(): void {
   useEffect(() => {
@@ -290,8 +312,7 @@ export function useMobileViewport(): void {
     const root = document.documentElement;
     const vv = window.visualViewport;
     let rafId = 0;
-    let baselineWidth = window.innerWidth;
-    let baselineHeight = Math.max(window.innerHeight, vv?.height ?? window.innerHeight);
+    const baseline: MobileViewportBaseline = { buckets: new Map() };
 
     const clear = () => {
       delete root.dataset.keyboardOpen;
@@ -304,14 +325,11 @@ export function useMobileViewport(): void {
       const active = document.activeElement as (HTMLElement & { type?: string }) | null;
       const currentHeight = Math.max(window.innerHeight, vv?.height ?? window.innerHeight);
       const editableFocused = isEditableTarget(active?.tagName, active?.type, active?.isContentEditable);
-      if (Math.abs(window.innerWidth - baselineWidth) > 10) {
-        baselineWidth = window.innerWidth;
-        baselineHeight = currentHeight;
-      } else if (!editableFocused) {
-        baselineHeight = currentHeight;
-      } else if (currentHeight > baselineHeight) {
-        baselineHeight = currentHeight;
-      }
+      const baselineHeight = updateMobileViewportBaseline(baseline, {
+        width: window.innerWidth,
+        currentHeight,
+        editableFocused,
+      });
       const state = computeMobileViewportState({
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,

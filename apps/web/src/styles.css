@@ -175,7 +175,7 @@ html, body { height: 100%; background: var(--bg); }
 body { margin: 0; }
 @media (display-mode: standalone) {
   html, body { overscroll-behavior: none; }
-  :is(.topbar, .sidebar-head, .primary-workspace-nav, .mobile-workspace-nav, .sidebar-account, .button, .icon-button, .pill, .chip, .confidential-badge) {
+  :is(.topbar, .sidebar-head, .primary-workspace-nav, .mobile-workspace-nav, .sidebar-account, .button, .icon-button, .chip, .confidential-badge) {
     -webkit-user-select: none;
     user-select: none;
   }
@@ -1462,6 +1462,14 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
     height: var(--app-vvh, 100dvh);
     top: var(--app-vv-top, 0px);
     bottom: auto;
+  }
+  html[data-keyboard-open="true"] .modal-backdrop {
+    height: var(--app-vvh, 100dvh);
+    top: var(--app-vv-top, 0px);
+    bottom: auto;
+  }
+  html[data-keyboard-open="true"] :is(.modal, .modal-wide, .modal.modal-workspace) {
+    max-height: calc(var(--app-vvh, 100dvh) - max(16px, env(safe-area-inset-top)));
   }
   html[data-keyboard-open="true"] .mobile-workspace-nav {
     display: none;
