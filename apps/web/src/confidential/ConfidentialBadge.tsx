@@ -50,7 +50,8 @@ export function ConfidentialBadge({
     <div ref={wrapRef} className="confidential-badge-wrap" data-testid="confidential-badge">
       <button
         type="button"
-        className={`confidential-badge ${meta.cls}`}
+        className={`confidential-badge ${meta.cls}${compact ? ' is-compact' : ''}`}
+        aria-label={meta.label}
         aria-expanded={open}
         aria-live="polite"
         data-phase={state.phase}

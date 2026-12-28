@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import {
+  computeMobileViewportState,
   consumeLaunchShortcut,
   normalizeLaunchUrl,
   requestPersistentStorage,
@@ -242,5 +243,100 @@ describe('PWA manifest, assets, and helpers', () => {
     expect(resolveNotificationClickMode({ isConfidential: true, clientSupportsNavigate: true })).toBe('postMessage');
     expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: true })).toBe('navigate');
     expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: false })).toBe('focusOnly');
+  });
+
+  it('declares categories and valid narrow/wide PNG screenshots in manifest.webmanifest', () => {
+    const manifest = JSON.parse(readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8')) as {
+      categories?: string[];
+      screenshots?: Array<{ src: string; sizes: string; type: string; form_factor?: string }>;
+    };
+    expect(manifest.categories).toEqual(['productivity', 'utilities']);
+    expect(manifest.screenshots?.length).toBeGreaterThanOrEqual(2);
+    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const shot of manifest.screenshots ?? []) {
+      const filePath = resolve(publicDir, shot.src.replace(/^\//, ''));
+      expect(existsSync(filePath)).toBe(true);
+      const bytes = readFileSync(filePath);
+      expect(bytes.subarray(0, 8).equals(pngMagic)).toBe(true);
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      expect(`${width}x${height}`).toBe(shot.sizes);
+    }
+    expect(manifest.screenshots?.some(s => s.form_factor === 'narrow')).toBe(true);
+    expect(manifest.screenshots?.some(s => s.form_factor === 'wide')).toBe(true);
+  });
+
+  it('computeMobileViewportState detects open mobile virtual keyboards only when an editable field is focused', () => {
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 24,
+        activeTagName: 'TEXTAREA',
+      }),
+    ).toEqual({ mobile: true, keyboardOpen: true, heightPx: 512, offsetTopPx: 24 });
+
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        activeTagName: 'BUTTON',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    expect(
+      computeMobileViewportState({
+        innerWidth: 1280,
+        innerHeight: 800,
+        viewportHeight: 500,
+        viewportOffsetTop: 0,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+  });
+
+  it('declares light and dark theme-color meta tags in index.html and updates all of them in theme.js', () => {
+    const html = readFileSync(resolve(publicDir, '../index.html'), 'utf8');
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdfbf6" />');
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121322" />');
+
+    const themeJs = readFileSync(resolve(publicDir, 'theme.js'), 'utf8');
+    expect(themeJs).toContain('querySelectorAll(\'meta[name="theme-color"]\')');
+
+    const updated: string[] = [];
+    const metas = [
+      { setAttribute: (_k: string, v: string) => updated.push(`m1:${v}`) },
+      { setAttribute: (_k: string, v: string) => updated.push(`m2:${v}`) },
+    ];
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { matchMedia: () => ({ matches: true }) },
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => 'light' },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        documentElement: { setAttribute() {}, style: { colorScheme: '' } },
+        querySelectorAll: () => metas,
+        querySelector: () => ({ setAttribute() {} }),
+      },
+    });
+    try {
+      new Function(themeJs)();
+      expect(updated).toEqual(['m1:#fdfbf6', 'm2:#fdfbf6']);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage });
+    }
   });
 });

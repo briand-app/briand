@@ -29,7 +29,9 @@ function apply() {
   const theme = current();
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', PAGE_COLOR[theme]);
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+    meta.setAttribute('content', PAGE_COLOR[theme]);
+  }
   document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', theme);
   for (const listener of listeners) listener();
 }

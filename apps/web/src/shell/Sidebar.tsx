@@ -5,6 +5,7 @@ import { useFocusTrap } from '../shared/ui';
 import {
   BookOpen,
   ChevronRight,
+  Download,
   Library,
   Inbox,
   LayoutGrid,
@@ -18,6 +19,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
 import type { WorkspaceView } from './types';
@@ -86,9 +88,17 @@ export function WorkspaceNavigation({
 }
 
 const compactKey = 'briand:compact-sidebar';
+const installDismissedKey = 'briand:pwa-install-dismissed';
 function readCompactPreference() {
   try {
     return localStorage.getItem(compactKey) === 'true';
+  } catch {
+    return false;
+  }
+}
+function readInstallDismissed() {
+  try {
+    return localStorage.getItem(installDismissedKey) === 'true';
   } catch {
     return false;
   }
@@ -144,6 +154,17 @@ export function Sidebar({
   onWallet(): void;
 }) {
   const [compact, setCompact] = useState(readCompactPreference);
+  const [installDismissed, setInstallDismissed] = useState(readInstallDismissed);
+  const pwa = usePwaInstall();
+  const showInstallCard = !pwa.isStandalone && !installDismissed && (pwa.canPrompt || pwa.isIosSafari);
+  function dismissInstallCard() {
+    setInstallDismissed(true);
+    try {
+      localStorage.setItem(installDismissedKey, 'true');
+    } catch {
+      // Still hides the card for this session if storage is blocked.
+    }
+  }
   const toggleLabel = compact ? 'Expand sidebar' : 'Collapse sidebar';
   function toggleCompact() {
     setCompact(!compact);
@@ -222,6 +243,40 @@ export function Sidebar({
         onSelect={onSelect}
         onImport={onImport}
       />
+      {showInstallCard && (
+        <div className="sidebar-install-card">
+          {pwa.canPrompt ? (
+            <button
+              type="button"
+              className="sidebar-install-main"
+              disabled={pwa.installing}
+              onClick={() => void pwa.promptInstall()}
+            >
+              <Download size={15} aria-hidden="true" />
+              <span>
+                <strong>Install Briand</strong>
+                <small>Faster launch from your Home Screen</small>
+              </span>
+            </button>
+          ) : (
+            <div className="sidebar-install-main">
+              <Download size={15} aria-hidden="true" />
+              <span>
+                <strong>Install Briand</strong>
+                <small>Tap Share → Add to Home Screen</small>
+              </span>
+            </div>
+          )}
+          <button
+            type="button"
+            className="icon-button subtle sidebar-install-dismiss"
+            aria-label="Dismiss install prompt"
+            onClick={dismissInstallCard}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <button
         type="button"
         className={`sidebar-account ${active === 'settings' ? 'active' : ''}`}

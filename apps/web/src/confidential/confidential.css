@@ -33,6 +33,19 @@
   }
 }
 
+@media (max-width: 480px) {
+  .thread-topbar .confidential-badge.is-compact:not(.is-failed) {
+    padding: 6px;
+    min-width: 32px;
+    min-height: 32px;
+    justify-content: center;
+  }
+
+  .thread-topbar .confidential-badge.is-compact:not(.is-failed) > span {
+    display: none;
+  }
+}
+
 .confidential-badge.is-active {
   border-color: var(--success);
   background: var(--success-soft);

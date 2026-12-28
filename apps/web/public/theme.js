@@ -7,8 +7,9 @@
     var theme = dark ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.style.colorScheme = theme;
-    var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', dark ? '#121322' : '#fdfbf6');
+    var metas = document.querySelectorAll('meta[name="theme-color"]');
+    var themeColor = dark ? '#121322' : '#fdfbf6';
+    for (var i = 0; i < metas.length; i++) metas[i].setAttribute('content', themeColor);
     var scheme = document.querySelector('meta[name="color-scheme"]');
     if (scheme) scheme.setAttribute('content', theme);
   } catch (error) { /* Storage can be blocked; the app applies the device's theme when it starts. */ }
