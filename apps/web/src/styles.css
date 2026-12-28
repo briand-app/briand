@@ -179,6 +179,10 @@ body { margin: 0; }
     -webkit-user-select: none;
     user-select: none;
   }
+  :is(.confidential-popover, .search-dialog, input, textarea) {
+    -webkit-user-select: text;
+    user-select: text;
+  }
 }
 h1, h2, h3, h4, p { margin-top: 0; }
 button, input, textarea, select { font: inherit; color: inherit; }

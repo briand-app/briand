@@ -267,6 +267,7 @@ describe('PWA manifest, assets, and helpers', () => {
   });
 
   it('computeMobileViewportState detects open mobile virtual keyboards only when an editable field is focused', () => {
+    // iOS Safari (layout innerHeight stays tall while visualViewport shrinks).
     expect(
       computeMobileViewportState({
         innerWidth: 390,
@@ -276,6 +277,43 @@ describe('PWA manifest, assets, and helpers', () => {
         activeTagName: 'TEXTAREA',
       }),
     ).toEqual({ mobile: true, keyboardOpen: true, heightPx: 512, offsetTopPx: 24 });
+
+    // Android Chrome interactive-widget=resizes-content (innerHeight and visualViewport shrink together from baselineHeight).
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 520,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        baselineHeight: 844,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }),
+    ).toEqual({ mobile: true, keyboardOpen: true, heightPx: 520, offsetTopPx: 0 });
+
+    // Pinch-zoomed viewport must not be misclassified as an open keyboard.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        viewportScale: 1.5,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    // Non-text inputs (checkbox, file, button) do not open a virtual keyboard.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+        activeInputType: 'checkbox',
+      }).keyboardOpen,
+    ).toBe(false);
 
     expect(
       computeMobileViewportState({
@@ -298,7 +336,7 @@ describe('PWA manifest, assets, and helpers', () => {
     ).toBe(false);
   });
 
-  it('declares light and dark theme-color meta tags in index.html and updates all of them in theme.js', () => {
+  it('declares light and dark theme-color meta tags in index.html and preserves media colors in system mode', () => {
     const html = readFileSync(resolve(publicDir, '../index.html'), 'utf8');
     expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdfbf6" />');
     expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121322" />');
@@ -306,11 +344,19 @@ describe('PWA manifest, assets, and helpers', () => {
     const themeJs = readFileSync(resolve(publicDir, 'theme.js'), 'utf8');
     expect(themeJs).toContain('querySelectorAll(\'meta[name="theme-color"]\')');
 
-    const updated: string[] = [];
+    let updated: string[] = [];
+    let schemeValue = '';
     const metas = [
-      { setAttribute: (_k: string, v: string) => updated.push(`m1:${v}`) },
-      { setAttribute: (_k: string, v: string) => updated.push(`m2:${v}`) },
+      {
+        getAttribute: () => '(prefers-color-scheme: light)',
+        setAttribute: (_k: string, v: string) => updated.push(`light:${v}`),
+      },
+      {
+        getAttribute: () => '(prefers-color-scheme: dark)',
+        setAttribute: (_k: string, v: string) => updated.push(`dark:${v}`),
+      },
     ];
+    let savedChoice: string | null = 'light';
     const origWindow = globalThis.window;
     const origDocument = globalThis.document;
     const origStorage = globalThis.localStorage;
@@ -320,19 +366,32 @@ describe('PWA manifest, assets, and helpers', () => {
     });
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
-      value: { getItem: () => 'light' },
+      value: { getItem: () => savedChoice },
     });
     Object.defineProperty(globalThis, 'document', {
       configurable: true,
       value: {
         documentElement: { setAttribute() {}, style: { colorScheme: '' } },
         querySelectorAll: () => metas,
-        querySelector: () => ({ setAttribute() {} }),
+        querySelector: () => ({
+          setAttribute: (_k: string, v: string) => {
+            schemeValue = v;
+          },
+        }),
       },
     });
     try {
+      // Explicit light overrides both meta tags and color-scheme.
       new Function(themeJs)();
-      expect(updated).toEqual(['m1:#fdfbf6', 'm2:#fdfbf6']);
+      expect(updated).toEqual(['light:#fdfbf6', 'dark:#fdfbf6']);
+      expect(schemeValue).toBe('light');
+
+      // System mode preserves distinct media colors and color-scheme="light dark".
+      updated = [];
+      savedChoice = null;
+      new Function(themeJs)();
+      expect(updated).toEqual(['light:#fdfbf6', 'dark:#121322']);
+      expect(schemeValue).toBe('light dark');
     } finally {
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
       Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });

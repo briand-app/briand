@@ -237,19 +237,44 @@ export interface MobileViewportState {
   offsetTopPx: number;
 }
 
-/** Pure viewport classifier for mobile virtual-keyboard resizing (notably iOS Safari PWAs). */
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+function isEditableTarget(tagName?: string, inputType?: string, contentEditable?: boolean): boolean {
+  const tag = (tagName ?? '').toUpperCase();
+  if (tag === 'TEXTAREA' || contentEditable) return true;
+  if (tag === 'INPUT') return !NON_TEXT_INPUT_TYPES.has((inputType ?? 'text').toLowerCase());
+  return false;
+}
+
+/** Pure viewport classifier for mobile virtual-keyboard resizing (iOS Safari and Android Chrome resizes-content). */
 export function computeMobileViewportState(input: {
   innerWidth: number;
   innerHeight: number;
   viewportHeight: number;
   viewportOffsetTop: number;
+  baselineHeight?: number;
+  viewportScale?: number;
   activeTagName?: string;
+  activeInputType?: string;
   activeContentEditable?: boolean;
 }): MobileViewportState {
   const mobile = input.innerWidth <= 760;
-  const tag = (input.activeTagName ?? '').toUpperCase();
-  const isEditableFocused = tag === 'TEXTAREA' || tag === 'INPUT' || Boolean(input.activeContentEditable);
-  const keyboardOpen = mobile && isEditableFocused && input.innerHeight - input.viewportHeight > 150;
+  const isEditableFocused = isEditableTarget(input.activeTagName, input.activeInputType, input.activeContentEditable);
+  const isZoomed =
+    typeof input.viewportScale === 'number' && Number.isFinite(input.viewportScale) && input.viewportScale > 1.05;
+  const referenceHeight = Math.max(input.innerHeight, input.baselineHeight ?? input.innerHeight);
+  const keyboardOpen = mobile && !isZoomed && isEditableFocused && referenceHeight - input.viewportHeight > 150;
   return {
     mobile,
     keyboardOpen,
@@ -265,6 +290,8 @@ export function useMobileViewport(): void {
     const root = document.documentElement;
     const vv = window.visualViewport;
     let rafId = 0;
+    let baselineWidth = window.innerWidth;
+    let baselineHeight = Math.max(window.innerHeight, vv?.height ?? window.innerHeight);
 
     const clear = () => {
       delete root.dataset.keyboardOpen;
@@ -274,13 +301,26 @@ export function useMobileViewport(): void {
 
     const sync = () => {
       rafId = 0;
-      const active = document.activeElement as HTMLElement | null;
+      const active = document.activeElement as (HTMLElement & { type?: string }) | null;
+      const currentHeight = Math.max(window.innerHeight, vv?.height ?? window.innerHeight);
+      const editableFocused = isEditableTarget(active?.tagName, active?.type, active?.isContentEditable);
+      if (Math.abs(window.innerWidth - baselineWidth) > 10) {
+        baselineWidth = window.innerWidth;
+        baselineHeight = currentHeight;
+      } else if (!editableFocused) {
+        baselineHeight = currentHeight;
+      } else if (currentHeight > baselineHeight) {
+        baselineHeight = currentHeight;
+      }
       const state = computeMobileViewportState({
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
         viewportHeight: vv?.height ?? window.innerHeight,
         viewportOffsetTop: vv?.offsetTop ?? 0,
+        baselineHeight,
+        viewportScale: vv?.scale,
         activeTagName: active?.tagName,
+        activeInputType: active?.type,
         activeContentEditable: active?.isContentEditable,
       });
       if (state.keyboardOpen) {

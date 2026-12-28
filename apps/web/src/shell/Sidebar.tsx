@@ -19,6 +19,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { isConfidentialMode } from '../confidential/config';
 import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
@@ -157,6 +158,7 @@ export function Sidebar({
   const [installDismissed, setInstallDismissed] = useState(readInstallDismissed);
   const pwa = usePwaInstall();
   const showInstallCard = !pwa.isStandalone && !installDismissed && (pwa.canPrompt || pwa.isIosSafari);
+  const installAppTitle = isConfidentialMode() ? 'Install Private Briand' : 'Install Briand';
   function dismissInstallCard() {
     setInstallDismissed(true);
     try {
@@ -254,15 +256,15 @@ export function Sidebar({
             >
               <Download size={15} aria-hidden="true" />
               <span>
-                <strong>Install Briand</strong>
-                <small>Faster launch from your Home Screen</small>
+                <strong>{installAppTitle}</strong>
+                <small>App icon &amp; faster launch</small>
               </span>
             </button>
           ) : (
             <div className="sidebar-install-main">
               <Download size={15} aria-hidden="true" />
               <span>
-                <strong>Install Briand</strong>
+                <strong>{installAppTitle}</strong>
                 <small>Tap Share → Add to Home Screen</small>
               </span>
             </div>
