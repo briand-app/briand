@@ -86,8 +86,7 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
             status: 'ready' as const,
           })),
         ];
-        draftAttachmentsRef.current = next;
-        setDraftAttachmentsState(next);
+        setDraftAttachments(next);
         setError('');
         return true;
       } catch (err) {
@@ -95,7 +94,7 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
         return false;
       }
     },
-    [bridgeRef, removingAttachment, setError],
+    [bridgeRef, removingAttachment, setDraftAttachments, setError],
   );
 
   const addFilesRef = useRef(addFiles);
