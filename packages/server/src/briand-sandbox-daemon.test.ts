@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readlink, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -39,6 +39,19 @@ const daemon = daemonMod.exports as {
     };
   };
   chownWorkTree: (rootDir: string, uid: number, gid: number, strict?: boolean) => void;
+  allowedSyscallsFor: (profile: string) => string[];
+  buildRunscArgs: (bundleDir: string, containerId: string) => string[];
+  isUserNamespacesDisabled: (readSysctl?: (path: string) => string) => boolean;
+  createDaemonServer: (options?: {
+    runscPath?: string;
+    maxConcurrent?: number;
+    stagingParent?: string;
+    validateOptions?: {
+      enforceUserNs?: boolean;
+      allowedWorkDirRoots?: string[];
+      allowedRoBindRoots?: string[];
+    };
+  }) => { server: Server; getActive: () => number };
 };
 
 test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBinds fail-closed', async () => {
@@ -129,6 +142,45 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
       }
     }
 
+    // Syscalls, cgroup enforcement, userns check, and raised build_mjs resource caps.
+    for (const profile of ['run_code', 'build_mjs']) {
+      const syscalls = daemon.allowedSyscallsFor(profile);
+      for (const needed of ['getsockopt', 'getsockname', 'socketpair']) {
+        assert.ok(syscalls.includes(needed), `${profile} must allow ${needed}`);
+      }
+      for (const blocked of ['socket', 'connect', 'bind']) {
+        assert.equal(syscalls.includes(blocked), false, `${profile} must block ${blocked}`);
+      }
+    }
+    const runscArgs = daemon.buildRunscArgs('/run/sbx', 'cid-1');
+    assert.ok(runscArgs.includes('--ignore-cgroups=false'));
+    assert.equal(runscArgs.includes('--ignore-cgroups=true'), false);
+    assert.equal(
+      daemon.isUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '0\n' : '64\n')),
+      true,
+    );
+    assert.equal(
+      daemon.isUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '1\n' : '64\n')),
+      false,
+    );
+    const highBuild = daemon.validateRequest(
+      {
+        profile: 'build_mjs',
+        workDir,
+        command: ['/usr/bin/node', 'build.mjs'],
+        memoryLimitMb: 1536,
+        maxPids: 128,
+        maxOpenFiles: 512,
+      },
+      opts,
+    );
+    assert.equal(highBuild.ok, true);
+    if (highBuild.ok) {
+      assert.equal(highBuild.value.memoryLimitMb, 1536);
+      assert.equal(highBuild.value.maxPids, 128);
+      assert.equal(highBuild.value.maxOpenFiles, 512);
+    }
+
     // Symlink escape rejected pre-run (strict=true), skipped on post-run restore (strict=false).
     const uid = process.getuid?.() ?? 0;
     const gid = process.getgid?.() ?? 0;
@@ -154,9 +206,11 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
   let mode: 'ok' | 'deny' | 'large' = 'ok';
   const server = createServer({ allowHalfOpen: true }, socket => {
     const chunks: Buffer[] = [];
-    socket.on('data', c => chunks.push(c));
-    socket.on('end', () => {
-      const req = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { profile: string; workDir: string };
+    let handled = false;
+    const handle = (buf: Buffer) => {
+      if (handled) return;
+      handled = true;
+      const req = JSON.parse(buf.toString('utf8')) as { profile: string; workDir: string };
       if (mode === 'deny') {
         socket.end(JSON.stringify({ ok: false, code: 'TOOL_PROFILE_DENIED', error: 'denied' }));
         return;
@@ -186,7 +240,18 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
           profile: req.profile,
         }),
       );
+    };
+    socket.on('data', c => {
+      if (handled) return;
+      const nl = c.indexOf(0x0a);
+      if (nl !== -1) {
+        chunks.push(c.subarray(0, nl));
+        handle(Buffer.concat(chunks));
+        return;
+      }
+      chunks.push(c);
     });
+    socket.on('end', () => handle(Buffer.concat(chunks)));
   });
 
   await new Promise<void>(resolve => server.listen(sockPath, resolve));
@@ -221,6 +286,100 @@ test('executeViaSandboxDaemon and executeHardenedSandbox communicate over Unix s
     );
   } finally {
     server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('briand-sandbox-daemon kills container, frees slot, and deletes workDir on client disconnect', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-cancel-'));
+  const sockPath = join(dir, 'sandbox.sock');
+  const stagingParent = join(dir, 'staging');
+  const logFile = join(dir, 'runsc.log');
+  const mockRunsc = join(dir, 'mock-runsc');
+  const work1 = join(dir, 'work-1');
+  const work2 = join(dir, 'work-2');
+  const work3 = join(dir, 'work-3');
+  await mkdir(stagingParent, { recursive: true });
+  await mkdir(work1, { recursive: true });
+  await mkdir(work2, { recursive: true });
+  await mkdir(work3, { recursive: true });
+  await writeFile(join(work1, 'secret.txt'), 'input-1');
+  await writeFile(join(work2, 'secret.txt'), 'input-2');
+  await writeFile(
+    mockRunsc,
+    `#!/usr/bin/env bash
+set -euo pipefail
+LOG="${logFile}"
+if [[ "\${1:-}" == "delete" ]]; then
+  echo "DELETE:\${3:-}" >> "$LOG"
+  exit 0
+fi
+echo "START:\${@: -1}" >> "$LOG"
+if [[ -f "${dir}/fast" ]]; then
+  echo "ok-after-cancel"
+  exit 0
+fi
+sleep 30
+`,
+  );
+  chmodSync(mockRunsc, 0o755);
+
+  const daemonInst = daemon.createDaemonServer({
+    runscPath: mockRunsc,
+    maxConcurrent: 2,
+    stagingParent,
+    validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+  });
+  await new Promise<void>(resolve => daemonInst.server.listen(sockPath, resolve));
+  try {
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = executeViaSandboxDaemon(sockPath, work1, ['/usr/bin/node', '_runner.mjs'], {
+      profile: 'run_code',
+      timeoutMs: 30_000,
+      signal: ac1.signal,
+    });
+    const p2 = executeViaSandboxDaemon(sockPath, work2, ['/usr/bin/node', '_runner.mjs'], {
+      profile: 'run_code',
+      timeoutMs: 30_000,
+      signal: ac2.signal,
+    });
+
+    // Wait until both mock containers have started.
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < 2_000) {
+      const log = existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
+      if ((log.match(/^START:/gm) ?? []).length >= 2) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(daemonInst.getActive(), 2);
+
+    ac1.abort();
+    ac2.abort();
+    await assert.rejects(() => p1, { code: 'SANDBOX_ABORTED' });
+    await assert.rejects(() => p2, { code: 'SANDBOX_ABORTED' });
+
+    // Both slots must be released, delete -force called, and workDirs removed promptly.
+    const waitAt = Date.now();
+    while (Date.now() - waitAt < 3_000 && daemonInst.getActive() > 0) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(daemonInst.getActive(), 0);
+    const logAfter = readFileSync(logFile, 'utf8');
+    assert.ok((logAfter.match(/^DELETE:/gm) ?? []).length >= 2, `expected >=2 DELETE calls, got:\n${logAfter}`);
+    assert.equal(existsSync(work1), false);
+    assert.equal(existsSync(work2), false);
+
+    // A 3rd request succeeds immediately, proving slots were freed.
+    await writeFile(join(dir, 'fast'), '1');
+    const res3 = await executeViaSandboxDaemon(sockPath, work3, ['/usr/bin/node', '_runner.mjs'], {
+      profile: 'run_code',
+      timeoutMs: 5_000,
+    });
+    assert.equal(res3.exitCode, 0);
+    assert.equal(res3.stdout.trim(), 'ok-after-cancel');
+  } finally {
+    daemonInst.server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

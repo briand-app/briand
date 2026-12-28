@@ -501,6 +501,9 @@ export class MicroAppArtifactStore {
             ...buildOpts,
             profile: 'build_mjs',
             requireStrongIsolation: true,
+            memoryLimitMb: 1536,
+            maxPids: 128,
+            maxOpenFiles: 512,
             roBinds: [{ source: dependencyDir, destination: '/deps/node_modules' }],
           })
         : await executeSandboxedCommand(workDir, buildArgs, buildOpts);

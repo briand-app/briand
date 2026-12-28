@@ -2,7 +2,7 @@
 // Minimal root-owned Unix-socket supervisor daemon for gVisor (`runsc`) sandboxing.
 //
 // `briand-worker.service` runs as unprivileged `briand` (UID 1000) with
-// `NoNewPrivileges=yes` and `user.max_user_namespaces=0`, so it cannot invoke
+// `NoNewPrivileges=yes` and `kernel.unprivileged_userns_clone=0`, so it cannot invoke
 // `runsc --rootless=false` directly. This daemon keeps `runsc` mediation strictly
 // root-owned over `/run/briand-sandbox.sock` (`0660 root:briand`) with
 // `PrivateNetwork=yes` (zero network access).
@@ -61,7 +61,7 @@ const BASE_SAFE_SYSCALLS = [
   'poll', 'ppoll', 'select', 'pselect6', 'getrandom', 'prlimit64', 'getrlimit',
   'arch_prctl', 'sched_yield', 'sched_getaffinity', 'madvise', 'membarrier', 'preadv',
   'pwritev', 'statfs', 'fstatfs', 'sysinfo', 'uname', 'prctl', 'clone', 'execve',
-  'sigaction', 'fadvise64',
+  'sigaction', 'fadvise64', 'getsockopt', 'getsockname', 'socketpair',
 ];
 
 const PROFILE_EXTRA_SYSCALLS = {
@@ -101,9 +101,14 @@ function resolveGroupId(groupName) {
   throw new Error('SOCKET_GROUP_NOT_FOUND');
 }
 
-function isUserNamespacesDisabled() {
+function isUserNamespacesDisabled(readSysctl = p => fs.readFileSync(p, 'utf8')) {
   try {
-    return fs.readFileSync('/proc/sys/user/max_user_namespaces', 'utf8').trim() === '0';
+    if (readSysctl('/proc/sys/kernel/unprivileged_userns_clone').trim() === '0') return true;
+  } catch {
+    // Fallback to user.max_user_namespaces on kernels without unprivileged_userns_clone.
+  }
+  try {
+    return readSysctl('/proc/sys/user/max_user_namespaces').trim() === '0';
   } catch {
     return false;
   }
@@ -138,8 +143,12 @@ function validateRequest(raw, options = {}) {
     return { ok: false, code: 'INVALID_REQUEST', error: 'Request must be a JSON object.' };
   }
   const enforceUserNs = options.enforceUserNs !== false;
-  if (enforceUserNs && !isUserNamespacesDisabled()) {
-    return { ok: false, code: 'USER_NAMESPACES_ENABLED', error: 'user.max_user_namespaces must be 0.' };
+  if (enforceUserNs && !isUserNamespacesDisabled(options.readSysctl)) {
+    return {
+      ok: false,
+      code: 'USER_NAMESPACES_ENABLED',
+      error: 'Unprivileged user namespaces must be disabled (kernel.unprivileged_userns_clone=0 or user.max_user_namespaces=0).',
+    };
   }
   const profile = raw.profile;
   if (typeof profile !== 'string' || !Object.prototype.hasOwnProperty.call(PROFILE_ALLOWED_BINARIES, profile)) {
@@ -228,9 +237,9 @@ function validateRequest(raw, options = {}) {
       timeoutMs: clampInt(raw.timeoutMs, 10_000, 100, 60_000),
       maxOutputBytes: clampInt(raw.maxOutputBytes, 32_768, 1024, 131_072),
       strictMaxOutput: Boolean(raw.strictMaxOutput),
-      memoryLimitMb: clampInt(raw.memoryLimitMb, 512, 64, 1024),
-      maxPids: clampInt(raw.maxPids, 64, 8, 128),
-      maxOpenFiles: clampInt(raw.maxOpenFiles, 256, 32, 512),
+      memoryLimitMb: clampInt(raw.memoryLimitMb, 512, 64, 2048),
+      maxPids: clampInt(raw.maxPids, 64, 8, 256),
+      maxOpenFiles: clampInt(raw.maxOpenFiles, 256, 32, 1024),
       maxFileSizeMb: clampInt(raw.maxFileSizeMb, 64, 4, 256),
     },
   };
@@ -349,16 +358,29 @@ function clampOutput(buf, maxBytes) {
   return buf.subarray(0, maxBytes).toString('utf8');
 }
 
-function runWithRunsc(req, runscPath = RUNSC_PATH) {
+function buildRunscArgs(bundleDir, containerId) {
+  return [
+    '--platform=systrap',
+    '--network=none',
+    '--ignore-cgroups=false',
+    '--rootless=false',
+    'run',
+    '--bundle',
+    bundleDir,
+    containerId,
+  ];
+}
+
+function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run') {
   const started = Date.now();
   const containerId = `briand-${req.profile}-${crypto.randomBytes(6).toString('hex')}`;
-  const stagingDir = fs.mkdtempSync(path.join('/run', 'briand-sbx-'));
+  const stagingDir = fs.mkdtempSync(path.join(stagingParent, 'briand-sbx-'));
   const rootfsDir = path.join(stagingDir, 'rootfs');
   fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
   let chowned = false;
   let runscStarted = false;
 
-  const cleanup = () => {
+  const cleanup = (removeWorkDir = false) => {
     if (runscStarted) {
       try {
         spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
@@ -366,7 +388,13 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
         // ignore
       }
     }
-    if (chowned) {
+    if (removeWorkDir) {
+      try {
+        fs.rmSync(req.workDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    } else if (chowned) {
       try {
         chownWorkTree(req.workDir, req.workUid, req.workGid, false);
       } catch {
@@ -381,6 +409,11 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
   };
 
   return new Promise(resolve => {
+    if (signal && signal.aborted) {
+      cleanup(true);
+      resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+      return;
+    }
     try {
       if (typeof process.getuid === 'function' && process.getuid() === 0) {
         chownWorkTree(req.workDir, SANDBOX_UID, SANDBOX_GID);
@@ -389,24 +422,22 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
       const config = buildOciConfig(req, rootfsDir);
       fs.writeFileSync(path.join(stagingDir, 'config.json'), JSON.stringify(config), { mode: 0o600 });
     } catch (err) {
-      cleanup();
+      cleanup(Boolean(signal && signal.aborted));
       const raw = err && typeof err.message === 'string' ? err.message : '';
       const code = /^[A-Z0-9_]{1,48}$/.test(raw) ? raw : 'SANDBOX_PREPARE_FAILED';
       resolve({ ok: false, code, error: 'Failed to prepare gVisor sandbox bundle.' });
       return;
     }
 
-    const args = [
-      '--platform=systrap',
-      '--network=none',
-      '--ignore-cgroups=true',
-      '--rootless=false',
-      'run',
-      '--bundle',
-      stagingDir,
-      containerId,
-    ];
+    if (signal && signal.aborted) {
+      cleanup(true);
+      resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+      return;
+    }
+
+    const args = buildRunscArgs(stagingDir, containerId);
     let timedOut = false;
+    let aborted = false;
     let overflow = false;
     const outChunks = [];
     const errChunks = [];
@@ -415,24 +446,53 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
     let settled = false;
 
     runscStarted = true;
-    const child = spawn(runscPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(runscPath, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    const killChild = () => {
+      if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // process group may have already exited
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
+    const onAbort = () => {
+      if (aborted || settled) return;
+      aborted = true;
+      killChild();
+      if (runscStarted) {
+        try {
+          spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
+        } catch {
+          // ignore
+        }
+      }
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killChild();
     }, req.timeoutMs);
 
     const finish = result => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      cleanup();
+      if (signal) signal.removeEventListener('abort', onAbort);
+      cleanup(aborted);
       resolve(result);
     };
 
     child.stdout.on('data', chunk => {
       if (req.strictMaxOutput && outLen + chunk.byteLength > req.maxOutputBytes) {
         overflow = true;
-        child.kill('SIGKILL');
+        killChild();
         return;
       }
       if (outLen < req.maxOutputBytes * 2) {
@@ -450,6 +510,10 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
       finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Failed to invoke runsc.' });
     });
     child.on('close', code => {
+      if (aborted) {
+        finish({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+        return;
+      }
       if (timedOut) {
         finish({ ok: false, code: 'SANDBOX_TIMEOUT', error: `Sandbox command timed out after ${req.timeoutMs}ms.` });
         return;
@@ -471,28 +535,20 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
   });
 }
 
-function main() {
-  if (!fs.existsSync(RUNSC_PATH)) {
-    logEvent('daemon_fatal', 'RUNSC_NOT_FOUND');
-    process.exit(1);
-  }
-  const socketGid = resolveGroupId(SOCKET_GROUP);
-  fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
-  try {
-    fs.unlinkSync(SOCKET_PATH);
-  } catch (err) {
-    if (!err || err.code !== 'ENOENT') throw err;
-  }
-
+function createDaemonServer(options = {}) {
+  const runscPath = options.runscPath || RUNSC_PATH;
+  const maxConcurrent = options.maxConcurrent || MAX_CONCURRENT;
+  const validateOptions = options.validateOptions || {};
+  const stagingParent = options.stagingParent || '/run';
   let active = 0;
   let shuttingDown = false;
   const sockets = new Set();
-  const prevUmask = process.umask(0o117);
 
   const server = net.createServer({ allowHalfOpen: true }, socket => {
     sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
+    const abortController = new AbortController();
     let done = false;
+    let dispatched = false;
     let total = 0;
     const chunks = [];
 
@@ -508,46 +564,32 @@ function main() {
       }
     };
 
-    const timer = setTimeout(() => respond({ ok: false, code: 'READ_TIMEOUT', error: 'Timed out reading request.' }, 'READ_TIMEOUT'), READ_TIMEOUT_MS);
-    socket.on('error', () => {
-      done = true;
-      clearTimeout(timer);
-      socket.destroy();
-    });
-    socket.on('data', chunk => {
-      if (done) return;
-      total += chunk.byteLength;
-      if (total > MAX_REQUEST_BYTES) {
-        respond({ ok: false, code: 'REQUEST_TOO_LARGE', error: 'Request exceeded 64 KiB.' }, 'REQUEST_TOO_LARGE');
-        return;
-      }
-      chunks.push(chunk);
-    });
-    socket.on('end', () => {
-      if (done) return;
+    const dispatchBuffer = buf => {
+      if (done || dispatched) return;
+      dispatched = true;
       clearTimeout(timer);
       if (shuttingDown) {
         respond({ ok: false, code: 'SHUTTING_DOWN', error: 'Sandbox daemon is shutting down.' }, 'SHUTTING_DOWN');
         return;
       }
-      if (active >= MAX_CONCURRENT) {
+      if (active >= maxConcurrent) {
         respond({ ok: false, code: 'SANDBOX_BUSY', error: 'Sandbox daemon is at capacity.' }, 'SANDBOX_BUSY');
         return;
       }
       let parsed;
       try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        parsed = JSON.parse(buf.toString('utf8'));
       } catch {
         respond({ ok: false, code: 'INVALID_JSON', error: 'Malformed JSON request.' }, 'INVALID_JSON');
         return;
       }
-      const checked = validateRequest(parsed);
+      const checked = validateRequest(parsed, validateOptions);
       if (!checked.ok) {
         respond({ ok: false, code: checked.code, error: checked.error }, checked.code);
         return;
       }
       active++;
-      runWithRunsc(checked.value)
+      runWithRunsc(checked.value, runscPath, abortController.signal, stagingParent)
         .then(result => {
           if (!result.ok) logEvent('sandbox_failed', result.code, checked.value.profile);
           respond(result);
@@ -555,8 +597,80 @@ function main() {
         .finally(() => {
           active--;
         });
+    };
+
+    const abortRequest = () => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        abortController.abort();
+      }
+    };
+
+    const timer = setTimeout(() => respond({ ok: false, code: 'READ_TIMEOUT', error: 'Timed out reading request.' }, 'READ_TIMEOUT'), READ_TIMEOUT_MS);
+    socket.on('close', () => {
+      sockets.delete(socket);
+      abortRequest();
+    });
+    socket.on('error', () => {
+      abortRequest();
+      socket.destroy();
+    });
+    socket.on('data', chunk => {
+      if (done || dispatched) return;
+      total += chunk.byteLength;
+      if (total > MAX_REQUEST_BYTES) {
+        respond({ ok: false, code: 'REQUEST_TOO_LARGE', error: 'Request exceeded 64 KiB.' }, 'REQUEST_TOO_LARGE');
+        return;
+      }
+      const newlineIdx = chunk.indexOf(0x0a);
+      if (newlineIdx !== -1) {
+        chunks.push(chunk.subarray(0, newlineIdx));
+        dispatchBuffer(Buffer.concat(chunks));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    socket.on('end', () => {
+      if (done) return;
+      if (dispatched) {
+        // Newline-delimited client disconnected (or crashed) while waiting for result.
+        abortRequest();
+        socket.destroy();
+        return;
+      }
+      dispatchBuffer(Buffer.concat(chunks));
     });
   });
+
+  return {
+    server,
+    sockets,
+    beginShutdown() {
+      shuttingDown = true;
+    },
+    getActive() {
+      return active;
+    },
+  };
+}
+
+function main() {
+  if (!fs.existsSync(RUNSC_PATH)) {
+    logEvent('daemon_fatal', 'RUNSC_NOT_FOUND');
+    process.exit(1);
+  }
+  const socketGid = resolveGroupId(SOCKET_GROUP);
+  fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
+  try {
+    fs.unlinkSync(SOCKET_PATH);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  let shuttingDown = false;
+  const prevUmask = process.umask(0o117);
+  const { server, sockets, beginShutdown } = createDaemonServer();
 
   server.on('error', () => {
     process.umask(prevUmask);
@@ -579,6 +693,7 @@ function main() {
   const shutdown = signal => {
     if (shuttingDown) return;
     shuttingDown = true;
+    beginShutdown();
     logEvent('daemon_stopping', signal);
     for (const sock of sockets) sock.destroy();
     try { fs.unlinkSync(SOCKET_PATH); } catch {}
@@ -601,6 +716,10 @@ if (require.main === module) {
 module.exports = {
   validateRequest,
   buildOciConfig,
+  buildRunscArgs,
   chownWorkTree,
   allowedSyscallsFor,
+  isUserNamespacesDisabled,
+  createDaemonServer,
+  runWithRunsc,
 };
