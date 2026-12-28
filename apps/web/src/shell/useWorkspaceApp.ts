@@ -89,7 +89,11 @@ export function useWorkspaceApp() {
       if (document.visibilityState === 'visible') updateBadge();
     };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', updateBadge);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', updateBadge);
+    };
   }, [session.status?.connected, data.totalPendingInbox]);
 
   const [pendingVoiceShortcutAt, setPendingVoiceShortcutAt] = useState(0);
@@ -105,8 +109,11 @@ export function useWorkspaceApp() {
     const triggerChatShortcut = (startNewChat: boolean, startVoice: boolean) => {
       if (startNewChat) void chatRef.current.selectConversation(null, false, { historyMode: 'replace' });
       else if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
-      if (startVoice) setPendingVoiceShortcutAt(Date.now());
-      requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      if (startVoice) {
+        setPendingVoiceShortcutAt(Date.now());
+      } else {
+        requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      }
     };
 
     const applyUrlShortcuts = () => {

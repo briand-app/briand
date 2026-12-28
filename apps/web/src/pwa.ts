@@ -212,6 +212,8 @@ export function usePwaInstall() {
       if (choice.outcome === 'accepted') void requestPersistentStorage();
       return choice.outcome;
     } catch {
+      deferredPrompt = null;
+      publishInstallState();
       return 'dismissed';
     } finally {
       setInstalling(false);

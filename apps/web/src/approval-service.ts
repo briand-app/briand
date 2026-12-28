@@ -25,9 +25,9 @@ async function sendConfidentialEncryptedFetch(
 ): Promise<Response> {
   const upperMethod = (init.method ?? 'GET').toUpperCase();
   const isRead = upperMethod === 'GET' || upperMethod === 'HEAD';
-  const allowAutoConnect = !canAutoConnectConfidential || canAutoConnectConfidential(owner);
+  const canAutoConnect = () => !canAutoConnectConfidential || canAutoConnectConfidential(owner);
   if (!confidentialTransport.isSessionOpen(owner)) {
-    if (isRead && !allowAutoConnect) {
+    if (isRead && !canAutoConnect()) {
       throw new ApiError('Workspace is stopped. Send a request to start it again.', 503, [], 'WORKSPACE_STOPPED');
     }
     if (ensureConfidentialReady) {
@@ -37,7 +37,7 @@ async function sendConfidentialEncryptedFetch(
   try {
     return await confidentialTransport.encryptedFetch(path, init, timeoutMs);
   } catch (err) {
-    if (isRead && allowAutoConnect && !signal?.aborted && ensureConfidentialReady && isChannelDisconnectedError(err)) {
+    if (isRead && canAutoConnect() && !signal?.aborted && ensureConfidentialReady && isChannelDisconnectedError(err)) {
       await ensureConfidentialReady(owner);
       return await confidentialTransport.encryptedFetch(path, init, timeoutMs);
     }
@@ -141,15 +141,22 @@ export async function gatewayFetch(
       if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
         // Confidential mode: never transmit plaintext API paths to Cloudflare;
         // send encrypted inside the verified TDX channel.
-        const response = await sendConfidentialEncryptedFetch(
-          owner,
-          path,
-          { ...init, ...(signal ? { signal } : {}), headers },
-          opts.timeoutMs,
-          signal,
-        );
-        if (response.status === 401) clearInferenceSessionToken();
-        return response;
+        try {
+          const response = await sendConfidentialEncryptedFetch(
+            owner,
+            path,
+            { ...init, ...(signal ? { signal } : {}), headers },
+            opts.timeoutMs,
+            signal,
+          );
+          if (response.status === 401) clearInferenceSessionToken();
+          return response;
+        } catch (error) {
+          if (deadline?.aborted && !init.signal?.aborted) {
+            throw new ApiError('Briand did not answer in time. Try again.', 504);
+          }
+          throw error;
+        }
       }
       try {
         const targetUrl = apiUrl(path);

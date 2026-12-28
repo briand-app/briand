@@ -415,6 +415,7 @@ class BrowserBackgroundClient {
   async disable(): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) return;
+    this.explicitlyStoppedOwner = owner;
     this.connectGeneration++;
     if (this.pending?.owner === owner) this.pending = undefined;
     if (isConfidentialMode()) {

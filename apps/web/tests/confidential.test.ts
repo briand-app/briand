@@ -4149,6 +4149,31 @@ describe('private static build headers & manifest', () => {
       await gatewayApi('/background/jobs', { method: 'POST', body: '{}' });
       expect(wakeCalls).toBe(1);
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+
+      // In-flight GET read rejected mid-disable() must NOT auto-reconnect and re-wake the workspace.
+      let rejectInFlight!: (err: Error) => void;
+      let markInFlightStarted!: () => void;
+      const inFlightStarted = new Promise<void>(resolve => {
+        markInFlightStarted = resolve;
+      });
+      origOpen.mockReturnValue(true);
+      origEncFetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((_, reject) => {
+            rejectInFlight = reject;
+            markInFlightStarted();
+          }),
+      );
+      origStop.mockImplementationOnce(async () => {
+        expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+        rejectInFlight(new Error('Private workspace channel closed.'));
+      });
+      const inFlightRead = gatewayApi('/background/jobs');
+      await inFlightStarted;
+      await browserBackground.disable();
+      await expect(inFlightRead).rejects.toThrow(/channel closed/i);
+      expect(wakeCalls).toBe(1);
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
     } finally {
       (browserBackground as any).explicitlyStoppedOwner = undefined;
       origGetSnap.mockRestore();
