@@ -90,16 +90,9 @@ export function WorkspaceNavigation({
 
 const compactKey = 'briand:compact-sidebar';
 const installDismissedKey = 'briand:pwa-install-dismissed';
-function readCompactPreference() {
+function readBoolPreference(key: string): boolean {
   try {
-    return localStorage.getItem(compactKey) === 'true';
-  } catch {
-    return false;
-  }
-}
-function readInstallDismissed() {
-  try {
-    return localStorage.getItem(installDismissedKey) === 'true';
+    return localStorage.getItem(key) === 'true';
   } catch {
     return false;
   }
@@ -154,8 +147,8 @@ export function Sidebar({
   };
   onWallet(): void;
 }) {
-  const [compact, setCompact] = useState(readCompactPreference);
-  const [installDismissed, setInstallDismissed] = useState(readInstallDismissed);
+  const [compact, setCompact] = useState(() => readBoolPreference(compactKey));
+  const [installDismissed, setInstallDismissed] = useState(() => readBoolPreference(installDismissedKey));
   const pwa = usePwaInstall();
   const showInstallCard = !pwa.isStandalone && !installDismissed && (pwa.canPrompt || pwa.isIosSafari);
   const installAppTitle = isConfidentialMode() ? 'Install Private Briand' : 'Install Briand';
