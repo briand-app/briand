@@ -53,12 +53,12 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
   }, [browser.did, browser.phase, browser.connection, browser.delegateDid, needsRenewal, tenantInactive]);
 
   const addFiles = useCallback(
-    (files: File[]) => {
+    (files: File[]): boolean => {
       if (bridgeRef.current?.isBusy() || removingAttachment) {
         setError('Finish the current operation before adding files.');
-        return;
+        return false;
       }
-      if (!files.length) return;
+      if (!files.length) return false;
       try {
         validateAttachmentBatch([...draftAttachments.map(item => item.file), ...files]);
         setDraftAttachments(previous => [
@@ -70,8 +70,10 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
           })),
         ]);
         setError('');
+        return true;
       } catch (err) {
         setError(errorText(err));
+        return false;
       }
     },
     [bridgeRef, draftAttachments, removingAttachment, setError],

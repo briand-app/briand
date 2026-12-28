@@ -199,12 +199,12 @@ export async function submitReviewDecisions({
   canAutomateModule: (group: { module: string; hasDelete: boolean; sensitive: boolean }) => boolean;
   heading: string;
   onDecided(): void;
-}) {
+}): Promise<boolean> {
   const owner = browserData.getSnapshot().did;
   if (!owner) {
     for (const review of deciding) failed.set(review.reviewId, 'Connect your Enbox wallet first.');
     changed();
-    return;
+    return false;
   }
   const assertSameOwner = () => {
     if (browserData.getSnapshot().did !== owner) {
@@ -284,12 +284,13 @@ export async function submitReviewDecisions({
       method: 'POST',
       body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }),
     });
-    if (browserData.getSnapshot().did !== owner) return;
+    if (browserData.getSnapshot().did !== owner) return false;
     for (const review of deciding) {
       const verdict = inFlight.get(review.reviewId);
       if (verdict) accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict });
     }
     onDecided();
+    return true;
   } catch (problem) {
     if (browserData.getSnapshot().did === owner) {
       const code =
@@ -314,6 +315,7 @@ export async function submitReviewDecisions({
       // Even when POST /reviews fails partway through a batch (or expires after an idle reset), refresh so list updates.
       if (submittedReviews || isStaleConfidentialReview) onDecided();
     }
+    return false;
   } finally {
     for (const review of deciding) inFlight.delete(review.reviewId);
     changed();

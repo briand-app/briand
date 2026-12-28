@@ -6,6 +6,7 @@ import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
+import { copyTextToClipboard } from '../format';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
 import { canNativeShare, nativeShare } from '../pwa';
 import { browserTimeZone } from '../shared/browser-utils';
@@ -251,7 +252,11 @@ export function RoutinesPanel({
                           className="icon-button"
                           aria-label={`Share ${brief.headline}`}
                           title="Share briefing"
-                          onClick={() => void nativeShare({ title: brief.headline, text: brief.markdown })}
+                          onClick={() =>
+                            void nativeShare({ title: brief.headline, text: brief.markdown }).then(result => {
+                              if (result === 'unsupported') void copyTextToClipboard(brief.markdown);
+                            })
+                          }
                         >
                           <Share2 size={14} aria-hidden="true" />
                         </button>

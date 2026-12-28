@@ -152,15 +152,16 @@ export function subscribeLaunchQueue(
   queue.setConsumer(params => {
     if (!active) return;
     if (params?.files?.length && onLaunchFiles) {
-      void Promise.all(params.files.map(handle => handle.getFile()))
-        .then(resolved => {
+      const readable = params.files.filter(handle => typeof handle?.getFile === 'function');
+      if (readable.length) {
+        void Promise.allSettled(readable.map(handle => handle.getFile())).then(results => {
           if (!active) return;
-          const nonEmpty = resolved.filter(file => file.size > 0);
+          const nonEmpty = results
+            .filter((r): r is PromiseFulfilledResult<File> => r.status === 'fulfilled' && r.value.size > 0)
+            .map(r => r.value);
           if (nonEmpty.length) onLaunchFiles(nonEmpty);
-        })
-        .catch(() => {
-          // Ignore unreadable file handles.
         });
+      }
     }
     if (typeof params?.targetURL === 'string' && params.targetURL) {
       try {

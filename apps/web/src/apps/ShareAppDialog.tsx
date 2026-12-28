@@ -236,7 +236,11 @@ export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialo
             <button
               type="button"
               className="button secondary"
-              onClick={() => void nativeShare({ title: appName, url: activeUrl })}
+              onClick={() =>
+                void nativeShare({ title: appName, url: activeUrl }).then(result => {
+                  if (result === 'unsupported') void handleCopy();
+                })
+              }
             >
               <Share2 size={14} aria-hidden="true" /> Share
             </button>

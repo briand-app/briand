@@ -208,7 +208,7 @@ export function ReviewRequest({
 
   async function decide(approve: boolean) {
     if (busy || !undecided.length) return;
-    await submitReviewDecisions({
+    const ok = await submitReviewDecisions({
       deciding: undecided,
       approving: approve ? chosen : [],
       approve,
@@ -219,7 +219,7 @@ export function ReviewRequest({
       heading,
       onDecided,
     });
-    if (approve) hapticTap('success');
+    if (approve && ok) hapticTap('success');
   }
 
   const setGroupSelection = (groupReviews: readonly PendingReview[], selected: boolean) => {

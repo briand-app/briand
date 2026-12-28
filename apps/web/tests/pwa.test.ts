@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
-import { clearAllOwnerDrafts, clearSavedDraft, readSavedDraft, writeSavedDraft } from '../src/chat/draft-storage';
+import {
+  clearAllOwnerDrafts,
+  clearSavedDraft,
+  clearSavedDraftIfMatches,
+  readSavedDraft,
+  writeSavedDraft,
+} from '../src/chat/draft-storage';
 import { setConfidentialModeForTesting } from '../src/confidential/config';
 import {
   computeMobileViewportState,
@@ -626,10 +632,32 @@ describe('PWA manifest, assets, and helpers', () => {
     };
 
     const store = makeMemoryStorage();
+    let getItemCalls = 0;
+    const countedStore: Storage = {
+      get length() {
+        return store.length;
+      },
+      clear: () => store.clear(),
+      getItem: k => {
+        getItemCalls += 1;
+        return store.getItem(k);
+      },
+      key: i => store.key(i),
+      removeItem: k => store.removeItem(k),
+      setItem: (k, v) => store.setItem(k, v),
+    };
     const owner = 'did:dht:alice';
-    writeSavedDraft(owner, 'conv-1', 'hello world', store);
+    writeSavedDraft(owner, 'conv-1', 'hello world', countedStore);
+    expect(getItemCalls).toBe(0);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('hello world');
 
+    // clearSavedDraftIfMatches preserves newer edits and clears matching sent drafts.
+    clearSavedDraftIfMatches(owner, 'conv-1', 'different draft', store);
+    expect(readSavedDraft(owner, 'conv-1', store)).toBe('hello world');
+    clearSavedDraftIfMatches(owner, 'conv-1', 'hello world', store);
+    expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
+
+    writeSavedDraft(owner, 'conv-1', 'hello world', store);
     writeSavedDraft(owner, 'conv-1', '   ', store);
     expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
 
@@ -677,7 +705,7 @@ describe('PWA manifest, assets, and helpers', () => {
       expect(loc.length).toBe(1);
       expect(readSavedDraft(owner, 'std')).toBe('std draft');
     } finally {
-      setConfidentialModeForTesting(null);
+      setConfidentialModeForTesting(undefined);
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
     }
   });

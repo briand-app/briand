@@ -10,6 +10,7 @@ import {
 } from './confidential/contracts';
 import { confidentialTransport } from './confidential/transport';
 import { clearCachedWorkspaceUserKey, getCachedWorkspaceUserKey } from './confidential/vault';
+import { clearAllOwnerDrafts, clearSavedDraft } from './chat/draft-storage';
 import { browserData } from './enbox';
 
 const VALID_QUEUE_JOB_ID_RE = /^[a-zA-Z0-9_-]{8,96}$/;
@@ -183,6 +184,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     await browserData.forgetMemory(plan.target.id, owner);
   } else {
     await browserData.deleteConversation(plan.target.id, owner);
+    clearSavedDraft(owner, plan.target.id);
   }
 }
 
@@ -190,6 +192,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
 export async function purgeConfidentialAccountQueue(expectedOwner?: string): Promise<void> {
   const owner = expectedOwner || browserData.getSnapshot().did;
   if (!owner) throw new Error('Connect your wallet before purging account data.');
+  clearAllOwnerDrafts(owner);
   if (isConfidentialMode()) {
     await confidentialTransport.relayJson('/v1/queue/purge', { method: 'POST', body: JSON.stringify({}) }, owner);
     clearCachedWorkspaceUserKey(owner);

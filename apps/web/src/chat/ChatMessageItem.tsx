@@ -15,6 +15,7 @@ import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
+import { copyTextToClipboard } from '../format';
 import { canNativeShare, nativeShare } from '../pwa';
 import { BriandMark } from '../shared/BriandMark';
 import { MarkdownContent } from '../shared/markdown';
@@ -95,9 +96,13 @@ function AssistantMessageTools({
           className="text-button message-action"
           aria-label="Share response"
           title="Share response"
-          onClick={() => void nativeShare({ title: 'Briand', text: m.content })}
+          onClick={() =>
+            void nativeShare({ title: 'Briand', text: m.content }).then(result => {
+              if (result === 'unsupported') void copyTextToClipboard(m.content);
+            })
+          }
         >
-          <Share2 size={14} aria-hidden="true" />
+          <Share2 size={14} aria-hidden="true" /> <span>Share</span>
         </button>
       )}
       {session.dataConnected && session.status?.ttsReady && !m.id.startsWith('stream-') && (

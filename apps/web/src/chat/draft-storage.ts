@@ -70,13 +70,13 @@ export function writeSavedDraft(
     storage.setItem(key, JSON.stringify(entry));
 
     const prefix = ownerPrefix(owner);
-    const entries: Array<{ key: string; updatedAt: number }> = [];
+    const matchingKeys: string[] = [];
     for (let i = 0; i < storage.length; i++) {
       const k = storage.key(i);
-      if (!k || !k.startsWith(prefix)) continue;
-      entries.push({ key: k, updatedAt: parseEntry(storage.getItem(k))?.updatedAt ?? 0 });
+      if (k && k.startsWith(prefix)) matchingKeys.push(k);
     }
-    if (entries.length > MAX_DRAFTS_PER_OWNER) {
+    if (matchingKeys.length > MAX_DRAFTS_PER_OWNER) {
+      const entries = matchingKeys.map(k => ({ key: k, updatedAt: parseEntry(storage.getItem(k))?.updatedAt ?? 0 }));
       entries.sort((a, b) => a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
       for (let i = 0; i < entries.length - MAX_DRAFTS_PER_OWNER; i++) {
         storage.removeItem(entries[i]!.key);
@@ -92,6 +92,25 @@ export function clearSavedDraft(owner: string, conversationId: string | null, st
   if (!owner || !storage) return;
   try {
     storage.removeItem(draftKey(owner, conversationId));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+/** Removes the saved draft only if its stored text still matches `expectedText`, preserving newer edits. */
+export function clearSavedDraftIfMatches(
+  owner: string,
+  conversationId: string | null,
+  expectedText: string,
+  storage = defaultStorage(),
+): void {
+  if (!owner || !storage) return;
+  const key = draftKey(owner, conversationId);
+  try {
+    const stored = parseEntry(storage.getItem(key))?.text;
+    if (stored === expectedText.slice(0, MAX_DRAFT_CHARS)) {
+      storage.removeItem(key);
+    }
   } catch {
     // Ignore storage failures.
   }

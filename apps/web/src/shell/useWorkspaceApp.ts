@@ -67,7 +67,6 @@ export function useWorkspaceApp() {
       data.bumpDataGeneration();
     },
     onDisconnectCleanup: () => {
-      if (session.browser.did) clearAllOwnerDrafts(session.browser.did);
       data.resetForOwnerSwitch(true);
       nav.clearOnDisconnect();
       chat.clearOnDisconnect();
@@ -151,7 +150,7 @@ export function useWorkspaceApp() {
       url => applyExternalTargetUrl(url, true),
       files => {
         if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
-        attachmentsRef.current.addFiles(files);
+        if (!attachmentsRef.current.addFiles(files)) return;
         attachmentsRef.current.setShareBanner(
           files.length === 1
             ? `Opened ${files[0]!.name} — press Quick capture or Send when ready.`

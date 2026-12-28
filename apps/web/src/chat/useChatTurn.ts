@@ -28,7 +28,7 @@ import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
 import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
-import { clearSavedDraft, readSavedDraft, writeSavedDraft } from './draft-storage';
+import { clearSavedDraft, clearSavedDraftIfMatches, readSavedDraft, writeSavedDraft } from './draft-storage';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
@@ -159,6 +159,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const draftOwnerKey = browser.did ? `${browser.did}:${selected ?? '__new__'}` : null;
   const prevDraftOwnerKeyRef = useRef<string | null>(null);
   const suppressPersistKeyRef = useRef<string | null>(null);
+  const promotingNewConversationIdRef = useRef<string | null>(null);
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
   // An explicit jump should stay at the newest text, even on later refreshes.
@@ -323,13 +324,26 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   useEffect(() => {
     if (!draftOwnerKey || !browser.did) {
       prevDraftOwnerKeyRef.current = null;
+      promotingNewConversationIdRef.current = null;
       return;
     }
     if (prevDraftOwnerKeyRef.current === draftOwnerKey) return;
     const wasNull = prevDraftOwnerKeyRef.current === null;
     prevDraftOwnerKeyRef.current = draftOwnerKey;
-    if (wasNull && draftRef.current.length > 0) return;
+    if (selected && promotingNewConversationIdRef.current === selected) {
+      promotingNewConversationIdRef.current = null;
+      if (draftRef.current.trim()) {
+        clearSavedDraft(browser.did, null);
+      }
+      return;
+    }
     const saved = readSavedDraft(browser.did, selected);
+    if (wasNull && draftRef.current.length > 0) {
+      if (saved.trim() && saved.trim() !== draftRef.current.trim() && !draftRef.current.includes(saved.trim())) {
+        setDraft(`${saved.trim()}\n${draftRef.current.trim()}`);
+      }
+      return;
+    }
     if (saved !== draftRef.current) {
       suppressPersistKeyRef.current = draftOwnerKey;
       setDraft(saved);
@@ -527,6 +541,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
               ...previous.filter(item => item.id !== id),
             ]);
             if (sameView) {
+              if (startedWithoutConversation) promotingNewConversationIdRef.current = id;
               setSelected(id);
               rememberConversation(id);
             }
@@ -544,6 +559,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
             submittedUserLogicalId = realUser.logicalId ?? submittedUserLogicalId;
             submittedAttachments = realUser.attachments;
             if (outgoingDraft.current?.ids === logicalIds) outgoingDraft.current = undefined;
+            if (useDraftAttachments) {
+              clearSavedDraftIfMatches(turnOwner, id, typedDraft);
+              if (startedWithoutConversation) clearSavedDraftIfMatches(turnOwner, null, typedDraft);
+            }
             if (sameView) {
               setMessages(previous => [
                 ...previous.filter(
@@ -566,8 +585,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
                 setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
                 setDraftAttachments([]);
                 draftsClearedByAccept = true;
-                clearSavedDraft(turnOwner, id);
-                if (startedWithoutConversation) clearSavedDraft(turnOwner, null);
               }
             }
           }
