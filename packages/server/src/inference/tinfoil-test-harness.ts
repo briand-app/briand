@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { bytesToHex, deriveResponseKeys, encryptChunk, hexToBytes, Identity, PROTOCOL } from 'ehbp';
 import {
   AttestationError,
+  NetworkError,
+  TinfoilError,
   type Fetch,
   type VerificationAttempt,
   type VerificationReport,
@@ -183,10 +185,18 @@ export class LocalEhbpMockServer {
         duplex: 'half',
       } as RequestInit);
       const sealed = await clientIdentity.encryptRequestWithContext(reqWithEnclave, undefined, { memoryOnly: true });
+      const deliver = async (req: Request): Promise<Response> => {
+        try {
+          return await options.guardedFetch(req);
+        } catch (err) {
+          if (err instanceof TinfoilError || reqWithEnclave.signal.aborted) throw err;
+          throw new NetworkError(err instanceof Error ? err.message : String(err), { cause: err });
+        }
+      };
       if (!sealed.context) {
-        return options.guardedFetch(sealed.request);
+        return deliver(sealed.request);
       }
-      const response = await options.guardedFetch(sealed.request);
+      const response = await deliver(sealed.request);
       if (response.status >= 400 && !response.headers.has(PROTOCOL.RESPONSE_NONCE_HEADER)) {
         return response;
       }

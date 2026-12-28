@@ -322,6 +322,15 @@ export async function maybeThrowTinfoilEntitlementError(response: Response): Pro
   throw new EntitlementError(message, 402, resolvedCode);
 }
 
+function findEntitlementError(error: unknown): EntitlementError | undefined {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 6 && cur; depth += 1) {
+    if (cur instanceof EntitlementError) return cur;
+    cur = typeof cur === 'object' && 'cause' in cur ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return undefined;
+}
+
 /** Maps any SDK or runtime error to a redacted `TinfoilEhbpError`. */
 export function redactTinfoilError(error: unknown, signal?: AbortSignal): TinfoilEhbpError {
   if (error instanceof TinfoilEhbpError) return error;
@@ -679,15 +688,20 @@ export class TinfoilEhbpTransport {
       ...(options.accept ? { Accept: options.accept } : {}),
     });
     try {
-      return await this.client.fetch(url.href, {
+      const response = await this.client.fetch(url.href, {
         method: 'POST',
         headers,
         body: JSON.stringify(sanitized.body),
         redirect: 'manual',
         signal: options.signal,
       });
+      if (response.status === 402) {
+        await maybeThrowTinfoilEntitlementError(response);
+      }
+      return response;
     } catch (error) {
-      if (error instanceof EntitlementError) throw error;
+      const entitlement = findEntitlementError(error);
+      if (entitlement) throw entitlement;
       throw redactTinfoilError(error, options.signal);
     }
   }
@@ -706,14 +720,19 @@ export class TinfoilEhbpTransport {
     await this.ensureVerified(options.signal);
     const url = new URL(path.replace(/^\//, ''), this.proxyHref);
     try {
-      return await this.client.fetch(url.href, {
+      const response = await this.client.fetch(url.href, {
         method: 'POST',
         body: form,
         redirect: 'manual',
         signal: options.signal,
       });
+      if (response.status === 402) {
+        await maybeThrowTinfoilEntitlementError(response);
+      }
+      return response;
     } catch (error) {
-      if (error instanceof EntitlementError) throw error;
+      const entitlement = findEntitlementError(error);
+      if (entitlement) throw entitlement;
       throw redactTinfoilError(error, options.signal);
     }
   }
@@ -962,9 +981,8 @@ function createGuardedProxyFetch(config: {
       ok: response.ok,
       ...(!response.ok ? { errorCategory: 'http' as const } : {}),
     });
-    if (response.status === 402) {
-      await maybeThrowTinfoilEntitlementError(response);
-    }
+    // Return 402 untouched through `tinfoil`'s EHBP `deliver()` (which wraps non-TinfoilError
+    // throws into NetworkError); `TinfoilEhbpTransport.postJson`/`postFormData` handles 402.
     return response;
   };
 }

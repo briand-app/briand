@@ -750,43 +750,55 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   });
 
   let speechControl: SpeechRouteControl | undefined;
+  let loopbackInitPromise: Promise<string> | undefined;
   const ensureLoopbackRouter = async (runtime: ConfidentialWorkerRuntime): Promise<string> => {
     if (loopbackUrl) return loopbackUrl;
-    const workspace = runtime.getWorkspace();
-    if (!workspace) {
-      throw new ConfidentialSecurityError('Workspace not initialized.', 'NOT_READY', 503);
-    }
-    const app = express();
-    const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth;
-    // Mount turn-based voice routes BEFORE broad JSON parsing so admitInFlight guards body allocation.
-    speechControl = mountSpeechRoutes(app, {
-      auth: loopbackAuth,
-      speechTranscriber: tinfoil.asSpeechTranscriber(),
-      speechSynthesizer: tinfoil.asSpeechSynthesizer(),
-    });
-    app.use(
-      '/api/background',
-      express.json({ limit: '16mb' }),
-      createBackgroundRouter({
-        // `background-routes.ts` invokes only `account`, `principal`, and `requireManagement`.
+    if (loopbackInitPromise) return loopbackInitPromise;
+    const init = (async () => {
+      const workspace = runtime.getWorkspace();
+      if (!workspace) {
+        throw new ConfidentialSecurityError('Workspace not initialized.', 'NOT_READY', 503);
+      }
+      const app = express();
+      const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth;
+      // Mount turn-based voice routes BEFORE broad JSON parsing so admitInFlight guards body allocation.
+      speechControl = mountSpeechRoutes(app, {
         auth: loopbackAuth,
-        workspace,
-        changes,
-      }),
-    );
-    app.use(createLoopbackErrorHandler());
-    const srv = createServer(app);
-    await new Promise<void>((resolveListen, rejectListen) => {
-      srv.once('error', rejectListen);
-      srv.listen(0, '127.0.0.1', () => resolveListen());
-    });
-    const addr = srv.address();
-    if (!addr || typeof addr === 'string') {
-      throw new ConfidentialSecurityError('Failed to bind internal loopback router.', 'LOOPBACK_BIND_FAILED', 500);
+        speechTranscriber: tinfoil.asSpeechTranscriber(),
+        speechSynthesizer: tinfoil.asSpeechSynthesizer(),
+      });
+      app.use(
+        '/api/background',
+        express.json({ limit: '16mb' }),
+        createBackgroundRouter({
+          // `background-routes.ts` invokes only `account`, `principal`, and `requireManagement`.
+          auth: loopbackAuth,
+          workspace,
+          changes,
+        }),
+      );
+      app.use(createLoopbackErrorHandler());
+      const srv = createServer(app);
+      await new Promise<void>((resolveListen, rejectListen) => {
+        srv.once('error', rejectListen);
+        srv.listen(0, '127.0.0.1', () => resolveListen());
+      });
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        throw new ConfidentialSecurityError('Failed to bind internal loopback router.', 'LOOPBACK_BIND_FAILED', 500);
+      }
+      loopbackServer = srv;
+      loopbackUrl = `http://127.0.0.1:${addr.port}`;
+      return loopbackUrl;
+    })();
+    loopbackInitPromise = init;
+    try {
+      return await init;
+    } catch (err) {
+      if (loopbackInitPromise === init) loopbackInitPromise = undefined;
+      throw err;
     }
-    loopbackServer = srv;
-    loopbackUrl = `http://127.0.0.1:${addr.port}`;
-    return loopbackUrl;
   };
 
   let resolveShutdown: (() => void) | undefined;
@@ -834,7 +846,16 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     onEncryptedRpc: async (req: EncryptedRpcRequest, rpcSignal?: AbortSignal): Promise<EncryptedRpcResponse> => {
       const base = await ensureLoopbackRouter(runtime);
       const targetUrl = `${base}${normalizeLoopbackRpcPath(req.path)}`;
-      const headers: Record<string, string> = { ...(req.headers ?? {}) };
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers ?? {})) {
+        if (k.toLowerCase() !== 'x-briand-loopback-rpc-id') headers[k] = v;
+      }
+      headers['x-briand-loopback-rpc-id'] = req.requestId;
+      const rpcOwner = runtime.getOwnerDid();
+      const onRpcAbort = () => {
+        if (rpcOwner) speechControl?.abortRpc?.(rpcOwner, req.requestId);
+      };
+      rpcSignal?.addEventListener('abort', onRpcAbort, { once: true });
       let body: string | Uint8Array | undefined;
       if (req.body !== undefined) {
         if (req.bodyEncoding === 'base64' && typeof req.body === 'string') {
@@ -848,39 +869,43 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           }
         }
       }
-      const res = await fetch(targetUrl, {
-        method: req.method,
-        headers,
-        ...(body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: body as BodyInit } : {}),
-        redirect: 'manual',
-        signal: rpcSignal ? AbortSignal.any([rpcSignal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
-      });
-      const respHeaders: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        respHeaders[k] = v;
-      });
-      const ct = res.headers.get('content-type') ?? '';
-      if (ct.includes('application/json')) {
-        const json = await res.json().catch(() => ({}));
-        return { requestId: req.requestId, status: res.status, headers: respHeaders, body: json };
-      }
-      if (ct.startsWith('text/')) {
-        return { requestId: req.requestId, status: res.status, headers: respHeaders, body: await res.text() };
-      }
-      const bytes = Buffer.from(await res.arrayBuffer());
-      if (bytes.byteLength > MAX_CONFIDENTIAL_BINARY_RPC_BYTES) {
+      try {
+        const res = await fetch(targetUrl, {
+          method: req.method,
+          headers,
+          ...(body !== undefined && req.method !== 'GET' && req.method !== 'HEAD' ? { body: body as BodyInit } : {}),
+          redirect: 'manual',
+          signal: rpcSignal ? AbortSignal.any([rpcSignal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
+        });
+        const respHeaders: Record<string, string> = {};
+        res.headers.forEach((v, k) => {
+          respHeaders[k] = v;
+        });
+        const ct = res.headers.get('content-type') ?? '';
+        if (ct.includes('application/json')) {
+          const json = await res.json().catch(() => ({}));
+          return { requestId: req.requestId, status: res.status, headers: respHeaders, body: json };
+        }
+        if (ct.startsWith('text/')) {
+          return { requestId: req.requestId, status: res.status, headers: respHeaders, body: await res.text() };
+        }
+        const bytes = Buffer.from(await res.arrayBuffer());
+        if (bytes.byteLength > MAX_CONFIDENTIAL_BINARY_RPC_BYTES) {
+          return {
+            requestId: req.requestId,
+            status: 413,
+            body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+          };
+        }
         return {
           requestId: req.requestId,
-          status: 413,
-          body: { code: 'RESPONSE_TOO_LARGE', error: 'Response exceeded maximum encrypted channel size.' },
+          status: res.status,
+          headers: respHeaders,
+          bodyBase64: bytes.toString('base64'),
         };
+      } finally {
+        rpcSignal?.removeEventListener('abort', onRpcAbort);
       }
-      return {
-        requestId: req.requestId,
-        status: res.status,
-        headers: respHeaders,
-        bodyBase64: bytes.toString('base64'),
-      };
     },
     onAudit: logAudit,
     poweroff: async () => {

@@ -12,6 +12,7 @@ import * as apiModule from '../src/api';
 import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
 import { browserBackground, describeBackgroundStage } from '../src/background-client';
 import { browserData } from '../src/enbox';
+import { errorText } from '../src/error-text';
 import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
@@ -4108,6 +4109,13 @@ describe('private static build headers & manifest', () => {
       else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('maps RPC size and quota errors cleanly instead of DWN storage messages', () => {
+    expect(errorText(new apiModule.ApiError('too big', 413, [], 'RESPONSE_TOO_LARGE'))).toMatch(/private channel/i);
+    expect(errorText(new apiModule.ApiError('too big', 413, [], 'RPC_TOO_LARGE'))).toMatch(/private channel/i);
+    expect(errorText(new apiModule.ApiError('quota', 402, [], 'QUOTA_EXCEEDED'))).toMatch(/Briand AI limit/i);
+    expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
   });
 
   afterAll(() => {

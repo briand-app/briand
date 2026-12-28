@@ -1501,7 +1501,8 @@ export class ConfidentialTransport {
               typeof idx !== 'number' ||
               !Number.isInteger(idx) ||
               idx < 0 ||
-              idx >= total
+              idx >= total ||
+              !this.pendingRpcs.has(reqId)
             ) {
               return;
             }
@@ -1774,8 +1775,15 @@ export class ConfidentialTransport {
 
     const activeConnectionId = this.connectionId || this.deviceId;
     const rpcResponse = await new Promise<EncryptedRpcResponse>((resolve, reject) => {
+      const clearResponseChunks = () => {
+        const partial = this.responseChunks.get(requestId);
+        if (partial) {
+          clearTimeout(partial.timer);
+          this.responseChunks.delete(requestId);
+        }
+      };
       const sendRemoteCancel = () => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === WS_OPEN) {
           void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.cancel', { requestId }).catch(
             () => {},
           );
@@ -1783,12 +1791,14 @@ export class ConfidentialTransport {
       };
       const timer = setTimeout(() => {
         init.signal?.removeEventListener('abort', onAbort);
+        clearResponseChunks();
         const wasPending = this.pendingRpcs.delete(requestId);
         if (wasPending) sendRemoteCancel();
         reject(new Error('Private workspace did not answer in time. Try again.'));
       }, timeoutMs);
       const onAbort = () => {
         clearTimeout(timer);
+        clearResponseChunks();
         const wasPending = this.pendingRpcs.delete(requestId);
         if (wasPending) sendRemoteCancel();
         reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
@@ -1808,6 +1818,7 @@ export class ConfidentialTransport {
       const onSendError = (err: unknown) => {
         if (!this.pendingRpcs.delete(requestId)) return;
         clearTimeout(timer);
+        clearResponseChunks();
         init.signal?.removeEventListener('abort', onAbort);
         reject(err instanceof Error ? err : new Error(String(err)));
       };

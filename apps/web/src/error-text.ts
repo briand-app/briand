@@ -111,6 +111,12 @@ export function errorText(error: unknown): string {
   if (code === 'WORKSPACE_MANAGEMENT_REVOKED') {
     return 'Your wallet access was revoked or expired. Renew wallet access to continue.';
   }
+  if (code === 'QUOTA_EXCEEDED') {
+    return 'You’ve reached your current Briand AI limit. Try again later or redeem an invite code in Settings → Plan & Credits.';
+  }
+  if (code === 'RESPONSE_TOO_LARGE' || code === 'RPC_TOO_LARGE') {
+    return 'That request or response was too large for the private channel. Try a shorter prompt or message.';
+  }
   if (code === 'DWN_STORAGE_FULL' || status === 507 || status === 402) {
     return 'Your Enbox Node storage is full. Add more storage in Enbox Wallet and try again.';
   }

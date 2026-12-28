@@ -1629,7 +1629,8 @@ export class ConfidentialWorkerRuntime {
       this.shuttingDown ||
       typeof rpcReq?.requestId !== 'string' ||
       rpcReq.requestId.length === 0 ||
-      rpcReq.requestId.length > 160
+      rpcReq.requestId.length > 160 ||
+      typeof rpcReq?.path !== 'string'
     ) {
       return;
     }
@@ -2451,7 +2452,7 @@ export class ConfidentialWorkerRuntime {
       }
     }
     for (const [key, entry] of this.inFlightRpcs.entries()) {
-      if (entry.deviceId === deviceId && entry.path.startsWith('/api/inference/')) {
+      if (entry.deviceId === deviceId && /^\/(?:api\/)?inference\//.test(entry.path)) {
         this.inFlightRpcs.delete(key);
         entry.controller.abort();
       }
