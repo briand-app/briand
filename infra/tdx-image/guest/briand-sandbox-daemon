@@ -231,6 +231,7 @@ function validateRequest(raw, options = {}) {
       profile,
       command: [...raw.command],
       workDir: workDirReal,
+      allowedWorkDirRoots: allowedRoots,
       workUid: workStat.uid,
       workGid: workStat.gid,
       roBinds,
@@ -245,30 +246,108 @@ function validateRequest(raw, options = {}) {
   };
 }
 
-function chownWorkTree(rootDir, uid, gid, strict = true) {
-  const stack = [rootDir];
-  const visited = [];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    const st = fs.lstatSync(current);
-    if (st.isSymbolicLink()) {
-      if (!strict) continue;
-      const target = fs.readlinkSync(current);
-      if (target.startsWith('/deps/')) continue;
-      if (path.isAbsolute(target) || target.split('/').includes('..')) {
-        throw new Error('SYMLINK_ESCAPE_REJECTED');
-      }
-      continue;
+const DIR_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const ENTRY_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0);
+
+function openWorkDirPinned(workDirReal, allowedRoots) {
+  const rootReal = allowedRoots.find(root => isStrictlyInside(workDirReal, root));
+  if (!rootReal) {
+    throw new Error('WORKDIR_NOT_ISOLATED');
+  }
+  const rel = path.relative(rootReal, workDirReal);
+  const segments = rel.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..')) {
+    throw new Error('WORKDIR_NOT_ISOLATED');
+  }
+  let curFd = fs.openSync(rootReal, DIR_OPEN_FLAGS);
+  let parentFd = -1;
+  let workFd = -1;
+  try {
+    for (let i = 0; i < segments.length - 1; i++) {
+      const nextFd = fs.openSync(`/proc/self/fd/${curFd}/${segments[i]}`, DIR_OPEN_FLAGS);
+      fs.closeSync(curFd);
+      curFd = nextFd;
     }
-    visited.push(current);
-    if (st.isDirectory()) {
-      for (const entry of fs.readdirSync(current)) {
-        stack.push(path.join(current, entry));
+    parentFd = curFd;
+    curFd = -1;
+    const baseName = segments[segments.length - 1];
+    workFd = fs.openSync(`/proc/self/fd/${parentFd}/${baseName}`, DIR_OPEN_FLAGS);
+    const workStat = fs.fstatSync(workFd);
+    if (!workStat.isDirectory()) {
+      throw new Error('WORKDIR_NOT_ISOLATED');
+    }
+    if (typeof process.getuid === 'function' && process.getuid() === 0 && workStat.uid !== WORKER_UID) {
+      throw new Error('WORKDIR_OWNER_MISMATCH');
+    }
+    return { workFd, parentFd, baseName, workStat };
+  } catch (err) {
+    if (workFd !== -1) try { fs.closeSync(workFd); } catch {}
+    if (parentFd !== -1) try { fs.closeSync(parentFd); } catch {}
+    if (curFd !== -1) try { fs.closeSync(curFd); } catch {}
+    throw err;
+  }
+}
+
+function chownWorkTreeFd(dirFd, uid, gid, strict = true) {
+  fs.fchownSync(dirFd, uid, gid);
+  for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
+    const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
+    let childFd;
+    try {
+      childFd = fs.openSync(entryPath, ENTRY_OPEN_FLAGS);
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        if (!strict) continue;
+        const target = fs.readlinkSync(entryPath);
+        if (target.startsWith('/deps/')) continue;
+        if (path.isAbsolute(target) || target.split('/').includes('..')) {
+          throw new Error('SYMLINK_ESCAPE_REJECTED');
+        }
+        continue;
       }
+      throw err;
+    }
+    try {
+      const st = fs.fstatSync(childFd);
+      if (st.isDirectory()) {
+        chownWorkTreeFd(childFd, uid, gid, strict);
+      } else if (st.isFile()) {
+        fs.fchownSync(childFd, uid, gid);
+      }
+    } finally {
+      fs.closeSync(childFd);
     }
   }
-  for (const p of visited) {
-    fs.chownSync(p, uid, gid);
+}
+
+function chownWorkTree(rootDir, uid, gid, strict = true) {
+  const dirFd = fs.openSync(rootDir, DIR_OPEN_FLAGS);
+  try {
+    chownWorkTreeFd(dirFd, uid, gid, strict);
+  } finally {
+    fs.closeSync(dirFd);
+  }
+}
+
+function removeWorkTreeFd(dirFd) {
+  for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
+    const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
+    let childFd;
+    try {
+      childFd = fs.openSync(entryPath, DIR_OPEN_FLAGS);
+    } catch (err) {
+      if (err && (err.code === 'ENOTDIR' || err.code === 'ELOOP')) {
+        fs.unlinkSync(entryPath);
+        continue;
+      }
+      throw err;
+    }
+    try {
+      removeWorkTreeFd(childFd);
+    } finally {
+      fs.closeSync(childFd);
+    }
+    fs.rmdirSync(entryPath);
   }
 }
 
@@ -379,6 +458,15 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
   fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
   let chowned = false;
   let runscStarted = false;
+  let pinned = null;
+  let cleanedFds = false;
+
+  const closePinnedFds = () => {
+    if (!pinned || cleanedFds) return;
+    cleanedFds = true;
+    try { fs.closeSync(pinned.workFd); } catch {}
+    try { fs.closeSync(pinned.parentFd); } catch {}
+  };
 
   const cleanup = (removeWorkDir = false) => {
     if (runscStarted) {
@@ -388,18 +476,37 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         // ignore
       }
     }
-    if (removeWorkDir) {
-      try {
-        fs.rmSync(req.workDir, { recursive: true, force: true });
-      } catch {
-        // ignore
+    if (pinned && !cleanedFds) {
+      if (removeWorkDir) {
+        try {
+          removeWorkTreeFd(pinned.workFd);
+        } catch {
+          // ignore
+        }
+        if (typeof process.getuid === 'function' && process.getuid() === 0) {
+          try {
+            fs.fchownSync(pinned.workFd, req.workUid, req.workGid);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          const entryPath = `/proc/self/fd/${pinned.parentFd}/${pinned.baseName}`;
+          const st = fs.lstatSync(entryPath);
+          if (st.isDirectory() && st.dev === pinned.workStat.dev && st.ino === pinned.workStat.ino) {
+            fs.rmdirSync(entryPath);
+          }
+        } catch {
+          // ignore
+        }
+      } else if (chowned) {
+        try {
+          chownWorkTreeFd(pinned.workFd, req.workUid, req.workGid, false);
+        } catch {
+          // ignore
+        }
       }
-    } else if (chowned) {
-      try {
-        chownWorkTree(req.workDir, req.workUid, req.workGid, false);
-      } catch {
-        // ignore
-      }
+      closePinnedFds();
     }
     try {
       fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -409,14 +516,16 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
   };
 
   return new Promise(resolve => {
-    if (signal && signal.aborted) {
-      cleanup(true);
-      resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
-      return;
-    }
     try {
+      const allowedRoots = req.allowedWorkDirRoots || ALLOWED_WORKDIR_ROOTS.map(safeRealpath).filter(Boolean);
+      pinned = openWorkDirPinned(req.workDir, allowedRoots);
+      if (signal && signal.aborted) {
+        cleanup(true);
+        resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+        return;
+      }
       if (typeof process.getuid === 'function' && process.getuid() === 0) {
-        chownWorkTree(req.workDir, SANDBOX_UID, SANDBOX_GID);
+        chownWorkTreeFd(pinned.workFd, SANDBOX_UID, SANDBOX_GID, true);
         chowned = true;
       }
       const config = buildOciConfig(req, rootfsDir);
@@ -717,7 +826,10 @@ module.exports = {
   validateRequest,
   buildOciConfig,
   buildRunscArgs,
+  openWorkDirPinned,
+  chownWorkTreeFd,
   chownWorkTree,
+  removeWorkTreeFd,
   allowedSyscallsFor,
   isUserNamespacesDisabled,
   createDaemonServer,
