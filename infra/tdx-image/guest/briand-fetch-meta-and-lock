@@ -73,6 +73,9 @@ chmod 0644 /run/resolv.conf
 # Hard-block GCP metadata server (169.254.169.254) permanently for remainder of VM lifetime.
 /usr/sbin/nft -f /etc/nftables.d/metadata-block.nft
 
+# Kick systemd-timesyncd now that /run/resolv.conf and external DNS/NTP egress are ready.
+systemctl try-restart --no-block systemd-timesyncd.service 2>/dev/null || true
+
 # Non-fatal bounded Cloud NAT/DNS warmup before briand-worker.service starts.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   curl -fsS --max-time 3 https://private.briand.app/.well-known/briand-release-manifest.json >/dev/null 2>&1 && break

@@ -3,7 +3,7 @@ import { constants, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 
 export class WorkerSandboxSecurityError extends Error {
   constructor(
@@ -323,6 +323,8 @@ export function buildSeccompBpfPolicy(profile: SandboxToolProfile): SeccompBpfPo
   };
 }
 
+const TRUSTED_TOOL_BIN_DIRS = new Set(['/usr/bin', '/usr/local/bin', '/bin', '/opt/homebrew/bin']);
+
 /** Verifies executable matches the declared sandbox tool profile (no shells, no arbitrary binaries). */
 export function verifyToolAllowed(profile: SandboxToolProfile, executable: string): void {
   if (!executable || typeof executable !== 'string' || executable.includes('\u0000')) {
@@ -340,6 +342,21 @@ export function verifyToolAllowed(profile: SandboxToolProfile, executable: strin
   if (!allowed.includes(name)) {
     throw new WorkerSandboxSecurityError(
       `Executable "${name}" is not permitted under sandbox profile "${profile}".`,
+      'TOOL_PROFILE_DENIED',
+      403,
+    );
+  }
+  const isBareName = !executable.includes('/') && !executable.includes('\\');
+  const isTrustedPath =
+    executable === process.execPath ||
+    (!executable.includes('\\') &&
+      !executable.endsWith('/') &&
+      isAbsolute(executable) &&
+      normalize(executable) === executable &&
+      TRUSTED_TOOL_BIN_DIRS.has(dirname(executable)));
+  if (!isBareName && !isTrustedPath) {
+    throw new WorkerSandboxSecurityError(
+      `Executable path "${executable}" is not permitted under sandbox profile "${profile}".`,
       'TOOL_PROFILE_DENIED',
       403,
     );

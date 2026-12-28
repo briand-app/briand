@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readlink, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer, type Server } from 'node:net';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -35,6 +35,7 @@ const daemon = daemonMod.exports as {
     mounts: Array<{ destination: string; source: string; options: string[] }>;
     linux: {
       maskedPaths: string[];
+      readonlyPaths: string[];
       seccomp: { defaultAction: string; syscalls: Array<{ names: string[]; action: string }> };
     };
   };
@@ -45,6 +46,8 @@ const daemon = daemonMod.exports as {
   createDaemonServer: (options?: {
     runscPath?: string;
     maxConcurrent?: number;
+    maxConnections?: number;
+    postResponseTimeoutMs?: number;
     stagingParent?: string;
     bindMountWorkDir?: (fdPath: string, mountDir: string) => void;
     umountWorkDir?: (mountDir: string) => boolean | void;
@@ -53,7 +56,7 @@ const daemon = daemonMod.exports as {
       allowedWorkDirRoots?: string[];
       allowedRoBindRoots?: string[];
     };
-  }) => { server: Server; getActive: () => number };
+  }) => { server: Server; sockets: Set<Socket>; getActive: () => number };
 };
 
 test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBinds fail-closed', async () => {
@@ -67,12 +70,21 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
   try {
     const opts = { enforceUserNs: false, allowedWorkDirRoots: [base], allowedRoBindRoots: [roRoot] };
 
-    // Valid run_code request
+    // Valid run_code requests (canonical system path and bare tool name)
     const okRun = daemon.validateRequest(
       { profile: 'run_code', workDir, command: ['/usr/bin/node', '--permission', '_runner.mjs'] },
       opts,
     );
     assert.equal(okRun.ok, true);
+    const okBare = daemon.validateRequest({ profile: 'run_code', workDir, command: ['node', '_runner.mjs'] }, opts);
+    assert.equal(okBare.ok, true);
+
+    // Untrusted executable paths matching allowed basename must be rejected
+    for (const badExe of ['/work/node', '/tmp/node', './node', '/usr/bin/../work/node', '/usr/bin/node/']) {
+      const bad = daemon.validateRequest({ profile: 'run_code', workDir, command: [badExe, '_runner.mjs'] }, opts);
+      assert.equal(bad.ok, false, `expected ${badExe} to be rejected`);
+      if (!bad.ok) assert.equal(bad.code, 'TOOL_PROFILE_DENIED');
+    }
 
     // Shells forbidden
     const shell = daemon.validateRequest({ profile: 'run_code', workDir, command: ['/bin/sh', '-c', 'id'] }, opts);
@@ -149,6 +161,11 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
       assert.ok(oci.linux.maskedPaths.includes('/run/briand-tdx-quote.sock'));
       assert.ok(oci.linux.maskedPaths.includes('/run/briand-sandbox.sock'));
       assert.ok(oci.linux.maskedPaths.includes('/run/briand-worker'));
+      assert.ok(oci.linux.maskedPaths.includes('/proc/kcore'));
+      assert.ok(oci.linux.maskedPaths.includes('/proc/kallsyms'));
+      assert.ok(oci.linux.readonlyPaths.includes('/proc/sys'));
+      const workMount = oci.mounts.find(m => m.destination === '/work');
+      assert.ok(workMount?.options.includes('noexec'));
       const roBind = oci.mounts.find(m => m.destination === '/deps/node_modules');
       assert.ok(roBind?.options.includes('ro'));
       // On usrmerge hosts, /bin -> usr/bin symlink is created instead of a duplicate mount.
@@ -672,25 +689,168 @@ fi
     );
     assert.match(readFileSync(deleteLog, 'utf8'), /delete -force briand-build_mjs-/);
 
-    // Verify startDistServer refuses symlinks inside dist/.
+    // Verify startDistServer and captureAppPreviewsWithReport refuse symlinks inside dist/.
     const { startDistServer } = await import('./microapps/screenshots/browser.js');
+    const { captureAppPreviewsWithReport } = await import('./microapps/screenshots/capture.js');
     const distDir = join(dir, 'dist');
     const hostSecret = join(dir, 'host-secret.txt');
+    const hostFixtureSecret = join(dir, 'host-fixtures.json');
     await mkdir(distDir, { recursive: true });
     writeFileSync(join(distDir, 'index.html'), '<h1>ok</h1>');
     writeFileSync(hostSecret, 'TOP_SECRET');
+    writeFileSync(hostFixtureSecret, JSON.stringify({ items: [{ data: { title: 'LEAKED_HOST_FIXTURE_SECRET' } }] }));
     symlinkSync(hostSecret, join(distDir, 'leak.txt'));
+    symlinkSync(hostFixtureSecret, join(distDir, 'fixtures.json'));
     const { server, baseUrl } = await startDistServer(distDir);
     try {
       const okRes = await fetch(`${baseUrl}/index.html`);
       assert.equal(okRes.status, 200);
       const leakRes = await fetch(`${baseUrl}/leak.txt`);
       assert.equal(leakRes.status, 404);
+      const fixRes = await fetch(`${baseUrl}/fixtures.json`);
+      assert.equal(fixRes.status, 404);
     } finally {
       server.close();
     }
+
+    // captureAppPreviewsWithReport must not follow symlinked fixtures.json or leak tokens into report issues.
+    const fakePage = {
+      setDefaultTimeout() {},
+      on() {},
+      async goto() {},
+      async waitForFunction() {},
+      async waitForTimeout() {},
+      async setViewportSize() {},
+      mouse: { async click() {} },
+      async evaluate(fn: unknown) {
+        const src = String(fn);
+        if (src.includes('candidates')) return [];
+        return {
+          text: 'Rendered workspace content without secret token',
+          nonCollapsedMaps: 0,
+          collapsedMaps: [],
+          markerCount: 0,
+          blank: false,
+          mobileOverflowPx: 0,
+          scrollWidth: 390,
+          innerWidth: 390,
+          hasVisibleButton: true,
+        };
+      },
+    };
+    const fakeBrowser = {
+      async newContext() {
+        return {
+          async route() {},
+          async newPage() {
+            return fakePage;
+          },
+          async close() {},
+        };
+      },
+    };
+    const report = await captureAppPreviewsWithReport(distDir, {
+      browser: fakeBrowser as unknown as Parameters<typeof captureAppPreviewsWithReport>[1] extends {
+        browser?: infer B;
+      }
+        ? B
+        : never,
+    });
+    assert.equal(report.verification.status, 'verified');
+    assert.equal(JSON.stringify(report).includes('LEAKED_HOST_FIXTURE_SECRET'), false);
   } finally {
     daemonInst.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('briand-sandbox-daemon handles staging failure without leaking active slots, reaps half-open sockets, and retries failed runsc delete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-resilience-'));
+  const workDir = join(dir, 'work');
+  const sockPath = join(dir, 'sbx.sock');
+  const missingStaging = join(dir, 'does-not-exist');
+  await mkdir(workDir, { recursive: true });
+
+  // 1. Missing stagingParent returns SANDBOX_PREPARE_FAILED cleanly with getActive() === 0 and maxConnections=32.
+  const badStageDaemon = daemon.createDaemonServer({
+    runscPath: '/bin/true',
+    maxConcurrent: 1,
+    postResponseTimeoutMs: 50,
+    stagingParent: missingStaging,
+    validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+  });
+  assert.equal(badStageDaemon.server.maxConnections, 32);
+  await new Promise<void>(resolve => badStageDaemon.server.listen(sockPath, resolve));
+  try {
+    await assert.rejects(
+      () => executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', '_runner.mjs'], { profile: 'run_code' }),
+      (err: unknown) =>
+        err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_PREPARE_FAILED' && err.status === 500,
+    );
+    assert.equal(badStageDaemon.getActive(), 0);
+
+    // 2. Half-open client that never sends FIN after response is forcefully reaped after postResponseTimeoutMs.
+    const halfOpenClient = createConnection({ path: sockPath, allowHalfOpen: true });
+    let reply = '';
+    const clientClosed = new Promise<void>(resolve => halfOpenClient.once('close', resolve));
+    halfOpenClient.on('data', chunk => {
+      reply += chunk.toString('utf8');
+    });
+    await new Promise<void>(resolve => halfOpenClient.once('connect', resolve));
+    halfOpenClient.write('not-json\n');
+    await new Promise<void>(resolve => halfOpenClient.once('end', resolve));
+    assert.match(reply, /"INVALID_JSON"/);
+    // Do NOT close halfOpenClient's write side; daemon must reap it via postResponseTimeoutMs.
+    const waitStart = Date.now();
+    while (badStageDaemon.sockets.size > 0 && Date.now() - waitStart < 1_000) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(badStageDaemon.sockets.size, 0);
+    halfOpenClient.destroy();
+    await clientClosed;
+  } finally {
+    badStageDaemon.server.close();
+    await rm(sockPath, { force: true });
+  }
+
+  // 3. Abnormal exit retries failed `runsc delete -force` instead of silently marking deleted on first failure.
+  const stagingDir = join(dir, 'staging');
+  const deleteLog = join(dir, 'delete-retry.log');
+  const flakyRunsc = join(dir, 'flaky-runsc');
+  await mkdir(stagingDir, { recursive: true });
+  writeFileSync(
+    flakyRunsc,
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "delete" ]]; then
+  echo "$*" >> "${deleteLog}"
+  exit 1
+fi
+sleep 5
+`,
+  );
+  chmodSync(flakyRunsc, 0o755);
+
+  const retryDaemon = daemon.createDaemonServer({
+    runscPath: flakyRunsc,
+    maxConcurrent: 1,
+    stagingParent: stagingDir,
+    validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+  });
+  await new Promise<void>(resolve => retryDaemon.server.listen(sockPath, resolve));
+  try {
+    await assert.rejects(
+      () =>
+        executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', '_runner.mjs'], {
+          profile: 'run_code',
+          timeoutMs: 120,
+        }),
+      (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT',
+    );
+    const deleteLines = readFileSync(deleteLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.ok(deleteLines.length >= 2, `expected failed delete -force to be retried, got ${deleteLines.length}`);
+  } finally {
+    retryDaemon.server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

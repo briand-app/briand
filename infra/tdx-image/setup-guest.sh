@@ -52,12 +52,19 @@ mkdir -p \
   /etc/briand \
   /etc/systemd/journald.conf.d \
   /etc/systemd/system-generators \
+  /etc/systemd/system/systemd-timesyncd.service.d \
   /etc/systemd/system/multi-user.target.wants \
   /etc/systemd/system/network-online.target.wants \
   /etc/systemd/system/sysinit.target.wants
 chown 1000:1000 /var/lib/briand
 chmod 0700 /var/lib/briand
-chmod 0755 /etc/briand
+chmod 0755 /etc/briand /etc/systemd/system/systemd-timesyncd.service.d
+
+cat > /etc/systemd/system/systemd-timesyncd.service.d/99-briand.conf <<'EOF'
+[Service]
+StateDirectory=
+EOF
+chmod 0644 /etc/systemd/system/systemd-timesyncd.service.d/99-briand.conf
 
 if [[ "$DEBUG_SERIAL" == "1" ]]; then
   WORKER_STDIO="journal+console"
@@ -109,7 +116,7 @@ Type=simple
 ExecStart=/usr/bin/node /usr/local/bin/briand-tdx-quote-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-tdx-quote.sock ] && [ "\$(stat -c %%a:%%G /run/briand-tdx-quote.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
 Restart=no
-ExecStopPost=+/usr/bin/systemctl poweroff --no-block
+ExecStopPost=+/usr/bin/systemctl poweroff --force --no-block
 NoNewPrivileges=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
@@ -184,7 +191,7 @@ Type=simple
 ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
 Restart=no
-ExecStopPost=+/usr/bin/systemctl poweroff --no-block
+ExecStopPost=+/usr/bin/systemctl poweroff --force --no-block
 Delegate=yes
 PrivateNetwork=yes
 ProtectSystem=strict
@@ -225,7 +232,7 @@ Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
 Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
 ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/server/src/confidential-worker-main.ts
 Restart=no
-ExecStopPost=+/usr/bin/systemctl poweroff --no-block
+ExecStopPost=+/usr/bin/systemctl poweroff --force --no-block
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

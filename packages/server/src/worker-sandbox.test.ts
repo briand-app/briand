@@ -104,12 +104,27 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
     );
 
     verifyToolAllowed('run_code', 'node');
+    verifyToolAllowed('run_code', process.execPath);
     verifyToolAllowed('build_mjs', '/usr/bin/node');
+    verifyToolAllowed('build_mjs', '/usr/local/bin/node');
     verifyToolAllowed('pdftoppm', '/usr/bin/pdftoppm');
     verifyToolAllowed('ffmpeg', '/usr/bin/ffmpeg');
+    verifyToolAllowed('ffmpeg', '/opt/homebrew/bin/ffmpeg');
     verifyToolAllowed('sharp', 'node');
     assert.throws(() => verifyToolAllowed('pdftoppm', '/bin/sh'), { code: 'SHELL_FORBIDDEN' });
+    assert.throws(() => verifyToolAllowed('run_code', '/work/sh'), { code: 'SHELL_FORBIDDEN' });
     assert.throws(() => verifyToolAllowed('pdftoppm', 'ffmpeg'), { code: 'TOOL_PROFILE_DENIED' });
+    for (const badExe of [
+      '/work/node',
+      '/tmp/node',
+      './node',
+      '/usr/bin/../tmp/node',
+      '/usr/bin/./node',
+      '/usr/bin/node/',
+      '/var/lib/briand/node',
+    ]) {
+      assert.throws(() => verifyToolAllowed('run_code', badExe), { code: 'TOOL_PROFILE_DENIED' }, badExe);
+    }
 
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-iso-'));
     try {
