@@ -1562,7 +1562,7 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
     padding: 20px 16px max(20px, env(safe-area-inset-bottom));
     max-height: calc(100dvh - max(16px, env(safe-area-inset-top)));
   }
-  .modal-workspace :is(textarea, select, input) { font-size: 16px; }
+  .modal-workspace :is(textarea, select, input[type=text], input:not([type]), input) { font-size: 16px; }
   .review-actions { flex-direction: row; flex-wrap: wrap; width: 100%; }
   .background-job { padding: 13px 14px; gap: 11px; }
   .job-actions { margin-left: 0; width: 100%; }
