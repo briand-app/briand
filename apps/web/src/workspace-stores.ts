@@ -5,6 +5,8 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { backgroundApi, browserBackground } from './background-client';
 import { watchChanges } from './change-stream';
+import { isConfidentialMode } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
 import { browserData } from './enbox';
 import { errorCodeOf, errorText } from './error-text';
 import { withApprovalReason } from './wallet-approval';
@@ -73,6 +75,13 @@ function createOwnerResourceStore<T>(config: {
     options?: { markDirtyIfInFlight?: boolean },
   ): Promise<OwnerResourceState<T> | undefined> => {
     if (!ownerDid) return undefined;
+    if (
+      isConfidentialMode() &&
+      browserBackground.isExplicitlyStopped(ownerDid) &&
+      !confidentialTransport.isSessionOpen(ownerDid)
+    ) {
+      return cache?.ownerDid === ownerDid ? cache : undefined;
+    }
     if (cache?.ownerDid !== ownerDid) reset(ownerDid);
     if (inFlight && inFlight.ownerDid === ownerDid) {
       // Queue one trailing refresh for SSE invalidations / explicit refreshes arriving mid-flight,

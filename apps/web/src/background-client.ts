@@ -1,7 +1,13 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
 import { clearInferenceSessionToken } from './api';
-import { gatewayApi, gatewayFetch, setConfidentialEnsureReady, type GatewayApiOptions } from './approval-service';
+import {
+  gatewayApi,
+  gatewayFetch,
+  setConfidentialAutoConnectGuard,
+  setConfidentialEnsureReady,
+  type GatewayApiOptions,
+} from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
@@ -443,6 +449,7 @@ class BrowserBackgroundClient {
 }
 export const browserBackground = new BrowserBackgroundClient();
 setConfidentialEnsureReady(() => browserBackground.ensureReady());
+setConfidentialAutoConnectGuard(owner => !browserBackground.isExplicitlyStopped(owner));
 export async function steerJob(
   jobId: string,
   text: string,

@@ -11,6 +11,40 @@ export function setConfidentialEnsureReady(fn: ((owner: string) => Promise<void>
   ensureConfidentialReady = fn;
 }
 
+let canAutoConnectConfidential: ((owner: string) => boolean) | undefined;
+export function setConfidentialAutoConnectGuard(fn: ((owner: string) => boolean) | undefined): void {
+  canAutoConnectConfidential = fn;
+}
+
+async function sendConfidentialEncryptedFetch(
+  owner: string,
+  path: string,
+  init: RequestInit,
+  timeoutMs: number | undefined,
+  signal: AbortSignal | null | undefined,
+): Promise<Response> {
+  const upperMethod = (init.method ?? 'GET').toUpperCase();
+  const isRead = upperMethod === 'GET' || upperMethod === 'HEAD';
+  const allowAutoConnect = !canAutoConnectConfidential || canAutoConnectConfidential(owner);
+  if (!confidentialTransport.isSessionOpen(owner)) {
+    if (isRead && !allowAutoConnect) {
+      throw new ApiError('Workspace is stopped. Send a request to start it again.', 503, [], 'WORKSPACE_STOPPED');
+    }
+    if (ensureConfidentialReady) {
+      await ensureConfidentialReady(owner);
+    }
+  }
+  try {
+    return await confidentialTransport.encryptedFetch(path, init, timeoutMs);
+  } catch (err) {
+    if (isRead && allowAutoConnect && !signal?.aborted && ensureConfidentialReady && isChannelDisconnectedError(err)) {
+      await ensureConfidentialReady(owner);
+      return await confidentialTransport.encryptedFetch(path, init, timeoutMs);
+    }
+    throw err;
+  }
+}
+
 function isChannelDisconnectedError(error: unknown): boolean {
   return error instanceof Error && /channel is not connected|channel closed/i.test(error.message);
 }
@@ -107,34 +141,13 @@ export async function gatewayFetch(
       if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
         // Confidential mode: never transmit plaintext API paths to Cloudflare;
         // send encrypted inside the verified TDX channel.
-        if (!confidentialTransport.isSessionOpen(owner) && ensureConfidentialReady) {
-          await ensureConfidentialReady(owner);
-        }
-        const upperMethod = (init.method ?? 'GET').toUpperCase();
-        let response: Response;
-        try {
-          response = await confidentialTransport.encryptedFetch(
-            path,
-            { ...init, ...(signal ? { signal } : {}), headers },
-            opts.timeoutMs,
-          );
-        } catch (err) {
-          if (
-            (upperMethod === 'GET' || upperMethod === 'HEAD') &&
-            !signal?.aborted &&
-            ensureConfidentialReady &&
-            isChannelDisconnectedError(err)
-          ) {
-            await ensureConfidentialReady(owner);
-            response = await confidentialTransport.encryptedFetch(
-              path,
-              { ...init, ...(signal ? { signal } : {}), headers },
-              opts.timeoutMs,
-            );
-          } else {
-            throw err;
-          }
-        }
+        const response = await sendConfidentialEncryptedFetch(
+          owner,
+          path,
+          { ...init, ...(signal ? { signal } : {}), headers },
+          opts.timeoutMs,
+          signal,
+        );
         if (response.status === 401) clearInferenceSessionToken();
         return response;
       }
@@ -172,31 +185,18 @@ export async function gatewayApi<T>(
   const opts = normalizeOptions(expectedOwnerOrOptions);
   return withGatewaySession(opts, init.signal, async owner => {
     if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
-      if (!confidentialTransport.isSessionOpen(owner) && ensureConfidentialReady) {
-        await ensureConfidentialReady(owner);
-      }
       const headers = new Headers(init.headers);
       if (!headers.has('Content-Type') && init.body !== undefined) {
         headers.set('Content-Type', 'application/json');
       }
       headers.set('X-Enbox-Owner', owner);
-      const upperMethod = (init.method ?? 'GET').toUpperCase();
-      let response: Response;
-      try {
-        response = await confidentialTransport.encryptedFetch(path, { ...init, headers }, opts.timeoutMs);
-      } catch (err) {
-        if (
-          (upperMethod === 'GET' || upperMethod === 'HEAD') &&
-          !init.signal?.aborted &&
-          ensureConfidentialReady &&
-          isChannelDisconnectedError(err)
-        ) {
-          await ensureConfidentialReady(owner);
-          response = await confidentialTransport.encryptedFetch(path, { ...init, headers }, opts.timeoutMs);
-        } else {
-          throw err;
-        }
-      }
+      const response = await sendConfidentialEncryptedFetch(
+        owner,
+        path,
+        { ...init, headers },
+        opts.timeoutMs,
+        init.signal,
+      );
       const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
       if (response.status === 401) clearInferenceSessionToken();
       if (!response.ok) {

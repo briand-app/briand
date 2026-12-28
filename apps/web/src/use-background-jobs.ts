@@ -3,6 +3,8 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError } from './api';
 import { browserBackground } from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
+import { isConfidentialMode } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
 import { errorText } from './error-text';
 
 export type BackgroundWorkState = ReturnType<typeof useBackgroundJobs>;
@@ -32,6 +34,13 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
         return;
       }
       if (!active) return;
+      if (
+        isConfidentialMode() &&
+        browserBackground.isExplicitlyStopped(ownerDid) &&
+        !confidentialTransport.isSessionOpen(ownerDid)
+      ) {
+        return;
+      }
       running = true;
       try {
         const jobs = jobId ? [await browserBackground.job(jobId)] : await browserBackground.jobs();

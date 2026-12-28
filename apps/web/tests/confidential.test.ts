@@ -4118,24 +4118,47 @@ describe('private static build headers & manifest', () => {
     expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
   });
 
-  it('tracks explicit workspace stop in browserBackground and clears it on next ensureReady', async () => {
+  it('tracks explicit workspace stop in browserBackground and blocks background GET auto-connect while POST still wakes it', async () => {
     setConfidentialModeForTesting(true);
     const owner = 'did:dht:explicitstop1';
-    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner } as any);
+    let wakeCalls = 0;
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
     const origStop = spyOn(confidentialTransport, 'stopWorker').mockResolvedValue(undefined);
-    const origLocal = spyOn(browserData, 'localAccess').mockRejectedValue(new Error('stop-before-connect'));
+    const origOpen = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+    const origEnsureInf = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue(undefined as any);
+    const origEncFetch = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(Response.json({ jobs: [] }));
+    const origLocal = spyOn(browserData, 'localAccess').mockResolvedValue({} as any);
     const origAccess = spyOn(browserData, 'access').mockRejectedValue(new Error('stop-before-connect'));
+    const origEnsureReady = spyOn(browserBackground, 'ensureReady').mockImplementation(async () => {
+      wakeCalls += 1;
+      // Clear explicit stop just like real connect() does when invoked.
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
+    });
     try {
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
       await browserBackground.disable();
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
-      await browserBackground.ensureReady().catch(() => {});
+
+      await expect(gatewayApi('/background/jobs')).rejects.toMatchObject({
+        status: 503,
+        code: 'WORKSPACE_STOPPED',
+      });
+      expect(wakeCalls).toBe(0);
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      await gatewayApi('/background/jobs', { method: 'POST', body: '{}' });
+      expect(wakeCalls).toBe(1);
       expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
     } finally {
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
       origGetSnap.mockRestore();
       origStop.mockRestore();
+      origOpen.mockRestore();
+      origEnsureInf.mockRestore();
+      origEncFetch.mockRestore();
       origLocal.mockRestore();
       origAccess.mockRestore();
+      origEnsureReady.mockRestore();
     }
   });
 
