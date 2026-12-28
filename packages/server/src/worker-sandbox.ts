@@ -915,7 +915,20 @@ export async function executeViaSandboxDaemon(
       }
       if (!parsed.ok) {
         const code = parsed.code || 'SANDBOX_EXEC_ERROR';
-        const status = code === 'SANDBOX_TIMEOUT' ? 408 : code === 'SANDBOX_OUTPUT_OVERFLOW' ? 413 : 403;
+        const status =
+          code === 'SANDBOX_TIMEOUT'
+            ? 408
+            : code === 'SANDBOX_OUTPUT_OVERFLOW'
+              ? 413
+              : code === 'SANDBOX_ABORTED'
+                ? 499
+                : code === 'SANDBOX_BUSY' || code === 'SHUTTING_DOWN'
+                  ? 503
+                  : code === 'SANDBOX_EXEC_ERROR' ||
+                      code === 'SANDBOX_PREPARE_FAILED' ||
+                      code === 'SANDBOX_MOUNT_FAILED'
+                    ? 500
+                    : 403;
         rejectPromise(new WorkerSandboxSecurityError(parsed.error || 'Sandbox execution failed.', code, status));
         return;
       }

@@ -182,7 +182,12 @@ function validateRequest(raw, options = {}) {
   if (!allowedRoots.some(root => isStrictlyInside(workDirReal, root))) {
     return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir outside allowed roots.' };
   }
-  const workStat = fs.lstatSync(workDirReal);
+  let workStat;
+  try {
+    workStat = fs.lstatSync(workDirReal);
+  } catch {
+    return { ok: false, code: 'WORKDIR_NOT_FOUND', error: 'workDir does not exist.' };
+  }
   if (!workStat.isDirectory() || workStat.isSymbolicLink()) {
     return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir must be a directory.' };
   }
@@ -213,7 +218,12 @@ function validateRequest(raw, options = {}) {
       if (!sourceReal || !allowedRoRoots.some(root => isInsideOrEqual(sourceReal, root))) {
         return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBind source outside allowed roots.' };
       }
-      const srcStat = fs.statSync(sourceReal);
+      let srcStat;
+      try {
+        srcStat = fs.statSync(sourceReal);
+      } catch {
+        return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBind source does not exist.' };
+      }
       if (!srcStat.isDirectory()) {
         return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBind source must be a directory.' };
       }
@@ -291,6 +301,12 @@ function openWorkDirPinned(workDirReal, allowedRoots) {
 
 function chownWorkTreeFd(dirFd, uid, gid, strict = true) {
   fs.fchownSync(dirFd, uid, gid);
+  if (!strict) {
+    const dirStat = fs.fstatSync(dirFd);
+    if ((dirStat.mode & 0o700) !== 0o700) {
+      fs.fchmodSync(dirFd, (dirStat.mode & 0o777) | 0o700);
+    }
+  }
   for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
     const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
     let childFd;
@@ -300,7 +316,7 @@ function chownWorkTreeFd(dirFd, uid, gid, strict = true) {
       if (err && err.code === 'ELOOP') {
         if (!strict) continue;
         const target = fs.readlinkSync(entryPath);
-        if (target.startsWith('/deps/')) continue;
+        if (/^\/deps\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(target)) continue;
         if (path.isAbsolute(target) || target.split('/').includes('..')) {
           throw new Error('SYMLINK_ESCAPE_REJECTED');
         }
@@ -562,8 +578,8 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         return;
       }
       if (typeof process.getuid === 'function' && process.getuid() === 0) {
-        chownWorkTreeFd(pinned.workFd, SANDBOX_UID, SANDBOX_GID, true);
         chowned = true;
+        chownWorkTreeFd(pinned.workFd, SANDBOX_UID, SANDBOX_GID, true);
       }
       const useBindMount =
         typeof hooks.bindMountWorkDir === 'function' ||
@@ -628,11 +644,11 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         // ignore
       }
     };
-    const onAbort = () => {
-      if (aborted || settled) return;
-      aborted = true;
+    let containerDeleted = false;
+    const terminateContainer = () => {
       killChild();
-      if (runscStarted) {
+      if (runscStarted && !containerDeleted) {
+        containerDeleted = true;
         try {
           spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
         } catch {
@@ -640,11 +656,17 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         }
       }
     };
+    const onAbort = () => {
+      if (aborted || settled) return;
+      aborted = true;
+      terminateContainer();
+    };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
+      if (timedOut || settled) return;
       timedOut = true;
-      killChild();
+      terminateContainer();
     }, req.timeoutMs);
 
     const finish = result => {
@@ -658,8 +680,10 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
 
     child.stdout.on('data', chunk => {
       if (req.strictMaxOutput && outLen + chunk.byteLength > req.maxOutputBytes) {
-        overflow = true;
-        killChild();
+        if (!overflow) {
+          overflow = true;
+          terminateContainer();
+        }
         return;
       }
       if (outLen < req.maxOutputBytes * 2) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { createRequire } from 'node:module';
@@ -578,6 +578,119 @@ node -e '
     await runCase(true);
     await runCase(false);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('briand-sandbox-daemon terminates gVisor container on timeout and overflow, rejects /deps/.. symlinks, restores dir permissions, and maps SANDBOX_BUSY to 503', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-hardening-'));
+  const stagingParent = join(dir, 'staging');
+  const workDir = join(dir, 'work');
+  const sockPath = join(dir, 'sbx.sock');
+  const deleteLog = join(dir, 'deleted.log');
+  const mockRunsc = join(dir, 'mock-runsc');
+  await mkdir(stagingParent, { recursive: true });
+  await mkdir(workDir, { recursive: true });
+
+  // 1. /deps/.. symlink escape is rejected in strict chown walk, and chmod 0500 dir is restored to 0700 on non-strict walk.
+  const badLink = join(workDir, 'escape');
+  symlinkSync('/deps/../etc/passwd', badLink);
+  assert.throws(
+    () => daemon.chownWorkTree(workDir, process.getuid!(), process.getgid!(), true),
+    /SYMLINK_ESCAPE_REJECTED/,
+  );
+  unlinkSync(badLink);
+  const lockedSub = join(workDir, 'locked');
+  await mkdir(lockedSub, { recursive: true });
+  chmodSync(lockedSub, 0o500);
+  try {
+    daemon.chownWorkTree(workDir, process.getuid!(), process.getgid!(), false);
+    assert.equal(statSync(lockedSub).mode & 0o700, 0o700);
+  } finally {
+    chmodSync(lockedSub, 0o700);
+  }
+
+  // 2. Mock runsc records `delete -force` invocations on timeout and strictMaxOutput overflow.
+  writeFileSync(
+    mockRunsc,
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "delete" ]]; then
+  echo "$*" >> "${deleteLog}"
+  exit 0
+fi
+if [[ "$*" == *"build_mjs"* ]]; then
+  head -c 65536 /dev/zero | tr '\\0' 'A'
+  sleep 5
+else
+  sleep 5
+fi
+`,
+  );
+  chmodSync(mockRunsc, 0o755);
+
+  const daemonInst = daemon.createDaemonServer({
+    runscPath: mockRunsc,
+    maxConcurrent: 1,
+    stagingParent,
+    validateOptions: { enforceUserNs: false, allowedWorkDirRoots: [dir] },
+  });
+  await new Promise<void>(resolve => daemonInst.server.listen(sockPath, resolve));
+  try {
+    // Trigger timeout + concurrent SANDBOX_BUSY (503).
+    const first = executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', '_runner.mjs'], {
+      profile: 'run_code',
+      timeoutMs: 150,
+    });
+    await new Promise(r => setTimeout(r, 30));
+    await assert.rejects(
+      () =>
+        executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', '_runner.mjs'], {
+          profile: 'run_code',
+          timeoutMs: 500,
+        }),
+      (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_BUSY' && err.status === 503,
+    );
+    await assert.rejects(
+      () => first,
+      (err: unknown) =>
+        err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT' && err.status === 408,
+    );
+    assert.match(readFileSync(deleteLog, 'utf8'), /delete -force briand-run_code-/);
+
+    // Trigger strictMaxOutput overflow (413) and confirm runsc delete -force ran.
+    await assert.rejects(
+      () =>
+        executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', 'build.mjs'], {
+          profile: 'build_mjs',
+          timeoutMs: 5_000,
+          maxOutputBytes: 4096,
+          strictMaxOutput: true,
+        }),
+      (err: unknown) =>
+        err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW' && err.status === 413,
+    );
+    assert.match(readFileSync(deleteLog, 'utf8'), /delete -force briand-build_mjs-/);
+
+    // Verify startDistServer refuses symlinks inside dist/.
+    const { startDistServer } = await import('./microapps/screenshots/browser.js');
+    const distDir = join(dir, 'dist');
+    const hostSecret = join(dir, 'host-secret.txt');
+    await mkdir(distDir, { recursive: true });
+    writeFileSync(join(distDir, 'index.html'), '<h1>ok</h1>');
+    writeFileSync(hostSecret, 'TOP_SECRET');
+    symlinkSync(hostSecret, join(distDir, 'leak.txt'));
+    const { server, baseUrl } = await startDistServer(distDir);
+    try {
+      const okRes = await fetch(`${baseUrl}/index.html`);
+      assert.equal(okRes.status, 200);
+      const leakRes = await fetch(`${baseUrl}/leak.txt`);
+      assert.equal(leakRes.status, 404);
+    } finally {
+      server.close();
+    }
+  } finally {
+    daemonInst.server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

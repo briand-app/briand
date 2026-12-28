@@ -177,12 +177,14 @@ Description=Briand Root-Owned gVisor Sandbox Supervisor (runsc systrap Unix sock
 After=local-fs.target briand-block-metadata.service
 Requires=briand-block-metadata.service
 Before=briand-worker.service
+OnFailure=poweroff.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
 Restart=no
+ExecStopPost=+/usr/bin/systemctl poweroff --no-block
 Delegate=yes
 PrivateNetwork=yes
 ProtectSystem=strict
@@ -236,6 +238,7 @@ StandardError=${WORKER_STDIO}
 [Install]
 WantedBy=multi-user.target
 EOF
+  ln -sf /etc/systemd/system/briand-sandbox.service /etc/systemd/system/multi-user.target.wants/briand-sandbox.service
   ln -sf /etc/systemd/system/briand-worker.service /etc/systemd/system/multi-user.target.wants/briand-worker.service
 fi
 
@@ -244,7 +247,6 @@ ln -sf /lib/systemd/system/systemd-networkd-wait-online.service /etc/systemd/sys
 ln -sf /lib/systemd/system/systemd-timesyncd.service /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service
 ln -sf /etc/systemd/system/briand-block-metadata.service /etc/systemd/system/multi-user.target.wants/briand-block-metadata.service
 ln -sf /etc/systemd/system/briand-tdx-quote.service /etc/systemd/system/multi-user.target.wants/briand-tdx-quote.service
-ln -sf /etc/systemd/system/briand-sandbox.service /etc/systemd/system/multi-user.target.wants/briand-sandbox.service
 ln -sf /etc/systemd/system/briand-lease-watchdog.service /etc/systemd/system/multi-user.target.wants/briand-lease-watchdog.service
 
 ln -sf /dev/null /etc/systemd/system-generators/systemd-veritysetup-generator

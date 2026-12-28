@@ -24,6 +24,7 @@ import {
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
 import {
+  WorkerSandboxSecurityError,
   assertDirInsideNoFollow,
   executeHardenedSandbox,
   executeSandboxedCommand,
@@ -517,19 +518,30 @@ export class MicroAppArtifactStore {
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,
           'APP_BUILD_INVALID',
         );
-      const rawFiles = await Promise.all(
-        distFiles.map(async name => ({
-          path: name,
-          bytes: await readRegularFileInsideDirNoFollow(workDir, ['dist', ...name.split('/').filter(Boolean)]),
-        })),
-      );
-      const total = rawFiles.reduce((sum, file) => sum + file.bytes.length, 0);
-      const oversizedFile = rawFiles.find(file => file.bytes.length > MAX_ARTIFACT_FILE_BYTES);
-      if (oversizedFile || total > MAX_ARTIFACT_TOTAL_BYTES) {
-        throw artifactTooLargeError(
-          total,
-          oversizedFile ? { path: oversizedFile.path, size: oversizedFile.bytes.length } : undefined,
-        );
+      const rawFiles: Array<{ path: string; bytes: Buffer }> = [];
+      let total = 0;
+      for (const name of distFiles) {
+        let bytes: Buffer;
+        try {
+          bytes = await readRegularFileInsideDirNoFollow(
+            workDir,
+            ['dist', ...name.split('/').filter(Boolean)],
+            MAX_ARTIFACT_FILE_BYTES,
+          );
+        } catch (err) {
+          if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW') {
+            throw artifactTooLargeError(total + MAX_ARTIFACT_FILE_BYTES + 1, {
+              path: name,
+              size: MAX_ARTIFACT_FILE_BYTES + 1,
+            });
+          }
+          throw err;
+        }
+        total += bytes.length;
+        if (total > MAX_ARTIFACT_TOTAL_BYTES) {
+          throw artifactTooLargeError(total);
+        }
+        rawFiles.push({ path: name, bytes });
       }
       const files: AppArtifact['files'] = rawFiles.map(({ path, bytes }) => ({
         path,
