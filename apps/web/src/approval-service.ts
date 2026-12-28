@@ -16,6 +16,8 @@ export function setConfidentialAutoConnectGuard(fn: ((owner: string) => boolean)
   canAutoConnectConfidential = fn;
 }
 
+export const WORKSPACE_STOPPED_MESSAGE = 'Workspace is stopped. Send a request to start it again.';
+
 async function sendConfidentialEncryptedFetch(
   owner: string,
   path: string,
@@ -28,7 +30,7 @@ async function sendConfidentialEncryptedFetch(
   const canAutoConnect = () => !canAutoConnectConfidential || canAutoConnectConfidential(owner);
   if (!confidentialTransport.isSessionOpen(owner)) {
     if (isRead && !canAutoConnect()) {
-      throw new ApiError('Workspace is stopped. Send a request to start it again.', 503, [], 'WORKSPACE_STOPPED');
+      throw new ApiError(WORKSPACE_STOPPED_MESSAGE, 503, [], 'WORKSPACE_STOPPED');
     }
     if (ensureConfidentialReady) {
       await ensureConfidentialReady(owner);

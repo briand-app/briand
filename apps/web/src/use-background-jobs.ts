@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError } from './api';
-import { browserBackground } from './background-client';
+import {
+  browserBackground,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
-import { isConfidentialMode } from './confidential/config';
-import { confidentialTransport } from './confidential/transport';
 import { errorText } from './error-text';
 
+export { WORKSPACE_STOPPED_MESSAGE };
 export type BackgroundWorkState = ReturnType<typeof useBackgroundJobs>;
-
-export const WORKSPACE_STOPPED_MESSAGE = 'Workspace is stopped. Send a request to start it again.';
 
 export interface BackgroundJobsSnapshot {
   owner?: string;
@@ -54,11 +56,7 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
         return;
       }
       if (!active) return;
-      if (
-        isConfidentialMode() &&
-        browserBackground.isExplicitlyStopped(ownerDid) &&
-        !confidentialTransport.isSessionOpen(ownerDid)
-      ) {
+      if (isConfidentialWorkspaceStopped(ownerDid)) {
         setState(previous => settleStoppedBackgroundJobs(previous, ownerDid, jobId));
         return;
       }
@@ -116,16 +114,7 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
         return job ? { ...previous, jobs: mergeJobs(previous.jobs, [job], 1), loaded: true } : previous;
       });
     });
-    const initialSnap = browserBackground.getSnapshot();
-    let prevPhase = initialSnap.owner === ownerDid ? initialSnap.phase : 'idle';
-    const unwatchBg = browserBackground.subscribe(() => {
-      const snap = browserBackground.getSnapshot();
-      const nextPhase = snap.owner === ownerDid ? snap.phase : 'idle';
-      if (nextPhase !== prevPhase) {
-        prevPhase = nextPhase;
-        if (nextPhase === 'ready') void refresh();
-      }
-    });
+    const unwatchBg = subscribeWorkspaceReady(ownerDid, () => void refresh());
     return () => {
       active = false;
       unwatch();

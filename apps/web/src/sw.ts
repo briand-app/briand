@@ -88,37 +88,24 @@ function setSwAppBadge(): Promise<void> {
 self.addEventListener('push', event => {
   // In confidential mode, never render raw server-pushed payload content:
   // only display a generic wake ping so notifications carry zero private metadata.
-  if (isConfidentialSw) {
-    event.waitUntil(
-      Promise.all([
-        setSwAppBadge(),
-        self.registration.showNotification('Private Briand', {
-          body: 'Open Private Briand to check your update.',
-          tag: 'briand-private-wake',
-          icon: '/icon-192.png',
-          badge: '/badge-96.png',
-          data: { url: '/?view=activity' },
-        }),
-      ]),
-    );
-    return;
-  }
-  let title = 'Briand';
-  let body = 'Open Briand to view this update.';
+  let title = isConfidentialSw ? 'Private Briand' : 'Briand';
+  let body = isConfidentialSw ? 'Open Private Briand to check your update.' : 'Open Briand to view this update.';
   let url = '/?view=activity';
-  let tag = 'briand-update';
-  try {
-    const data = event.data?.json() as { title?: unknown; body?: unknown; url?: unknown; tag?: unknown } | undefined;
-    if (typeof data?.title === 'string' && data.title.trim()) title = data.title.trim().slice(0, 80);
-    if (typeof data?.body === 'string' && data.body.trim()) body = data.body.trim().slice(0, 180);
-    if (typeof data?.url === 'string' && data.url.trim()) {
-      const parsed = new URL(data.url, self.location.origin);
-      if (parsed.origin === self.location.origin) url = parsed.toString();
+  let tag = isConfidentialSw ? 'briand-private-wake' : 'briand-update';
+  if (!isConfidentialSw) {
+    try {
+      const data = event.data?.json() as { title?: unknown; body?: unknown; url?: unknown; tag?: unknown } | undefined;
+      if (typeof data?.title === 'string' && data.title.trim()) title = data.title.trim().slice(0, 80);
+      if (typeof data?.body === 'string' && data.body.trim()) body = data.body.trim().slice(0, 180);
+      if (typeof data?.url === 'string' && data.url.trim()) {
+        const parsed = new URL(data.url, self.location.origin);
+        if (parsed.origin === self.location.origin) url = parsed.toString();
+      }
+      if (typeof data?.tag === 'string' && data.tag.trim()) tag = data.tag.trim().slice(0, 80);
+    } catch {
+      const rawText = event.data?.text();
+      if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
     }
-    if (typeof data?.tag === 'string' && data.tag.trim()) tag = data.tag.trim().slice(0, 80);
-  } catch {
-    const rawText = event.data?.text();
-    if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
   }
   event.waitUntil(
     Promise.all([

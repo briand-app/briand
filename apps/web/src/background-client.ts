@@ -6,6 +6,7 @@ import {
   gatewayFetch,
   setConfidentialAutoConnectGuard,
   setConfidentialEnsureReady,
+  WORKSPACE_STOPPED_MESSAGE,
   type GatewayApiOptions,
 } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
@@ -450,9 +451,34 @@ class BrowserBackgroundClient {
     return (await backgroundApi<{ jobs: BackgroundJob[] }>('/jobs')).jobs;
   }
 }
+export { WORKSPACE_STOPPED_MESSAGE };
 export const browserBackground = new BrowserBackgroundClient();
 setConfidentialEnsureReady(() => browserBackground.ensureReady());
 setConfidentialAutoConnectGuard(owner => !browserBackground.isExplicitlyStopped(owner));
+
+/** Returns true when confidential mode is explicitly stopped for `owner` with no open session. */
+export function isConfidentialWorkspaceStopped(owner?: string): boolean {
+  return Boolean(
+    owner &&
+      isConfidentialMode() &&
+      browserBackground.isExplicitlyStopped(owner) &&
+      !confidentialTransport.isSessionOpen(owner),
+  );
+}
+
+/** Invokes `onReady` whenever the workspace for `owner` transitions into the `ready` phase. */
+export function subscribeWorkspaceReady(owner: string, onReady: () => void): () => void {
+  const initialSnap = browserBackground.getSnapshot();
+  let prevPhase = initialSnap.owner === owner ? initialSnap.phase : 'idle';
+  return browserBackground.subscribe(() => {
+    const snap = browserBackground.getSnapshot();
+    const nextPhase = snap.owner === owner ? snap.phase : 'idle';
+    if (nextPhase !== prevPhase) {
+      prevPhase = nextPhase;
+      if (nextPhase === 'ready') onReady();
+    }
+  });
+}
 export async function steerJob(
   jobId: string,
   text: string,

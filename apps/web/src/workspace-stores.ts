@@ -3,10 +3,14 @@ import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-job
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
-import { backgroundApi, browserBackground } from './background-client';
+import {
+  backgroundApi,
+  browserBackground,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from './background-client';
 import { watchChanges } from './change-stream';
-import { isConfidentialMode } from './confidential/config';
-import { confidentialTransport } from './confidential/transport';
 import { browserData } from './enbox';
 import { errorCodeOf, errorText } from './error-text';
 import { withApprovalReason } from './wallet-approval';
@@ -75,11 +79,7 @@ function createOwnerResourceStore<T>(config: {
     options?: { markDirtyIfInFlight?: boolean },
   ): Promise<OwnerResourceState<T> | undefined> => {
     if (!ownerDid) return undefined;
-    if (
-      isConfidentialMode() &&
-      browserBackground.isExplicitlyStopped(ownerDid) &&
-      !confidentialTransport.isSessionOpen(ownerDid)
-    ) {
+    if (isConfidentialWorkspaceStopped(ownerDid)) {
       if (cache?.ownerDid === ownerDid && cache.loaded) {
         return cache;
       }
@@ -89,7 +89,7 @@ function createOwnerResourceStore<T>(config: {
         data: cache?.data ?? config.initialData(),
         loaded: true,
         completedSeq: cache?.completedSeq ?? 0,
-        error: 'Workspace is stopped. Send a request to start it again.',
+        error: WORKSPACE_STOPPED_MESSAGE,
         errorCode: 'WORKSPACE_STOPPED',
       };
       emit();
@@ -187,16 +187,7 @@ function createOwnerResourceStore<T>(config: {
           () => void refresh(ownerDid),
           next => applyPush(ownerDid, next),
         );
-        const initialSnap = browserBackground.getSnapshot();
-        let prevPhase = initialSnap.owner === ownerDid ? initialSnap.phase : 'idle';
-        const stopBg = browserBackground.subscribe(() => {
-          const snap = browserBackground.getSnapshot();
-          const nextPhase = snap.owner === ownerDid ? snap.phase : 'idle';
-          if (nextPhase !== prevPhase) {
-            prevPhase = nextPhase;
-            if (nextPhase === 'ready') void refresh(ownerDid);
-          }
-        });
+        const stopBg = subscribeWorkspaceReady(ownerDid, () => void refresh(ownerDid));
         stopWatch = () => {
           stopConfigWatch();
           stopBg();
