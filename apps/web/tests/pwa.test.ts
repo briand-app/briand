@@ -4,9 +4,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
+import { clearAllOwnerDrafts, clearSavedDraft, readSavedDraft, writeSavedDraft } from '../src/chat/draft-storage';
+import { setConfidentialModeForTesting } from '../src/confidential/config';
 import {
   computeMobileViewportState,
   consumeLaunchShortcut,
+  hapticTap,
+  nativeShare,
   normalizeLaunchUrl,
   requestPersistentStorage,
   resolveExternalLaunchAction,
@@ -52,9 +56,12 @@ describe('PWA manifest, assets, and helpers', () => {
       const privManifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8')) as {
         launch_handler?: { client_mode?: string };
         share_target?: unknown;
+        file_handlers?: Array<{ action: string; accept: Record<string, string[]> }>;
       };
       expect(privManifest.launch_handler?.client_mode).toBe('focus-existing');
       expect('share_target' in privManifest).toBe(false);
+      expect(privManifest.file_handlers?.length).toBeGreaterThan(0);
+      expect(privManifest.file_handlers?.[0]?.accept['application/pdf']).toEqual(['.pdf']);
     } finally {
       if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
       else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
@@ -511,6 +518,167 @@ describe('PWA manifest, assets, and helpers', () => {
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
       Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage });
+    }
+  });
+
+  it('subscribeLaunchQueue delivers non-empty local files via getFile() and respects unsubscribe', async () => {
+    const origWindow = globalThis.window;
+    let registered: ((params: { targetURL?: string; files?: Array<{ getFile(): Promise<File> }> }) => void) | null =
+      null;
+    const receivedFiles: string[] = [];
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { origin: 'https://private.briand.app' },
+        launchQueue: {
+          setConsumer(fn: typeof registered) {
+            registered = fn;
+          },
+        },
+      },
+    });
+    try {
+      const unsubscribe = subscribeLaunchQueue(
+        () => {},
+        files => receivedFiles.push(...files.map(f => f.name)),
+      );
+      registered!({
+        files: [
+          { getFile: async () => new File(['hello'], 'notes.md', { type: 'text/markdown' }) },
+          { getFile: async () => new File([], 'empty.txt', { type: 'text/plain' }) },
+        ],
+      });
+      await new Promise(r => setTimeout(r, 15));
+      unsubscribe();
+      registered!({
+        files: [{ getFile: async () => new File(['late'], 'late.txt', { type: 'text/plain' }) }],
+      });
+      await new Promise(r => setTimeout(r, 15));
+      expect(receivedFiles).toEqual(['notes.md']);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
+    }
+  });
+
+  it('nativeShare maps shared/cancelled/unsupported and hapticTap respects reduced motion', async () => {
+    const origNav = globalThis.navigator;
+    const origWindow = globalThis.window;
+    const patterns: Array<number | number[]> = [];
+    try {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });
+      expect(await nativeShare({ title: 'Test', text: 'Hi' })).toBe('unsupported');
+
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          share: async () => {},
+          vibrate: (p: number | number[]) => {
+            patterns.push(p);
+            return true;
+          },
+        },
+      });
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: { matchMedia: () => ({ matches: false }) },
+      });
+      expect(await nativeShare({ title: 'Test', text: 'Hi' })).toBe('shared');
+      hapticTap('light');
+      hapticTap('medium');
+      hapticTap('success');
+      expect(patterns).toEqual([10, 18, [12, 40, 18]]);
+
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: { matchMedia: () => ({ matches: true }) },
+      });
+      hapticTap('medium');
+      expect(patterns).toEqual([10, 18, [12, 40, 18]]);
+
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          share: async () => {
+            throw new DOMException('Cancelled', 'AbortError');
+          },
+        },
+      });
+      expect(await nativeShare({ title: 'Test', url: 'https://briand.app' })).toBe('cancelled');
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
+    }
+  });
+
+  it('draft-storage persists, truncates, prunes to 20 per owner, clears on switch, and uses sessionStorage in confidential mode', () => {
+    const makeMemoryStorage = (): Storage => {
+      const map = new Map<string, string>();
+      return {
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: k => map.get(k) ?? null,
+        key: i => [...map.keys()][i] ?? null,
+        removeItem: k => void map.delete(k),
+        setItem: (k, v) => void map.set(k, v),
+      };
+    };
+
+    const store = makeMemoryStorage();
+    const owner = 'did:dht:alice';
+    writeSavedDraft(owner, 'conv-1', 'hello world', store);
+    expect(readSavedDraft(owner, 'conv-1', store)).toBe('hello world');
+
+    writeSavedDraft(owner, 'conv-1', '   ', store);
+    expect(readSavedDraft(owner, 'conv-1', store)).toBe('');
+
+    writeSavedDraft(owner, null, 'a'.repeat(25_000), store);
+    expect(readSavedDraft(owner, null, store).length).toBe(24_000);
+    clearSavedDraft(owner, null, store);
+    expect(readSavedDraft(owner, null, store)).toBe('');
+
+    const origNow = Date.now;
+    let tick = 1000;
+    Date.now = () => ++tick;
+    try {
+      for (let i = 0; i < 25; i++) {
+        writeSavedDraft(owner, `c-${i}`, `draft-${i}`, store);
+      }
+    } finally {
+      Date.now = origNow;
+    }
+    expect(readSavedDraft(owner, 'c-0', store)).toBe('');
+    expect(readSavedDraft(owner, 'c-4', store)).toBe('');
+    expect(readSavedDraft(owner, 'c-5', store)).toBe('draft-5');
+    expect(readSavedDraft(owner, 'c-24', store)).toBe('draft-24');
+
+    writeSavedDraft('did:dht:bob', 'b-1', 'keep-bob', store);
+    clearAllOwnerDrafts(owner, store);
+    expect(readSavedDraft(owner, 'c-24', store)).toBe('');
+    expect(readSavedDraft('did:dht:bob', 'b-1', store)).toBe('keep-bob');
+
+    const origWindow = globalThis.window;
+    const sess = makeMemoryStorage();
+    const loc = makeMemoryStorage();
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { sessionStorage: sess, localStorage: loc },
+    });
+    try {
+      setConfidentialModeForTesting(true);
+      writeSavedDraft(owner, 'priv', 'secret draft');
+      expect(sess.length).toBe(1);
+      expect(loc.length).toBe(0);
+      expect(readSavedDraft(owner, 'priv')).toBe('secret draft');
+
+      setConfidentialModeForTesting(false);
+      writeSavedDraft(owner, 'std', 'std draft');
+      expect(loc.length).toBe(1);
+      expect(readSavedDraft(owner, 'std')).toBe('std draft');
+    } finally {
+      setConfidentialModeForTesting(null);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
     }
   });
 });

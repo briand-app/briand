@@ -9,6 +9,7 @@ import { findDirectoryBundle } from '../browser-protocols';
 import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
 import '../data/records.css';
 import { browserProtocols } from '../enbox';
+import { hapticTap } from '../pwa';
 import {
   canOneClickSaveAll,
   draftClientIssues,
@@ -218,6 +219,7 @@ export function ReviewRequest({
       heading,
       onDecided,
     });
+    if (approve) hapticTap('success');
   }
 
   const setGroupSelection = (groupReviews: readonly PendingReview[], selected: boolean) => {

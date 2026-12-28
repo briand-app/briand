@@ -59,8 +59,13 @@ export function syncAppBadge(count: number): void {
   }
 }
 
+interface LaunchFileHandleLike {
+  getFile(): Promise<File>;
+}
+
 interface LaunchParamsLike {
   readonly targetURL?: string;
+  readonly files?: ReadonlyArray<LaunchFileHandleLike>;
 }
 
 interface LaunchQueueLike {
@@ -133,26 +138,77 @@ export function consumeLaunchShortcut(): { startNewChat: boolean; startVoice: bo
 }
 
 /**
- * Listens for Launch Handler (focus-existing) target URLs when the user triggers
- * a PWA Home Screen shortcut while the app window is already open.
+ * Listens for Launch Handler (focus-existing) target URLs and local-only `file_handlers`
+ * launches when the user opens shortcuts or files in an installed PWA.
  */
-export function subscribeLaunchQueue(onLaunchUrl: (url: URL) => void): () => void {
+export function subscribeLaunchQueue(
+  onLaunchUrl: (url: URL) => void,
+  onLaunchFiles?: (files: File[]) => void,
+): () => void {
   if (typeof window === 'undefined') return () => {};
   const queue = (window as WindowWithLaunchQueue).launchQueue;
   if (!queue || typeof queue.setConsumer !== 'function') return () => {};
   let active = true;
   queue.setConsumer(params => {
-    if (!active || typeof params?.targetURL !== 'string' || !params.targetURL) return;
-    try {
-      const parsed = new URL(params.targetURL, window.location.origin);
-      if (parsed.origin === window.location.origin) onLaunchUrl(parsed);
-    } catch {
-      // Ignore malformed launch URLs.
+    if (!active) return;
+    if (params?.files?.length && onLaunchFiles) {
+      void Promise.all(params.files.map(handle => handle.getFile()))
+        .then(resolved => {
+          if (!active) return;
+          const nonEmpty = resolved.filter(file => file.size > 0);
+          if (nonEmpty.length) onLaunchFiles(nonEmpty);
+        })
+        .catch(() => {
+          // Ignore unreadable file handles.
+        });
+    }
+    if (typeof params?.targetURL === 'string' && params.targetURL) {
+      try {
+        const parsed = new URL(params.targetURL, window.location.origin);
+        if (parsed.origin === window.location.origin) onLaunchUrl(parsed);
+      } catch {
+        // Ignore malformed launch URLs.
+      }
     }
   });
   return () => {
     active = false;
   };
+}
+
+/** Returns true when the browser exposes the Web Share API. */
+export function canNativeShare(): boolean {
+  return typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+}
+
+/** Invokes the OS share sheet when supported, mapping cancellation cleanly without throwing. */
+export async function nativeShare(data: {
+  title?: string;
+  text?: string;
+  url?: string;
+}): Promise<'shared' | 'cancelled' | 'unsupported'> {
+  if (!canNativeShare()) return 'unsupported';
+  try {
+    await navigator.share(data);
+    return 'shared';
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') return 'cancelled';
+    if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+      return 'cancelled';
+    }
+    return 'unsupported';
+  }
+}
+
+/** Triggers a subtle haptic pulse on supporting devices (respecting reduced motion). */
+export function hapticTap(pattern: 'light' | 'medium' | 'success' = 'light'): void {
+  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  try {
+    navigator.vibrate(pattern === 'success' ? [12, 40, 18] : pattern === 'medium' ? 18 : 10);
+  } catch {
+    // Ignore blocked or unsupported vibration states.
+  }
 }
 
 let deferredPrompt: BeforeInstallPromptEvent | null = null;

@@ -20,6 +20,7 @@ import { browserData } from '../enbox';
 import { errorCodeOf, errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
 import { cancelJob } from '../job-access';
+import { hapticTap } from '../pwa';
 import type { FeedbackModalState } from '../shell/types';
 import type { WorkspaceDataController } from '../shell/useWorkspaceData';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
@@ -27,6 +28,7 @@ import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
 import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
+import { clearSavedDraft, readSavedDraft, writeSavedDraft } from './draft-storage';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
@@ -154,6 +156,9 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const draftOwnerKey = browser.did ? `${browser.did}:${selected ?? '__new__'}` : null;
+  const prevDraftOwnerKeyRef = useRef<string | null>(null);
+  const suppressPersistKeyRef = useRef<string | null>(null);
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
   // An explicit jump should stay at the newest text, even on later refreshes.
@@ -315,6 +320,31 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setShowScroll(bottom - viewport.scrollTop > 60);
   }, [messages, busy, conversationWork.length, finishedReplies.length, workspaceView]);
 
+  useEffect(() => {
+    if (!draftOwnerKey || !browser.did) {
+      prevDraftOwnerKeyRef.current = null;
+      return;
+    }
+    if (prevDraftOwnerKeyRef.current === draftOwnerKey) return;
+    const wasNull = prevDraftOwnerKeyRef.current === null;
+    prevDraftOwnerKeyRef.current = draftOwnerKey;
+    if (wasNull && draftRef.current.length > 0) return;
+    const saved = readSavedDraft(browser.did, selected);
+    if (saved !== draftRef.current) {
+      suppressPersistKeyRef.current = draftOwnerKey;
+      setDraft(saved);
+    }
+  }, [browser.did, draftOwnerKey, selected]);
+
+  useEffect(() => {
+    if (!draftOwnerKey || !browser.did) return;
+    if (suppressPersistKeyRef.current === draftOwnerKey) {
+      suppressPersistKeyRef.current = null;
+      return;
+    }
+    writeSavedDraft(browser.did, selected, draft);
+  }, [browser.did, draft, draftOwnerKey, selected]);
+
   useEffect(() => () => controller.current?.abort(), []);
 
   const trackingStart = busy ? turnStartedAt : null;
@@ -378,6 +408,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     const content = rawDraft.trim();
     const turnOwner = browserData.getSnapshot().did;
     if (!turnOwner) return;
+    hapticTap('light');
+    const startedWithoutConversation = selected === null;
     const turnGeneration = sync.selectionGeneration.current;
     const isCurrentTurn = () =>
       sync.selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
@@ -534,6 +566,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
                 setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
                 setDraftAttachments([]);
                 draftsClearedByAccept = true;
+                clearSavedDraft(turnOwner, id);
+                if (startedWithoutConversation) clearSavedDraft(turnOwner, null);
               }
             }
           }

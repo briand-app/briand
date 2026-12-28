@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { clearAllOwnerDrafts } from '../chat/draft-storage';
 import { type ChatAttachmentsBridge, useChatAttachments } from '../chat/useChatAttachments';
 import { type ChatTurnBridge, useChatTurn } from '../chat/useChatTurn';
 import {
@@ -54,6 +55,7 @@ export function useWorkspaceApp() {
     },
     onOwnerChange: previousOwner => {
       const hadPrevious = Boolean(previousOwner);
+      if (previousOwner) clearAllOwnerDrafts(previousOwner);
       chat.resetForOwnerSwitch(hadPrevious);
       voice.resetVoice();
       data.resetForOwnerSwitch(hadPrevious);
@@ -65,6 +67,7 @@ export function useWorkspaceApp() {
       data.bumpDataGeneration();
     },
     onDisconnectCleanup: () => {
+      if (session.browser.did) clearAllOwnerDrafts(session.browser.did);
       data.resetForOwnerSwitch(true);
       nav.clearOnDisconnect();
       chat.clearOnDisconnect();
@@ -101,6 +104,8 @@ export function useWorkspaceApp() {
   navRef.current = nav;
   const chatRef = useRef(chat);
   chatRef.current = chat;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
 
   useEffect(() => {
     const initialNormalizedUrl = normalizeLaunchUrl(new URL(window.location.href));
@@ -142,7 +147,19 @@ export function useWorkspaceApp() {
 
     applyUrlShortcuts();
     window.addEventListener('popstate', applyUrlShortcuts);
-    const unsubscribeLaunch = subscribeLaunchQueue(url => applyExternalTargetUrl(url, true));
+    const unsubscribeLaunch = subscribeLaunchQueue(
+      url => applyExternalTargetUrl(url, true),
+      files => {
+        if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
+        attachmentsRef.current.addFiles(files);
+        attachmentsRef.current.setShareBanner(
+          files.length === 1
+            ? `Opened ${files[0]!.name} — press Quick capture or Send when ready.`
+            : `Opened ${files.length} files — press Quick capture or Send when ready.`,
+        );
+        requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      },
+    );
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type !== 'briand:navigate' || typeof event.data.url !== 'string') return;
       try {

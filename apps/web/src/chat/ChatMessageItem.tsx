@@ -3,6 +3,7 @@ import {
   LoaderCircle,
   Pencil,
   RotateCcw,
+  Share2,
   Sparkles,
   Square,
   ThumbsDown,
@@ -14,6 +15,7 @@ import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
+import { canNativeShare, nativeShare } from '../pwa';
 import { BriandMark } from '../shared/BriandMark';
 import { MarkdownContent } from '../shared/markdown';
 import { CopyButton } from '../shared/ui';
@@ -87,6 +89,17 @@ function AssistantMessageTools({
   return (
     <div className="message-tools" role="group" aria-label="Reply actions">
       <CopyButton text={m.content} label="Copy response" compact />
+      {canNativeShare() && Boolean(m.content) && (
+        <button
+          type="button"
+          className="text-button message-action"
+          aria-label="Share response"
+          title="Share response"
+          onClick={() => void nativeShare({ title: 'Briand', text: m.content })}
+        >
+          <Share2 size={14} aria-hidden="true" />
+        </button>
+      )}
       {session.dataConnected && session.status?.ttsReady && !m.id.startsWith('stream-') && (
         <button
           type="button"
