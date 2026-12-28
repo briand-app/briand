@@ -240,21 +240,17 @@ export interface TinfoilEhbpSpeechTranscriberOptions {
  */
 export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider {
   readonly model: string;
-  private readonly staticExpandedSecrets: string[];
-  private readonly getProtectedValues?: () => readonly (string | undefined)[];
+  private readonly resolveExpandedSecrets: () => readonly string[];
 
   constructor(private readonly options: TinfoilEhbpSpeechTranscriberOptions) {
     this.model = options.model?.trim() || options.transport.models.speechTranscription;
-    if (typeof options.protectedValues === 'function') {
-      this.staticExpandedSecrets = [];
-      this.getProtectedValues = options.protectedValues;
+    const protectedValues = options.protectedValues;
+    if (typeof protectedValues === 'function') {
+      this.resolveExpandedSecrets = () => expandProtectedSecrets(protectedValues());
     } else {
-      this.staticExpandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+      const expanded = expandProtectedSecrets(protectedValues ?? []);
+      this.resolveExpandedSecrets = () => expanded;
     }
-  }
-
-  private resolveExpandedSecrets(): readonly string[] {
-    return this.getProtectedValues ? expandProtectedSecrets(this.getProtectedValues()) : this.staticExpandedSecrets;
   }
 
   /** Explicitly fails closed: `/v1/realtime` WS is gated in confidential blind-proxy mode. */

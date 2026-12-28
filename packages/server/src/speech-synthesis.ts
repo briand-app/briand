@@ -322,8 +322,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
   readonly defaultVoice: string;
   readonly voices: readonly SpeechVoiceOption[];
   private readonly allowedVoices?: ReadonlySet<string>;
-  private readonly staticExpandedSecrets: string[];
-  private readonly getProtectedValues?: () => readonly (string | undefined)[];
+  private readonly resolveExpandedSecrets: () => readonly string[];
   private readonly maxAudioBytes: number;
 
   constructor(private readonly options: TinfoilEhbpSpeechSynthesizerOptions) {
@@ -332,20 +331,17 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     this.voices = catalog.voices;
     this.defaultVoice = catalog.defaultVoice;
     this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
-    if (typeof options.protectedValues === 'function') {
-      this.staticExpandedSecrets = [];
-      this.getProtectedValues = options.protectedValues;
+    const protectedValues = options.protectedValues;
+    if (typeof protectedValues === 'function') {
+      this.resolveExpandedSecrets = () => expandProtectedSecrets(protectedValues());
     } else {
-      this.staticExpandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+      const expanded = expandProtectedSecrets(protectedValues ?? []);
+      this.resolveExpandedSecrets = () => expanded;
     }
     this.maxAudioBytes =
       typeof options.maxAudioBytes === 'number' && Number.isFinite(options.maxAudioBytes) && options.maxAudioBytes > 0
         ? Math.min(MAX_TTS_AUDIO_BYTES, Math.floor(options.maxAudioBytes))
         : MAX_TTS_AUDIO_BYTES;
-  }
-
-  private resolveExpandedSecrets(): readonly string[] {
-    return this.getProtectedValues ? expandProtectedSecrets(this.getProtectedValues()) : this.staticExpandedSecrets;
   }
 
   async synthesize(

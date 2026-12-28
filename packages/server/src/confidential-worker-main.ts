@@ -404,15 +404,12 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
       });
       return;
     }
-    if (err instanceof EntitlementError) {
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
-    }
-    if (err instanceof ConfidentialSecurityError) {
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
-    }
-    if (err instanceof SpeechTranscriptionError || err instanceof SpeechSynthesisError) {
+    if (
+      err instanceof EntitlementError ||
+      err instanceof ConfidentialSecurityError ||
+      err instanceof SpeechTranscriptionError ||
+      err instanceof SpeechSynthesisError
+    ) {
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
@@ -940,7 +937,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     getAuthorizedModules: () => currentAllowed,
     onEncryptedRpc: async (req: EncryptedRpcRequest, rpcSignal?: AbortSignal): Promise<EncryptedRpcResponse> => {
       const base = await ensureLoopbackRouter(runtime);
-      const targetUrl = `${base}${normalizeLoopbackRpcPath(req.path)}`;
+      const normalizedPath = normalizeLoopbackRpcPath(req.path);
+      const targetUrl = `${base}${normalizedPath}`;
       const headers: Record<string, string> = {};
       for (const [k, v] of Object.entries(req.headers ?? {})) {
         const lower = k.toLowerCase();
@@ -991,7 +989,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         return await readLoopbackBinaryRpcResponse(req, res, respHeaders, { rpcSignal });
       } catch (err) {
         if (rpcSignal?.aborted) throw err;
-        if (/^\/api\/inference\/speak(?:\?|$)/.test(normalizeLoopbackRpcPath(req.path))) {
+        if (/^\/api\/inference\/speak(?:\?|$)/.test(normalizedPath)) {
           return {
             requestId: req.requestId,
             status: 503,
