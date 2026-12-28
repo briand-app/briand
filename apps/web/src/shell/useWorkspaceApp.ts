@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { type ChatAttachmentsBridge, useChatAttachments } from '../chat/useChatAttachments';
 import { type ChatTurnBridge, useChatTurn } from '../chat/useChatTurn';
-import { consumeLaunchShortcut, subscribeLaunchQueue, syncAppBadge } from '../pwa';
+import {
+  consumeLaunchShortcut,
+  normalizeLaunchUrl,
+  resolveExternalLaunchAction,
+  subscribeLaunchQueue,
+  syncAppBadge,
+} from '../pwa';
 import { useChatVoice } from '../voice/useChatVoice';
 import { useOnboardingInvite } from './useOnboardingInvite';
 import { useWorkspaceData, type WorkspaceDataBridge } from './useWorkspaceData';
@@ -93,7 +99,7 @@ export function useWorkspaceApp() {
   chatRef.current = chat;
 
   useEffect(() => {
-    const initialHref = window.location.href;
+    const initialNormalizedUrl = normalizeLaunchUrl(new URL(window.location.href));
     let skippedInitialLaunch = false;
 
     const triggerChatShortcut = (startNewChat: boolean, startVoice: boolean) => {
@@ -110,24 +116,20 @@ export function useWorkspaceApp() {
     };
 
     const applyExternalTargetUrl = (target: URL, fromLaunchQueue: boolean) => {
-      if (fromLaunchQueue && !skippedInitialLaunch && target.href === initialHref) {
-        skippedInitialLaunch = true;
-        return;
-      }
-      skippedInitialLaunch = true;
-      const startNewChat = target.searchParams.get('new') === '1';
-      const startVoice = target.searchParams.get('voice') === '1';
-      if (startNewChat || startVoice) {
-        triggerChatShortcut(startNewChat, startVoice);
-        return;
-      }
-      // Bare "/" from tapping the home-screen icon in focus-existing mode should
-      // preserve the user's current chat or view rather than resetting navigation.
-      if (!target.search && !target.hash) return;
-      const nextRelative = target.pathname + target.search + target.hash;
       const currentRelative = window.location.pathname + window.location.search + window.location.hash;
-      if (nextRelative === currentRelative) return;
-      window.history.pushState(null, '', nextRelative);
+      const resolved = resolveExternalLaunchAction(target, {
+        fromLaunchQueue,
+        skippedInitialLaunch,
+        initialNormalizedUrl,
+        currentRelative,
+      });
+      skippedInitialLaunch = resolved.skippedInitialLaunch;
+      if (resolved.action.kind === 'ignore') return;
+      if (resolved.action.kind === 'shortcut') {
+        triggerChatShortcut(resolved.action.startNewChat, resolved.action.startVoice);
+        return;
+      }
+      window.history.pushState(null, '', resolved.action.relativeUrl);
       window.dispatchEvent(new PopStateEvent('popstate'));
     };
 

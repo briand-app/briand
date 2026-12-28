@@ -3,6 +3,7 @@ import { activatePolyfills, clearDrlCache } from '@enbox/browser';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
 import { savePendingShare } from './share-target';
+import { resolveNotificationClickMode, resolveNotificationClickUrl } from './sw-navigation';
 
 declare let self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Array<{ url: string; revision: string | null }> };
 
@@ -135,23 +136,20 @@ self.addEventListener('push', event => {
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const rawUrl = typeof event.notification.data?.url === 'string' ? event.notification.data.url : '/?view=activity';
-  let targetUrl = `${self.location.origin}/?view=activity`;
-  try {
-    const parsed = new URL(rawUrl, self.location.origin);
-    if (parsed.origin === self.location.origin) targetUrl = parsed.toString();
-  } catch {
-    // Fall back to Inbox.
-  }
+  const targetUrl = resolveNotificationClickUrl(event.notification.data?.url, self.location.origin);
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
       for (const client of clientList) {
         if (new URL(client.url).origin === self.location.origin) {
           await client.focus();
-          if (isConfidentialSw) {
+          const mode = resolveNotificationClickMode({
+            isConfidential: isConfidentialSw,
+            clientSupportsNavigate: 'navigate' in client,
+          });
+          if (mode === 'postMessage') {
             // Navigate in-place so tapping a wake notification keeps the live attested enclave session open.
             client.postMessage({ type: 'briand:navigate', url: targetUrl });
-          } else if ('navigate' in client) {
+          } else if (mode === 'navigate') {
             try {
               await client.navigate(targetUrl);
             } catch {

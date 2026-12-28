@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
-import { consumeLaunchShortcut, requestPersistentStorage, subscribeLaunchQueue, syncAppBadge } from '../src/pwa';
+import {
+  consumeLaunchShortcut,
+  normalizeLaunchUrl,
+  requestPersistentStorage,
+  resolveExternalLaunchAction,
+  subscribeLaunchQueue,
+  syncAppBadge,
+} from '../src/pwa';
+import { resolveNotificationClickMode, resolveNotificationClickUrl } from '../src/sw-navigation';
 
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
 
@@ -165,5 +173,66 @@ describe('PWA manifest, assets, and helpers', () => {
     } finally {
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
     }
+  });
+
+  it('normalizeLaunchUrl and resolveExternalLaunchAction deduplicate normalized initial launches and handle shortcuts', () => {
+    const origin = 'https://private.briand.app';
+    expect(normalizeLaunchUrl(new URL(`${origin}/chat/?new=1#`))).toBe(`${origin}/chat?new=1`);
+    expect(normalizeLaunchUrl(new URL(`${origin}/chat?new=1`))).toBe(`${origin}/chat?new=1`);
+
+    const first = resolveExternalLaunchAction(new URL(`${origin}/chat/?new=1#`), {
+      fromLaunchQueue: true,
+      skippedInitialLaunch: false,
+      initialNormalizedUrl: normalizeLaunchUrl(new URL(`${origin}/chat?new=1`)),
+      currentRelative: '/chat',
+    });
+    expect(first).toEqual({ skippedInitialLaunch: true, action: { kind: 'ignore' } });
+
+    const secondShortcut = resolveExternalLaunchAction(new URL(`${origin}/?new=1&voice=1`), {
+      fromLaunchQueue: true,
+      skippedInitialLaunch: first.skippedInitialLaunch,
+      initialNormalizedUrl: normalizeLaunchUrl(new URL(`${origin}/chat?new=1`)),
+      currentRelative: '/chat',
+    });
+    expect(secondShortcut).toEqual({
+      skippedInitialLaunch: true,
+      action: { kind: 'shortcut', startNewChat: true, startVoice: true },
+    });
+
+    const bareIcon = resolveExternalLaunchAction(new URL(`${origin}/`), {
+      fromLaunchQueue: true,
+      skippedInitialLaunch: true,
+      initialNormalizedUrl: `${origin}/`,
+      currentRelative: '/?view=search',
+    });
+    expect(bareIcon.action).toEqual({ kind: 'ignore' });
+
+    const sameView = resolveExternalLaunchAction(new URL(`${origin}/?view=activity`), {
+      fromLaunchQueue: false,
+      skippedInitialLaunch: true,
+      initialNormalizedUrl: `${origin}/`,
+      currentRelative: '/?view=activity',
+    });
+    expect(sameView.action).toEqual({ kind: 'ignore' });
+
+    const nav = resolveExternalLaunchAction(new URL(`${origin}/?view=activity`), {
+      fromLaunchQueue: false,
+      skippedInitialLaunch: true,
+      initialNormalizedUrl: `${origin}/`,
+      currentRelative: '/',
+    });
+    expect(nav.action).toEqual({ kind: 'navigate', relativeUrl: '/?view=activity' });
+  });
+
+  it('sw-navigation validates same-origin URLs and picks postMessage in confidential mode', () => {
+    const origin = 'https://private.briand.app';
+    expect(resolveNotificationClickUrl('/?view=search', origin)).toBe(`${origin}/?view=search`);
+    expect(resolveNotificationClickUrl(`${origin}/?view=activity`, origin)).toBe(`${origin}/?view=activity`);
+    expect(resolveNotificationClickUrl('https://evil.example/steal', origin)).toBe(`${origin}/?view=activity`);
+    expect(resolveNotificationClickUrl(undefined, origin)).toBe(`${origin}/?view=activity`);
+
+    expect(resolveNotificationClickMode({ isConfidential: true, clientSupportsNavigate: true })).toBe('postMessage');
+    expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: true })).toBe('navigate');
+    expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: false })).toBe('focusOnly');
   });
 });

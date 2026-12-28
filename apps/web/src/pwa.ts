@@ -71,6 +71,52 @@ type WindowWithLaunchQueue = Window & {
   launchQueue?: LaunchQueueLike;
 };
 
+/** Normalizes origin + pathname + search + hash so trailing slashes and bare `#` compare equal. */
+export function normalizeLaunchUrl(url: URL): string {
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const hash = url.hash === '#' ? '' : url.hash;
+  return `${url.origin}${path}${url.search}${hash}`;
+}
+
+export type ExternalLaunchAction =
+  | { kind: 'ignore' }
+  | { kind: 'shortcut'; startNewChat: boolean; startVoice: boolean }
+  | { kind: 'navigate'; relativeUrl: string };
+
+/** Resolves an external launchQueue or service-worker target URL into a deterministic navigation action. */
+export function resolveExternalLaunchAction(
+  target: URL,
+  options: {
+    fromLaunchQueue: boolean;
+    skippedInitialLaunch: boolean;
+    initialNormalizedUrl: string;
+    currentRelative: string;
+  },
+): { skippedInitialLaunch: boolean; action: ExternalLaunchAction } {
+  if (
+    options.fromLaunchQueue &&
+    !options.skippedInitialLaunch &&
+    normalizeLaunchUrl(target) === options.initialNormalizedUrl
+  ) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  const startNewChat = target.searchParams.get('new') === '1';
+  const startVoice = target.searchParams.get('voice') === '1';
+  if (startNewChat || startVoice) {
+    return { skippedInitialLaunch: true, action: { kind: 'shortcut', startNewChat, startVoice } };
+  }
+  // Bare "/" from tapping the home-screen icon in focus-existing mode should
+  // preserve the user's current chat or view rather than resetting navigation.
+  if (!target.search && !target.hash) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  const nextRelative = target.pathname + target.search + target.hash;
+  if (nextRelative === options.currentRelative) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  return { skippedInitialLaunch: true, action: { kind: 'navigate', relativeUrl: nextRelative } };
+}
+
 /** Reads and removes one-shot PWA shortcut query flags (?new=1, ?voice=1) from the URL. */
 export function consumeLaunchShortcut(): { startNewChat: boolean; startVoice: boolean } {
   if (typeof window === 'undefined') return { startNewChat: false, startVoice: false };
