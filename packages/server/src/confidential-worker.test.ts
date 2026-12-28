@@ -2148,6 +2148,113 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
           }),
         { code: 'RELEASE_MANIFEST_UNAVAILABLE' },
       );
+
+      // Worker trust-root pin enforcement (BRIAND_EXPECTED_TRUST_ROOTS_SHA256) on remote + local fallback,
+      // and custom-uefi Secure Boot enforcement on private-experimental manifests.
+      const prevPinEnv = process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256;
+      try {
+        const prodPayload = {
+          ...TEST_MANIFEST.payload,
+          channel: 'private-experimental' as const,
+          measurements: {
+            ...TEST_MANIFEST.payload.measurements,
+            rtMr0: 'a1'.repeat(48),
+            rtMr1: 'a2'.repeat(48),
+            rtMr2: 'a3'.repeat(48),
+            expectedCmdline: `console=null panic=1 roothash=${TEST_MANIFEST.payload.measurements.expectedDmVerityRootHash}`,
+            allowedGcpProjects: ['1018323314383'],
+            allowedGcpZones: ['us-central1-a'],
+          },
+          secureBootMode: 'custom-uefi' as const,
+        };
+        const prodSigned = await signReleaseManifest(prodPayload, keyPair.privateKey, 'test-manifest-key');
+        const prodOffSigned = await signReleaseManifest(
+          { ...prodPayload, secureBootMode: 'off' as const },
+          keyPair.privateKey,
+          'test-manifest-key',
+        );
+        const prodLocalPath = join(manifestDir, 'prod-manifest.signed.json');
+        await writeFile(prodLocalPath, JSON.stringify(prodSigned), 'utf8');
+
+        // Matching pin succeeds on remote fetch.
+        process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256 = prodPayload.trustRootsSha256.toUpperCase();
+        const pinnedRemote = await loadSignedReleaseManifest({
+          manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+          localPath: '/nonexistent/briand-release-manifest.json',
+          pinnedPublicKeys: pinnedKeys,
+          nowSeconds: NOW_SEC,
+          expectedChannel: 'private-experimental',
+          retryDelayMs: 0,
+          fetchImpl: async () =>
+            new Response(JSON.stringify(prodSigned), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+        });
+        assert.equal(pinnedRemote.signature, prodSigned.signature);
+
+        // Mismatched remote trustRootsSha256 falls back to matching local file.
+        const wrongRootsRemote = await signReleaseManifest(
+          { ...prodPayload, trustRootsSha256: '12'.repeat(32) },
+          keyPair.privateKey,
+          'test-manifest-key',
+        );
+        const fallbackLocal = await loadSignedReleaseManifest({
+          manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+          localPath: prodLocalPath,
+          pinnedPublicKeys: pinnedKeys,
+          nowSeconds: NOW_SEC,
+          expectedChannel: 'private-experimental',
+          retryDelayMs: 0,
+          fetchImpl: async () =>
+            new Response(JSON.stringify(wrongRootsRemote), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+        });
+        assert.equal(fallbackLocal.signature, prodSigned.signature);
+
+        // Mismatched pin against local fallback rejects with TRUST_ROOTS_MISMATCH.
+        process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256 = '99'.repeat(32);
+        await assert.rejects(
+          () =>
+            loadSignedReleaseManifest({
+              manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+              localPath: prodLocalPath,
+              pinnedPublicKeys: pinnedKeys,
+              nowSeconds: NOW_SEC,
+              expectedChannel: 'private-experimental',
+              retryDelayMs: 0,
+              fetchImpl: async () => new Response('unavailable', { status: 503 }),
+            }),
+          { code: 'TRUST_ROOTS_MISMATCH' },
+        );
+
+        // private-experimental manifest with secureBootMode='off' rejects with INSECURE_BOOT_MODE.
+        process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256 = prodPayload.trustRootsSha256;
+        const prodOffLocalPath = join(manifestDir, 'prod-off-manifest.signed.json');
+        await writeFile(prodOffLocalPath, JSON.stringify(prodOffSigned), 'utf8');
+        await assert.rejects(
+          () =>
+            loadSignedReleaseManifest({
+              manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+              localPath: prodOffLocalPath,
+              pinnedPublicKeys: pinnedKeys,
+              nowSeconds: NOW_SEC,
+              expectedChannel: 'private-experimental',
+              retryDelayMs: 0,
+              fetchImpl: async () =>
+                new Response(JSON.stringify(prodOffSigned), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                }),
+            }),
+          { code: 'INSECURE_BOOT_MODE' },
+        );
+      } finally {
+        if (prevPinEnv === undefined) delete process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256;
+        else process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256 = prevPinEnv;
+      }
     } finally {
       await rm(manifestDir, { recursive: true, force: true });
     }

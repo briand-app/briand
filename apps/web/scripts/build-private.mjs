@@ -69,7 +69,7 @@ export async function finalizePrivateStaticBuild(output = resolve('dist-private'
     const trustRootsPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256?.trim() ?? '';
     if (!HEX_64_RE.test(trustRootsPin)) {
       throw new Error(
-        'Production confidential web builds must set VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 to the 64-hex SHA-256 of the PK/KEK/DB trust roots (or set ALLOW_UNPINNED_TRUST_ROOTS=1 for local dev).',
+        'Production confidential web builds must set VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 to the 64-hex trustRootsSha256 digest (SHA-256 of canonical JSON over manifestKeyId, manifestPublicKeyX, PK/KEK/DB DER SHA-256s, and tinfoilPinnedOrigin; or set ALLOW_UNPINNED_TRUST_ROOTS=1 for local dev).',
       );
     }
   }

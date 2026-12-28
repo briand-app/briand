@@ -1144,6 +1144,62 @@ describe('offline attestation verification & clock sanity', () => {
     });
     expect(unpinnedRes.ok).toBe(false);
     if (!unpinnedRes.ok) expect(unpinnedRes.code).toBe('MANIFEST_KEY_UNTRUSTED');
+
+    // Runtime trust-root pin via config override (matching succeeds, mismatch/malformed rejects).
+    try {
+      setExpectedTrustRootsSha256ForTesting(manifest.payload.trustRootsSha256.toUpperCase());
+      const pinnedOk = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinnedOk.ok).toBe(true);
+
+      setExpectedTrustRootsSha256ForTesting('ff'.repeat(32));
+      const pinMismatch = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinMismatch.ok).toBe(false);
+      if (!pinMismatch.ok) expect(pinMismatch.code).toBe('TRUST_ROOTS_MISMATCH');
+
+      setExpectedTrustRootsSha256ForTesting('not-a-sha256');
+      const pinMalformed = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinMalformed.ok).toBe(false);
+      if (!pinMalformed.ok) expect(pinMalformed.code).toBe('TRUST_ROOTS_MISMATCH');
+    } finally {
+      setExpectedTrustRootsSha256ForTesting(undefined);
+    }
+
+    // Production manifest with secureBootMode='off' fails closed with INSECURE_BOOT_MODE.
+    const sbOffManifest = await makeSignedManifest({
+      secureBootMode: 'off',
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    const sbOffRes = await verifyWorkerAttestation({
+      evidence: { ...evidence, manifest: sbOffManifest.manifest },
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId,
+      pinnedManifestKeys: [sbOffManifest.pinnedKey],
+      browserTimeSeconds: NOW_SEC,
+    });
+    expect(sbOffRes.ok).toBe(false);
+    if (!sbOffRes.ok) expect(sbOffRes.code).toBe('INSECURE_BOOT_MODE');
   });
 });
 

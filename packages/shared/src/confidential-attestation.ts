@@ -321,6 +321,13 @@ function validateManifestPayload(payload: ReleaseManifestPayload): string | unde
     }
   }
   if (!HEX_64_RE.test(payload.trustRootsSha256)) return 'trustRootsSha256 must be 64 lowercase hex chars.';
+  if (
+    payload.secureBootMode !== undefined &&
+    payload.secureBootMode !== 'custom-uefi' &&
+    payload.secureBootMode !== 'off'
+  ) {
+    return 'secureBootMode must be "custom-uefi" or "off" when specified.';
+  }
   if (typeof payload.buildFingerprint !== 'string' || !payload.buildFingerprint) {
     return 'buildFingerprint is required.';
   }
@@ -406,7 +413,6 @@ export async function verifySignedReleaseManifest(
     expectedChannel?: ReleaseManifestPayload['channel'];
     skipExpiryCheck?: boolean;
     expectedTrustRootsSha256?: string;
-    requireCustomSecureBoot?: boolean;
   },
 ): Promise<ManifestVerificationResult> {
   if (!manifest || typeof manifest !== 'object') {
@@ -465,7 +471,7 @@ export async function verifySignedReleaseManifest(
     if (strictErr) {
       return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
     }
-    if (options?.requireCustomSecureBoot !== false && manifest.payload.secureBootMode !== 'custom-uefi') {
+    if (manifest.payload.secureBootMode !== 'custom-uefi') {
       return {
         ok: false,
         code: 'INSECURE_BOOT_MODE',
@@ -589,7 +595,6 @@ export async function verifyAttestationEvidence(
     maxClockSkewSeconds?: number;
     expectedChannel?: ReleaseManifestPayload['channel'];
     expectedTrustRootsSha256?: string;
-    requireCustomSecureBoot?: boolean;
     requireCcel?: boolean;
   },
   verifierBackend: TdxVerifierBackend,
@@ -615,7 +620,6 @@ export async function verifyAttestationEvidence(
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     expectedChannel,
     expectedTrustRootsSha256: params.expectedTrustRootsSha256,
-    requireCustomSecureBoot: params.requireCustomSecureBoot,
     skipExpiryCheck: true,
   });
   if (!manifestResult.ok) {
