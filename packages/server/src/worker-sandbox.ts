@@ -231,6 +231,9 @@ const BASE_SAFE_SYSCALLS: readonly string[] = [
   'exit_group',
   'wait4',
   'execve',
+  'getsockopt',
+  'getsockname',
+  'socketpair',
 ];
 
 const PROFILE_EXTRA_SYSCALLS: Record<SandboxToolProfile, readonly string[]> = {
@@ -281,10 +284,19 @@ export function killProcessTree(child: ChildProcess): void {
   }
 }
 
-/** Verifies kernel `user.max_user_namespaces=0` so unprivileged sandboxes cannot spawn user namespaces. */
+/**
+ * Verifies unprivileged user namespaces are disabled (`kernel.unprivileged_userns_clone=0`
+ * or `user.max_user_namespaces=0`) so unprivileged sandboxes cannot spawn user namespaces
+ * while root-owned `runsc --rootless=false` can still create its internal gofer namespace.
+ */
 export function checkUserNamespacesDisabled(
   readSysctl: (path: string) => string = path => readFileSync(path, 'utf8'),
 ): boolean {
+  try {
+    if (readSysctl('/proc/sys/kernel/unprivileged_userns_clone').trim() === '0') return true;
+  } catch {
+    /* fallback to user.max_user_namespaces on kernels without unprivileged_userns_clone */
+  }
   try {
     const val = readSysctl('/proc/sys/user/max_user_namespaces').trim();
     return val === '0';
@@ -627,7 +639,7 @@ function spawnBounded(
 
 /**
  * Executes a command inside a hardened Step 3 confidential sandbox:
- * - Enforces `user.max_user_namespaces=0` when strong isolation is required.
+ * - Enforces unprivileged user namespaces disabled (`kernel.unprivileged_userns_clone=0` or `user.max_user_namespaces=0`) when strong isolation is required.
  * - Verifies tool allowlist (blocks shells & unauthorized binaries per profile).
  * - Verifies `workDir` does not overlap worker RAM keys, SQLite, or TSM configfs.
  * - Selects gVisor (`runsc --platform=systrap --network=none`) or supervisor-created namespaces
@@ -651,7 +663,7 @@ export async function executeHardenedSandbox(
   const userNsDisabled = checkUserNamespacesDisabled(options.readSysctl);
   if (requireStrong && !userNsDisabled) {
     throw new WorkerSandboxSecurityError(
-      'user.max_user_namespaces must be 0 inside confidential TDX workers.',
+      'Unprivileged user namespaces must be disabled (kernel.unprivileged_userns_clone=0 or user.max_user_namespaces=0) inside confidential TDX workers.',
       'USER_NAMESPACES_ENABLED',
       403,
     );
@@ -859,7 +871,7 @@ export async function executeViaSandboxDaemon(
     );
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
-    sock.on('connect', () => sock.end(payload));
+    sock.on('connect', () => sock.write(`${payload}\n`));
     sock.on('data', chunk => {
       total += chunk.byteLength;
       if (total > 2_097_152) {

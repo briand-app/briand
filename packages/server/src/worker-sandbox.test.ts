@@ -74,10 +74,21 @@ describe('Worker sandbox (legacy process-sandbox compatibility)', () => {
 });
 
 describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systrap)', () => {
-  it('verifies user.max_user_namespaces=0, tool profile allowlists, and workDir isolation', async () => {
+  it('verifies unprivileged user namespace disablement, tool profile allowlists, and workDir isolation', async () => {
     assert.equal(
-      checkUserNamespacesDisabled(() => '0\n'),
+      checkUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '0\n' : '64\n')),
       true,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(p => {
+        if (p.endsWith('unprivileged_userns_clone')) throw new Error('missing');
+        return '0\n';
+      }),
+      true,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '1\n' : '64\n')),
+      false,
     );
     assert.equal(
       checkUserNamespacesDisabled(() => '31337\n'),
@@ -117,6 +128,9 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       assert.equal(policy.defaultAction, 'SCMP_ACT_ERRNO');
       assert.equal(policy.blockNetworkSockets, true);
       assert.equal(policy.noNewPrivs, true);
+      for (const allowed of ['getsockopt', 'getsockname', 'socketpair']) {
+        assert.equal(policy.allowedSyscalls.includes(allowed), true, `${profile} must allow ${allowed}`);
+      }
       for (const denied of [
         'ptrace',
         'process_vm_readv',
