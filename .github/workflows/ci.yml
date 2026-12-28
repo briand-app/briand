@@ -292,8 +292,8 @@ jobs:
       - name: Run Key Locker tests
         run: node --import tsx --test packages/key-locker/src/key-locker.test.ts
 
-      - name: Run confidential web tests
-        run: bun test apps/web/tests/confidential.test.ts
+      - name: Run confidential and PWA web tests
+        run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts
 
       - name: Build confidential web bundle with pinned manifest key
         env:
