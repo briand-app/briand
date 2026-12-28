@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  openSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { mkdir, mkdtemp, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { createRequire } from 'node:module';
@@ -39,7 +50,7 @@ const daemon = daemonMod.exports as {
       seccomp: { defaultAction: string; syscalls: Array<{ names: string[]; action: string }> };
     };
   };
-  chownWorkTree: (rootDir: string, uid: number, gid: number, strict?: boolean) => void;
+  chownWorkTreeFd: (dirFd: number, uid: number, gid: number, strict?: boolean) => void;
   allowedSyscallsFor: (profile: string) => string[];
   buildRunscArgs: (bundleDir: string, containerId: string) => string[];
   isUserNamespacesDisabled: (readSysctl?: (path: string) => string) => boolean;
@@ -220,10 +231,15 @@ test('briand-sandbox-daemon validates profiles, workDir roots, shells, and roBin
     await writeFile(join(workDir, 'ok.txt'), 'hi');
     await symlink('/deps/node_modules', join(workDir, 'node_modules'));
     await symlink('/etc/passwd', join(workDir, 'escape'));
-    assert.throws(() => daemon.chownWorkTree(workDir, uid, gid), {
-      message: 'SYMLINK_ESCAPE_REJECTED',
-    });
-    assert.doesNotThrow(() => daemon.chownWorkTree(workDir, uid, gid, false));
+    const workFd = openSync(workDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    try {
+      assert.throws(() => daemon.chownWorkTreeFd(workFd, uid, gid), {
+        message: 'SYMLINK_ESCAPE_REJECTED',
+      });
+      assert.doesNotThrow(() => daemon.chownWorkTreeFd(workFd, uid, gid, false));
+    } finally {
+      closeSync(workFd);
+    }
   } finally {
     await rm(base, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
@@ -612,19 +628,24 @@ test('briand-sandbox-daemon terminates gVisor container on timeout and overflow,
   // 1. /deps/.. symlink escape is rejected in strict chown walk, and chmod 0500 dir is restored to 0700 on non-strict walk.
   const badLink = join(workDir, 'escape');
   symlinkSync('/deps/../etc/passwd', badLink);
-  assert.throws(
-    () => daemon.chownWorkTree(workDir, process.getuid!(), process.getgid!(), true),
-    /SYMLINK_ESCAPE_REJECTED/,
-  );
-  unlinkSync(badLink);
-  const lockedSub = join(workDir, 'locked');
-  await mkdir(lockedSub, { recursive: true });
-  chmodSync(lockedSub, 0o500);
+  const workFd = openSync(workDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
   try {
-    daemon.chownWorkTree(workDir, process.getuid!(), process.getgid!(), false);
-    assert.equal(statSync(lockedSub).mode & 0o700, 0o700);
+    assert.throws(
+      () => daemon.chownWorkTreeFd(workFd, process.getuid!(), process.getgid!(), true),
+      /SYMLINK_ESCAPE_REJECTED/,
+    );
+    unlinkSync(badLink);
+    const lockedSub = join(workDir, 'locked');
+    await mkdir(lockedSub, { recursive: true });
+    chmodSync(lockedSub, 0o500);
+    try {
+      daemon.chownWorkTreeFd(workFd, process.getuid!(), process.getgid!(), false);
+      assert.equal(statSync(lockedSub).mode & 0o700, 0o700);
+    } finally {
+      chmodSync(lockedSub, 0o700);
+    }
   } finally {
-    chmodSync(lockedSub, 0o700);
+    closeSync(workFd);
   }
 
   // 2. Mock runsc records `delete -force` invocations on timeout and strictMaxOutput overflow.

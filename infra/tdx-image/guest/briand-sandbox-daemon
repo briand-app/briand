@@ -349,15 +349,6 @@ function chownWorkTreeFd(dirFd, uid, gid, strict = true) {
   }
 }
 
-function chownWorkTree(rootDir, uid, gid, strict = true) {
-  const dirFd = fs.openSync(rootDir, DIR_OPEN_FLAGS);
-  try {
-    chownWorkTreeFd(dirFd, uid, gid, strict);
-  } finally {
-    fs.closeSync(dirFd);
-  }
-}
-
 function removeWorkTreeFd(dirFd) {
   for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
     const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
@@ -982,7 +973,6 @@ module.exports = {
   buildRunscArgs,
   openWorkDirPinned,
   chownWorkTreeFd,
-  chownWorkTree,
   removeWorkTreeFd,
   allowedSyscallsFor,
   isUserNamespacesDisabled,

@@ -79,11 +79,9 @@ export interface HardenedSandboxOptions extends SandboxExecutionOptions {
   roBinds?: ReadonlyArray<{ source: string; destination: string }>;
   /** Optional root-owned gVisor supervisor Unix socket (defaults to `BRIAND_SANDBOX_SOCKET` or `/run/briand-sandbox.sock`). */
   sandboxSocketPath?: string;
-  /** Optional path to supervisor `runsc` binary (default `/usr/bin/runsc`). */
-  runscPath?: string;
   /** Optional path to supervisor `unshare` helper binary (default `/usr/bin/unshare`). */
   unsharePath?: string;
-  /** Optional directory where OCI bundle / seccomp JSON is staged (outside `workDir` secrets). */
+  /** Optional directory where seccomp JSON is staged (outside `workDir` secrets). */
   stagingDir?: string;
 }
 
@@ -95,7 +93,6 @@ export interface HardenedSandboxLaunchPlan {
   args: string[];
   env: NodeJS.ProcessEnv;
   seccompPolicy: SeccompBpfPolicy;
-  ociConfig?: Record<string, unknown>;
   userNamespacesDisabled: boolean;
   maskedPaths: string[];
   uid: number;
@@ -396,86 +393,6 @@ export function assertWorkDirIsolated(workDir: string, forbiddenPaths: readonly 
   }
 }
 
-/** Builds OCI runtime config for gVisor `runsc` (`--platform=systrap --network=none`). */
-export function buildGvisorOciConfig(input: {
-  workDir: string;
-  command: readonly string[];
-  env: NodeJS.ProcessEnv;
-  seccompPolicy: SeccompBpfPolicy;
-  uid: number;
-  gid: number;
-  memoryLimitMb: number;
-  maxPids: number;
-  maxOpenFiles: number;
-  maxFileSizeMb: number;
-}): Record<string, unknown> {
-  const envList = Object.entries(input.env)
-    .filter(([, value]) => typeof value === 'string')
-    .map(([key, value]) => `${key}=${value}`);
-  return {
-    ociVersion: '1.0.2',
-    process: {
-      terminal: false,
-      user: { uid: input.uid, gid: input.gid },
-      args: [...input.command],
-      env: envList,
-      cwd: '/work',
-      noNewPrivileges: true,
-      capabilities: {
-        bounding: [],
-        effective: [],
-        inheritable: [],
-        permitted: [],
-        ambient: [],
-      },
-      rlimits: [
-        { type: 'RLIMIT_NOFILE', hard: input.maxOpenFiles, soft: input.maxOpenFiles },
-        { type: 'RLIMIT_NPROC', hard: input.maxPids, soft: input.maxPids },
-        { type: 'RLIMIT_FSIZE', hard: input.maxFileSizeMb * 1024 * 1024, soft: input.maxFileSizeMb * 1024 * 1024 },
-      ],
-    },
-    root: {
-      path: 'rootfs',
-      readonly: true,
-    },
-    mounts: [
-      {
-        destination: '/proc',
-        type: 'proc',
-        source: 'proc',
-        options: ['nosuid', 'noexec', 'nodev'],
-      },
-      {
-        destination: '/tmp',
-        type: 'tmpfs',
-        source: 'tmpfs',
-        options: ['nosuid', 'nodev', 'noexec', 'size=128m'],
-      },
-      {
-        destination: '/work',
-        type: 'bind',
-        source: input.workDir,
-        options: ['rbind', 'nosuid', 'nodev'],
-      },
-    ],
-    linux: {
-      namespaces: [{ type: 'pid' }, { type: 'network' }, { type: 'ipc' }, { type: 'uts' }, { type: 'mount' }],
-      resources: {
-        memory: { limit: input.memoryLimitMb * 1024 * 1024 },
-        pids: { limit: input.maxPids },
-      },
-      maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, '/proc/timer_list', '/proc/sched_debug'],
-      readonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sysrq-trigger'],
-      seccomp: {
-        defaultAction: input.seccompPolicy.defaultAction,
-        defaultErrnoRet: input.seccompPolicy.defaultErrnoRet,
-        architectures: input.seccompPolicy.architectures,
-        syscalls: [{ names: input.seccompPolicy.allowedSyscalls, action: 'SCMP_ACT_ALLOW' }],
-      },
-    },
-  };
-}
-
 /** Builds supervisor-created namespace + `setpriv` UID drop + `no_new_privs` command line. */
 export function buildNamespaceCommand(input: {
   unsharePath: string;
@@ -507,19 +424,6 @@ export function buildNamespaceCommand(input: {
       ...input.command,
     ],
   };
-}
-
-export function buildRunscArgs(bundleDir: string, containerId: string): string[] {
-  return [
-    '--platform=systrap',
-    '--network=none',
-    '--ignore-cgroups=false',
-    '--rootless=false',
-    'run',
-    '--bundle',
-    bundleDir,
-    containerId,
-  ];
 }
 
 function buildSanitizedEnv(workDir: string): NodeJS.ProcessEnv {
@@ -687,16 +591,15 @@ export async function executeHardenedSandbox(
   }
 
   const binaryExists = options.binaryExists ?? existsSync;
-  const runscPath = options.runscPath ?? '/usr/bin/runsc';
   const unsharePath = options.unsharePath ?? '/usr/bin/unshare';
   const sandboxSocketPath =
     options.sandboxSocketPath ?? process.env.BRIAND_SANDBOX_SOCKET ?? '/run/briand-sandbox.sock';
   const preference = options.backend ?? 'auto';
 
   // In confidential TDX VMs, `briand` (UID 1000) cannot invoke `runsc --rootless=false`
-  // directly; delegate to the root-owned `briand-sandbox-daemon` Unix socket when available.
+  // directly; delegate to the root-owned `briand-sandbox-daemon` Unix socket (the sole
+  // owner of gVisor OCI config and `runsc` invocation).
   if (
-    requireStrong &&
     !options.launcher &&
     (preference === 'auto' || preference === 'gvisor-runsc') &&
     binaryExists(sandboxSocketPath)
@@ -704,7 +607,7 @@ export async function executeHardenedSandbox(
     return executeViaSandboxDaemon(sandboxSocketPath, resolvedWorkDir, command, options);
   }
 
-  let selected: SandboxIsolationMode;
+  let selected: Exclude<SandboxIsolationMode, 'gvisor-runsc'>;
   if (preference === 'process-sandbox') {
     if (requireStrong) {
       throw new WorkerSandboxSecurityError(
@@ -715,10 +618,11 @@ export async function executeHardenedSandbox(
     }
     selected = 'process-sandbox';
   } else if (preference === 'gvisor-runsc') {
-    if (!binaryExists(runscPath)) {
-      throw new WorkerSandboxSecurityError('gVisor runsc binary not found.', 'SANDBOX_ISOLATION_UNAVAILABLE', 503);
-    }
-    selected = 'gvisor-runsc';
+    throw new WorkerSandboxSecurityError(
+      'gVisor sandbox daemon socket is unavailable.',
+      'SANDBOX_ISOLATION_UNAVAILABLE',
+      503,
+    );
   } else if (preference === 'ns-seccomp') {
     if (requireStrong) {
       throw new WorkerSandboxSecurityError(
@@ -736,16 +640,14 @@ export async function executeHardenedSandbox(
     }
     selected = 'ns-seccomp';
   } else {
-    if (binaryExists(runscPath)) selected = 'gvisor-runsc';
-    else if (!requireStrong && binaryExists(unsharePath)) selected = 'ns-seccomp';
-    else if (!requireStrong) selected = 'process-sandbox';
-    else {
+    if (requireStrong) {
       throw new WorkerSandboxSecurityError(
-        'gVisor runsc strong sandbox backend is unavailable in confidential mode.',
+        'gVisor sandbox daemon strong isolation backend is unavailable in confidential mode.',
         'SANDBOX_ISOLATION_UNAVAILABLE',
         503,
       );
     }
+    selected = binaryExists(unsharePath) ? 'ns-seccomp' : 'process-sandbox';
   }
 
   const env = buildSanitizedEnv(resolvedWorkDir);
@@ -763,59 +665,29 @@ export async function executeHardenedSandbox(
 
   const uid = options.uid ?? 65534;
   const gid = options.gid ?? 65534;
-  const memoryLimitMb = Math.max(64, options.memoryLimitMb ?? 512);
-  const maxPids = Math.max(8, options.maxPids ?? 64);
-  const maxOpenFiles = Math.max(32, options.maxOpenFiles ?? 256);
-  const maxFileSizeMb = Math.max(4, options.maxFileSizeMb ?? 64);
   const seccompPolicy = buildSeccompBpfPolicy(options.profile);
   const stagingDir = resolve(
     options.stagingDir ?? join(tmpdir(), `briand-sbx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
   );
   await mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    let execFile: string;
-    let execArgs: string[];
-    let ociConfig: Record<string, unknown> | undefined;
-
-    if (selected === 'gvisor-runsc') {
-      ociConfig = buildGvisorOciConfig({
-        workDir: resolvedWorkDir,
-        command,
-        env,
-        seccompPolicy,
-        uid,
-        gid,
-        memoryLimitMb,
-        maxPids,
-        maxOpenFiles,
-        maxFileSizeMb,
-      });
-      await writeFile(join(stagingDir, 'config.json'), JSON.stringify(ociConfig, null, 2), { mode: 0o600 });
-      execFile = runscPath;
-      execArgs = buildRunscArgs(stagingDir, `sbx-${options.profile}-${Date.now()}`);
-    } else {
-      const policyPath = join(stagingDir, 'seccomp.json');
-      await writeFile(policyPath, JSON.stringify(seccompPolicy, null, 2), { mode: 0o600 });
-      const built = buildNamespaceCommand({
-        unsharePath,
-        command,
-        uid,
-        gid,
-        seccompPolicyPath: policyPath,
-      });
-      execFile = built.executable;
-      execArgs = built.args;
-    }
-
+    const policyPath = join(stagingDir, 'seccomp.json');
+    await writeFile(policyPath, JSON.stringify(seccompPolicy, null, 2), { mode: 0o600 });
+    const built = buildNamespaceCommand({
+      unsharePath,
+      command,
+      uid,
+      gid,
+      seccompPolicyPath: policyPath,
+    });
     const plan: HardenedSandboxLaunchPlan = {
       backend: selected,
       profile: options.profile,
       workDir: resolvedWorkDir,
-      executable: execFile,
-      args: execArgs,
+      executable: built.executable,
+      args: built.args,
       env,
       seccompPolicy,
-      ...(ociConfig ? { ociConfig } : {}),
       userNamespacesDisabled: userNsDisabled,
       maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, ...(options.forbiddenPaths ?? [])],
       uid,
@@ -834,7 +706,7 @@ export async function executeHardenedSandbox(
         options.profile,
       );
     }
-    return await spawnBounded(execFile, execArgs, resolvedWorkDir, env, selected, options, options.profile);
+    return await spawnBounded(built.executable, built.args, resolvedWorkDir, env, selected, options, options.profile);
   } finally {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -961,33 +833,6 @@ export async function executeViaSandboxDaemon(
       });
     });
   });
-}
-
-/**
- * Executes a command inside an isolated workspace directory.
- * Enforces sanitized environment (zero secrets), working directory isolation,
- * bounded stdout/stderr, process-group cleanup, and wall-clock timeout.
- * Retained for compatibility with existing non-TDX callers (`code-sandbox.ts`, `microapp-artifacts.ts`).
- */
-/**
- * Opens and reads a regular file without following symlinks or blocking on FIFOs.
- * Rejects symlinks, directories, special files, and files exceeding `maxBytes`.
- */
-export async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
-  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
-  const handle = await open(filePath, flags);
-  try {
-    const st = await handle.stat();
-    if (!st.isFile()) {
-      throw new WorkerSandboxSecurityError('Sandbox output must be a regular file.', 'SANDBOX_OUTPUT_NOT_REGULAR', 403);
-    }
-    if (maxBytes !== undefined && st.size > maxBytes) {
-      throw new WorkerSandboxSecurityError('Sandbox output exceeded size limit.', 'SANDBOX_OUTPUT_OVERFLOW', 413);
-    }
-    return await handle.readFile();
-  } finally {
-    await handle.close();
-  }
 }
 
 function assertSafePathSegment(segment: string): void {

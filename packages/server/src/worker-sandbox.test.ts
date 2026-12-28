@@ -14,7 +14,6 @@ import {
   executeSandboxedCommand,
   readdirInsideDirNoFollow,
   readRegularFileInsideDirNoFollow,
-  readRegularFileNoFollow,
   verifyToolAllowed,
   type HardenedSandboxLaunchPlan,
 } from './worker-sandbox.js';
@@ -224,34 +223,21 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
     }
   });
 
-  it('produces hardened gVisor runsc systrap OCI plans and ns-seccomp plans with UID drop and masked paths', async () => {
+  it('requires daemon socket for gvisor-runsc and produces hardened ns-seccomp plans with UID drop and masked paths', async () => {
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-plan-'));
     const keyDir = join(tempBase, 'ram-keys');
     const stagingDir = join(tempBase, 'staging');
     const workDir = join(tempBase, 'work');
     try {
-      let capturedRunsc: HardenedSandboxLaunchPlan | undefined;
-      const runscRes = await executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
-        profile: 'sharp',
-        backend: 'gvisor-runsc',
-        forbiddenPaths: [keyDir],
-        stagingDir: join(stagingDir, 'gvisor'),
-        readSysctl: () => '0\n',
-        binaryExists: p => p === '/usr/bin/runsc',
-        launcher: plan => {
-          capturedRunsc = plan;
-          return { executable: process.execPath, args: ['-e', 'console.log("mock-runsc")'], env: plan.env };
-        },
-      });
-      assert.equal(runscRes.isolationMode, 'gvisor-runsc');
-      assert.ok(capturedRunsc);
-      assert.ok(capturedRunsc!.args.includes('--platform=systrap'));
-      assert.ok(capturedRunsc!.args.includes('--network=none'));
-      assert.ok(capturedRunsc!.maskedPaths.includes(keyDir));
-      assert.equal((capturedRunsc!.ociConfig as { root: { readonly: boolean } }).root.readonly, true);
-      assert.equal(
-        (capturedRunsc!.ociConfig as { process: { noNewPrivileges: boolean } }).process.noNewPrivileges,
-        true,
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
+            profile: 'sharp',
+            backend: 'gvisor-runsc',
+            readSysctl: () => '0\n',
+            binaryExists: () => false,
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
       );
 
       let capturedNs: HardenedSandboxLaunchPlan | undefined;
@@ -278,46 +264,19 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
         capturedNs!.args.some(arg => arg.startsWith('--seccomp-filter=')),
         false,
       );
-      assert.equal(existsSync(join(stagingDir, 'gvisor')), false);
       assert.equal(existsSync(join(stagingDir, 'ns')), false);
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }
   });
 
-  it('readRegularFileNoFollow rejects symlinks, directories, and oversized files', async () => {
-    const tempBase = await mkdtemp(join(tmpdir(), 'enbox-nofollow-'));
-    try {
-      const regular = join(tempBase, 'ok.txt');
-      const link = join(tempBase, 'link.txt');
-      await writeFile(regular, 'hello');
-      await symlink(regular, link);
-
-      assert.equal((await readRegularFileNoFollow(regular, 10)).toString('utf8'), 'hello');
-      await assert.rejects(
-        () => readRegularFileNoFollow(regular, 4),
-        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW',
-      );
-      await assert.rejects(
-        () => readRegularFileNoFollow(link),
-        err => (err as NodeJS.ErrnoException).code === 'ELOOP',
-      );
-      await assert.rejects(
-        () => readRegularFileNoFollow(tempBase),
-        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_NOT_REGULAR',
-      );
-    } finally {
-      await rm(tempBase, { recursive: true, force: true });
-    }
-  });
-
-  it('readRegularFileInsideDirNoFollow and readdirInsideDirNoFollow block symlinked ancestor dirs and traversal', async () => {
+  it('readRegularFileInsideDirNoFollow and readdirInsideDirNoFollow block symlinked files, dirs, and traversal', async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'enbox-anc-work-'));
     const outsideDir = await mkdtemp(join(tmpdir(), 'enbox-anc-out-'));
     try {
-      await mkdir(join(workDir, 'outputs'), { recursive: true });
+      await mkdir(join(workDir, 'outputs', 'subdir'), { recursive: true });
       await writeFile(join(workDir, 'outputs', 'ok.txt'), 'safe');
-      await symlink(outsideDir, join(workDir, 'outputs', 'link.txt'));
+      await symlink(join(workDir, 'outputs', 'ok.txt'), join(workDir, 'outputs', 'link.txt'));
       await writeFile(join(outsideDir, 'secret.txt'), 'HOST_SECRET');
       await symlink(outsideDir, join(workDir, 'dist'));
 
@@ -329,6 +288,14 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       await assert.rejects(
         () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'ok.txt'], 2),
         err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'link.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'subdir']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_NOT_REGULAR',
       );
       await assert.rejects(
         () => readRegularFileInsideDirNoFollow(workDir, ['dist', 'secret.txt']),
