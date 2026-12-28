@@ -207,6 +207,14 @@ describe('PWA manifest, assets, and helpers', () => {
     });
     expect(bareIcon.action).toEqual({ kind: 'ignore' });
 
+    const nonRootPath = resolveExternalLaunchAction(new URL(`${origin}/chat`), {
+      fromLaunchQueue: false,
+      skippedInitialLaunch: true,
+      initialNormalizedUrl: `${origin}/`,
+      currentRelative: '/?view=search',
+    });
+    expect(nonRootPath.action).toEqual({ kind: 'navigate', relativeUrl: '/chat' });
+
     const sameView = resolveExternalLaunchAction(new URL(`${origin}/?view=activity`), {
       fromLaunchQueue: false,
       skippedInitialLaunch: true,

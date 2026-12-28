@@ -38,7 +38,7 @@ export function WorkspaceSection({
     setStopError('');
     try {
       await browserBackground.disable();
-      setStopMessage('Background work is stopped. It starts again the next time you send a request.');
+      setStopMessage('Background work is stopped. It starts again the next time you send a request or reload.');
       onStopped();
     } catch (error) {
       setStopError(errorText(error));

@@ -81,6 +81,9 @@ export default defineConfig({
           isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
           'favicon.svg',
           'icon-192.png',
+          'icon-512.png',
+          'icon-maskable-512.png',
+          'apple-touch-icon.png',
           'badge-96.png',
         ],
         globIgnores: [

@@ -211,7 +211,6 @@ class BrowserBackgroundClient {
   ): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
-    this.explicitlyStoppedOwner = undefined;
     if (this.pending?.owner === owner) {
       await this.pending.promise;
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
@@ -219,11 +218,16 @@ class BrowserBackgroundClient {
       return this.connect(requested, forceSync, access);
     }
     const previous = this.snapshot;
-    const gen = this.connectGeneration;
+    const gen = ++this.connectGeneration;
     const isCancelled = () => this.connectGeneration !== gen;
     const assertActive = () => {
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       if (isCancelled()) throw new Error('Background workspace connection was cancelled.');
+    };
+    const markReady = (modules: string[]) => {
+      if (this.explicitlyStoppedOwner === owner) this.explicitlyStoppedOwner = undefined;
+      this.checkedAt = Date.now();
+      this.publish({ owner, phase: 'ready', modules });
     };
     const promise = (async () => {
       const existingModules = this.snapshot.owner === owner ? this.snapshot.modules : [];
@@ -240,8 +244,7 @@ class BrowserBackgroundClient {
           if (isConfidentialMode()) {
             // In confidential mode, never hit plaintext /background/session, /machine/*, or /access.
             if (!forceSync && !requested.length && confidentialTransport.isSessionOpen(owner)) {
-              this.checkedAt = Date.now();
-              this.publish({ owner, phase: 'ready', modules: existingModules });
+              markReady(existingModules);
               return;
             }
             // First ensure local wallet grants for any requested collections.
@@ -320,8 +323,7 @@ class BrowserBackgroundClient {
             if (requested.some(module => !activeModules.includes(module))) {
               throw new Error('Some requested permissions weren’t approved in your wallet.');
             }
-            this.checkedAt = Date.now();
-            this.publish({ owner, phase: 'ready', modules: activeModules });
+            markReady(activeModules);
             return;
           }
           const ready = await backgroundApi<SessionStatus>('/session');
@@ -338,8 +340,7 @@ class BrowserBackgroundClient {
           ).filter((module): module is string => module !== undefined);
           assertActive();
           if (ready.ready && !missing.length && (!forceSync || requested.length > 0)) {
-            this.checkedAt = Date.now();
-            this.publish({ owner, phase: 'ready', modules: ready.modules });
+            markReady(ready.modules);
             return;
           }
           if (missing.length && !authorizedMissing) {
@@ -374,8 +375,7 @@ class BrowserBackgroundClient {
           assertActive();
           if (missing.some(module => !connected.modules?.includes(module)))
             throw new Error('Some requested permissions weren’t approved in your wallet.');
-          this.checkedAt = Date.now();
-          this.publish({ owner, phase: 'ready', modules: connected.modules ?? [] });
+          markReady(connected.modules ?? []);
           return;
         } catch (error) {
           if (
@@ -416,15 +416,16 @@ class BrowserBackgroundClient {
     const owner = browserData.getSnapshot().did;
     if (!owner) return;
     this.explicitlyStoppedOwner = owner;
-    this.connectGeneration++;
+    const gen = ++this.connectGeneration;
     if (this.pending?.owner === owner) this.pending = undefined;
     if (isConfidentialMode()) {
       await confidentialTransport.stopWorker(owner);
+      if (this.connectGeneration !== gen || browserData.getSnapshot().did !== owner) return;
       clearCachedWorkspaceUserKey(owner);
     } else {
       await backgroundApi('/session', { method: 'DELETE' });
+      if (this.connectGeneration !== gen || browserData.getSnapshot().did !== owner) return;
     }
-    if (browserData.getSnapshot().did !== owner) return;
     this.explicitlyStoppedOwner = owner;
     this.checkedAt = 0;
     this.publish({ owner, phase: 'idle', modules: [] });

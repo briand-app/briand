@@ -107,7 +107,8 @@ export function resolveExternalLaunchAction(
   }
   // Bare "/" from tapping the home-screen icon in focus-existing mode should
   // preserve the user's current chat or view rather than resetting navigation.
-  if (!target.search && !target.hash) {
+  const normalizedPath = target.pathname.replace(/\/+$/, '') || '/';
+  if (normalizedPath === '/' && !target.search && !target.hash) {
     return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
   }
   const nextRelative = target.pathname + target.search + target.hash;

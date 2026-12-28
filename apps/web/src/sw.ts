@@ -90,7 +90,7 @@ self.addEventListener('push', event => {
   // only display a generic wake ping so notifications carry zero private metadata.
   if (isConfidentialSw) {
     event.waitUntil(
-      Promise.allSettled([
+      Promise.all([
         setSwAppBadge(),
         self.registration.showNotification('Private Briand', {
           body: 'Open Private Briand to check your update.',
@@ -121,7 +121,7 @@ self.addEventListener('push', event => {
     if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
   }
   event.waitUntil(
-    Promise.allSettled([
+    Promise.all([
       setSwAppBadge(),
       self.registration.showNotification(title, {
         body,
@@ -138,28 +138,46 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   const targetUrl = resolveNotificationClickUrl(event.notification.data?.url, self.location.origin);
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
-      for (const client of clientList) {
-        if (new URL(client.url).origin === self.location.origin) {
+    (async () => {
+      const focusClient = async (client: WindowClient, allowPostMessage: boolean): Promise<boolean> => {
+        if (new URL(client.url).origin !== self.location.origin) return false;
+        const mode = resolveNotificationClickMode({
+          isConfidential: isConfidentialSw,
+          clientSupportsNavigate: 'navigate' in client,
+        });
+        if (mode === 'postMessage' && !allowPostMessage) return false;
+        try {
           await client.focus();
-          const mode = resolveNotificationClickMode({
-            isConfidential: isConfidentialSw,
-            clientSupportsNavigate: 'navigate' in client,
-          });
-          if (mode === 'postMessage') {
-            // Navigate in-place so tapping a wake notification keeps the live attested enclave session open.
-            client.postMessage({ type: 'briand:navigate', url: targetUrl });
-          } else if (mode === 'navigate') {
-            try {
-              await client.navigate(targetUrl);
-            } catch {
-              /* Ignore cross-state navigation errors. */
-            }
+        } catch {
+          return false;
+        }
+        if (mode === 'postMessage') {
+          // Navigate in-place so tapping a wake notification keeps the live attested enclave session open.
+          client.postMessage({ type: 'briand:navigate', url: targetUrl });
+        } else if (mode === 'navigate') {
+          try {
+            await client.navigate(targetUrl);
+          } catch {
+            /* Ignore cross-state navigation errors. */
           }
-          return;
+        }
+        return true;
+      };
+
+      const controlled = await self.clients.matchAll({ type: 'window', includeUncontrolled: false });
+      const triedIds = new Set<string>();
+      for (const client of controlled) {
+        triedIds.add(client.id);
+        if (await focusClient(client, true)) return;
+      }
+      if (!isConfidentialSw) {
+        const allClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of allClients) {
+          if (triedIds.has(client.id)) continue;
+          if (await focusClient(client, false)) return;
         }
       }
       return self.clients.openWindow(targetUrl);
-    }),
+    })(),
   );
 });
