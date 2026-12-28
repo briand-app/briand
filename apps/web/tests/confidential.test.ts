@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import AppLiveFrame, { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
@@ -3868,6 +3870,36 @@ describe('private static build headers & manifest', () => {
       origEncFetch.mockRestore();
       origIsOpen.mockRestore();
       clearCachedWorkspaceUserKey(owner);
+    }
+  });
+
+  it('fails closed in finalizePrivateStaticBuild when VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 is missing or malformed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'briand-priv-build-'));
+    const origPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+    const origAllow = process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+    try {
+      writeFileSync(
+        join(dir, 'manifest.webmanifest'),
+        JSON.stringify({ name: 'Briand', share_target: { action: '/share-target' } }),
+      );
+      delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+      delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
+
+      process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = 'not-a-sha256';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
+
+      process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
+        '0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6';
+      await finalizePrivateStaticBuild(dir);
+      const manifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8'));
+      expect('share_target' in manifest).toBe(false);
+    } finally {
+      if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+      else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
+      if (origAllow === undefined) delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+      else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
