@@ -322,18 +322,23 @@ export async function maybeThrowTinfoilEntitlementError(response: Response): Pro
   throw new EntitlementError(message, 402, resolvedCode);
 }
 
-function findEntitlementError(error: unknown): EntitlementError | undefined {
+function findErrorInCauseChain<T extends Error>(error: unknown, ctor: new (...args: never[]) => T): T | undefined {
   let cur: unknown = error;
   for (let depth = 0; depth < 6 && cur; depth += 1) {
-    if (cur instanceof EntitlementError) return cur;
+    if (cur instanceof ctor) return cur;
     cur = typeof cur === 'object' && 'cause' in cur ? (cur as { cause?: unknown }).cause : undefined;
   }
   return undefined;
 }
 
+function findEntitlementError(error: unknown): EntitlementError | undefined {
+  return findErrorInCauseChain(error, EntitlementError);
+}
+
 /** Maps any SDK or runtime error to a redacted `TinfoilEhbpError`. */
 export function redactTinfoilError(error: unknown, signal?: AbortSignal): TinfoilEhbpError {
-  if (error instanceof TinfoilEhbpError) return error;
+  const ehbp = findErrorInCauseChain(error, TinfoilEhbpError);
+  if (ehbp) return ehbp;
   if (signal?.aborted) {
     return new TinfoilEhbpError('TINFOIL_ABORTED', 408, false);
   }
