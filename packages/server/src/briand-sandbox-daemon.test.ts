@@ -913,3 +913,62 @@ test('briand-sandbox-daemon mounts /etc/fonts read-only for pdftoppm when presen
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('briand-sandbox-daemon screenshot profile configures Chromium IPC syscalls (including capset), roBinds, /dev/shm, and 512m /tmp without loosening other profiles', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-shot-profile-'));
+  const workDir = join(dir, 'work');
+  const roMods = join(dir, 'node_modules');
+  const roPkgs = join(dir, 'packages');
+  const rootfs = join(dir, 'rootfs');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(roMods, { recursive: true });
+  await mkdir(roPkgs, { recursive: true });
+  await mkdir(rootfs, { recursive: true });
+  try {
+    const validated = daemon.validateRequest(
+      {
+        profile: 'screenshot',
+        command: ['/usr/bin/node', '/deps/packages/server/src/microapps/screenshots/sandbox-runner.mjs'],
+        workDir,
+        roBinds: [
+          { source: roMods, destination: '/deps/node_modules' },
+          { source: roPkgs, destination: '/deps/packages' },
+        ],
+        timeoutMs: 90_000,
+        memoryLimitMb: 1536,
+        maxPids: 256,
+        maxOpenFiles: 2048,
+      },
+      {
+        enforceUserNs: false,
+        allowedWorkDirRoots: [dir],
+        allowedRoBindRoots: [roMods, roPkgs],
+      },
+    );
+    assert.equal(validated.ok, true);
+    if (validated.ok) {
+      assert.equal(validated.value.timeoutMs, 90_000);
+      assert.equal(validated.value.maxOpenFiles, 2048);
+      const oci = daemon.buildOciConfig(validated.value, rootfs);
+      const tmpMount = oci.mounts.find(m => m.destination === '/tmp');
+      const shmMount = oci.mounts.find(m => m.destination === '/dev/shm');
+      assert.ok(tmpMount?.options.includes('size=512m'));
+      assert.ok(shmMount?.options.includes('size=256m'));
+      const shotSyscalls = new Set(oci.linux.seccomp.syscalls[0]!.names);
+      assert.equal(shotSyscalls.has('socket'), true);
+      assert.equal(shotSyscalls.has('capset'), true);
+      assert.equal(shotSyscalls.has('memfd_create'), true);
+      assert.equal(shotSyscalls.has('ptrace'), false);
+    }
+
+    // Other profiles remain strictly socket-free and capset-free.
+    const runCodeSyscalls = new Set(daemon.allowedSyscallsFor('run_code'));
+    const pdftoppmSyscalls = new Set(daemon.allowedSyscallsFor('pdftoppm'));
+    assert.equal(runCodeSyscalls.has('socket'), false);
+    assert.equal(runCodeSyscalls.has('capset'), false);
+    assert.equal(pdftoppmSyscalls.has('socket'), false);
+    assert.equal(pdftoppmSyscalls.has('capset'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -10,7 +10,7 @@ import {
   RotateCw,
   Smartphone,
 } from 'lucide-react';
-import type { AppArtifact } from '@briand/shared/app-artifacts';
+import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { backgroundApi } from '../background-client';
 import { isConfidentialMode } from '../confidential/config';
@@ -85,77 +85,6 @@ function currentDocumentTheme(): 'light' | 'dark' {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
 
-export const PRIVATE_IFRAME_CSP =
-  "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none';";
-
-function escapeInlineClosingTag(source: string, tag: string): string {
-  return source.replace(new RegExp(`</${tag}`, 'gi'), `<\\/${tag}`);
-}
-
-/**
- * Builds an isolated opaque-origin `srcDoc` preview for `private.briand.app`.
- * Never references `*.on.briand.app` or `preview.on.briand.app`, disables DNS prefetch,
- * and enforces `connect-src 'none'` inside `sandbox="allow-scripts"`.
- */
-export function buildPrivatePreviewSrcDoc(artifact: LoadedDraftArtifact, theme: 'light' | 'dark'): string {
-  const safeCss = escapeInlineClosingTag(artifact.stylesCss ?? '', 'style');
-  const safeSourceJson = escapeInlineClosingTag(JSON.stringify(artifact.appJs ?? ''), 'script');
-  const safePayload = escapeInlineClosingTag(
-    JSON.stringify({
-      theme,
-      manifest: artifact.manifest ?? {},
-      modules: artifact.modules,
-      fixtures: artifact.fixtures,
-    }),
-    'script',
-  );
-  return [
-    '<!doctype html>',
-    `<html lang="en" data-theme="${theme}">`,
-    '<head>',
-    '<meta charset="utf-8" />',
-    `<meta http-equiv="Content-Security-Policy" content="${PRIVATE_IFRAME_CSP}" />`,
-    '<meta http-equiv="x-dns-prefetch-control" content="off" />',
-    '<meta name="referrer" content="no-referrer" />',
-    `<style>${safeCss}</style>`,
-    '</head>',
-    '<body>',
-    '<div id="app"></div>',
-    `<script id="briand-private-preview-data" type="application/json">${safePayload}</script>`,
-    `<script id="briand-private-preview-source" type="application/json">${safeSourceJson}</script>`,
-    '<script type="module">',
-    'const boot = JSON.parse(document.getElementById("briand-private-preview-data")?.textContent || "{}");',
-    'const appJs = JSON.parse(document.getElementById("briand-private-preview-source")?.textContent || "\\"\\"");',
-    'window.__BRIAND_PRIVATE_PREVIEW__ = boot;',
-    'window.addEventListener("message", ev => {',
-    '  if (ev.data && ev.data.type === "briand:preview-ready-ack" && ev.ports && ev.ports[0]) {',
-    '    window.__BRIAND_PREVIEW_PORT__ = ev.ports[0];',
-    '  }',
-    '  if (ev.data && ev.data.type === "briand:preview-theme") {',
-    '    document.documentElement.dataset.theme = ev.data.theme === "dark" ? "dark" : "light";',
-    '  }',
-    '});',
-    'let blobUrl;',
-    'try {',
-    '  blobUrl = URL.createObjectURL(new Blob([appJs], { type: "text/javascript" }));',
-    '  const mod = await import(blobUrl);',
-    '  if (typeof mod.mountEnboxApp !== "function") {',
-    '    throw new Error("Preview bundle does not export mountEnboxApp.");',
-    '  }',
-    '  await mod.mountEnboxApp(document.getElementById("app"), { ...boot, demo: true, demoSplash: false });',
-    '  parent.postMessage({ type: "briand:private-preview-mounted" }, "*");',
-    '} catch (err) {',
-    '  const message = err instanceof Error ? err.message : String(err);',
-    '  parent.postMessage({ type: "briand:private-preview-error", message }, "*");',
-    '} finally {',
-    '  if (blobUrl) URL.revokeObjectURL(blobUrl);',
-    '}',
-    '</script>',
-    '</body>',
-    '</html>',
-  ].join('\n');
-}
-
 interface LoadedDraftArtifact {
   key: string;
   appJs?: string;
@@ -163,6 +92,7 @@ interface LoadedDraftArtifact {
   manifest?: PersonalAppManifest;
   modules: unknown[];
   fixtures: Record<string, unknown>;
+  previews?: AppPreviewScreenshot[];
 }
 
 export default function AppLiveFrame({
@@ -186,6 +116,8 @@ export default function AppLiveFrame({
 
   const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [selectedShotId, setSelectedShotId] = useState<string>('');
+  const [zoomedShot, setZoomedShot] = useState(false);
   const [servicesOpen, setServicesOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [artifactAttempt, setArtifactAttempt] = useState(0);
@@ -201,11 +133,22 @@ export default function AppLiveFrame({
   const bootSentRef = useRef(false);
 
   const currentArtifact = artifact?.key === artifactKey ? artifact : undefined;
+  const allPreviews = currentArtifact?.previews ?? [];
+  const viewportPreviews = useMemo(() => {
+    const matching = allPreviews.filter(item => item.viewport === viewport);
+    return matching.length > 0 ? matching : allPreviews;
+  }, [allPreviews, viewport]);
+  const activeShot = useMemo(
+    () => viewportPreviews.find(item => item.id === selectedShotId) ?? viewportPreviews[0],
+    [viewportPreviews, selectedShotId],
+  );
 
   // Reset modes cleanly when switching to a different app or version.
   useEffect(() => {
     setDataMode(isPublishedLive ? 'live' : 'sample');
     setViewport('desktop');
+    setSelectedShotId('');
+    setZoomedShot(false);
     setServicesOpen(false);
     setArtifactLoading(false);
     setArtifactError('');
@@ -214,10 +157,9 @@ export default function AppLiveFrame({
     bootSentRef.current = false;
   }, [artifactKey, isPublishedLive]);
 
-  // Load full artifact directly for draft live sandboxing (no ?preview=1 static gallery fallback).
-  // Confidential mode does not mount draft iframes under PRIVATE_WEB_CSP, so skip artifact loading.
+  // Load artifact for standard draft live sandboxing OR confidential static desktop/mobile screenshot review.
   useEffect(() => {
-    if (isPublishedLive || isConfidentialDraft) {
+    if (!confidentialMode && isPublishedLive) {
       setArtifactLoading(false);
       return;
     }
@@ -245,10 +187,11 @@ export default function AppLiveFrame({
           manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
           modules: parseJsonSafe<unknown[]>(readText('modules.json'), []),
           fixtures: parseJsonSafe<Record<string, unknown>>(readText('fixtures.json'), {}),
+          previews: res.previews,
         };
         setArtifact(loaded);
         setArtifactLoading(false);
-        if (!loaded.appJs) {
+        if (!confidentialMode && !loaded.appJs) {
           setSandboxError('This version does not contain an interactive bundle.');
           setSandboxState('error');
         }
@@ -257,13 +200,13 @@ export default function AppLiveFrame({
         if (disposed) return;
         setArtifactError(errorText(err));
         setArtifactLoading(false);
-        setSandboxState('error');
+        if (!confidentialMode) setSandboxState('error');
       });
     return () => {
       disposed = true;
       setArtifactLoading(false);
     };
-  }, [appId, versionId, artifactKey, isPublishedLive, isConfidentialDraft, currentArtifact, artifactAttempt]);
+  }, [appId, versionId, artifactKey, isPublishedLive, confidentialMode, currentArtifact, artifactAttempt]);
 
   const sendThemeToSandbox = useCallback(() => {
     if (confidentialMode) return;
@@ -376,7 +319,7 @@ export default function AppLiveFrame({
 
   const handleReload = () => {
     setSandboxError('');
-    if (!isPublishedLive && (!currentArtifact?.appJs || artifactError)) {
+    if (confidentialMode || (!isPublishedLive && (!currentArtifact?.appJs || artifactError))) {
       setArtifact(undefined);
       setArtifactError('');
       setArtifactAttempt(n => n + 1);
@@ -388,10 +331,10 @@ export default function AppLiveFrame({
     embedPublishedIframe && safeUrl ? (dataMode === 'sample' ? `${safeUrl}/?demo=1` : `${safeUrl}/`) : undefined;
   const externalSources = currentArtifact?.manifest?.dataSources ?? [];
   const isSplit = layout === 'split';
-  const showModalViewport = layout === 'modal';
+  const showViewportToggle = confidentialMode || layout === 'modal';
   const missingBundleError =
     !isPublishedLive &&
-    !isConfidentialDraft &&
+    !confidentialMode &&
     !artifactLoading &&
     !artifactError &&
     !currentArtifact?.appJs &&
@@ -401,7 +344,7 @@ export default function AppLiveFrame({
     <div className={`app-live-frame is-${layout}`}>
       <div className="app-live-toolbar" role="toolbar" aria-label={`${appName} preview controls`}>
         <div className="app-live-group">
-          {isPublishedLive ? (
+          {!confidentialMode && isPublishedLive ? (
             <div className="segmented" role="group" aria-label="Data source">
               <button
                 type="button"
@@ -421,7 +364,9 @@ export default function AppLiveFrame({
               </button>
             </div>
           ) : (
-            <span className="pill muted app-live-draft-pill">Sample data (draft)</span>
+            <span className="pill muted app-live-draft-pill">
+              {confidentialMode ? 'Sample data screenshots' : 'Sample data (draft)'}
+            </span>
           )}
           {externalSources.length > 0 && (
             <button
@@ -437,15 +382,18 @@ export default function AppLiveFrame({
           )}
         </div>
         <div className="app-live-group">
-          {showModalViewport && (
+          {showViewportToggle && (
             <div className="segmented is-icons" role="group" aria-label="Viewport size">
               <button
                 type="button"
                 className={viewport === 'desktop' ? 'is-active' : undefined}
                 aria-pressed={viewport === 'desktop'}
                 aria-label="Desktop width"
-                title="Desktop width"
-                onClick={() => setViewport('desktop')}
+                title="Desktop (1280×800)"
+                onClick={() => {
+                  setViewport('desktop');
+                  setZoomedShot(false);
+                }}
               >
                 <Monitor size={13} aria-hidden="true" />
               </button>
@@ -454,24 +402,25 @@ export default function AppLiveFrame({
                 className={viewport === 'mobile' ? 'is-active' : undefined}
                 aria-pressed={viewport === 'mobile'}
                 aria-label="Mobile width"
-                title="Mobile width"
-                onClick={() => setViewport('mobile')}
+                title="Mobile (390×844)"
+                onClick={() => {
+                  setViewport('mobile');
+                  setZoomedShot(false);
+                }}
               >
                 <Smartphone size={13} aria-hidden="true" />
               </button>
             </div>
           )}
-          {!isConfidentialDraft && (
-            <button
-              type="button"
-              className="icon-button small"
-              aria-label="Reload preview"
-              title="Reload preview"
-              onClick={handleReload}
-            >
-              <RotateCw size={14} aria-hidden="true" />
-            </button>
-          )}
+          <button
+            type="button"
+            className="icon-button small"
+            aria-label="Reload preview"
+            title="Reload preview"
+            onClick={handleReload}
+          >
+            <RotateCw size={14} aria-hidden="true" />
+          </button>
           {isSplit && onEdit && (
             <button type="button" className="text-button" onClick={onEdit} title="Edit app">
               <Pencil size={13} aria-hidden="true" /> Edit
@@ -508,7 +457,7 @@ export default function AppLiveFrame({
         </div>
       )}
 
-      <div className={`app-live-stage is-${isSplit ? 'desktop' : viewport}`}>
+      <div className={`app-live-stage is-${confidentialMode ? viewport : isSplit ? 'desktop' : viewport}`}>
         {embedPublishedIframe && publishedFrameSrc ? (
           <iframe
             key={`${publishedFrameSrc}:${reloadNonce}`}
@@ -518,24 +467,91 @@ export default function AppLiveFrame({
             referrerPolicy="strict-origin"
             title={`${appName} (${dataMode === 'sample' ? 'sample data' : 'live data'})`}
           />
-        ) : confidentialMode && isPublishedLive && safeUrl ? (
-          <div className="private-published-card" data-testid="private-published-external-only">
-            <LockKeyhole size={22} aria-hidden="true" />
-            <p>
-              Published apps run on a separate origin outside <code>private.briand.app</code> and are never embedded
-              here.
-            </p>
-            <a className="button primary" href={safeUrl} target="_blank" rel="noopener noreferrer">
-              Open published app in new tab <ExternalLink size={14} />
-            </a>
-          </div>
-        ) : isConfidentialDraft ? (
-          <div className="private-published-card" role="status" data-testid="private-draft-preview-notice">
-            <LockKeyhole size={22} aria-hidden="true" />
-            <p>
-              Interactive app draft previews aren&apos;t available in Private Briand yet — isolated app sandboxing is
-              coming in a future update.
-            </p>
+        ) : confidentialMode ? (
+          <div className="app-screenshot-gallery" data-testid="private-screenshot-gallery">
+            {isPublishedLive && safeUrl && (
+              <div className="app-screenshot-published-bar" data-testid="private-published-external-only">
+                <span>
+                  <LockKeyhole size={14} aria-hidden="true" /> Published apps run on a separate origin outside{' '}
+                  <code>private.briand.app</code>.
+                </span>
+                <a className="button small primary" href={safeUrl} target="_blank" rel="noopener noreferrer">
+                  Open published app <ExternalLink size={13} aria-hidden="true" />
+                </a>
+              </div>
+            )}
+            {artifactLoading && !artifactError ? (
+              <div className="app-live-overlay" role="status">
+                <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                <span>Loading desktop &amp; mobile screenshots…</span>
+              </div>
+            ) : artifactError ? (
+              <div className="app-live-overlay is-error" role="alert">
+                <AlertTriangle size={18} aria-hidden="true" />
+                <span>{artifactError}</span>
+                <button type="button" className="text-button" onClick={handleReload}>
+                  Retry
+                </button>
+              </div>
+            ) : activeShot ? (
+              <>
+                {viewportPreviews.length > 1 && (
+                  <div className="app-screenshot-tabs" role="tablist" aria-label="Captured app screens">
+                    {viewportPreviews.map(shot => (
+                      <button
+                        key={shot.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={shot.id === activeShot.id}
+                        className={`chip${shot.id === activeShot.id ? ' active' : ''}`}
+                        onClick={() => {
+                          setSelectedShotId(shot.id);
+                          setZoomedShot(false);
+                        }}
+                      >
+                        {shot.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <figure className={`app-screenshot-figure is-${activeShot.viewport}${zoomedShot ? ' is-zoomed' : ''}`}>
+                  <button
+                    type="button"
+                    className="app-screenshot-img-btn"
+                    aria-label={zoomedShot ? 'Shrink screenshot' : `Expand ${activeShot.label} screenshot`}
+                    onClick={() => setZoomedShot(z => !z)}
+                  >
+                    <img
+                      src={`data:${activeShot.mimeType};base64,${activeShot.dataBase64}`}
+                      alt={`${appName} — ${activeShot.label} (${activeShot.viewport}, sample dummy data)`}
+                      width={activeShot.width}
+                      height={activeShot.height}
+                    />
+                  </button>
+                  <figcaption className="app-screenshot-caption">
+                    <span>
+                      <strong>{activeShot.label}</strong> · {activeShot.viewport === 'desktop' ? 'Desktop' : 'Mobile'} (
+                      {activeShot.width}×{activeShot.height})
+                    </span>
+                    <span className="muted">
+                      Screen {viewportPreviews.findIndex(s => s.id === activeShot.id) + 1} of {viewportPreviews.length}{' '}
+                      · Sample dummy data (no personal records)
+                    </span>
+                  </figcaption>
+                </figure>
+              </>
+            ) : (
+              <div className="private-published-card" role="status" data-testid="private-screenshots-empty">
+                <LockKeyhole size={22} aria-hidden="true" />
+                <p>
+                  No desktop or mobile screenshots were stored for this version yet. Rebuild or refresh to capture
+                  sample-data previews of all screens.
+                </p>
+                <button type="button" className="button small secondary" onClick={handleReload}>
+                  Retry
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <>

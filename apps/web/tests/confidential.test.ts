@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import AppLiveFrame, { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
+import AppLiveFrame from '../src/apps/AppLiveFrame';
 import { ChangeStream } from '../src/change-stream';
 import * as apiModule from '../src/api';
 import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
@@ -2674,35 +2674,6 @@ describe('private static build headers & manifest', () => {
     expect(manifest.name).toBe('Private Briand');
   });
 
-  it('builds private AppLiveFrame srcDoc with connect-src none, x-dns-prefetch-control off, and escaped tags', () => {
-    expect(PRIVATE_IFRAME_CSP).toContain("connect-src 'none'");
-    expect(PRIVATE_IFRAME_CSP).toContain("frame-src 'none'");
-    expect(PRIVATE_IFRAME_CSP).toContain("form-action 'none'");
-    const html = buildPrivatePreviewSrcDoc(
-      {
-        key: 'app1:v1',
-        appJs: 'console.log("</script>");',
-        stylesCss: 'body {} </style><script>alert(1)</script>',
-        modules: [],
-        fixtures: { note: '</script>' },
-      },
-      'dark',
-    );
-    expect(html).toContain('http-equiv="x-dns-prefetch-control" content="off"');
-    expect(html).toContain('name="referrer" content="no-referrer"');
-    expect(html).toContain("connect-src 'none'");
-    expect(html).not.toContain('.on.briand.app');
-    expect(html).not.toContain('</script><script>alert(1)</script>');
-    expect(html).toContain('<\\/script>');
-    expect(html).toContain('<\\/style>');
-    expect(html).toContain('<div id="app">');
-    expect(html).toContain('id="briand-private-preview-source"');
-    expect(html).toContain('<script type="module">');
-    expect(html).toContain('mountEnboxApp');
-    expect(html).toContain('URL.revokeObjectURL');
-    expect(html).toContain('briand:private-preview-error');
-  });
-
   it('strips X-Enbox-Owner case-insensitively on /v1/* relay requests', async () => {
     setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
@@ -3149,21 +3120,35 @@ describe('private static build headers & manifest', () => {
     expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(false);
   });
 
-  it('renders inline notice without mounting a draft iframe in confidential AppLiveFrame', () => {
+  it('renders static desktop/mobile screenshot gallery without mounting any iframe in confidential AppLiveFrame', () => {
     setConfidentialModeForTesting(true);
-    const html = renderToStaticMarkup(
+    const draftHtml = renderToStaticMarkup(
       createElement(AppLiveFrame, {
         appId: 'app-draft-1',
         versionId: 'v1',
         appName: 'Budget Tracker',
       }),
     );
-    expect(html).not.toContain('<iframe');
-    expect(html).toContain('data-testid="private-draft-preview-notice"');
-    expect(html).toContain('role="status"');
-    expect(html).toContain(
-      'Interactive app draft previews aren&#x27;t available in Private Briand yet — isolated app sandboxing is coming in a future update.',
+    expect(draftHtml).not.toContain('<iframe');
+    expect(draftHtml).toContain('data-testid="private-screenshot-gallery"');
+    expect(draftHtml).toContain('Sample data screenshots');
+    expect(draftHtml).toContain('aria-label="Desktop width"');
+    expect(draftHtml).toContain('aria-label="Mobile width"');
+    expect(draftHtml).not.toContain('My data');
+
+    const publishedHtml = renderToStaticMarkup(
+      createElement(AppLiveFrame, {
+        appId: 'app-pub-1',
+        versionId: 'v2',
+        appName: 'Budget Tracker',
+        publishedUrl: 'https://budget-tracker.on.briand.app',
+        versionIsPublished: true,
+      }),
     );
+    expect(publishedHtml).not.toContain('<iframe');
+    expect(publishedHtml).toContain('data-testid="private-screenshot-gallery"');
+    expect(publishedHtml).toContain('data-testid="private-published-external-only"');
+    expect(publishedHtml).not.toContain('My data');
   });
 
   it('guards superseded verificationStore publishes and aborts in-flight handshake sockets on close', async () => {

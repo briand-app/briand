@@ -126,7 +126,29 @@ export class MicroAppService {
   async artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact> {
     const version = (await this.versions(owner, appId)).find(item => item.versionId === versionId);
     if (!version) throw new JobExecutionError('APP_VERSION_NOT_FOUND', 'App version not found.', false);
-    const artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'read', appId, versionId });
+    let artifact: AppArtifact;
+    try {
+      artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'read', appId, versionId });
+    } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      if (code !== 'APP_ARTIFACT_NOT_FOUND' || !version.source) throw err;
+      const directory = await this.workspace.capture.directory(owner);
+      const modules = collectRuntimeModuleBundles(
+        version.manifest.bindings.map(binding => binding.module),
+        directory,
+        { fallbackFiles: true },
+      );
+      artifact = await this.workspace.coordinator.appArtifact(owner, {
+        operation: 'build',
+        package: {
+          manifest: version.manifest,
+          modules,
+          source: version.source,
+          requireWalletUi: true,
+          fixtureDate: version.createdAt.slice(0, 10),
+        },
+      });
+    }
     if (artifact.digest !== version.artifactDigest)
       throw new JobExecutionError('APP_ARTIFACT_MISMATCH', 'The app artifact does not match its DWN version.', false);
     return artifact;

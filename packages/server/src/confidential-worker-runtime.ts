@@ -1,4 +1,5 @@
 import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { isTerminalJob } from '@briand/shared/background-jobs';
@@ -77,6 +78,7 @@ import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
 import type { MemorySemanticIndex } from './memory-embeddings.js';
+import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { GuardedInferenceProvider, isGuardedInference } from './policy.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { createWebFetchTool } from './web-fetch.js';
@@ -619,6 +621,7 @@ export class ConfidentialWorkerRuntime {
 
   private relayClient?: ConfidentialRelayClient;
   private queueClient?: ConfidentialQueueClient;
+  private microappArtifactsDir?: string;
   private workerProxyToken?: string;
   private proxyBaseUrl?: string;
   private braveApiKey?: string;
@@ -1943,10 +1946,17 @@ export class ConfidentialWorkerRuntime {
     this.isUnattendedWake = unattended;
     this.dwnBackend = backend;
 
+    this.microappArtifactsDir = join(tmpdir(), 'briand-microapps', this.sessionId);
+    const artifactStore = new MicroAppArtifactStore({
+      rootDir: this.microappArtifactsDir,
+      capturePreviews: true,
+      now: this.nowMs,
+    });
     this.coordinator = new ConfidentialWorkerCoordinator({
       ownerDid: this.ownerDid,
       pollMs: this.options.pollMs ?? 50,
       now: this.nowMs,
+      artifactStore,
       supportsPreparedCheckpoint: Boolean(this.dwnBackend.supportsPreparedCheckpoint),
       executeDwn: (op, assertActive, hooks) => this.dwnBackend!.execute(op, assertActive, hooks),
       onBeforeDwnWrite: state => this.persistEncryptedCheckpoint(state),
@@ -2655,6 +2665,10 @@ export class ConfidentialWorkerRuntime {
     this.relayClient?.close(reason);
 
     await rm(this.options.workDir, { recursive: true, force: true }).catch(() => {});
+    if (this.microappArtifactsDir) {
+      await rm(this.microappArtifactsDir, { recursive: true, force: true }).catch(() => {});
+      this.microappArtifactsDir = undefined;
+    }
     this.audit('shutdown_complete', { reason });
     await this.options.poweroff?.(reason);
   }

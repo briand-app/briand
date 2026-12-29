@@ -7,6 +7,20 @@ export const MAX_APP_BUILD_BYTES = 4 * 1024 * 1024;
 
 type AppVerificationStatus = 'verified' | 'failed' | 'unavailable' | 'skipped';
 
+export interface AppPreviewScreenshot {
+  id: string;
+  label: string;
+  viewport: 'desktop' | 'mobile';
+  width: number;
+  height: number;
+  mimeType: 'image/jpeg';
+  dataBase64: string;
+}
+
+export const MAX_APP_PREVIEW_SCREENSHOTS = 12;
+export const MAX_APP_PREVIEW_IMAGE_BYTES = 512 * 1024;
+export const MAX_APP_PREVIEW_TOTAL_BASE64_CHARS = 3_600_000;
+
 export interface AppVerificationSummary {
   status: AppVerificationStatus;
   structuralPassed: boolean;
@@ -61,6 +75,34 @@ export function sanitizeAppVerificationSummary(raw: unknown): AppVerificationSum
   };
 }
 
+/** Sanitize and bound captured desktop/mobile preview screenshots crossing worker/RPC boundaries. */
+export function sanitizeAppPreviewScreenshots(raw: unknown): AppPreviewScreenshot[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: AppPreviewScreenshot[] = [];
+  const seenIds = new Set<string>();
+  let totalBase64 = 0;
+  for (const item of raw) {
+    if (out.length >= MAX_APP_PREVIEW_SCREENSHOTS) break;
+    if (!isRecord(item)) continue;
+    const id = sanitizeShortText(item.id, 48);
+    const label = sanitizeShortText(item.label, 64);
+    const viewport = item.viewport === 'desktop' || item.viewport === 'mobile' ? item.viewport : undefined;
+    const width = typeof item.width === 'number' && Number.isFinite(item.width) ? Math.round(item.width) : 0;
+    const height = typeof item.height === 'number' && Number.isFinite(item.height) ? Math.round(item.height) : 0;
+    const mimeType = item.mimeType === 'image/jpeg' ? 'image/jpeg' : undefined;
+    const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.trim() : '';
+    if (!id || !label || !viewport || !mimeType || width <= 0 || height <= 0 || !dataBase64) continue;
+    if (seenIds.has(id) || !/^[A-Za-z0-9+/=]+$/.test(dataBase64)) continue;
+    const estimatedBytes = Math.floor((dataBase64.length * 3) / 4);
+    if (estimatedBytes > MAX_APP_PREVIEW_IMAGE_BYTES) continue;
+    if (totalBase64 + dataBase64.length > MAX_APP_PREVIEW_TOTAL_BASE64_CHARS) break;
+    seenIds.add(id);
+    totalBase64 += dataBase64.length;
+    out.push({ id, label, viewport, width, height, mimeType, dataBase64 });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * Affirmative verification check shared by artifact caches, remote builder validation,
  * automatic build follow-ups, and manual/connector publication gates.
@@ -105,4 +147,6 @@ export interface AppArtifact {
   files: Array<{ path: string; sha256: string; size: number; data: string }>;
   /** Explicit verification summary kept outside `files` and `digest`. */
   verification?: AppVerificationSummary;
+  /** Desktop + mobile dummy-data preview screenshots kept outside `files` and `digest`. */
+  previews?: AppPreviewScreenshot[];
 }

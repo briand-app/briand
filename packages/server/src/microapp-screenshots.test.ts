@@ -128,7 +128,9 @@ test('MicroAppArtifactStore runs desktop, mobile, interactive view, and connect-
     assert.equal(plain.verification?.status, 'skipped');
     assert.equal(verified.digest, plain.digest);
     assert.equal(verified.versionId, plain.versionId);
-    assert.equal('previews' in verified, false);
+    assert.ok(Array.isArray(verified.previews) && verified.previews.length >= 4);
+    assert.ok(verified.previews.some(p => p.viewport === 'desktop'));
+    assert.ok(verified.previews.some(p => p.viewport === 'mobile'));
     assert.equal(verified.verification?.status, 'verified');
     assert.equal(verified.verification?.structuralPassed, true);
     assert.deepEqual(verified.verification?.requiredViews, [
@@ -140,6 +142,7 @@ test('MicroAppArtifactStore runs desktop, mobile, interactive view, and connect-
     const persisted = await verifiedStore.read(verified.appId, verified.versionId);
     assert.equal(persisted.digest, plain.digest);
     assert.deepEqual(persisted.verification, verified.verification);
+    assert.deepEqual(persisted.previews, verified.previews);
   });
 });
 
@@ -661,5 +664,40 @@ export default function App() {
       await closeWithTimeout(() => browser.close(), 5_000);
       await closeDistServer(srv.server);
     }
+  });
+});
+
+test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG screenshots across all views and preserves digest', async () => {
+  await withTempDir('briand-full-shots-', async baseDir => {
+    const plainStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'plain'), capturePreviews: false });
+    const shotStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), capturePreviews: true });
+    const pkg = createMapTabsBuildPackage({ appId: 'app-all-screens-shots', requireWalletUi: true });
+
+    const plain = await plainStore.build(pkg);
+    const built = await shotStore.build(pkg);
+
+    assert.equal(built.digest, plain.digest);
+    assert.equal(built.verification?.status, 'verified');
+    assert.ok(built.previews && built.previews.length >= 6, `expected >=6 previews, got ${built.previews?.length}`);
+
+    const ids = new Set(built.previews.map(p => p.id));
+    assert.ok(ids.has('desktop-overview'));
+    assert.ok(ids.has('mobile-overview'));
+    assert.ok(ids.has('desktop-view-1'));
+    assert.ok(ids.has('mobile-view-1'));
+    assert.ok(ids.has('desktop-connect'));
+    assert.ok(ids.has('mobile-connect'));
+
+    for (const shot of built.previews) {
+      assert.equal(shot.mimeType, 'image/jpeg');
+      const raw = Buffer.from(shot.dataBase64, 'base64');
+      assert.equal(raw[0], 0xff);
+      assert.equal(raw[1], 0xd8);
+      assert.ok(raw.byteLength > 1000);
+    }
+
+    // Persisted artifact round-trips previews cleanly via read().
+    const loaded = await shotStore.read(built.appId, built.versionId);
+    assert.equal(loaded.previews?.length, built.previews.length);
   });
 });

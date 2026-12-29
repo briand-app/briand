@@ -23,7 +23,9 @@ const ALLOWED_WORKDIR_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_ROOTS || '/tmp
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
-const ALLOWED_RO_BIND_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_RO_ROOTS || '/opt/briand-worker/node_modules')
+const ALLOWED_RO_BIND_ROOTS = (
+  process.env.BRIAND_SANDBOX_ALLOWED_RO_ROOTS || '/opt/briand-worker/node_modules,/opt/briand-worker/packages'
+)
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
@@ -67,12 +69,23 @@ const BASE_SAFE_SYSCALLS = [
   'sigaction', 'fadvise64', 'getsockopt', 'getsockname', 'socketpair',
 ];
 
+const CHROMIUM_IPC_SYSCALLS = [
+  'socket', 'connect', 'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom',
+  'sendmsg', 'recvmsg', 'setsockopt', 'shutdown', 'getpeername',
+  'memfd_create', 'mremap', 'mincore', 'fallocate', 'msync',
+  'timerfd_create', 'timerfd_settime', 'inotify_init1', 'inotify_add_watch',
+  'capget', 'capset', 'umask', 'getpriority', 'setpriority', 'sched_get_priority_min', 'sched_get_priority_max',
+  'clone3', 'tkill', 'tgkill', 'fork', 'vfork', 'waitid', 'statfs', 'fstatfs',
+  'signalfd4', 'pread64', 'pwrite64', 'flock', 'fsync', 'fdatasync',
+];
+
 const PROFILE_EXTRA_SYSCALLS = {
   run_code: ['clone3', 'tkill', 'tgkill'],
   build_mjs: ['clone3', 'tkill', 'tgkill', 'vfork', 'fork'],
   pdftoppm: ['clone3', 'tkill', 'tgkill'],
   ffmpeg: ['clone3', 'tkill', 'tgkill', 'futex_waitv'],
   sharp: ['clone3', 'tkill', 'tgkill'],
+  screenshot: CHROMIUM_IPC_SYSCALLS,
 };
 
 const PROFILE_ALLOWED_BINARIES = {
@@ -81,6 +94,7 @@ const PROFILE_ALLOWED_BINARIES = {
   pdftoppm: ['pdftoppm'],
   ffmpeg: ['ffmpeg', 'ffprobe'],
   sharp: ['node', 'bun'],
+  screenshot: ['node', 'bun'],
 };
 
 function logEvent(event, code, profile) {
@@ -136,8 +150,12 @@ function safeRealpath(target) {
 
 function allowedSyscallsFor(profile) {
   const extra = PROFILE_EXTRA_SYSCALLS[profile] || [];
+  // `screenshot` runs headless Chromium strictly inside `PrivateNetwork=yes` + `runsc --network=none`,
+  // where local loopback / AF_UNIX Mojo IPC sockets have zero external network egress.
+  const localSocketAllowed = profile === 'screenshot';
+  const localSocketSet = new Set(['socket', 'connect', 'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom']);
   return [...new Set([...BASE_SAFE_SYSCALLS, ...extra])]
-    .filter(name => !ALWAYS_BLOCKED_SYSCALLS.has(name))
+    .filter(name => !ALWAYS_BLOCKED_SYSCALLS.has(name) || (localSocketAllowed && localSocketSet.has(name)))
     .sort();
 }
 
@@ -212,8 +230,8 @@ function validateRequest(raw, options = {}) {
     if (!Array.isArray(raw.roBinds) || raw.roBinds.length > 2) {
       return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBinds must be an array of at most 2 entries.' };
     }
-    if (raw.roBinds.length > 0 && profile !== 'build_mjs') {
-      return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBinds only permitted for build_mjs.' };
+    if (raw.roBinds.length > 0 && profile !== 'build_mjs' && profile !== 'screenshot') {
+      return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBinds only permitted for build_mjs and screenshot.' };
     }
     const allowedRoRoots = (options.allowedRoBindRoots || ALLOWED_RO_BIND_ROOTS)
       .map(safeRealpath)
@@ -248,6 +266,7 @@ function validateRequest(raw, options = {}) {
     return Math.max(min, Math.min(max, Math.floor(val)));
   };
 
+  const isScreenshot = profile === 'screenshot';
   return {
     ok: true,
     value: {
@@ -258,12 +277,12 @@ function validateRequest(raw, options = {}) {
       workUid: workStat.uid,
       workGid: workStat.gid,
       roBinds,
-      timeoutMs: clampInt(raw.timeoutMs, 10_000, 100, 60_000),
+      timeoutMs: clampInt(raw.timeoutMs, isScreenshot ? 90_000 : 10_000, 100, isScreenshot ? 120_000 : 60_000),
       maxOutputBytes: clampInt(raw.maxOutputBytes, 32_768, 1024, 131_072),
       strictMaxOutput: Boolean(raw.strictMaxOutput),
-      memoryLimitMb: clampInt(raw.memoryLimitMb, 512, 64, 2048),
-      maxPids: clampInt(raw.maxPids, 64, 8, 256),
-      maxOpenFiles: clampInt(raw.maxOpenFiles, 256, 32, 1024),
+      memoryLimitMb: clampInt(raw.memoryLimitMb, isScreenshot ? 1536 : 512, 64, 2048),
+      maxPids: clampInt(raw.maxPids, isScreenshot ? 256 : 64, 8, isScreenshot ? 512 : 256),
+      maxOpenFiles: clampInt(raw.maxOpenFiles, isScreenshot ? 1024 : 256, 32, isScreenshot ? 4096 : 1024),
       maxFileSizeMb: clampInt(raw.maxFileSizeMb, 64, 4, 256),
     },
   };
@@ -372,12 +391,27 @@ function removeWorkTreeFd(dirFd) {
 }
 
 function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
+  const isScreenshot = req.profile === 'screenshot';
   const mounts = [
     { destination: '/proc', type: 'proc', source: 'proc', options: ['nosuid', 'noexec', 'nodev'] },
-    { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
+    {
+      destination: '/tmp',
+      type: 'tmpfs',
+      source: 'tmpfs',
+      options: ['nosuid', 'nodev', 'noexec', `size=${isScreenshot ? '512m' : '128m'}`],
+    },
     { destination: '/work', type: 'bind', source: workSource, options: ['rbind', 'nosuid', 'nodev', 'noexec'] },
   ];
-  if (req.profile === 'pdftoppm') {
+  if (isScreenshot) {
+    fs.mkdirSync(path.join(rootfsDir, 'dev', 'shm'), { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: '/dev/shm',
+      type: 'tmpfs',
+      source: 'tmpfs',
+      options: ['nosuid', 'nodev', 'noexec', 'size=256m'],
+    });
+  }
+  if (isScreenshot || req.profile === 'pdftoppm') {
     for (const fontDir of ['/etc/fonts', '/var/cache/fontconfig']) {
       if (!fs.existsSync(fontDir)) continue;
       fs.mkdirSync(path.join(rootfsDir, fontDir.slice(1)), { recursive: true, mode: 0o755 });
@@ -430,7 +464,16 @@ function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
       terminal: false,
       user: { uid: SANDBOX_UID, gid: SANDBOX_GID },
       args: req.command,
-      env: ['HOME=/work', 'TMPDIR=/tmp', 'XDG_CACHE_HOME=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
+      env: isScreenshot
+        ? [
+            'HOME=/work',
+            'TMPDIR=/tmp',
+            'XDG_CACHE_HOME=/tmp',
+            'XDG_CONFIG_HOME=/tmp',
+            'PATH=/usr/local/bin:/usr/bin:/bin',
+            `ENBOX_SCREENSHOT_CHROMIUM=${process.env.ENBOX_SCREENSHOT_CHROMIUM || '/usr/lib/briand-chromium/chrome-headless-shell'}`,
+          ]
+        : ['HOME=/work', 'TMPDIR=/tmp', 'XDG_CACHE_HOME=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
       cwd: '/work',
       noNewPrivileges: true,
       capabilities: { bounding: [], effective: [], inheritable: [], permitted: [], ambient: [] },

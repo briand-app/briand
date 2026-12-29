@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Cid } from '@enbox/dwn-sdk-js';
+import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { getBackgroundDataOperationMeta } from '@briand/shared/background-data';
 import { canonicalJson } from '@briand/shared/record-schema';
@@ -8,6 +9,7 @@ import { BackgroundJobLedger, type LedgerStateChangeListener } from './backgroun
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { CheckpointOutboxState } from './confidential-contracts.js';
 import { ConfidentialSecurityError } from './confidential-contracts.js';
+import type { MicroAppArtifactStore } from './microapp-artifacts.js';
 
 export interface ConfidentialCoordinatorOptions {
   /** Strictly bound to ONE owner DID established by the verified delegate. */
@@ -38,6 +40,8 @@ export interface ConfidentialCoordinatorOptions {
   ledgerSecret?: Buffer;
   /** Optional poll interval for the in-RAM job runner (ms). */
   pollMs?: number;
+  /** Optional sandboxed in-RAM microapp artifact store for confidential builds & screenshots. */
+  artifactStore?: MicroAppArtifactStore;
 }
 
 /**
@@ -246,20 +250,37 @@ export class ConfidentialWorkerCoordinator {
     return isMutating ? this.withJobWriteLock(jobId, runOperation) : runOperation();
   }
 
-  async appArtifact(): Promise<never> {
-    throw new ConfidentialSecurityError(
-      'Personal app builds are not yet available in Private Briand.',
-      'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
-      501,
-    );
+  async appArtifact(
+    ownerDid?: string,
+    request?:
+      | { operation: 'build'; package: AppBuildPackage }
+      | { operation: 'read'; appId: string; versionId: string },
+    signal?: AbortSignal,
+  ): Promise<AppArtifact> {
+    if (!this.options.artifactStore || !ownerDid || !request) {
+      throw new ConfidentialSecurityError(
+        'Personal app builds are not yet available in Private Briand.',
+        'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        501,
+      );
+    }
+    this.assertOwner(ownerDid);
+    if (request.operation === 'build') {
+      return this.options.artifactStore.build(request.package, { signal });
+    }
+    return this.options.artifactStore.read(request.appId, request.versionId);
   }
 
-  async deleteAppArtifact(): Promise<void> {
-    throw new ConfidentialSecurityError(
-      'Personal app builds are not yet available in Private Briand.',
-      'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
-      501,
-    );
+  async deleteAppArtifact(ownerDid?: string, appId?: string): Promise<void> {
+    if (!this.options.artifactStore || !ownerDid || !appId) {
+      throw new ConfidentialSecurityError(
+        'Personal app builds are not yet available in Private Briand.',
+        'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        501,
+      );
+    }
+    this.assertOwner(ownerDid);
+    await this.options.artifactStore.deleteApp(appId);
   }
 
   async stopRunner(): Promise<void> {
