@@ -5,10 +5,12 @@ on:
     paths:
       - "infra/tdx-image/**"
       - "package.json"
+      - "packages/key-locker/**"
       - "packages/microapp-runtime/**"
       - "packages/modules/**"
       - "packages/server/**"
       - "packages/shared/**"
+      - "packages/tdx-verifier/**"
       - "bun.lock"
       - ".github/workflows/reproducible-tdx-image.yml"
   push:
@@ -16,10 +18,12 @@ on:
     paths:
       - "infra/tdx-image/**"
       - "package.json"
+      - "packages/key-locker/**"
       - "packages/microapp-runtime/**"
       - "packages/modules/**"
       - "packages/server/**"
       - "packages/shared/**"
+      - "packages/tdx-verifier/**"
       - "bun.lock"
       - ".github/workflows/reproducible-tdx-image.yml"
   workflow_dispatch:
@@ -32,6 +36,10 @@ jobs:
   reproducibility:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [worker, key-locker]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,14 +58,14 @@ jobs:
           node --check infra/tdx-image/guest/briand-sandbox-daemon
           node --check infra/tdx-image/guest/briand-debug-proof
 
-      - name: Double-build bit-for-bit reproducibility check
+      - name: Double-build bit-for-bit reproducibility check (${{ matrix.role }})
         run: |
-          ./infra/tdx-image/verify-repro.sh --ref "${{ github.event.pull_request.head.sha || github.sha }}" --out-dir ./tdx-artifacts
+          ./infra/tdx-image/verify-repro.sh --role "${{ matrix.role }}" --ref "${{ github.event.pull_request.head.sha || github.sha }}" --out-dir ./tdx-artifacts
 
-      - name: Upload reproducibility provenance
+      - name: Upload reproducibility provenance (${{ matrix.role }})
         uses: actions/upload-artifact@v4
         with:
-          name: tdx-repro-provenance-${{ github.event.pull_request.head.sha || github.sha }}
+          name: tdx-repro-provenance-${{ matrix.role }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             tdx-artifacts/SHA256SUMS
             tdx-artifacts/build-provenance.json

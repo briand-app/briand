@@ -45,9 +45,11 @@ test -f "$DB_CERT" || { echo "ERROR: missing DB cert: $DB_CERT" >&2; exit 1; }
 mkdir -p "$OUT_DIR"
 
 BRIAND_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["briandRef"])' "$ARTIFACTS_DIR/build-provenance.json")"
+BRIAND_ROLE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("role", "worker"))' "$ARTIFACTS_DIR/build-provenance.json")"
 SOURCE_DATE_EPOCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceDateEpoch"])' "$ARTIFACTS_DIR/build-provenance.json")"
 VERITY_ROOT_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verityRootHash"])' "$ARTIFACTS_DIR/build-provenance.json")"
 KERNEL_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernelVersion"])' "$ARTIFACTS_DIR/build-provenance.json")"
+TARBALL_NAME="briand-tdx-${BRIAND_ROLE}.tar.gz"
 
 GRUB_SIGNED="$OUT_DIR/briand-grub.signed.efi"
 VMLINUZ_SIGNED="$OUT_DIR/vmlinuz.signed"
@@ -63,9 +65,9 @@ echo "=== Verifying PE/COFF Authenticode digest invariance ==="
 python3 "$SCRIPT_DIR/pe-authenticode.py" --assert-match "$ARTIFACTS_DIR/briand-grub.unsigned.efi" "$GRUB_SIGNED"
 python3 "$SCRIPT_DIR/pe-authenticode.py" --assert-match "$ARTIFACTS_DIR/vmlinuz.unsigned" "$VMLINUZ_SIGNED"
 
-echo "=== Packing signed GCE raw disk tarball ==="
+echo "=== Packing signed GCE raw disk tarball ($TARBALL_NAME) ==="
 DISK_RAW="$OUT_DIR/disk.raw"
-DISK_TGZ="$OUT_DIR/briand-tdx-worker.tar.gz"
+DISK_TGZ="$OUT_DIR/${TARBALL_NAME}"
 if command -v mmd >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
   "$SCRIPT_DIR/pack-gpt-disk.sh" \
     --efi-bin "$GRUB_SIGNED" \
@@ -117,17 +119,18 @@ DOCKERFILE
       --verity-root-hash "$VERITY_ROOT_HASH" \
       --kernel-version "$KERNEL_VERSION" \
       --out-raw /out/disk.raw \
-      --out-tar-gz /out/briand-tdx-worker.tar.gz
+      --out-tar-gz "/out/${TARBALL_NAME}"
 fi
 
 DB_CERT_SHA256="$(openssl x509 -in "$DB_CERT" -outform DER | sha256sum | awk '{print $1}')"
-python3 - "$ARTIFACTS_DIR/build-provenance.json" "$OUT_DIR" "$DB_CERT_SHA256" <<'PY'
+python3 - "$ARTIFACTS_DIR/build-provenance.json" "$OUT_DIR" "$DB_CERT_SHA256" "$TARBALL_NAME" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 prov = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_dir = Path(sys.argv[2])
 db_cert_sha256 = sys.argv[3]
+tarball_name = sys.argv[4]
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -148,7 +151,7 @@ signed = {
         "briand-grub.signed.efi": sha256_file(out_dir / "briand-grub.signed.efi"),
         "vmlinuz.signed": sha256_file(out_dir / "vmlinuz.signed"),
         "disk.raw": sha256_file(out_dir / "disk.raw"),
-        "briand-tdx-worker.tar.gz": sha256_file(out_dir / "briand-tdx-worker.tar.gz"),
+        tarball_name: sha256_file(out_dir / tarball_name),
     },
 }
 (out_dir / "signed-provenance.json").write_text(json.dumps(signed, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -1,0 +1,58 @@
+#!/usr/bin/nft -f
+# Permanent in-guest block of GCP instance metadata server (169.254.169.254) for the
+# Briand Intel TDX Key Locker role (briand.role=key-locker).
+# Permits ONLY:
+#   - Loopback & GCP DHCPv4 lease renewal
+#   - Inbound internal VPC (:8443 worker wake/auth RPC + GCP internal TCP LB health checks)
+#   - Inbound/outbound internal VPC (:8444 attested RAM-to-RAM peer handoff/replication)
+#   - Outbound HTTPS (:443), DNS (:53), and NTP (:123) over Cloud NAT (DWN revocation, Intel PCS, manifest)
+
+flush ruleset
+
+table inet briand_guest {
+  chain input {
+    type filter hook input priority 0; policy drop;
+
+    iifname "lo" accept
+    ip saddr 169.254.169.254 udp sport 67 udp dport 68 accept
+    ct state established,related accept
+
+    # Drop ALL traffic originating from metadata/link-local addresses.
+    ip saddr 169.254.169.254 counter drop
+    ip6 saddr fe80::/10 counter drop
+
+    # Allow VPC workers & GCP Internal TCP Passthrough LB health-check probes to reach :8443.
+    ip saddr { 10.42.0.0/20, 130.211.0.0/22, 35.191.0.0/16 } tcp dport 8443 accept
+    # Allow peer Key Locker replica handoff/sync on :8444 within the confidential subnet.
+    ip saddr 10.42.0.0/20 tcp dport 8444 accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy drop;
+
+    oifname "lo" accept
+    ip daddr { 255.255.255.255, 169.254.169.254 } udp sport 68 udp dport 67 accept
+
+    # Hard-block GCP metadata server and link-local ranges.
+    ip daddr 169.254.169.254 counter reject with icmp type admin-prohibited
+    ip6 daddr { fe80::/10, fd00:ec2::254 } counter reject with icmpv6 type admin-prohibited
+    ip daddr 169.254.0.0/16 counter drop
+
+    # Permit replies to accepted inbound VPC (:8443 worker, :8444 peer) and outbound Cloud NAT flows
+    # AFTER metadata/link-local hard-blocks so pre-existing boot metadata sockets remain blocked.
+    ct state established,related accept
+
+    # Allow peer Key Locker RAM-to-RAM handoff/replication (:8444) within the confidential subnet.
+    ip daddr 10.42.0.0/20 tcp dport 8444 accept
+
+    # Block all other RFC1918 lateral egress.
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+
+    tcp dport { 443, 53 } accept
+    udp dport { 53, 123 } accept
+  }
+}

@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${NODE_SHA256:?NODE_SHA256 required}"
 : "${BUN_VERSION:?BUN_VERSION required}"
 : "${BUN_SHA256:?BUN_SHA256 required}"
+BRIAND_ROLE="${BRIAND_ROLE:-worker}"
 DEBUG_SERIAL="${DEBUG_SERIAL:-0}"
 
 rm -rf "$OUT_DIR"
@@ -126,7 +127,11 @@ env -u SOURCE_DATE_EPOCH mksquashfs "$ROOTFS" "$OUT_DIR/rootfs.squashfs" \
   >/dev/null
 
 # 4. Build deterministic dm-verity hash tree -> /out/rootfs.verity and self-test tamper detection
-VERITY_SALT="$(printf 'briand-gce-fullroot:%s:%s' "$BRIAND_REF" "$SOURCE_DATE_EPOCH" | sha256sum | awk '{print $1}')"
+if [[ "$BRIAND_ROLE" == "worker" ]]; then
+  VERITY_SALT="$(printf 'briand-gce-fullroot:%s:%s' "$BRIAND_REF" "$SOURCE_DATE_EPOCH" | sha256sum | awk '{print $1}')"
+else
+  VERITY_SALT="$(printf 'briand-gce-fullroot:%s:%s:%s' "$BRIAND_ROLE" "$BRIAND_REF" "$SOURCE_DATE_EPOCH" | sha256sum | awk '{print $1}')"
+fi
 VERITY_UUID="$(python3 -c 'import sys; h=sys.argv[1]; print(f"{h[0:8]}-{h[8:12]}-4{h[13:16]}-8{h[17:20]}-{h[20:32]}")' "$VERITY_SALT")"
 VERITY_OUT="$(veritysetup format --format=1 --data-block-size=4096 --hash-block-size=4096 --salt="$VERITY_SALT" --uuid="$VERITY_UUID" "$OUT_DIR/rootfs.squashfs" "$OUT_DIR/rootfs.verity")"
 VERITY_ROOT_HASH="$(printf '%s\n' "$VERITY_OUT" | awk '/^Root hash:/ {print $3}')"
@@ -163,7 +168,7 @@ else
   GRUB_CONSOLE="quiet loglevel=0 console=tty0"
 fi
 
-KERNEL_CMDLINE="/vmlinuz-${KERNEL_VERSION} root=/dev/mapper/verityroot rootfstype=squashfs ro roothash=${VERITY_ROOT_HASH} briand.verity_data=PARTUUID=${DATA_PARTUUID} briand.verity_hash=PARTUUID=${HASH_PARTUUID} briand.role=worker ${GRUB_CONSOLE} nvme_core.io_timeout=4294967295 panic=-1"
+KERNEL_CMDLINE="/vmlinuz-${KERNEL_VERSION} root=/dev/mapper/verityroot rootfstype=squashfs ro roothash=${VERITY_ROOT_HASH} briand.verity_data=PARTUUID=${DATA_PARTUUID} briand.verity_hash=PARTUUID=${HASH_PARTUUID} briand.role=${BRIAND_ROLE} ${GRUB_CONSOLE} nvme_core.io_timeout=4294967295 panic=-1"
 printf '%s\n' "$KERNEL_CMDLINE" > "$OUT_DIR/cmdline.txt"
 
 MEMDISK="$WORK/memdisk"
@@ -268,7 +273,7 @@ python3 - "$OUT_DIR" "$GRUB_AUTH_JSON" "$KERNEL_AUTH_JSON" \
   "$BRIAND_REF" "$SOURCE_DATE_EPOCH" "$UBUNTU_SNAPSHOT" "$KERNEL_VERSION" \
   "$NODE_VERSION" "$NODE_SHA256" "$BUN_VERSION" "$BUN_SHA256" \
   "$VERITY_ROOT_HASH" "$VERITY_SALT" "$VERITY_UUID" "$DATA_PARTUUID" "$HASH_PARTUUID" \
-  "$INITRD_SHA256" "$KERNEL_CMDLINE" "$DEBUG_SERIAL" <<'PY'
+  "$INITRD_SHA256" "$KERNEL_CMDLINE" "$DEBUG_SERIAL" "$BRIAND_ROLE" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
@@ -292,6 +297,7 @@ kernel_auth = json.loads(sys.argv[3])
     initrd_sha256,
     expected_cmdline,
     debug_serial,
+    briand_role,
 ) = sys.argv[4:]
 
 def sha256_file(path: Path) -> str:
@@ -317,6 +323,7 @@ artifacts = {name: sha256_file(out_dir / name) for name in artifact_names}
 
 provenance = {
     "schemaVersion": 1,
+    "role": briand_role,
     "briandRef": briand_ref,
     "sourceDateEpoch": int(source_date_epoch),
     "ubuntuSnapshot": ubuntu_snapshot,

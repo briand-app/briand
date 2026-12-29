@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import type { AttestationEvidenceBundle } from '../../shared/src/confidential-attestation.js';
-import type { SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '../../shared/src/briand-private-protocol.js';
+import { decodeBase64Url, type SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
 import { assertDedicatedKeyLockerDelegateSession } from '../../shared/src/key-locker-scope.js';
 import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
 
@@ -17,7 +19,62 @@ export const KEY_LOCKER_COOLING_OFF_SECONDS = REKOR_COOLING_OFF_SECONDS;
 
 export type WakeReason = 'routine' | 'memory.dream' | 'push' | 'mcp' | 'interactive_recovery';
 export type KeyLockerRole = 'active' | 'backup';
-export type ChallengePurpose = 'wake' | 'peer_handoff';
+export type ChallengePurpose = 'wake' | 'peer_handoff' | 'worker_auth';
+
+/**
+ * Derives the exact opaque workspace identifier used by `private-api` and `ConfidentialWorkerRuntime`
+ * (`ws_` + first 32 hex chars of SHA-256(`briand-private-workspace-v1:${ownerDid}`)), so Cloudflare
+ * never stores or transmits plaintext `ownerDid` values for unattended wakes.
+ */
+export function deriveConfidentialWorkspaceId(ownerDid: string): string {
+  const digest = createHash('sha256').update(`briand-private-workspace-v1:${ownerDid}`, 'utf8').digest('hex');
+  return `ws_${digest.slice(0, 32)}`;
+}
+
+/**
+ * Extracts bounded grant record IDs from a `delegatedDwnSession` for live DWN revocation checks,
+ * prioritizing `briand-private/v1` core grants first so revocation checks stay fast and under DWN burst limits.
+ */
+export function extractBundleGrantRecordIds(delegatedDwnSession: Record<string, unknown>): string[] {
+  const grants = delegatedDwnSession.delegateGrants;
+  if (!Array.isArray(grants)) return [];
+  const privateIds: string[] = [];
+  const otherIds: string[] = [];
+  const seen = new Set<string>();
+  for (const grant of grants) {
+    if (!grant || typeof grant !== 'object') continue;
+    const rec = grant as Record<string, unknown>;
+    const id =
+      typeof rec.recordId === 'string' && rec.recordId.length > 0
+        ? rec.recordId
+        : typeof rec.id === 'string' && rec.id.length > 0
+          ? rec.id
+          : undefined;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    let isPrivate = false;
+    if (typeof rec.encodedData === 'string' && rec.encodedData.length > 0) {
+      try {
+        const decoded = JSON.parse(Buffer.from(rec.encodedData, 'base64url').toString('utf8')) as {
+          scope?: { module?: string; protocol?: string };
+        };
+        const mod = decoded?.scope?.module ?? decoded?.scope?.protocol;
+        if (mod === BRIAND_PRIVATE_PROTOCOL_URI) isPrivate = true;
+      } catch {
+        // Ignore unparseable preview; scope validator enforces validity on bundle ingestion.
+      }
+    }
+    if (isPrivate) privateIds.push(id);
+    else otherIds.push(id);
+  }
+  return [...privateIds, ...otherIds];
+}
+
+export function extractBundleDwnEndpoints(delegatedDwnSession: Record<string, unknown>): string[] {
+  const endpoints = delegatedDwnSession.dwnEndpoints;
+  if (!Array.isArray(endpoints)) return [];
+  return endpoints.filter((url): url is string => typeof url === 'string' && url.trim().length > 0);
+}
 
 export interface StaticCredentialBundle {
   ownerDid: string;
@@ -43,15 +100,65 @@ export interface WrappedBundleRecord {
   updatedAt: number;
   nonce: string; // b64url 12B
   ciphertext: string; // b64url AES-256-GCM + 16B tag
+  /** Non-secret grant record IDs used for live DWN revocation verification without unwrapping. */
+  grantRecordIds?: string[];
+  /** Optional owner DWN endpoint hints used alongside DID resolution for live revocation checks. */
+  dwnEndpoints?: string[];
 }
 
 export interface ActiveLease {
   ownerDid: string;
   sessionId: string;
   leaseId: string;
+  grantGeneration: number;
   wakeReason: WakeReason;
   issuedAtMs: number;
   expiresAtMs: number;
+  /** Ephemeral per-lease bearer token authenticating worker lease renewal/release with zero static secrets. */
+  leaseToken?: string;
+}
+
+export interface KeyLockerOwnerStatus {
+  enrolled: boolean;
+  zeroStorageOptOut: boolean;
+  /** Minimum valid grantGeneration for the next `put_bundle` (monotonically advances past purged generations). */
+  nextGrantGeneration: number;
+  keyVersion?: number;
+  grantGeneration?: number;
+  expiresAt?: number;
+  permittedWakeReasons?: WakeReason[];
+  updatedAt?: number;
+  activeLease?: {
+    leaseId: string;
+    wakeReason: WakeReason;
+    expiresAtMs: number;
+  };
+}
+
+/** Browser-originated mutation sealed directly to Key Locker's attested X25519 public key (opaque to worker VM). */
+export type BrowserKeyLockerAction =
+  | {
+      action: 'put_bundle';
+      bundle: StaticCredentialBundle;
+      interactiveDelegateDid: string;
+    }
+  | {
+      action: 'set_opt_out';
+      ownerDid: string;
+      optOut: boolean;
+    }
+  | {
+      action: 'purge';
+      ownerDid: string;
+      shredNow?: boolean;
+      grantGeneration?: number;
+    };
+
+export interface KeyLockerAttestationResponse {
+  sessionId: string;
+  challengeB: string;
+  pkKL: string;
+  evidence: AttestationEvidenceBundle;
 }
 
 /** Matches `ConfidentialSessionCredentials` expected by `ConfidentialWorkerRuntime.activateFromWakeGrant`. */
@@ -164,8 +271,13 @@ export interface RevocationCheckResult {
   reason?: 'revoked' | 'expired' | 'unreachable';
 }
 
+export interface RevocationCheckContext {
+  grantRecordIds?: readonly string[];
+  dwnEndpoints?: readonly string[];
+}
+
 export interface RevocationChecker {
-  check(ownerDid: string, grantGeneration: number): Promise<RevocationCheckResult>;
+  check(ownerDid: string, grantGeneration: number, context?: RevocationCheckContext): Promise<RevocationCheckResult>;
 }
 
 export interface EncryptedBackupSnapshot {
@@ -177,12 +289,66 @@ export interface EncryptedBackupSnapshot {
 }
 
 export interface KeyLockerPeerState {
+  clusterEpoch?: number;
+  stateRevision?: number;
+  globalWakeFenceUntilMs?: number;
   activeKeyVersion: number;
   wrappingKeys: Array<{ version: number; keyBase64Url: string }>;
   records: WrappedBundleRecord[];
   zeroStorageOptOuts: string[];
   purgedOwners: Record<string, number>; // ownerDid -> minGrantGeneration allowed (epoch)
   leases: ActiveLease[];
+}
+
+export interface KeyLockerRefereeStatusResult {
+  leaderNodeId: string | null;
+  term: number;
+  clusterEpoch: number;
+  minSafeRevision: number;
+  expiresAtMs: number;
+  remainingMs: number;
+}
+
+export interface KeyLockerRefereeLeaseGrant {
+  ok: true;
+  term: number;
+  clusterEpoch: number;
+  minSafeRevision: number;
+  leaseTtlMs: number;
+  expiresAtMs: number;
+}
+
+export type KeyLockerRefereeAcquireResult =
+  | KeyLockerRefereeLeaseGrant
+  | {
+      ok: false;
+      reason: 'lease_held' | 'stale_state';
+      leaderNodeId?: string | null;
+      term: number;
+      clusterEpoch: number;
+      minSafeRevision: number;
+      retryAfterMs?: number;
+    };
+
+export type KeyLockerRefereeRenewResult =
+  | KeyLockerRefereeLeaseGrant
+  | {
+      ok: false;
+      reason: 'lease_lost';
+    };
+
+export interface KeyLockerRefereeClient {
+  readonly nodeId: string;
+  status(options?: { signal?: AbortSignal }): Promise<KeyLockerRefereeStatusResult>;
+  acquire(input: {
+    clusterEpoch: number;
+    stateRevision: number;
+    allowFreshEpoch?: boolean;
+    signal?: AbortSignal;
+  }): Promise<KeyLockerRefereeAcquireResult>;
+  renew(input: { term: number; minSafeRevision: number; signal?: AbortSignal }): Promise<KeyLockerRefereeRenewResult>;
+  release(input: { term: number; minSafeRevision: number; signal?: AbortSignal }): Promise<{ ok: boolean }>;
+  zeroize?(): void;
 }
 
 export class KeyLockerError extends Error {
@@ -233,9 +399,13 @@ export function assertStaticCredentialBundle(
   ) {
     throw new KeyLockerError('Invalid static credential bundle.', 'INVALID_BUNDLE_PAYLOAD', 400);
   }
-  const kUserRaw = Buffer.from(bundle.kUser, 'base64url');
-  if (kUserRaw.byteLength !== 32) {
+  let kUserRaw: Uint8Array | undefined;
+  try {
+    kUserRaw = decodeBase64Url(bundle.kUser, 32);
+  } catch {
     throw new KeyLockerError('Bundle kUser must be 32 raw bytes.', 'INVALID_KEY_LENGTH', 400);
+  } finally {
+    kUserRaw?.fill(0);
   }
   for (const key of Object.keys(bundle)) {
     if (FORBIDDEN_BUNDLE_KEYS.has(key.toLowerCase())) {

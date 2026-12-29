@@ -1015,4 +1015,36 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
   });
   assert.equal(youngRes.ok, false);
   if (!youngRes.ok) assert.equal(youngRes.code, 'COOLING_OFF_PERIOD_NOT_ELAPSED');
+
+  // mcp-ingress role is accepted when role and briand.role=mcp-ingress match, and rejected for other roles
+  const mcpPayload = makePayload({
+    role: 'mcp-ingress',
+    measurements: {
+      ...makePayload().measurements,
+      expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=mcp-ingress`,
+    },
+  });
+  const mcpSigned = await cosignReleaseManifest(
+    mcpPayload,
+    [
+      { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+      { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+    ],
+    { transparencyProof: await makeRekorProof(mcpPayload, integratedTime) },
+  );
+  const mcpOk = await verifySignedReleaseManifest(mcpSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'mcp-ingress',
+    pinnedRekorLogs: [pinnedRekor],
+    pinnedRekorLoggingKeys: [pinnedLoggingKey],
+  });
+  assert.equal(mcpOk.ok, true);
+  const mcpMismatch = await verifySignedReleaseManifest(mcpSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'worker',
+  });
+  assert.equal(mcpMismatch.ok, false);
+  if (!mcpMismatch.ok) assert.equal(mcpMismatch.code, 'ROLE_MISMATCH');
 });

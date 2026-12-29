@@ -7,17 +7,39 @@ export DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 : "${KERNEL_VERSION:?KERNEL_VERSION required}"
 : "${BRIAND_REF:?BRIAND_REF required}"
 : "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH required}"
+BRIAND_ROLE="${BRIAND_ROLE:-worker}"
 DEBUG_SERIAL="${DEBUG_SERIAL:-0}"
 
-chmod 0755 \
-  /usr/bin/node \
-  /usr/bin/runsc \
-  /usr/local/bin/briand-tdx-quote-daemon \
-  /usr/local/bin/briand-sandbox-daemon \
-  /usr/local/bin/briand-lease-watchdog \
-  /usr/local/bin/briand-fetch-meta-and-lock \
-  /etc/initramfs-tools/hooks/briand-verity-root \
-  /etc/initramfs-tools/scripts/local-top/briand-verity-root
+if [[ "$BRIAND_ROLE" != "worker" && "$BRIAND_ROLE" != "key-locker" ]]; then
+  echo "ERROR: unsupported BRIAND_ROLE '${BRIAND_ROLE}' (supported image roles: worker, key-locker)" >&2
+  exit 1
+fi
+
+if [[ "$BRIAND_ROLE" == "worker" ]]; then
+  chmod 0755 \
+    /usr/bin/node \
+    /usr/bin/runsc \
+    /usr/local/bin/briand-tdx-quote-daemon \
+    /usr/local/bin/briand-sandbox-daemon \
+    /usr/local/bin/briand-lease-watchdog \
+    /usr/local/bin/briand-fetch-meta-and-lock \
+    /etc/initramfs-tools/hooks/briand-verity-root \
+    /etc/initramfs-tools/scripts/local-top/briand-verity-root
+else
+  rm -f /usr/local/bin/briand-sandbox-daemon /usr/local/bin/briand-lease-watchdog
+  chmod 0755 \
+    /usr/bin/node \
+    /usr/local/bin/briand-tdx-quote-daemon \
+    /usr/local/bin/briand-fetch-meta-and-lock \
+    /etc/initramfs-tools/hooks/briand-verity-root \
+    /etc/initramfs-tools/scripts/local-top/briand-verity-root
+fi
+
+if [[ "$BRIAND_ROLE" == "key-locker" ]]; then
+  mv /etc/nftables.d/metadata-block-key-locker.nft /etc/nftables.d/metadata-block.nft
+else
+  rm -f /etc/nftables.d/metadata-block-key-locker.nft
+fi
 
 chmod 0644 \
   /etc/nftables.d/metadata-block.nft \
@@ -26,18 +48,20 @@ chmod 0644 \
   /etc/systemd/timesyncd.conf.d/99-briand-timesyncd.conf
 
 /usr/bin/node --version
-/usr/bin/runsc --version
 /usr/bin/node --check /usr/local/bin/briand-tdx-quote-daemon
-/usr/bin/node --check /usr/local/bin/briand-sandbox-daemon
-sh -n /usr/local/bin/briand-lease-watchdog
 sh -n /usr/local/bin/briand-fetch-meta-and-lock
 sh -n /etc/initramfs-tools/hooks/briand-verity-root
 sh -n /etc/initramfs-tools/scripts/local-top/briand-verity-root
 grep -q 'oifname "lo" accept' /etc/nftables.d/metadata-block.nft
 grep -q 'policy drop;' /etc/nftables.d/metadata-block.nft
-grep -q '/run/briand-worker/lease-deadline' /usr/local/bin/briand-lease-watchdog
 veritysetup --help 2>&1 | grep -q 'panic-on-corruption'
-test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild
+if [[ "$BRIAND_ROLE" == "worker" ]]; then
+  /usr/bin/runsc --version
+  /usr/bin/node --check /usr/local/bin/briand-sandbox-daemon
+  sh -n /usr/local/bin/briand-lease-watchdog
+  grep -q '/run/briand-worker/lease-deadline' /usr/local/bin/briand-lease-watchdog
+  test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild
+fi
 
 # Ensure briand owns UID/GID 1000 (remove Ubuntu's default ubuntu user if present).
 if id ubuntu >/dev/null 2>&1; then
@@ -59,6 +83,8 @@ mkdir -p \
 chown 1000:1000 /var/lib/briand
 chmod 0700 /var/lib/briand
 chmod 0755 /etc/briand /etc/systemd/system/systemd-timesyncd.service.d
+printf '%s\n' "${BRIAND_ROLE}" > /etc/briand/role
+chmod 0644 /etc/briand/role
 
 cat > /etc/systemd/system/systemd-timesyncd.service.d/99-briand.conf <<'EOF'
 [Service]
@@ -84,13 +110,26 @@ Storage=volatile
 ForwardToConsole=${JOURNAL_CONSOLE}
 EOF
 
+WORKLOAD_SERVICE="briand-worker.service"
+BLOCK_BEFORE="briand-worker.service briand-lease-watchdog.service briand-tdx-quote.service"
+META_ON_FAILURE="poweroff.target"
+QUOTE_UNIT_EXTRA="OnFailure=poweroff.target"
+QUOTE_RESTART_BLOCK=$'Restart=no\nExecStopPost=+/usr/bin/systemctl poweroff --force --no-block'
+if [[ "$BRIAND_ROLE" == "key-locker" ]]; then
+  WORKLOAD_SERVICE="briand-key-locker.service"
+  BLOCK_BEFORE="briand-key-locker.service briand-tdx-quote.service"
+  META_ON_FAILURE="reboot.target"
+  QUOTE_UNIT_EXTRA="StartLimitIntervalSec=0"
+  QUOTE_RESTART_BLOCK=$'Restart=on-failure\nRestartSec=5'
+fi
+
 cat > /etc/systemd/system/briand-block-metadata.service <<EOF
 [Unit]
 Description=Fetch public instance provenance then permanently block 169.254.169.254
 After=network-online.target systemd-networkd.service
 Wants=network-online.target
-Before=briand-worker.service briand-lease-watchdog.service briand-tdx-quote.service
-OnFailure=poweroff.target
+Before=${BLOCK_BEFORE}
+OnFailure=${META_ON_FAILURE}
 
 [Service]
 Type=oneshot
@@ -108,15 +147,14 @@ cat > /etc/systemd/system/briand-tdx-quote.service <<EOF
 Description=Briand Root-Owned TDX Quote Helper (configfs-tsm Unix socket)
 After=local-fs.target briand-block-metadata.service
 Requires=briand-block-metadata.service
-Before=briand-worker.service
-OnFailure=poweroff.target
+Before=${WORKLOAD_SERVICE}
+${QUOTE_UNIT_EXTRA}
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/node /usr/local/bin/briand-tdx-quote-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-tdx-quote.sock ] && [ "\$(stat -c %%a:%%G /run/briand-tdx-quote.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
-Restart=no
-ExecStopPost=+/usr/bin/systemctl poweroff --force --no-block
+${QUOTE_RESTART_BLOCK}
 NoNewPrivileges=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
@@ -131,6 +169,7 @@ StandardError=${WORKER_STDIO}
 WantedBy=multi-user.target
 EOF
 
+if [[ "$BRIAND_ROLE" == "worker" ]]; then
 cat > /etc/systemd/system/briand-lease-watchdog.service <<EOF
 [Unit]
 Description=Briand Hard Lease & Lifetime Watchdog (self-poweroff fencing)
@@ -149,6 +188,7 @@ StandardError=${WORKER_STDIO}
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
 
 if [[ "$DEBUG_SERIAL" == "1" ]]; then
   cat > /etc/systemd/system/briand-debug-proof.service <<EOF
@@ -177,6 +217,46 @@ StandardError=journal+console
 WantedBy=multi-user.target
 EOF
   ln -sf /etc/systemd/system/briand-debug-proof.service /etc/systemd/system/multi-user.target.wants/briand-debug-proof.service
+elif [[ "$BRIAND_ROLE" == "key-locker" ]]; then
+cat > /etc/systemd/system/briand-key-locker.service <<EOF
+[Unit]
+Description=Briand Confidential TDX Key Locker (RAM-only HA)
+After=network-online.target local-fs.target briand-block-metadata.service briand-tdx-quote.service
+Requires=briand-block-metadata.service
+Wants=network-online.target briand-tdx-quote.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=briand
+Group=briand
+RuntimeDirectory=briand-key-locker
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/briand
+Environment=NODE_ENV=production
+Environment=TMPDIR=/tmp
+Environment=BRIAND_RAM_ONLY=1
+Environment=BRIAND_DISABLE_SERIAL=1
+Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
+Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6
+Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
+Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
+ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/key-locker/src/key-locker-main.ts
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/briand /tmp /run
+LimitCORE=0
+LimitMEMLOCK=infinity
+StandardOutput=${WORKER_STDIO}
+StandardError=${WORKER_STDIO}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ln -sf /etc/systemd/system/briand-key-locker.service /etc/systemd/system/multi-user.target.wants/briand-key-locker.service
 else
 cat > /etc/systemd/system/briand-sandbox.service <<EOF
 [Unit]
@@ -258,7 +338,9 @@ ln -sf /lib/systemd/system/systemd-networkd-wait-online.service /etc/systemd/sys
 ln -sf /lib/systemd/system/systemd-timesyncd.service /etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service
 ln -sf /etc/systemd/system/briand-block-metadata.service /etc/systemd/system/multi-user.target.wants/briand-block-metadata.service
 ln -sf /etc/systemd/system/briand-tdx-quote.service /etc/systemd/system/multi-user.target.wants/briand-tdx-quote.service
-ln -sf /etc/systemd/system/briand-lease-watchdog.service /etc/systemd/system/multi-user.target.wants/briand-lease-watchdog.service
+if [[ "$BRIAND_ROLE" == "worker" ]]; then
+  ln -sf /etc/systemd/system/briand-lease-watchdog.service /etc/systemd/system/multi-user.target.wants/briand-lease-watchdog.service
+fi
 
 ln -sf /dev/null /etc/systemd/system-generators/systemd-veritysetup-generator
 ln -sf /dev/null /etc/systemd/system/systemd-resolved.service

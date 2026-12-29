@@ -120,7 +120,7 @@ export interface ReleaseManifestTdAttributesPolicy {
   rejectMigratable?: boolean;
 }
 
-export type ReleaseManifestRole = 'worker' | 'key-locker';
+export type ReleaseManifestRole = 'worker' | 'key-locker' | 'mcp-ingress';
 
 export interface ReleaseManifestPayload {
   schemaVersion: 1;
@@ -392,8 +392,13 @@ function validateManifestPayload(payload: ReleaseManifestPayload): string | unde
   if (!['private-experimental', 'private-staging', 'private-dev'].includes(payload.channel)) {
     return 'Invalid manifest channel.';
   }
-  if (payload.role !== undefined && payload.role !== 'worker' && payload.role !== 'key-locker') {
-    return 'Invalid manifest role; expected "worker" or "key-locker".';
+  if (
+    payload.role !== undefined &&
+    payload.role !== 'worker' &&
+    payload.role !== 'key-locker' &&
+    payload.role !== 'mcp-ingress'
+  ) {
+    return 'Invalid manifest role; expected "worker", "key-locker", or "mcp-ingress".';
   }
   if (!Number.isFinite(payload.imageBuildTimeSeconds) || payload.imageBuildTimeSeconds <= 0) {
     return 'Invalid imageBuildTimeSeconds.';
@@ -473,8 +478,8 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
   if (rootHashTokens.length !== 1 || rootHashTokens[0] !== expectedRootToken) {
     return 'Production expectedCmdline must contain exactly one roothash=<expectedDmVerityRootHash> token.';
   }
-  if (payload.role !== 'worker' && payload.role !== 'key-locker') {
-    return 'Production release manifest must declare role ("worker" or "key-locker").';
+  if (payload.role !== 'worker' && payload.role !== 'key-locker' && payload.role !== 'mcp-ingress') {
+    return 'Production release manifest must declare role ("worker", "key-locker", or "mcp-ingress").';
   }
   const expectedRoleToken = `briand.role=${payload.role}`;
   const roleTokens = measurements.expectedCmdline
@@ -905,7 +910,9 @@ export async function verifyAttestationEvidence(
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const effectiveManifestRole =
     params.expectedManifestRole ??
-    (params.expectedRole === 'worker' || params.expectedRole === 'key-locker' ? params.expectedRole : undefined);
+    (params.expectedRole === 'worker' || params.expectedRole === 'key-locker' || params.expectedRole === 'mcp-ingress'
+      ? params.expectedRole
+      : undefined);
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     nowSeconds: params.browserTimeSeconds,
     expectedChannel,

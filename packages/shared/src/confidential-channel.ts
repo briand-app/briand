@@ -723,6 +723,69 @@ export async function sealWorkerCredentials<TPayload = Record<string, unknown>>(
   }
 }
 
+const ENVELOPE_SENDER_AUTH_DOMAIN = 'briand-envelope-sender-auth-v1';
+
+/**
+ * Computes a static-static X25519 (`skB` <-> `pkKL`) HMAC-SHA-256 sender authentication tag
+ * over a `SealedWorkerCredentialsEnvelope` so unencrypted intermediate hops (such as plain
+ * VPC HTTP to Key Locker `:8443`) cannot forge or replace browser-sealed actions.
+ */
+export async function computeEnvelopeSenderAuth(
+  localPrivateKey: CryptoKey,
+  peerPublicKeyBase64Url: string,
+  binding: ConfidentialChannelBinding,
+  envelope: Pick<SealedWorkerCredentialsEnvelope, 'epk' | 'nonce' | 'ciphertext'>,
+): Promise<string> {
+  validateChannelBinding(binding);
+  const peerKey = await importX25519PublicKey(decodeBase64Url(peerPublicKeyBase64Url, X25519_RAW_BYTES));
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'X25519', public: peerKey }, localPrivateKey, 256),
+  );
+  try {
+    assertAllNonZero(sharedBits, 'X25519 sender auth shared secret');
+    const aad = buildCredentialSealAad(binding, envelope.epk);
+    const salt = new Uint8Array(await crypto.subtle.digest('SHA-256', aad as BufferSource));
+    const macKeyBytes = await hkdfExpandBytes(
+      sharedBits,
+      salt,
+      textEncoder.encode(`${ENVELOPE_SENDER_AUTH_DOMAIN}/mac`),
+      32,
+    );
+    try {
+      const macKey = await crypto.subtle.importKey(
+        'raw',
+        macKeyBytes as BufferSource,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign'],
+      );
+      const msg = encodeLengthPrefixed([ENVELOPE_SENDER_AUTH_DOMAIN, aad, envelope.nonce, envelope.ciphertext]);
+      const mac = new Uint8Array(await crypto.subtle.sign('HMAC', macKey, msg as BufferSource));
+      return encodeBase64Url(mac);
+    } finally {
+      macKeyBytes.fill(0);
+    }
+  } finally {
+    sharedBits.fill(0);
+  }
+}
+
+export async function verifyEnvelopeSenderAuth(
+  localPrivateKey: CryptoKey,
+  peerPublicKeyBase64Url: string,
+  binding: ConfidentialChannelBinding,
+  envelope: Pick<SealedWorkerCredentialsEnvelope, 'epk' | 'nonce' | 'ciphertext'>,
+  senderAuth: string,
+): Promise<boolean> {
+  if (typeof senderAuth !== 'string' || senderAuth.length === 0) return false;
+  try {
+    const expected = await computeEnvelopeSenderAuth(localPrivateKey, peerPublicKeyBase64Url, binding, envelope);
+    return constantTimeStringEqual(senderAuth, expected);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Unseals a `SealedWorkerCredentialsEnvelope` inside the attested worker.
  * Verifies exact match against the worker's expected initiator-side binding

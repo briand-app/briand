@@ -22,6 +22,7 @@ ARG GVISOR_SHA512=e6dac9fa577727c787cdbc8bfa720e186acd1e2a3f5c7772bacff555d5b92c
 ARG CHROMIUM_VERSION=159.0.8154.6
 ARG CHROMIUM_SHA256=77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458
 ARG BRIAND_REF=dev
+ARG BRIAND_ROLE=worker
 ARG SOURCE_DATE_EPOCH=1766707200
 ARG DEBUG_SERIAL=0
 
@@ -115,7 +116,7 @@ RUN set -euo pipefail \
       /opt/briand-worker/.github \
       /opt/briand-worker/packages/mcp-ingress \
       /opt/briand-worker/packages/tdx-verifier/target \
-      /opt/briand-worker/packages/tdx-verifier/src \
+      /opt/briand-worker/packages/tdx-verifier/src/*.rs \
       /opt/briand-worker/packages/tdx-verifier/tests \
       /opt/briand-worker/packages/server/src/test-support \
       /opt/briand-worker/packages/server/scripts \
@@ -146,21 +147,19 @@ RUN set -euo pipefail \
 FROM snapshot-base AS guest-rootfs
 ARG KERNEL_VERSION
 ARG BRIAND_REF
+ARG BRIAND_ROLE=worker
 ARG SOURCE_DATE_EPOCH
 ARG DEBUG_SERIAL
 
 RUN set -euo pipefail \
- && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
-      curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs \
-      libstdc++6 poppler-utils poppler-data fontconfig fonts-liberation fonts-noto-cjk systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
-      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
-      libdbus-1-3 libdrm2 libexpat1 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 \
-      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
-      libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji \
-      "linux-image-${KERNEL_VERSION}" >/dev/null \
+ && BASE_PKGS="curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs libstdc++6 systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata linux-image-${KERNEL_VERSION}" \
+ && WORKER_PKGS="" \
+ && if [[ "${BRIAND_ROLE}" == "worker" ]]; then \
+      WORKER_PKGS="poppler-utils poppler-data fontconfig fonts-liberation fonts-noto-cjk libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libexpat1 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji"; \
+    fi \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends ${BASE_PKGS} ${WORKER_PKGS} >/dev/null \
  && test -f "/boot/vmlinuz-${KERNEL_VERSION}" \
- && test -x /usr/bin/pdftoppm \
- && test -x /usr/bin/fc-cache \
+ && if [[ "${BRIAND_ROLE}" == "worker" ]]; then test -x /usr/bin/pdftoppm && test -x /usr/bin/fc-cache; fi \
  && ln -snf /usr/share/zoneinfo/UTC /etc/localtime \
  && echo "UTC" > /etc/timezone
 
@@ -168,8 +167,11 @@ COPY --from=tool-fetch /tools/node/bin/node /usr/bin/node
 COPY --from=tool-fetch /tools/gvisor/runsc /usr/bin/runsc
 COPY --from=tool-fetch /tools/gvisor/gvisor-bin /usr/bin/gvisor-bin
 COPY --from=tool-fetch /tools/chromium /usr/lib/briand-chromium
-RUN test -x /usr/lib/briand-chromium/chrome-headless-shell \
- && ! ldd /usr/lib/briand-chromium/chrome-headless-shell | grep -q 'not found'
+RUN if [[ "${BRIAND_ROLE}" == "worker" ]]; then \
+      test -x /usr/lib/briand-chromium/chrome-headless-shell && ! ldd /usr/lib/briand-chromium/chrome-headless-shell | grep -q 'not found'; \
+    else \
+      rm -rf /usr/bin/runsc /usr/bin/gvisor-bin /usr/lib/briand-chromium; \
+    fi
 COPY --from=payload-builder /opt/briand-worker /opt/briand-worker
 
 COPY infra/tdx-image/guest/briand-tdx-quote-daemon /usr/local/bin/briand-tdx-quote-daemon
@@ -178,6 +180,7 @@ COPY infra/tdx-image/guest/briand-lease-watchdog /usr/local/bin/briand-lease-wat
 COPY infra/tdx-image/guest/briand-fetch-meta-and-lock /usr/local/bin/briand-fetch-meta-and-lock
 COPY infra/tdx-image/guest/briand-debug-proof /tmp/briand-debug-proof
 COPY infra/tdx-image/guest/metadata-block.nft /etc/nftables.d/metadata-block.nft
+COPY infra/tdx-image/guest/metadata-block-key-locker.nft /etc/nftables.d/metadata-block-key-locker.nft
 COPY infra/tdx-image/guest/guest-sysctl.conf /etc/sysctl.d/99-briand-tdx.conf
 COPY infra/tdx-image/guest/10-gcp-gvnic.network /etc/systemd/network/10-gcp-gvnic.network
 COPY infra/tdx-image/guest/99-briand-timesyncd.conf /etc/systemd/timesyncd.conf.d/99-briand-timesyncd.conf
@@ -189,6 +192,7 @@ RUN set -euo pipefail \
  && chmod 0755 /tmp/setup-guest.sh \
  && KERNEL_VERSION="${KERNEL_VERSION}" \
     BRIAND_REF="${BRIAND_REF}" \
+    BRIAND_ROLE="${BRIAND_ROLE}" \
     SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
     DEBUG_SERIAL="${DEBUG_SERIAL}" \
     /tmp/setup-guest.sh \
@@ -205,6 +209,7 @@ ARG NODE_SHA256
 ARG BUN_VERSION
 ARG BUN_SHA256
 ARG BRIAND_REF
+ARG BRIAND_ROLE=worker
 ARG SOURCE_DATE_EPOCH
 ARG DEBUG_SERIAL
 
@@ -224,6 +229,7 @@ RUN set -euo pipefail \
     OUT_DIR=/out \
     KERNEL_VERSION="${KERNEL_VERSION}" \
     BRIAND_REF="${BRIAND_REF}" \
+    BRIAND_ROLE="${BRIAND_ROLE}" \
     SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
     UBUNTU_SNAPSHOT="${UBUNTU_SNAPSHOT}" \
     NODE_VERSION="${NODE_VERSION}" \

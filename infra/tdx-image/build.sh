@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 BRIAND_REF=""
+BRIAND_ROLE="worker"
 OUT_DIR=""
 SOURCE_DATE_EPOCH=""
 DEBUG_SERIAL=0
@@ -17,17 +18,26 @@ ALLOW_DIRTY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref) BRIAND_REF="$2"; shift 2 ;;
+    --role) BRIAND_ROLE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --source-date-epoch) SOURCE_DATE_EPOCH="$2"; shift 2 ;;
     --debug-serial) DEBUG_SERIAL=1; shift ;;
     --no-cache) NO_CACHE=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     *)
-      echo "Usage: $0 --out-dir DIR [--ref GIT_REF] [--source-date-epoch EPOCH] [--debug-serial] [--no-cache] [--allow-dirty]" >&2
+      echo "Usage: $0 --out-dir DIR [--ref GIT_REF] [--role worker|key-locker] [--source-date-epoch EPOCH] [--debug-serial] [--no-cache] [--allow-dirty]" >&2
       exit 2
       ;;
   esac
 done
+
+case "$BRIAND_ROLE" in
+  worker|key-locker) ;;
+  *)
+    echo "ERROR: invalid --role '$BRIAND_ROLE' (expected worker or key-locker)" >&2
+    exit 2
+    ;;
+esac
 
 if [[ -z "$OUT_DIR" ]]; then
   echo "ERROR: --out-dir is required" >&2
@@ -78,6 +88,7 @@ rm -rf "${OUT_DIR:?}"/*
 
 BUILD_ARGS=(
   --build-arg "BRIAND_REF=${BRIAND_REF}"
+  --build-arg "BRIAND_ROLE=${BRIAND_ROLE}"
   --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
   --build-arg "DEBUG_SERIAL=${DEBUG_SERIAL}"
 )
