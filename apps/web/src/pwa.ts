@@ -1,4 +1,4 @@
-import { useCallback, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -228,4 +228,147 @@ export function usePwaInstall() {
     installing,
     promptInstall,
   };
+}
+
+export interface MobileViewportState {
+  mobile: boolean;
+  keyboardOpen: boolean;
+  heightPx: number;
+  offsetTopPx: number;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+function isEditableTarget(tagName?: string, inputType?: string, contentEditable?: boolean): boolean {
+  const tag = (tagName ?? '').toUpperCase();
+  if (tag === 'TEXTAREA' || contentEditable) return true;
+  if (tag === 'INPUT') return !NON_TEXT_INPUT_TYPES.has((inputType ?? 'text').toLowerCase());
+  return false;
+}
+
+/** Pure viewport classifier for mobile virtual-keyboard resizing (iOS Safari and Android Chrome resizes-content). */
+export function computeMobileViewportState(input: {
+  innerWidth: number;
+  innerHeight: number;
+  viewportHeight: number;
+  viewportOffsetTop: number;
+  baselineHeight?: number;
+  viewportScale?: number;
+  activeTagName?: string;
+  activeInputType?: string;
+  activeContentEditable?: boolean;
+}): MobileViewportState {
+  const mobile = input.innerWidth <= 760;
+  const isEditableFocused = isEditableTarget(input.activeTagName, input.activeInputType, input.activeContentEditable);
+  const isZoomed =
+    typeof input.viewportScale === 'number' && Number.isFinite(input.viewportScale) && input.viewportScale > 1.05;
+  const referenceHeight = Math.max(input.innerHeight, input.baselineHeight ?? input.innerHeight);
+  const keyboardOpen = mobile && !isZoomed && isEditableFocused && referenceHeight - input.viewportHeight > 150;
+  return {
+    mobile,
+    keyboardOpen,
+    heightPx: Math.max(0, Math.round(input.viewportHeight)),
+    offsetTopPx: Math.max(0, Math.round(input.viewportOffsetTop)),
+  };
+}
+
+export interface MobileViewportBaseline {
+  buckets: Map<number, number>;
+}
+
+/** Tracks per-width-bucket baseline heights so orientation round-trips while the keyboard is open keep full height. */
+export function updateMobileViewportBaseline(
+  state: MobileViewportBaseline,
+  input: { width: number; currentHeight: number; editableFocused: boolean },
+): number {
+  const bucket = Math.round(input.width / 20);
+  const existing = state.buckets.get(bucket);
+  const next =
+    existing === undefined || !input.editableFocused ? input.currentHeight : Math.max(existing, input.currentHeight);
+  state.buckets.delete(bucket);
+  state.buckets.set(bucket, next);
+  if (state.buckets.size > 12) {
+    const oldest = state.buckets.keys().next().value;
+    if (oldest !== undefined) state.buckets.delete(oldest);
+  }
+  return next;
+}
+
+/** Tracks `window.visualViewport` so iOS/Android virtual keyboards shrink `.app-shell` cleanly and hide bottom tabs. */
+export function useMobileViewport(): void {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const root = document.documentElement;
+    const vv = window.visualViewport;
+    let rafId = 0;
+    const baseline: MobileViewportBaseline = { buckets: new Map() };
+
+    const clear = () => {
+      delete root.dataset.keyboardOpen;
+      root.style.removeProperty('--app-vvh');
+      root.style.removeProperty('--app-vv-top');
+    };
+
+    const sync = () => {
+      rafId = 0;
+      const active = document.activeElement as (HTMLElement & { type?: string }) | null;
+      const currentHeight = Math.max(window.innerHeight, vv?.height ?? window.innerHeight);
+      const editableFocused = isEditableTarget(active?.tagName, active?.type, active?.isContentEditable);
+      const baselineHeight = updateMobileViewportBaseline(baseline, {
+        width: window.innerWidth,
+        currentHeight,
+        editableFocused,
+      });
+      const state = computeMobileViewportState({
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        viewportHeight: vv?.height ?? window.innerHeight,
+        viewportOffsetTop: vv?.offsetTop ?? 0,
+        baselineHeight,
+        viewportScale: vv?.scale,
+        activeTagName: active?.tagName,
+        activeInputType: active?.type,
+        activeContentEditable: active?.isContentEditable,
+      });
+      if (state.keyboardOpen) {
+        root.dataset.keyboardOpen = 'true';
+        root.style.setProperty('--app-vvh', `${state.heightPx}px`);
+        root.style.setProperty('--app-vv-top', `${state.offsetTopPx}px`);
+      } else {
+        clear();
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(sync);
+    };
+
+    sync();
+    vv?.addEventListener('resize', scheduleSync);
+    vv?.addEventListener('scroll', scheduleSync);
+    window.addEventListener('resize', scheduleSync);
+    document.addEventListener('focusin', scheduleSync);
+    document.addEventListener('focusout', scheduleSync);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      vv?.removeEventListener('resize', scheduleSync);
+      vv?.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      document.removeEventListener('focusin', scheduleSync);
+      document.removeEventListener('focusout', scheduleSync);
+      clear();
+    };
+  }, []);
 }

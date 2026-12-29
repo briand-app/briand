@@ -252,7 +252,7 @@
   .review-edit { min-height: 36px; padding: 6px 8px; }
   .review-editor { width: 100%; padding: 12px; }
   .record-editor { grid-template-columns: 1fr; }
-  .editor-field input:not([type="checkbox"]), .editor-field select, .editor-field textarea, .review-choice select { font-size: 16px; }
+  .editor-field input:not([type="checkbox"]), .editor-field select, .editor-field textarea, .review-choice select, .review-title-input { font-size: 16px; }
   .review-request-actions .review-actions, .access-request .review-actions { width: 100%; margin-left: 0; }
   .review-request-actions .review-actions .button, .access-request .review-actions .button { flex: 1 1 auto; }
   .record-card-head { padding: 12px; gap: 8px; min-height: 48px; }

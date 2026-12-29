@@ -8,6 +8,23 @@
   "display": "standalone",
   "background_color": "#fdfbf6",
   "theme_color": "#fdfbf6",
+  "categories": ["productivity", "utilities"],
+  "screenshots": [
+    {
+      "src": "/screenshot-mobile.png",
+      "sizes": "540x960",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Briand chat on mobile"
+    },
+    {
+      "src": "/screenshot-desktop.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Briand workspace on desktop"
+    }
+  ],
   "icons": [
     {
       "src": "/favicon.svg",

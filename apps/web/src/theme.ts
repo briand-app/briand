@@ -27,10 +27,21 @@ const current = (): Theme => (choice === 'system' ? (device.matches ? 'dark' : '
 
 function apply() {
   const theme = current();
+  const explicit = choice === 'light' || choice === 'dark';
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', PAGE_COLOR[theme]);
-  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', theme);
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+    const media = meta.getAttribute('media') ?? '';
+    const color = explicit
+      ? PAGE_COLOR[theme]
+      : media.includes('dark')
+        ? PAGE_COLOR.dark
+        : media.includes('light')
+          ? PAGE_COLOR.light
+          : PAGE_COLOR[theme];
+    meta.setAttribute('content', color);
+  }
+  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', explicit ? theme : 'light dark');
   for (const listener of listeners) listener();
 }
 

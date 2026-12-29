@@ -1,5 +1,6 @@
 import { Sparkles } from 'lucide-react';
 import { ChatWorkspace } from './chat/ChatWorkspace';
+import { useMobileViewport } from './pwa';
 import { AppModals } from './shell/AppModals';
 import { Sidebar, WorkspaceNavigation } from './shell/Sidebar';
 import { useWorkspaceApp } from './shell/useWorkspaceApp';
@@ -7,6 +8,7 @@ import { WorkspaceTopbar } from './shell/WorkspaceTopbar';
 import { WorkspaceViews } from './shell/WorkspaceViews';
 
 export default function App() {
+  useMobileViewport();
   const app = useWorkspaceApp();
   const { data, nav, session, attachments, chat } = app;
 

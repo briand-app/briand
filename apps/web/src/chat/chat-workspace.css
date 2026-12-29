@@ -451,6 +451,7 @@
 .message-sources-list a > svg { flex-shrink: 0; }
 
 @media (max-width: 760px) {
+  .turn-plan-step-body input, .turn-plan-note input { font-size: 16px; }
   .inline-save-receipt-card { padding: 12px; }
   .inline-save-actions .text-button, .inline-save-idea-chip { min-height: 38px; }
   .inline-save-row { align-items: center; gap: 4px 8px; }

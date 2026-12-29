@@ -5,12 +5,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import {
+  computeMobileViewportState,
   consumeLaunchShortcut,
   normalizeLaunchUrl,
   requestPersistentStorage,
   resolveExternalLaunchAction,
   subscribeLaunchQueue,
   syncAppBadge,
+  updateMobileViewportBaseline,
 } from '../src/pwa';
 import { resolveNotificationClickMode, resolveNotificationClickUrl } from '../src/sw-navigation';
 
@@ -242,5 +244,273 @@ describe('PWA manifest, assets, and helpers', () => {
     expect(resolveNotificationClickMode({ isConfidential: true, clientSupportsNavigate: true })).toBe('postMessage');
     expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: true })).toBe('navigate');
     expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: false })).toBe('focusOnly');
+  });
+
+  it('declares categories and valid narrow/wide PNG screenshots in manifest.webmanifest', () => {
+    const manifest = JSON.parse(readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8')) as {
+      categories?: string[];
+      screenshots?: Array<{ src: string; sizes: string; type: string; form_factor?: string }>;
+    };
+    expect(manifest.categories).toEqual(['productivity', 'utilities']);
+    expect(manifest.screenshots?.length).toBeGreaterThanOrEqual(2);
+    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const shot of manifest.screenshots ?? []) {
+      const filePath = resolve(publicDir, shot.src.replace(/^\//, ''));
+      expect(existsSync(filePath)).toBe(true);
+      const bytes = readFileSync(filePath);
+      expect(bytes.subarray(0, 8).equals(pngMagic)).toBe(true);
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      expect(`${width}x${height}`).toBe(shot.sizes);
+    }
+    expect(manifest.screenshots?.some(s => s.form_factor === 'narrow')).toBe(true);
+    expect(manifest.screenshots?.some(s => s.form_factor === 'wide')).toBe(true);
+  });
+
+  it('computeMobileViewportState detects open mobile virtual keyboards only when an editable field is focused', () => {
+    // iOS Safari (layout innerHeight stays tall while visualViewport shrinks).
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 24,
+        activeTagName: 'TEXTAREA',
+      }),
+    ).toEqual({ mobile: true, keyboardOpen: true, heightPx: 512, offsetTopPx: 24 });
+
+    // Android Chrome interactive-widget=resizes-content (innerHeight and visualViewport shrink together from baselineHeight).
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 520,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        baselineHeight: 844,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }),
+    ).toEqual({ mobile: true, keyboardOpen: true, heightPx: 520, offsetTopPx: 0 });
+
+    // Pinch-zoomed viewport must not be misclassified as an open keyboard.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        viewportScale: 1.5,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    // Non-text inputs (checkbox, file, button) do not open a virtual keyboard.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+        activeInputType: 'checkbox',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 512,
+        viewportOffsetTop: 0,
+        activeTagName: 'BUTTON',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    expect(
+      computeMobileViewportState({
+        innerWidth: 1280,
+        innerHeight: 800,
+        viewportHeight: 500,
+        viewportOffsetTop: 0,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    // Text inputs (explicit type or omitted default) and contentEditable elements qualify.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+        activeInputType: 'text',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'INPUT',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        activeTagName: 'DIV',
+        activeContentEditable: true,
+      }).keyboardOpen,
+    ).toBe(true);
+
+    // Exact scale (1.05 vs 1.06) and delta (150 vs 151) boundaries.
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 693,
+        viewportOffsetTop: 0,
+        viewportScale: 1.05,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 693,
+        viewportOffsetTop: 0,
+        viewportScale: 1.06,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 844,
+        viewportHeight: 694,
+        viewportOffsetTop: 0,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(false);
+
+    // Orientation round-trip with keyboard open preserves each width bucket's full baseline.
+    const baseline = { buckets: new Map<number, number>() };
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 844, editableFocused: false })).toBe(
+      844,
+    );
+    expect(updateMobileViewportBaseline(baseline, { width: 667, currentHeight: 375, editableFocused: false })).toBe(
+      375,
+    );
+    // Open keyboard in portrait, rotate to landscape, then rotate back to portrait — both keep cached full baselines.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 520, editableFocused: true })).toBe(844);
+    const landscapeBaseline = updateMobileViewportBaseline(baseline, {
+      width: 667,
+      currentHeight: 190,
+      editableFocused: true,
+    });
+    expect(landscapeBaseline).toBe(375);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 667,
+        innerHeight: 190,
+        viewportHeight: 190,
+        viewportOffsetTop: 0,
+        baselineHeight: landscapeBaseline,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    const portraitReturned = updateMobileViewportBaseline(baseline, {
+      width: 390,
+      currentHeight: 520,
+      editableFocused: true,
+    });
+    expect(portraitReturned).toBe(844);
+    expect(
+      computeMobileViewportState({
+        innerWidth: 390,
+        innerHeight: 520,
+        viewportHeight: 520,
+        viewportOffsetTop: 0,
+        baselineHeight: portraitReturned,
+        viewportScale: 1,
+        activeTagName: 'TEXTAREA',
+      }).keyboardOpen,
+    ).toBe(true);
+    // Blurring allows baseline to follow browser toolbar chrome shrinkage.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 790, editableFocused: false })).toBe(
+      790,
+    );
+    // Growing while still focused (e.g. keyboard dismissed via hardware back) updates baseline upward.
+    expect(updateMobileViewportBaseline(baseline, { width: 390, currentHeight: 844, editableFocused: true })).toBe(844);
+  });
+
+  it('declares light and dark theme-color meta tags in index.html and preserves media colors in system mode', () => {
+    const html = readFileSync(resolve(publicDir, '../index.html'), 'utf8');
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdfbf6" />');
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121322" />');
+
+    const themeJs = readFileSync(resolve(publicDir, 'theme.js'), 'utf8');
+    expect(themeJs).toContain('querySelectorAll(\'meta[name="theme-color"]\')');
+
+    let updated: string[] = [];
+    let schemeValue = '';
+    const metas = [
+      {
+        getAttribute: () => '(prefers-color-scheme: light)',
+        setAttribute: (_k: string, v: string) => updated.push(`light:${v}`),
+      },
+      {
+        getAttribute: () => '(prefers-color-scheme: dark)',
+        setAttribute: (_k: string, v: string) => updated.push(`dark:${v}`),
+      },
+    ];
+    let savedChoice: string | null = 'light';
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { matchMedia: () => ({ matches: true }) },
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => savedChoice },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        documentElement: { setAttribute() {}, style: { colorScheme: '' } },
+        querySelectorAll: () => metas,
+        querySelector: () => ({
+          setAttribute: (_k: string, v: string) => {
+            schemeValue = v;
+          },
+        }),
+      },
+    });
+    try {
+      // Explicit light overrides both meta tags and color-scheme.
+      new Function(themeJs)();
+      expect(updated).toEqual(['light:#fdfbf6', 'dark:#fdfbf6']);
+      expect(schemeValue).toBe('light');
+
+      // System mode preserves distinct media colors and color-scheme="light dark".
+      updated = [];
+      savedChoice = null;
+      new Function(themeJs)();
+      expect(updated).toEqual(['light:#fdfbf6', 'dark:#121322']);
+      expect(schemeValue).toBe('light dark');
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage });
+    }
   });
 });

@@ -5,6 +5,7 @@ import { useFocusTrap } from '../shared/ui';
 import {
   BookOpen,
   ChevronRight,
+  Download,
   Library,
   Inbox,
   LayoutGrid,
@@ -18,6 +19,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { isConfidentialMode } from '../confidential/config';
+import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
 import type { WorkspaceView } from './types';
@@ -86,9 +89,10 @@ export function WorkspaceNavigation({
 }
 
 const compactKey = 'briand:compact-sidebar';
-function readCompactPreference() {
+const installDismissedKey = 'briand:pwa-install-dismissed';
+function readBoolPreference(key: string): boolean {
   try {
-    return localStorage.getItem(compactKey) === 'true';
+    return localStorage.getItem(key) === 'true';
   } catch {
     return false;
   }
@@ -143,7 +147,19 @@ export function Sidebar({
   };
   onWallet(): void;
 }) {
-  const [compact, setCompact] = useState(readCompactPreference);
+  const [compact, setCompact] = useState(() => readBoolPreference(compactKey));
+  const [installDismissed, setInstallDismissed] = useState(() => readBoolPreference(installDismissedKey));
+  const pwa = usePwaInstall();
+  const showInstallCard = !pwa.isStandalone && !installDismissed && (pwa.canPrompt || pwa.isIosSafari);
+  const installAppTitle = isConfidentialMode() ? 'Install Private Briand' : 'Install Briand';
+  function dismissInstallCard() {
+    setInstallDismissed(true);
+    try {
+      localStorage.setItem(installDismissedKey, 'true');
+    } catch {
+      // Still hides the card for this session if storage is blocked.
+    }
+  }
   const toggleLabel = compact ? 'Expand sidebar' : 'Collapse sidebar';
   function toggleCompact() {
     setCompact(!compact);
@@ -222,6 +238,40 @@ export function Sidebar({
         onSelect={onSelect}
         onImport={onImport}
       />
+      {showInstallCard && (
+        <div className="sidebar-install-card">
+          {pwa.canPrompt ? (
+            <button
+              type="button"
+              className="sidebar-install-main"
+              disabled={pwa.installing}
+              onClick={() => void pwa.promptInstall()}
+            >
+              <Download size={15} aria-hidden="true" />
+              <span>
+                <strong>{installAppTitle}</strong>
+                <small>App icon &amp; faster launch</small>
+              </span>
+            </button>
+          ) : (
+            <div className="sidebar-install-main">
+              <Download size={15} aria-hidden="true" />
+              <span>
+                <strong>{installAppTitle}</strong>
+                <small>Tap Share → Add to Home Screen</small>
+              </span>
+            </div>
+          )}
+          <button
+            type="button"
+            className="icon-button subtle sidebar-install-dismiss"
+            aria-label="Dismiss install prompt"
+            onClick={dismissInstallCard}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <button
         type="button"
         className={`sidebar-account ${active === 'settings' ? 'active' : ''}`}
