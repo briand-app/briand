@@ -181,6 +181,8 @@ export interface PersonalAppVersion {
   versionId: string;
   manifest: PersonalAppManifest;
   createdAt: string;
+  /** YYYY-MM-DD fixture date captured at build time so cold-restart rebuilds produce the same digest. */
+  fixtureDate?: string;
   artifactDigest: string;
   source: { tsx: string; css: string };
   parentVersion?: string;

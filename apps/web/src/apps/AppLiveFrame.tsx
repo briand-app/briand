@@ -170,12 +170,13 @@ export default function AppLiveFrame({
     let disposed = false;
     setArtifactLoading(true);
     setArtifactError('');
-    void backgroundApi<AppArtifact>(
-      `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact`,
-    )
+    const artifactPath = confidentialMode
+      ? `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact?previewsOnly=1`
+      : `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact`;
+    void backgroundApi<AppArtifact>(artifactPath)
       .then(res => {
         if (disposed) return;
-        const fileMap = new Map(res.files.map(file => [file.path, file.data]));
+        const fileMap = new Map((res.files ?? []).map(file => [file.path, file.data]));
         const readText = (path: string): string | undefined => {
           const encoded = fileMap.get(path);
           return encoded ? decodeBase64Utf8(encoded) : undefined;

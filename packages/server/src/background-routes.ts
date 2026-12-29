@@ -356,11 +356,13 @@ export function createBackgroundRouter(options: {
     res.json({ versions: versions.map(({ source: _source, ...version }) => version) });
   });
   router.get('/apps/:id/versions/:version/artifact', async (req, res) => {
+    const previewsOnly = req.query.previewsOnly === '1' || req.query.previewsOnly === 'true';
     res.json(
       await workspace.microapps.artifact(
         owner(req),
         string(req.params.id, 'app ID'),
         string(req.params.version, 'version ID'),
+        previewsOnly ? { previewsOnly: true } : undefined,
       ),
     );
   });

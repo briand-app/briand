@@ -701,3 +701,80 @@ test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG
     assert.equal(loaded.previews?.length, built.previews.length);
   });
 });
+
+test('MicroAppService.artifact uses persisted fixtureDate across midnight restarts and allows previewsOnly to omit files or survive template digest drift', async () => {
+  const { MicroAppService } = await import('./microapps/service.js');
+  const seenBuildFixtureDates: Array<string | undefined> = [];
+  let rebuildDigest = 'sha256:expected-digest';
+  const storedVersion = {
+    schemaVersion: 1 as const,
+    appId: 'app-restart-1',
+    versionId: 'v-midnight-1',
+    manifest: {
+      schemaVersion: 1 as const,
+      appId: 'app-restart-1',
+      name: 'Midnight App',
+      description: 'Crosses midnight UTC',
+      bindings: [],
+    },
+    // Build finished after midnight UTC, while fixtureDate was captured before midnight.
+    createdAt: '2026-12-30T00:02:00.000Z',
+    fixtureDate: '2026-12-29',
+    artifactDigest: 'sha256:expected-digest',
+    source: { tsx: 'export default function App() { return null; }', css: '' },
+  };
+  const fakeWorkspace = {
+    capture: {
+      records: async () => [{ data: storedVersion }],
+      directory: async () => [],
+    },
+    coordinator: {
+      appArtifact: async (_owner: string, req: any) => {
+        if (req.operation === 'read') {
+          const err = new Error('not found') as Error & { code?: string };
+          err.code = 'APP_ARTIFACT_NOT_FOUND';
+          throw err;
+        }
+        seenBuildFixtureDates.push(req.package.fixtureDate);
+        return {
+          appId: storedVersion.appId,
+          versionId: 'v-rebuilt-after-upgrade',
+          digest: rebuildDigest,
+          createdAt: '2026-12-30T01:00:00.000Z',
+          files: [{ path: 'app.js', mimeType: 'application/javascript', data: 'QUFB' }],
+          previews: [
+            {
+              id: 'desktop-overview',
+              label: 'Overview',
+              viewport: 'desktop' as const,
+              width: 1280,
+              height: 800,
+              mimeType: 'image/jpeg' as const,
+              dataBase64: 'AAAA',
+            },
+          ],
+        };
+      },
+    },
+  } as any;
+
+  const service = new MicroAppService(fakeWorkspace, {});
+
+  // 1. Cold-restart rebuild passes stored fixtureDate ('2026-12-29'), NOT createdAt date ('2026-12-30').
+  const exact = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId);
+  assert.equal(seenBuildFixtureDates[0], '2026-12-29');
+  assert.equal(exact.files.length, 1);
+
+  // 2. When a worker image upgrade changes the rebuilt digest, full artifact rejects mismatch,
+  //    while previewsOnly=true returns stripped files[] and renders screenshots cleanly.
+  rebuildDigest = 'sha256:newer-worker-template-digest';
+  await assert.rejects(() => service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId), {
+    code: 'APP_ARTIFACT_MISMATCH',
+  });
+  const previewOnly = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId, {
+    previewsOnly: true,
+  });
+  assert.deepEqual(previewOnly.files, []);
+  assert.equal(previewOnly.versionId, storedVersion.versionId);
+  assert.equal(previewOnly.previews?.length, 1);
+});
