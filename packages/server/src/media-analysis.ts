@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
 import { addUsage, maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport, type Usage } from './inference.js';
@@ -10,9 +13,20 @@ import {
   type SafetyChecker,
   type SafetyStage,
 } from './safety-classifier.js';
+import {
+  executeHardenedSandbox,
+  readdirInsideDirNoFollow,
+  readRegularFileInsideDirNoFollow,
+  WorkerSandboxSecurityError,
+} from './worker-sandbox.js';
 
 export const DEFAULT_MEDIA_MODEL = 'google/gemini-3.1-flash-lite';
 export const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_MAX_PDF_PAGES = 8;
+const MAX_PDF_PAGES_HARD_CAP = 12;
+const DEFAULT_PDF_DPI = 150;
+const MAX_PDF_PAGE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_PDF_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 131_072;
 const COVERAGE_NOTICE =
   'Partial AI observations; this is not a complete review of every pixel, page, frame, or sound. ';
@@ -279,23 +293,161 @@ export class AttachmentAnalyzer {
   }
 }
 
+export interface RenderedPdfPages {
+  pages: Buffer[];
+  truncated: boolean;
+}
+
+export type SandboxPdfRenderer = (
+  pdfBytes: Buffer,
+  options: { signal: AbortSignal; maxPages: number; dpi?: number },
+) => Promise<RenderedPdfPages>;
+
+/**
+ * Renders PDF pages to JPEG images locally inside the hardened `pdftoppm` sandbox
+ * so confidential mode never sends raw PDFs to a provider-hosted file parser.
+ */
+export async function renderPdfPagesInSandbox(
+  pdfBytes: Buffer,
+  options: {
+    signal: AbortSignal;
+    maxPages?: number;
+    dpi?: number;
+    maxPageBytes?: number;
+    maxTotalBytes?: number;
+    sandboxExecutor?: typeof executeHardenedSandbox;
+  },
+): Promise<RenderedPdfPages> {
+  if (options.signal.aborted) throw new AttachmentAnalysisError('cancelled');
+  const maxPages = Math.max(1, Math.min(MAX_PDF_PAGES_HARD_CAP, Math.floor(options.maxPages ?? DEFAULT_MAX_PDF_PAGES)));
+  const dpi = Math.max(72, Math.min(300, Math.floor(options.dpi ?? DEFAULT_PDF_DPI)));
+  const maxPageBytes = Math.max(1024, options.maxPageBytes ?? MAX_PDF_PAGE_IMAGE_BYTES);
+  const maxTotalBytes = Math.max(maxPageBytes, options.maxTotalBytes ?? MAX_PDF_TOTAL_IMAGE_BYTES);
+  const runSandbox = options.sandboxExecutor ?? executeHardenedSandbox;
+  const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
+  const workDir = await mkdtemp(join(tmpdir(), 'briand-pdf-'));
+  try {
+    await writeFile(join(workDir, 'input.pdf'), pdfBytes, { mode: 0o600 });
+    const pdftoppmBin = requireStrong ? '/usr/bin/pdftoppm' : 'pdftoppm';
+    let execResult;
+    try {
+      execResult = await runSandbox(
+        workDir,
+        [
+          pdftoppmBin,
+          '-jpeg',
+          '-jpegopt',
+          'quality=82',
+          '-r',
+          String(dpi),
+          '-f',
+          '1',
+          '-l',
+          String(maxPages + 1),
+          'input.pdf',
+          'page',
+        ],
+        {
+          profile: 'pdftoppm',
+          requireStrongIsolation: requireStrong,
+          timeoutMs: 30_000,
+          memoryLimitMb: 512,
+          maxPids: 64,
+          maxOpenFiles: 128,
+          maxFileSizeMb: 32,
+          signal: options.signal,
+        },
+      );
+    } catch (err) {
+      if (err instanceof WorkerSandboxSecurityError) {
+        if (err.code === 'SANDBOX_ABORTED') throw new AttachmentAnalysisError('cancelled');
+        if (
+          err.code === 'SANDBOX_ISOLATION_UNAVAILABLE' ||
+          err.code === 'SANDBOX_TIMEOUT' ||
+          err.code === 'SANDBOX_BUSY' ||
+          err.code === 'SHUTTING_DOWN'
+        ) {
+          throw new AttachmentAnalysisError('unavailable');
+        }
+        throw new AttachmentAnalysisError('unsupported-media');
+      }
+      throw new AttachmentAnalysisError('unavailable');
+    }
+    if (execResult.exitCode !== 0) {
+      throw new AttachmentAnalysisError('unsupported-media');
+    }
+
+    const entries = await readdirInsideDirNoFollow(workDir, []);
+    const pageFiles = entries
+      .map(name => {
+        const match = /^page-(\d+)\.jpg$/.exec(name);
+        return match ? { name, pageNum: Number.parseInt(match[1]!, 10) } : undefined;
+      })
+      .filter((item): item is { name: string; pageNum: number } => Boolean(item && Number.isFinite(item.pageNum)))
+      .sort((a, b) => a.pageNum - b.pageNum);
+
+    if (pageFiles.length === 0) {
+      throw new AttachmentAnalysisError('unsupported-media');
+    }
+
+    let truncated = pageFiles.length > maxPages;
+    const selected = pageFiles.slice(0, maxPages);
+    const pages: Buffer[] = [];
+    let totalBytes = 0;
+    for (const file of selected) {
+      let bytes: Buffer;
+      try {
+        bytes = await readRegularFileInsideDirNoFollow(workDir, [file.name], maxPageBytes);
+      } catch (err) {
+        if (err instanceof WorkerSandboxSecurityError) {
+          throw new AttachmentAnalysisError('unsupported-media');
+        }
+        throw err;
+      }
+      if (!bytes.byteLength) continue;
+      if (totalBytes + bytes.byteLength > maxTotalBytes) {
+        if (pages.length === 0) throw new AttachmentAnalysisError('unsupported-media');
+        truncated = true;
+        break;
+      }
+      totalBytes += bytes.byteLength;
+      pages.push(bytes);
+    }
+    if (pages.length === 0) {
+      throw new AttachmentAnalysisError('unsupported-media');
+    }
+    return { pages, truncated };
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export interface TinfoilEhbpAttachmentAnalyzerOptions {
   transport: TinfoilEhbpTransport;
   model?: string;
   safety: SafetyChecker;
   timeoutMs?: number;
+  maxPdfPages?: number;
+  pdfRenderer?: SandboxPdfRenderer;
 }
 
 /**
  * Confidential vision/media analyzer routed exclusively over verified Tinfoil EHBP.
- * Never enables OpenRouter's hosted `file-parser` plugin: PDFs must be rendered to page images
- * inside the guest sandbox (Step 3 `pdftoppm`) before calling `analyze`.
+ * Never enables OpenRouter's hosted `file-parser` plugin: PDFs are rendered to page images
+ * locally inside the hardened `pdftoppm` sandbox before sending page images over EHBP.
  */
 export class TinfoilEhbpAttachmentAnalyzer {
   readonly model: string;
+  private readonly maxPdfPages: number;
+  private readonly pdfRenderer: SandboxPdfRenderer;
 
   constructor(private readonly options: TinfoilEhbpAttachmentAnalyzerOptions) {
     this.model = options.model?.trim() || options.transport.models.vision;
+    this.maxPdfPages = Math.max(
+      1,
+      Math.min(MAX_PDF_PAGES_HARD_CAP, Math.floor(options.maxPdfPages ?? DEFAULT_MAX_PDF_PAGES)),
+    );
+    this.pdfRenderer = options.pdfRenderer ?? ((pdfBytes, opts) => renderPdfPagesInSandbox(pdfBytes, opts));
   }
 
   async analyze(
@@ -313,10 +465,6 @@ export class TinfoilEhbpAttachmentAnalyzer {
     if (userSignal.aborted) throw new AttachmentAnalysisError('cancelled');
     validateInput(input);
     const { mimeType, data } = input;
-    if (mimeType === 'application/pdf') {
-      // Provider-hosted PDF plugins are forbidden in confidential mode.
-      throw new AttachmentAnalysisError('unsupported-media', usage, 400);
-    }
     const question = input.question.trim() || 'Describe the attachment’s observable contents.';
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]);
 
@@ -337,10 +485,40 @@ export class TinfoilEhbpAttachmentAnalyzer {
     try {
       if (!(await check('input', { request: question, mediaType: mimeType }))) return blocked();
       signal.throwIfAborted();
-      const url = `data:${mimeType};base64,${data}`;
-      const mediaPart = mimeType.startsWith('video/')
-        ? { type: 'video_url', video_url: { url } }
-        : { type: 'image_url', image_url: { url } };
+
+      let mediaParts: Array<
+        { type: 'image_url'; image_url: { url: string } } | { type: 'video_url'; video_url: { url: string } }
+      >;
+      let pdfCoveragePrefix = '';
+      const promptMeta: Record<string, unknown> = { currentUserIntent: question };
+
+      if (mimeType === 'application/pdf') {
+        const rendered = await this.pdfRenderer(Buffer.from(data, 'base64'), {
+          signal,
+          maxPages: this.maxPdfPages,
+          dpi: DEFAULT_PDF_DPI,
+        });
+        signal.throwIfAborted();
+        if (!rendered.pages.length) {
+          throw new AttachmentAnalysisError('unsupported-media', usage, 400);
+        }
+        mediaParts = rendered.pages.map(page => ({
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${page.toString('base64')}` },
+        }));
+        promptMeta.renderedPdfPages = rendered.pages.length;
+        if (rendered.truncated) promptMeta.pdfTruncated = true;
+        pdfCoveragePrefix = `Rendered ${rendered.pages.length} PDF ${rendered.pages.length === 1 ? 'page' : 'pages'} locally inside the sandbox${
+          rendered.truncated ? ` (truncated after first ${rendered.pages.length} pages)` : ''
+        }. `;
+      } else {
+        const url = `data:${mimeType};base64,${data}`;
+        mediaParts = [
+          mimeType.startsWith('video/')
+            ? { type: 'video_url', video_url: { url } }
+            : { type: 'image_url', image_url: { url } },
+        ];
+      }
 
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
@@ -353,7 +531,7 @@ export class TinfoilEhbpAttachmentAnalyzer {
             { role: 'system', content: INSPECTION_POLICY },
             {
               role: 'user',
-              content: [{ type: 'text', text: JSON.stringify({ currentUserIntent: question }) }, mediaPart],
+              content: [{ type: 'text', text: JSON.stringify(promptMeta) }, ...mediaParts],
             },
           ],
           response_format: {
@@ -388,7 +566,7 @@ export class TinfoilEhbpAttachmentAnalyzer {
       const result = {
         status: 'ready' as const,
         text: verdict.text,
-        coverage: COVERAGE_NOTICE + verdict.coverage,
+        coverage: COVERAGE_NOTICE + pdfCoveragePrefix + verdict.coverage,
         model: this.model,
       };
       if (
@@ -405,6 +583,9 @@ export class TinfoilEhbpAttachmentAnalyzer {
       return { ...result, usage };
     } catch (error) {
       if (error instanceof EntitlementError) throw error;
+      if (error instanceof AttachmentAnalysisError) {
+        throw new AttachmentAnalysisError(error.code, usage, error.status);
+      }
       throw new AttachmentAnalysisError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
     }
   }
