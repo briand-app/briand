@@ -1,4 +1,4 @@
-import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
+import type { AppPreviewScreenshot, AppVerificationSummary } from '@briand/shared/app-artifacts';
 
 export { closeWithTimeout } from './browser.js';
 export { captureAppPreviewsWithReport } from './capture.js';
@@ -33,6 +33,7 @@ export interface AppPreviewCaptureReport {
   issues: AppRuntimeIssue[];
   timedOut: boolean;
   verification: AppVerificationSummary;
+  previews?: AppPreviewScreenshot[];
 }
 
 export function formatRuntimeIssuesForRepair(issues: readonly AppRuntimeIssue[]): string {
@@ -52,6 +53,7 @@ export function buildCaptureReport(state: {
   connectViewCompleted: boolean;
   timedOut: boolean;
   infrastructureError?: { code: string; message: string };
+  previews?: AppPreviewScreenshot[];
 }): AppPreviewCaptureReport {
   const requiredViews: Array<{ id: string; completed: boolean }> = [
     { id: 'desktop-overview', completed: state.desktopViewCompleted },
@@ -80,6 +82,7 @@ export function buildCaptureReport(state: {
   return {
     issues: state.issues,
     timedOut: state.timedOut,
+    ...(state.previews?.length ? { previews: state.previews } : {}),
     verification: {
       status: resolvedInfra ? 'unavailable' : structuralBlocking.length > 0 ? 'failed' : 'verified',
       structuralPassed:

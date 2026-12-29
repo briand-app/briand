@@ -201,6 +201,8 @@ ReadWritePaths=/run /var/lib/briand /tmp /var/cache /sys/fs/cgroup
 LimitCORE=0
 Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
 Environment=BRIAND_RUNSC_PATH=/usr/bin/runsc
+Environment=BRIAND_SANDBOX_ALLOWED_RO_ROOTS=/opt/briand-worker/node_modules,/opt/briand-worker/packages
+Environment=ENBOX_SCREENSHOT_CHROMIUM=/usr/lib/briand-chromium/chrome-headless-shell
 StandardOutput=${WORKER_STDIO}
 StandardError=${WORKER_STDIO}
 
@@ -229,6 +231,7 @@ Environment=BRIAND_DISABLE_SERIAL=1
 Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
 Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6
 Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
+Environment=ENBOX_SCREENSHOT_CHROMIUM=/usr/lib/briand-chromium/chrome-headless-shell
 Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
 Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
 ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/server/src/confidential-worker-main.ts

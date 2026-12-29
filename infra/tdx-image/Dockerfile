@@ -19,6 +19,8 @@ ARG BUN_VERSION=1.3.14
 ARG BUN_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
 ARG GVISOR_RELEASE=20261226
 ARG GVISOR_SHA512=e6dac9fa577727c787cdbc8bfa720e186acd1e2a3f5c7772bacff555d5b92c1ebda102de45f68f252341e80b04f6086ae5a8ec2a8d5da84763628f833738850c
+ARG CHROMIUM_VERSION=159.0.8154.6
+ARG CHROMIUM_SHA256=77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458
 ARG BRIAND_REF=dev
 ARG SOURCE_DATE_EPOCH=1766707200
 ARG DEBUG_SERIAL=0
@@ -59,10 +61,12 @@ ARG BUN_VERSION
 ARG BUN_SHA256
 ARG GVISOR_RELEASE
 ARG GVISOR_SHA512
+ARG CHROMIUM_VERSION
+ARG CHROMIUM_SHA256
 
 RUN set -euo pipefail \
  && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends curl unzip xz-utils zstd >/dev/null \
- && mkdir -p /tools/node /tools/bun /tools/gvisor \
+ && mkdir -p /tools/node /tools/bun /tools/gvisor /tools/chromium \
  && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
  && tar -xJf /tmp/node.tar.xz -C /tools/node --strip-components=1 \
@@ -77,7 +81,12 @@ RUN set -euo pipefail \
  && tar --zstd -xf /tmp/gvisor.tar.zstd -C /tools/gvisor runsc gvisor-bin \
  && chmod 0755 /tools/gvisor/runsc \
  && find /tools/gvisor/gvisor-bin -type f -exec chmod 0755 {} + \
- && rm -rf /tmp/node.tar.xz /tmp/bun.zip /tmp/bun-unpack /tmp/gvisor.tar.zstd
+ && curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROMIUM_VERSION}/linux64/chrome-headless-shell-linux64.zip" -o /tmp/chromium.zip \
+ && echo "${CHROMIUM_SHA256}  /tmp/chromium.zip" | sha256sum -c - \
+ && unzip -q /tmp/chromium.zip -d /tmp/chromium-unpack \
+ && mv /tmp/chromium-unpack/chrome-headless-shell-linux64/* /tools/chromium/ \
+ && chmod 0755 /tools/chromium/chrome-headless-shell \
+ && rm -rf /tmp/node.tar.xz /tmp/bun.zip /tmp/bun-unpack /tmp/gvisor.tar.zstd /tmp/chromium.zip /tmp/chromium-unpack
 
 # ------------------------------------------------------------------------------
 # Stage 2: Install and prune Briand worker payload (Bun is build-stage only)
@@ -144,6 +153,10 @@ RUN set -euo pipefail \
  && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
       curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs \
       libstdc++6 poppler-utils poppler-data fontconfig fonts-liberation fonts-noto-cjk systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
+      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
+      libdbus-1-3 libdrm2 libexpat1 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 \
+      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxkbcommon0 libxrandr2 fonts-noto-color-emoji \
       "linux-image-${KERNEL_VERSION}" >/dev/null \
  && test -f "/boot/vmlinuz-${KERNEL_VERSION}" \
  && test -x /usr/bin/pdftoppm \
@@ -154,6 +167,9 @@ RUN set -euo pipefail \
 COPY --from=tool-fetch /tools/node/bin/node /usr/bin/node
 COPY --from=tool-fetch /tools/gvisor/runsc /usr/bin/runsc
 COPY --from=tool-fetch /tools/gvisor/gvisor-bin /usr/bin/gvisor-bin
+COPY --from=tool-fetch /tools/chromium /usr/lib/briand-chromium
+RUN test -x /usr/lib/briand-chromium/chrome-headless-shell \
+ && ! ldd /usr/lib/briand-chromium/chrome-headless-shell | grep -q 'not found'
 COPY --from=payload-builder /opt/briand-worker /opt/briand-worker
 
 COPY infra/tdx-image/guest/briand-tdx-quote-daemon /usr/local/bin/briand-tdx-quote-daemon

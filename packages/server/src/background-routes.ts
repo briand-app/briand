@@ -10,6 +10,8 @@ import type { ChangeFeed } from './change-feed.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { TurnError } from './http-error.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
+import { MicroAppBuildError } from './microapp-artifacts.js';
+import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import type { WebPushService } from './web-push.js';
 
@@ -356,13 +358,24 @@ export function createBackgroundRouter(options: {
     res.json({ versions: versions.map(({ source: _source, ...version }) => version) });
   });
   router.get('/apps/:id/versions/:version/artifact', async (req, res) => {
-    res.json(
-      await workspace.microapps.artifact(
-        owner(req),
-        string(req.params.id, 'app ID'),
-        string(req.params.version, 'version ID'),
-      ),
-    );
+    const previewsOnly = req.query.previewsOnly === '1' || req.query.previewsOnly === 'true';
+    const abort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abort.abort();
+    };
+    req.on('close', onClose);
+    try {
+      res.json(
+        await workspace.microapps.artifact(
+          owner(req),
+          string(req.params.id, 'app ID'),
+          string(req.params.version, 'version ID'),
+          { ...(previewsOnly ? { previewsOnly: true } : {}), signal: abort.signal },
+        ),
+      );
+    } finally {
+      req.off('close', onClose);
+    }
   });
   router.get('/apps/:id/versions/:version/source.zip', async (req, res) => {
     const exported = await workspace.microapps.exportAppSourceZip(
@@ -517,6 +530,18 @@ export function createBackgroundRouter(options: {
       const status =
         error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
       return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+    }
+    if (error instanceof MicroAppBuildError) {
+      return next(Object.assign(new TurnError(error.status, error.message), { code: error.code }));
+    }
+    if (error instanceof WorkerSandboxSecurityError) {
+      const status =
+        error.code === 'SANDBOX_TIMEOUT' ? 504 : error.status >= 400 && error.status < 600 ? error.status : 503;
+      return next(
+        Object.assign(new TurnError(status, 'App preview sandbox could not complete this request.'), {
+          code: error.code,
+        }),
+      );
     }
     next(error);
   });

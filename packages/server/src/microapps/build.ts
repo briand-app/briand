@@ -170,6 +170,7 @@ async function persistBuiltVersionAndApp(
     versionId: artifact.versionId,
     manifest: persistedManifest,
     createdAt,
+    ...(state.fixtureDate ? { fixtureDate: state.fixtureDate } : {}),
     artifactDigest: artifact.digest,
     source: state.source!,
     ...(state.previous?.currentVersion ? { parentVersion: state.previous.currentVersion } : {}),

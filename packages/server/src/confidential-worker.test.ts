@@ -5163,4 +5163,156 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('delivers confidential app screenshots over encrypted RPC via ?previewsOnly=1 when full >8 MiB artifact returns 413', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-shot-rpc-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:shotrpcowner1';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const bigFiles = [{ path: 'app.js', mimeType: 'application/javascript', data: 'A'.repeat(9_200_000) }];
+    const samplePreviews = [
+      {
+        id: 'desktop-overview',
+        label: 'Overview',
+        viewport: 'desktop' as const,
+        width: 1280,
+        height: 800,
+        mimeType: 'image/jpeg' as const,
+        dataBase64: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake-desktop-jpeg')]).toString(
+          'base64',
+        ),
+      },
+      {
+        id: 'mobile-overview',
+        label: 'Overview',
+        viewport: 'mobile' as const,
+        width: 390,
+        height: 844,
+        mimeType: 'image/jpeg' as const,
+        dataBase64: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake-mobile-jpeg')]).toString(
+          'base64',
+        ),
+      },
+    ];
+    const mockApp = express();
+    mockApp.use(express.json());
+    mockApp.get('/api/background/apps/:id/versions/:version/artifact', (req, res) => {
+      const previewsOnly = req.query.previewsOnly === '1' || req.query.previewsOnly === 'true';
+      res.json({
+        appId: req.params.id,
+        versionId: req.params.version,
+        digest: 'sha256:abc',
+        createdAt: new Date(NOW_MS).toISOString(),
+        files: previewsOnly ? [] : bigFiles,
+        previews: samplePreviews,
+      });
+    });
+    const loopbackServer = mockApp.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => loopbackServer.once('listening', resolve));
+    const addr = loopbackServer.address() as { port: number };
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-shot-rpc-1',
+      instanceId: 'bw-shotrpc1',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-shot-rpc-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
+      onEncryptedRpc: async req => {
+        const res = await fetch(`http://127.0.0.1:${addr.port}${req.path}`, { method: req.method });
+        const text = await res.text();
+        return { requestId: req.requestId, status: res.status, body: JSON.parse(text) };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-shot-rpc-1', 'dv_shot_1', true);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-shot-rpc-1',
+        deviceId: 'dv_shot_1',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 1)).frame);
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:shot1' }, ok: true },
+        userKey: { keyId, kUser: encodeBase64Url(kUser) },
+        peerTimeSeconds: Math.floor(NOW_MS / 1000),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-shot-rpc-1',
+        deviceId: 'dv_shot_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-shot', envelope: sealed }),
+      });
+      await dev.channel.openFrame((await harness.waitForSent('ciphertext_frame', 2)).frame);
+
+      // 1. Full ~9.2 MiB artifact exceeds the 8 MiB encrypted RPC cap -> 413 RESPONSE_TOO_LARGE.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-shot-rpc-1',
+        deviceId: 'dv_shot_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-full-artifact',
+          method: 'GET',
+          path: '/api/background/apps/app-1/versions/v1/artifact',
+        }),
+      });
+      const fullResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { code?: string };
+      }>((await harness.waitForSent('ciphertext_frame', 3)).frame);
+      assert.equal(fullResp.payload.status, 413);
+      assert.equal(fullResp.payload.body.code, 'RESPONSE_TOO_LARGE');
+
+      // 2. ?previewsOnly=1 strips files[] and returns 200 with desktop & mobile screenshots cleanly over encrypted RPC.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-shot-rpc-1',
+        deviceId: 'dv_shot_1',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-previews-only',
+          method: 'GET',
+          path: '/api/background/apps/app-1/versions/v1/artifact?previewsOnly=1',
+        }),
+      });
+      const prevResp = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { files: unknown[]; previews: Array<{ viewport: string }> };
+      }>((await harness.waitForSent('ciphertext_frame', 4)).frame);
+      assert.equal(prevResp.payload.status, 200);
+      assert.deepEqual(prevResp.payload.body.files, []);
+      assert.equal(prevResp.payload.body.previews.length, 2);
+      assert.ok(prevResp.payload.body.previews.some(p => p.viewport === 'desktop'));
+      assert.ok(prevResp.payload.body.previews.some(p => p.viewport === 'mobile'));
+    } finally {
+      loopbackServer.close();
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

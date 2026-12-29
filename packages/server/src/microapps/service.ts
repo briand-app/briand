@@ -123,13 +123,65 @@ export class MicroAppService {
     return (await this.allVersions(owner)).get(appId) ?? [];
   }
 
-  async artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact> {
+  async artifact(
+    owner: string,
+    appId: string,
+    versionId: string,
+    options?: { previewsOnly?: boolean; signal?: AbortSignal },
+  ): Promise<AppArtifact> {
     const version = (await this.versions(owner, appId)).find(item => item.versionId === versionId);
     if (!version) throw new JobExecutionError('APP_VERSION_NOT_FOUND', 'App version not found.', false);
-    const artifact = await this.workspace.coordinator.appArtifact(owner, { operation: 'read', appId, versionId });
+    let artifact: AppArtifact;
+    let rebuilt = false;
+    try {
+      artifact = await this.workspace.coordinator.appArtifact(
+        owner,
+        { operation: 'read', appId, versionId },
+        options?.signal,
+      );
+    } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      if (code !== 'APP_ARTIFACT_NOT_FOUND' || !version.source) throw err;
+      rebuilt = true;
+      const directory = await this.workspace.capture.directory(owner);
+      const modules = collectRuntimeModuleBundles(
+        version.manifest.bindings.map(binding => binding.module),
+        directory,
+        { fallbackFiles: true },
+      );
+      artifact = await this.workspace.coordinator.appArtifact(
+        owner,
+        {
+          operation: 'build',
+          versionId: version.versionId,
+          expectedDigest: version.artifactDigest,
+          package: {
+            manifest: version.manifest,
+            modules,
+            source: version.source,
+            requireWalletUi: true,
+            fixtureDate: version.fixtureDate ?? version.createdAt.slice(0, 10),
+          },
+        },
+        options?.signal,
+      );
+    }
     if (artifact.digest !== version.artifactDigest)
-      throw new JobExecutionError('APP_ARTIFACT_MISMATCH', 'The app artifact does not match its DWN version.', false);
-    return artifact;
+      throw new JobExecutionError(
+        'APP_ARTIFACT_MISMATCH',
+        'This app version was built with an older runtime template and needs to be rebuilt.',
+        false,
+      );
+    const normalized: AppArtifact = rebuilt ? { ...artifact, versionId: version.versionId } : artifact;
+    if (options?.previewsOnly) {
+      // Omit the ~10 MiB JS/SW/fixtures files array so confidential screenshot fetches stay
+      // well below the 8 MiB encrypted RPC response cap while preserving manifest.json (dataSources).
+      return {
+        ...normalized,
+        files: normalized.files.filter(file => file.path === 'manifest.json'),
+      };
+    }
+    return normalized;
   }
 
   /** Assembles a downloadable standalone source ZIP on demand from the saved DWN appVersion and live module directory. */

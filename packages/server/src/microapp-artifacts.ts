@@ -7,9 +7,11 @@ import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
 import {
   MAX_APP_BUILD_BYTES,
   hasCompleteAppVerification,
+  sanitizeAppPreviewScreenshots,
   sanitizeAppVerificationSummary,
   type AppArtifact,
   type AppBuildPackage,
+  type AppPreviewScreenshot,
   type AppVerificationSummary,
 } from '@briand/shared/app-artifacts';
 import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
@@ -19,6 +21,7 @@ import { generateAppFixtures, resolveFixtureDateAnchor } from './microapp-fixtur
 import {
   captureAppPreviewsWithReport,
   formatRuntimeIssuesForRepair,
+  type AppPreviewCaptureReport,
   type AppRuntimeIssue,
 } from './microapps/screenshots/index.js';
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
@@ -385,6 +388,8 @@ export class MicroAppArtifactStore {
       /** Total outer deadline for remote builder attempts (defaults to 210s so retries stay under the 240s coordinator timeout). */
       remoteBuilderTimeoutMs?: number;
       capturePreviews?: boolean;
+      /** Capture static desktop/mobile JPEG screenshots alongside Playwright verification (confidential mode). */
+      capturePreviewImages?: boolean;
       /** Optional clock override for deterministic fixtureDate tests. */
       now?: () => number;
       /** When true (used by the stateless remote builder), do not retain completed artifact copies on disk. */
@@ -394,7 +399,7 @@ export class MicroAppArtifactStore {
 
   async build(
     input: AppBuildPackage,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; cacheVersionId?: string; expectedDigest?: string },
   ): Promise<AppArtifact> {
     buildOptions?.signal?.throwIfAborted();
     if (
@@ -432,11 +437,22 @@ export class MicroAppArtifactStore {
       );
     })();
     const fixtureJson = JSON.stringify(generateAppFixtures(input, anchorMs), null, 2);
-    const versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
+    let versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
+    if (buildOptions?.cacheVersionId) {
+      if (!versionIdPattern.test(buildOptions.cacheVersionId)) {
+        throw new MicroAppBuildError('Invalid app version id.', 'INVALID_APP_VERSION', 400);
+      }
+      versionId = buildOptions.cacheVersionId;
+    }
     return coalesceAbortable(
       this.active,
       `${input.manifest.appId}/${versionId}`,
-      signal => this.buildOnce(input, versionId, fixtureJson, { timeoutMs: buildOptions?.timeoutMs, signal }),
+      signal =>
+        this.buildOnce(input, versionId, fixtureJson, {
+          timeoutMs: buildOptions?.timeoutMs,
+          expectedDigest: buildOptions?.expectedDigest,
+          signal,
+        }),
       buildOptions?.signal,
     );
   }
@@ -445,7 +461,7 @@ export class MicroAppArtifactStore {
     input: AppBuildPackage,
     versionId: string,
     fixtureJson: string,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; expectedDigest?: string },
   ): Promise<AppArtifact> {
     const needsVerification = Boolean(this.options.capturePreviews || this.options.remoteBuilderUrl);
     const ephemeral = this.options.ephemeralArtifacts === true;
@@ -459,7 +475,10 @@ export class MicroAppArtifactStore {
           (!needsVerification ||
             hasCompleteAppVerification(cached.verification, {
               requireWalletUi: input.requireWalletUi,
-            }))
+            })) &&
+          (!this.options.capturePreviewImages ||
+            (Boolean(cached.previews?.some(p => p.viewport === 'desktop')) &&
+              Boolean(cached.previews?.some(p => p.viewport === 'mobile'))))
         ) {
           return cached;
         }
@@ -550,12 +569,90 @@ export class MicroAppArtifactStore {
         data: bytes.toString('base64'),
       }));
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
+      if (buildOptions?.expectedDigest && digest !== buildOptions.expectedDigest) {
+        throw new MicroAppBuildError(
+          'This app version was built with an older runtime template and needs to be rebuilt.',
+          'APP_ARTIFACT_MISMATCH',
+          409,
+        );
+      }
       let verification: AppVerificationSummary;
+      let previews: AppPreviewScreenshot[] | undefined;
       if (this.options.capturePreviews) {
         await assertDirInsideNoFollow(workDir, ['dist']);
-        const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
-          requireWalletUi: input.requireWalletUi,
-        });
+        let report: AppPreviewCaptureReport;
+        if (requireStrong) {
+          const packagesDir = fileURLToPath(new URL('../../', import.meta.url));
+          try {
+            const shotRes = await executeHardenedSandbox(
+              workDir,
+              [
+                process.execPath,
+                '--import',
+                '/deps/node_modules/tsx/dist/loader.mjs',
+                '/deps/packages/server/src/microapps/screenshots/sandbox-runner.mjs',
+                '/work/dist',
+                '/work/screenshot-report.json',
+                input.requireWalletUi ? '1' : '0',
+              ],
+              {
+                profile: 'screenshot',
+                requireStrongIsolation: true,
+                timeoutMs: 90_000,
+                maxOutputBytes: 32_000,
+                memoryLimitMb: 1536,
+                maxPids: 256,
+                maxOpenFiles: 2048,
+                roBinds: [
+                  { source: dependencyDir, destination: '/deps/node_modules' },
+                  { source: packagesDir, destination: '/deps/packages' },
+                ],
+                signal: buildOptions?.signal,
+              },
+            );
+            if (shotRes.exitCode !== 0) {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification failed to complete.',
+                'APP_VERIFIER_UNAVAILABLE',
+                503,
+              );
+            }
+            const reportBytes = await readRegularFileInsideDirNoFollow(
+              workDir,
+              ['screenshot-report.json'],
+              6 * 1024 * 1024,
+            );
+            const parsed = JSON.parse(reportBytes.toString('utf8')) as unknown;
+            if (!isRecord(parsed) || !Array.isArray(parsed.issues)) {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification returned an invalid report.',
+                'APP_VERIFIER_UNAVAILABLE',
+                503,
+              );
+            }
+            report = parsed as unknown as AppPreviewCaptureReport;
+          } catch (error) {
+            if (buildOptions?.signal?.aborted) throw error;
+            if (error instanceof MicroAppBuildError) throw error;
+            if (error instanceof WorkerSandboxSecurityError && error.code === 'SANDBOX_TIMEOUT') {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification timed out.',
+                'APP_VERIFICATION_TIMEOUT',
+                504,
+              );
+            }
+            throw new MicroAppBuildError(
+              'Sandboxed app screenshot verification failed to complete.',
+              'APP_VERIFIER_UNAVAILABLE',
+              503,
+            );
+          }
+        } else {
+          report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
+            requireWalletUi: input.requireWalletUi,
+            includeScreenshots: Boolean(this.options.capturePreviewImages),
+          });
+        }
         const blocking = report.issues.filter(issue => issue.severity === 'error');
         verification = assertArtifactVerification(report.verification, {
           requireWalletUi: input.requireWalletUi,
@@ -565,6 +662,7 @@ export class MicroAppArtifactStore {
           blockingIssues: blocking,
           sourceLabel: 'Headless app',
         });
+        previews = sanitizeAppPreviewScreenshots(report.previews);
       } else {
         verification = {
           status: 'skipped',
@@ -579,6 +677,7 @@ export class MicroAppArtifactStore {
         digest,
         files,
         verification,
+        ...(previews?.length ? { previews } : {}),
       };
       if (!ephemeral) {
         await writeArtifactAtomically(root, artifact);
@@ -593,7 +692,7 @@ export class MicroAppArtifactStore {
     input: AppBuildPackage,
     versionId: string,
     root: string,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; expectedDigest?: string },
   ): Promise<AppArtifact> {
     const fetchFn = this.options.remoteBuilderFetch ?? fetch;
     const bodyStr = JSON.stringify(input);
@@ -694,13 +793,22 @@ export class MicroAppArtifactStore {
       rejectFailedStatus: true,
       sourceLabel: 'Remote app',
     });
+    const validatedPreviews = sanitizeAppPreviewScreenshots(artifact.previews);
     const validatedArtifact: AppArtifact = {
       appId: artifact.appId,
       versionId: artifact.versionId,
       digest: artifact.digest,
       files: artifact.files,
       verification: artifactVerification,
+      ...(validatedPreviews?.length ? { previews: validatedPreviews } : {}),
     };
+    if (buildOptions?.expectedDigest && validatedArtifact.digest !== buildOptions.expectedDigest) {
+      throw new MicroAppBuildError(
+        'This app version was built with an older runtime template and needs to be rebuilt.',
+        'APP_ARTIFACT_MISMATCH',
+        409,
+      );
+    }
     await writeArtifactAtomically(root, validatedArtifact);
     return validatedArtifact;
   }
@@ -726,6 +834,11 @@ export class MicroAppArtifactStore {
       const sanitizedVerification = sanitizeAppVerificationSummary(artifact.verification);
       if (sanitizedVerification) artifact.verification = sanitizedVerification;
       else delete artifact.verification;
+    }
+    if (artifact.previews !== undefined) {
+      const sanitizedPreviews = sanitizeAppPreviewScreenshots(artifact.previews);
+      if (sanitizedPreviews) artifact.previews = sanitizedPreviews;
+      else delete artifact.previews;
     }
     return artifact;
   }

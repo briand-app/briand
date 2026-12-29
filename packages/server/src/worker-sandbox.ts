@@ -17,7 +17,7 @@ export class WorkerSandboxSecurityError extends Error {
 
 export type SandboxIsolationMode = 'process-sandbox' | 'ns-seccomp' | 'gvisor-runsc';
 export type SandboxBackendPreference = 'auto' | SandboxIsolationMode;
-export type SandboxToolProfile = 'run_code' | 'build_mjs' | 'pdftoppm' | 'ffmpeg' | 'sharp' | 'generic';
+export type SandboxToolProfile = 'run_code' | 'build_mjs' | 'pdftoppm' | 'ffmpeg' | 'sharp' | 'screenshot' | 'generic';
 
 export interface SandboxExecutionResult {
   command: string[];
@@ -239,6 +239,7 @@ const PROFILE_EXTRA_SYSCALLS: Record<SandboxToolProfile, readonly string[]> = {
   pdftoppm: ['clone3', 'tkill', 'tgkill'],
   ffmpeg: ['clone3', 'tkill', 'tgkill', 'futex_waitv'],
   sharp: ['clone3', 'tkill', 'tgkill'],
+  screenshot: ['clone3', 'tkill', 'tgkill', 'fork', 'vfork'],
   generic: [],
 };
 
@@ -248,6 +249,7 @@ const PROFILE_ALLOWED_BINARIES: Record<SandboxToolProfile, readonly string[]> = 
   pdftoppm: ['pdftoppm'],
   ffmpeg: ['ffmpeg', 'ffprobe'],
   sharp: ['node', 'bun'],
+  screenshot: ['node', 'bun'],
   generic: ['node', 'bun', 'pdftoppm', 'ffmpeg', 'ffprobe'],
 };
 
@@ -443,7 +445,11 @@ function spawnBounded(
   options: SandboxExecutionOptions,
   profile?: SandboxToolProfile,
 ): Promise<SandboxExecutionResult> {
-  const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const maxTimeout = profile === 'screenshot' ? 120_000 : 60_000;
+  const timeoutMs = Math.max(
+    100,
+    Math.min(maxTimeout, options.timeoutMs ?? (profile === 'screenshot' ? 90_000 : 10_000)),
+  );
   const maxOutputBytes = options.maxOutputBytes ?? 32_768;
   const started = Date.now();
 
@@ -718,7 +724,9 @@ export async function executeViaSandboxDaemon(
   command: readonly string[],
   options: HardenedSandboxOptions,
 ): Promise<SandboxExecutionResult> {
-  const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const isScreenshot = options.profile === 'screenshot';
+  const maxTimeout = isScreenshot ? 120_000 : 60_000;
+  const timeoutMs = Math.max(100, Math.min(maxTimeout, options.timeoutMs ?? (isScreenshot ? 90_000 : 10_000)));
   const payload = JSON.stringify({
     profile: options.profile,
     workDir,
@@ -727,9 +735,9 @@ export async function executeViaSandboxDaemon(
     timeoutMs,
     maxOutputBytes: options.maxOutputBytes ?? 32_768,
     strictMaxOutput: Boolean(options.strictMaxOutput),
-    memoryLimitMb: options.memoryLimitMb ?? 512,
-    maxPids: options.maxPids ?? 64,
-    maxOpenFiles: options.maxOpenFiles ?? 256,
+    memoryLimitMb: options.memoryLimitMb ?? (isScreenshot ? 1536 : 512),
+    maxPids: options.maxPids ?? (isScreenshot ? 256 : 64),
+    maxOpenFiles: options.maxOpenFiles ?? (isScreenshot ? 1024 : 256),
     maxFileSizeMb: options.maxFileSizeMb ?? 64,
   });
 
