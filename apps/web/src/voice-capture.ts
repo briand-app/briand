@@ -1,7 +1,10 @@
+import { MAX_RPC_REASSEMBLED_BYTES } from '@briand/shared/confidential-channel';
+
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
 export const MAX_VOICE_DURATION_MS = 120_000;
-const MAX_VOICE_BYTES = 6 * 1024 * 1024;
+// Keep base64 + JSON RPC envelope strictly under MAX_RPC_REASSEMBLED_BYTES (8 MiB).
+const MAX_VOICE_BYTES = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
 const MIN_DURATION_MS = 250;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
 const STOP_RECORDER_TIMEOUT_MS = 2_500;

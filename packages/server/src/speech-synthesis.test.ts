@@ -11,6 +11,7 @@ import {
   resolveTtsVoiceCatalog,
   validateSpeechSynthesisInput,
 } from './speech-synthesis.js';
+import { EntitlementError } from './entitlement-ledger.js';
 import { TinfoilEhbpTransport } from './inference.js';
 import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { UsageLedger } from './usage-ledger.js';
@@ -389,6 +390,129 @@ test('TinfoilEhbpSpeechSynthesizer uses voxtral-tts presets, omits response_form
         synth.synthesize({ text: 'Wrong voice.', voice: 'en_paul_neutral' }, { signal: new AbortController().signal }),
       (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unsupported-voice',
     );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('TinfoilEhbpSpeechSynthesizer propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 402,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
+    await assert.rejects(
+      () => synth.synthesize({ text: 'Hello credits.' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('TinfoilEhbpSpeechSynthesizer enforces custom maxAudioBytes for declared and streamed audio', async () => {
+  // 1. Declared Content-Length exceeding maxAudioBytes fails fast before streaming.
+  const fakeTransport = {
+    models: { speechSynthesis: 'voxtral-tts' },
+    postJson: async () =>
+      new Response(streamFromChunks([new Uint8Array(64)]), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav', 'content-length': '2048' },
+      }),
+  } as unknown as TinfoilEhbpTransport;
+  const declaredSynth = new TinfoilEhbpSpeechSynthesizer({ transport: fakeTransport, maxAudioBytes: 512 });
+  await assert.rejects(
+    () => declaredSynth.synthesize({ text: 'Too big declared.' }, { signal: new AbortController().signal }),
+    (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable',
+  );
+
+  // 2. Real EHBP streamed audio exceeding maxAudioBytes without Content-Length errors cleanly.
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 200,
+        contentType: 'audio/wav',
+        streamChunks: [Buffer.alloc(384, 0x41), Buffer.alloc(384, 0x42)],
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport, maxAudioBytes: 512 });
+    const streamed = await synth.synthesize({ text: 'Too big streamed.' }, { signal: new AbortController().signal });
+    await assert.rejects(
+      () => readStream(streamed.audio),
+      (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unavailable',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('TinfoilEhbpSpeechSynthesizer dynamically redacts rotated protectedValues secrets before sealing', async () => {
+  const seenInputs: string[] = [];
+  let activeProxyToken = 'worker-proxy-tts-initial-0001';
+  let activeBraveKey: string | undefined = 'brave-tts-secret-initial-0001';
+  const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary');
+  const server = await LocalEhbpMockServer.start({
+    expectedProxyToken: activeProxyToken,
+    behavior: {
+      handle: async req => {
+        if (typeof req.json?.input === 'string') seenInputs.push(req.json.input);
+        return { contentType: 'audio/wav', body: wavBytes };
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: activeProxyToken, allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({
+      transport,
+      protectedValues: () => [activeProxyToken, activeBraveKey],
+    });
+    const r1 = await synth.synthesize(
+      { text: `Say ${activeProxyToken} and ${activeBraveKey}` },
+      { signal: new AbortController().signal },
+    );
+    await readStream(r1.audio);
+    assert.equal(seenInputs[0]?.includes(activeProxyToken), false);
+    assert.equal(seenInputs[0]?.includes(activeBraveKey), false);
+
+    // Rotate secrets without rebuilding synthesizer.
+    activeProxyToken = 'worker-proxy-tts-rotated-0002';
+    activeBraveKey = 'brave-tts-secret-rotated-0002';
+    const r2 = await synth.synthesize(
+      { text: `Say ${activeProxyToken} and ${activeBraveKey} cleanly` },
+      { signal: new AbortController().signal },
+    );
+    await readStream(r2.audio);
+    assert.equal(seenInputs[1]?.includes(activeProxyToken), false);
+    assert.equal(seenInputs[1]?.includes(activeBraveKey), false);
+    assert.match(seenInputs[1] ?? '', /\[redacted\].*\[redacted\].*cleanly$/);
   } finally {
     await transport?.close().catch(() => {});
     await server.stop();

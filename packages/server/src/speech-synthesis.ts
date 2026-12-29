@@ -1,6 +1,6 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
-import type { TinfoilEhbpTransport } from './inference.js';
+import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
 import { boundedStream, postOpenRouter } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
@@ -309,7 +309,8 @@ export interface TinfoilEhbpSpeechSynthesizerOptions {
   model?: string;
   defaultVoice?: string;
   timeoutMs?: number;
-  protectedValues?: readonly string[];
+  maxAudioBytes?: number;
+  protectedValues?: readonly (string | undefined)[] | (() => readonly (string | undefined)[]);
 }
 
 /**
@@ -321,7 +322,8 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
   readonly defaultVoice: string;
   readonly voices: readonly SpeechVoiceOption[];
   private readonly allowedVoices?: ReadonlySet<string>;
-  private readonly expandedSecrets: string[];
+  private readonly resolveExpandedSecrets: () => readonly string[];
+  private readonly maxAudioBytes: number;
 
   constructor(private readonly options: TinfoilEhbpSpeechSynthesizerOptions) {
     this.model = options.model?.trim() || options.transport.models.speechSynthesis;
@@ -329,7 +331,17 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     this.voices = catalog.voices;
     this.defaultVoice = catalog.defaultVoice;
     this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
-    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    const protectedValues = options.protectedValues;
+    if (typeof protectedValues === 'function') {
+      this.resolveExpandedSecrets = () => expandProtectedSecrets(protectedValues());
+    } else {
+      const expanded = expandProtectedSecrets(protectedValues ?? []);
+      this.resolveExpandedSecrets = () => expanded;
+    }
+    this.maxAudioBytes =
+      typeof options.maxAudioBytes === 'number' && Number.isFinite(options.maxAudioBytes) && options.maxAudioBytes > 0
+        ? Math.min(MAX_TTS_AUDIO_BYTES, Math.floor(options.maxAudioBytes))
+        : MAX_TTS_AUDIO_BYTES;
   }
 
   async synthesize(
@@ -340,7 +352,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     const validated = validateSpeechSynthesisInput(input, {
       defaultVoice: this.defaultVoice,
       allowedVoices: this.allowedVoices,
-      expandedSecrets: this.expandedSecrets,
+      expandedSecrets: this.resolveExpandedSecrets(),
     });
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
 
@@ -360,13 +372,17 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
         { signal },
       );
 
+      if (!response.ok) {
+        await maybeThrowTinfoilEntitlementError(response);
+        void response.body?.cancel().catch(() => {});
+        throw new Error('Confidential speech synthesis failed');
+      }
       const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       const declaredLength = Number(response.headers.get('content-length'));
       if (
-        !response.ok ||
         !response.body ||
         !contentType.startsWith('audio/') ||
-        (Number.isFinite(declaredLength) && declaredLength > MAX_TTS_AUDIO_BYTES)
+        (Number.isFinite(declaredLength) && declaredLength > this.maxAudioBytes)
       ) {
         void response.body?.cancel().catch(() => {});
         throw new Error('Confidential speech synthesis failed');
@@ -385,7 +401,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
           ? error
           : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
       return {
-        audio: boundedStream(response.body, signal, MAX_TTS_AUDIO_BYTES, toSpeechError),
+        audio: boundedStream(response.body, signal, this.maxAudioBytes, toSpeechError),
         contentType: fullContentType,
         model: this.model,
         voice: validated.voice,

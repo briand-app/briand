@@ -12,6 +12,7 @@ import * as apiModule from '../src/api';
 import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
 import { browserBackground, describeBackgroundStage } from '../src/background-client';
 import { browserData } from '../src/enbox';
+import { errorText } from '../src/error-text';
 import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
@@ -2907,6 +2908,154 @@ describe('private static build headers & manifest', () => {
     wch.zeroize();
   });
 
+  it('sends an encrypted rpc.cancel frame when an in-flight encryptedFetch is aborted', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-rpc-cancel',
+      quoteHash: 'ab'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    const seenFrames: Array<{ type: string; payload: { requestId?: string } }> = [];
+    let openChain = Promise.resolve();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        const msg = JSON.parse(raw) as any;
+        if (msg.type === 'ciphertext_frame') {
+          openChain = openChain.then(async () => {
+            const opened = await wch.openFrame<{ requestId?: string }>(msg.frame);
+            seenFrames.push({ type: opened.type, payload: opened.payload });
+          });
+        }
+      },
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-cancel';
+    (t as any).sessionId = 'sess-rpc-cancel';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+    (t as any).attachChannelListener(ws, bch, 'did:dht:owner-cancel');
+
+    const abortController = new AbortController();
+    const pending = t.encryptedFetch('/inference/speak', {
+      method: 'POST',
+      body: JSON.stringify({ text: 'hello' }),
+      signal: abortController.signal,
+    });
+    await new Promise(r => setTimeout(r, 10));
+    abortController.abort(new Error('stopped playback'));
+    await expect(pending).rejects.toThrow('stopped playback');
+    await openChain;
+    await new Promise(r => setTimeout(r, 10));
+    await openChain;
+
+    expect(seenFrames.map(f => f.type)).toEqual(['rpc.request', 'rpc.cancel']);
+    expect(seenFrames[1]!.payload.requestId).toBe(seenFrames[0]!.payload.requestId);
+    t.close(true);
+    wch.zeroize();
+  });
+
+  it('sends rpc.cancel and removes the abort listener when encryptedFetch times out', async () => {
+    setConfidentialModeForTesting(true);
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-rpc-timeout',
+      quoteHash: 'cd'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const bch = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const wch = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+    const seenFrames: Array<{ type: string; payload: { requestId?: string } }> = [];
+    let openChain = Promise.resolve();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        const msg = JSON.parse(raw) as any;
+        if (msg.type === 'ciphertext_frame') {
+          openChain = openChain.then(async () => {
+            const opened = await wch.openFrame<{ requestId?: string }>(msg.frame);
+            seenFrames.push({ type: opened.type, payload: opened.payload });
+          });
+        }
+      },
+    };
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-timeout';
+    (t as any).sessionId = 'sess-rpc-timeout';
+    (t as any).ws = ws;
+    (t as any).channel = bch;
+
+    const abortController = new AbortController();
+    const pending = t.encryptedFetch(
+      '/inference/speak',
+      {
+        method: 'POST',
+        body: JSON.stringify({ text: 'hello' }),
+        signal: abortController.signal,
+      },
+      25,
+    );
+    await expect(pending).rejects.toThrow('Private workspace did not answer in time');
+    // Later abort must not trigger a duplicate rpc.cancel because the listener was removed.
+    abortController.abort(new Error('late abort'));
+    await openChain;
+    await new Promise(r => setTimeout(r, 10));
+    await openChain;
+
+    expect(seenFrames.map(f => f.type)).toEqual(['rpc.request', 'rpc.cancel']);
+    expect(seenFrames[1]!.payload.requestId).toBe(seenFrames[0]!.payload.requestId);
+    t.close(true);
+    wch.zeroize();
+  });
+
   it('isolates throwing event and paused-checkpoint listeners without closing the channel', async () => {
     setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
@@ -3960,6 +4109,13 @@ describe('private static build headers & manifest', () => {
       else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('maps RPC size and quota errors cleanly instead of DWN storage messages', () => {
+    expect(errorText(new apiModule.ApiError('too big', 413, [], 'RESPONSE_TOO_LARGE'))).toMatch(/private channel/i);
+    expect(errorText(new apiModule.ApiError('too big', 413, [], 'RPC_TOO_LARGE'))).toMatch(/private channel/i);
+    expect(errorText(new apiModule.ApiError('quota', 402, [], 'QUOTA_EXCEEDED'))).toMatch(/Briand AI limit/i);
+    expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
   });
 
   afterAll(() => {

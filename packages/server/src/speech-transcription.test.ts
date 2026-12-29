@@ -5,8 +5,11 @@ import {
   MAX_SPEECH_BYTES,
   OpenRouterSpeechTranscriber,
   SpeechTranscriptionError,
+  TinfoilEhbpSpeechTranscriber,
   validateSpeechInput,
 } from './speech-transcription.js';
+import { TinfoilEhbpTransport } from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { EntitlementError } from './entitlement-ledger.js';
 
 function makeWavBytes(sampleCount = 160): Buffer {
@@ -167,4 +170,83 @@ test('OpenRouterSpeechTranscriber propagates EntitlementError and maps aborts/pr
     () => failingTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: aborted.signal }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'cancelled' && err.status === 408,
   );
+});
+
+test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+  const wavBase64 = makeWavBytes(80).toString('base64');
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 402,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const transcriber = new TinfoilEhbpSpeechTranscriber({ transport });
+    await assert.rejects(
+      () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('TinfoilEhbpSpeechTranscriber dynamically redacts rotated protectedValues secrets', async () => {
+  const wavBase64 = makeWavBytes(80).toString('base64');
+  let activeProxyToken = 'worker-proxy-token-initial-0001';
+  let activeBraveKey: string | undefined = 'brave-api-key-initial-0001';
+  let nextTranscript = `Heard ${activeProxyToken} and ${activeBraveKey}`;
+  const server = await LocalEhbpMockServer.start({
+    expectedProxyToken: activeProxyToken,
+    behavior: {
+      handle: async () => ({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ text: nextTranscript, usage: { seconds: 1.2, total_tokens: 10 } }),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: activeProxyToken, allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const transcriber = new TinfoilEhbpSpeechTranscriber({
+      transport,
+      protectedValues: () => [activeProxyToken, activeBraveKey],
+    });
+    const first = await transcriber.transcribe(
+      { audio: wavBase64, format: 'wav' },
+      { signal: new AbortController().signal },
+    );
+    assert.equal(first.text.includes(activeProxyToken), false);
+    assert.equal(first.text.includes(activeBraveKey), false);
+
+    // Rotate secrets without rebuilding the transcriber instance.
+    activeProxyToken = 'worker-proxy-token-rotated-0002';
+    activeBraveKey = 'brave-api-key-rotated-0002';
+    nextTranscript = `Rotated ${activeProxyToken} and ${activeBraveKey} ok`;
+    const second = await transcriber.transcribe(
+      { audio: wavBase64, format: 'wav' },
+      { signal: new AbortController().signal },
+    );
+    assert.equal(second.text.includes(activeProxyToken), false);
+    assert.equal(second.text.includes(activeBraveKey), false);
+    assert.match(second.text, /\[redacted\].*\[redacted\].*ok$/);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
 });

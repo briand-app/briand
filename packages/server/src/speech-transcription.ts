@@ -1,6 +1,11 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { hasOnlyKeys } from './app/types.js';
-import { TINFOIL_REALTIME_WS_GATE, type TinfoilEhbpTransport, type Usage } from './inference.js';
+import {
+  maybeThrowTinfoilEntitlementError,
+  TINFOIL_REALTIME_WS_GATE,
+  type TinfoilEhbpTransport,
+  type Usage,
+} from './inference.js';
 
 export { TINFOIL_REALTIME_WS_GATE };
 import { EntitlementError } from './entitlement-ledger.js';
@@ -226,7 +231,7 @@ export interface TinfoilEhbpSpeechTranscriberOptions {
   transport: TinfoilEhbpTransport;
   model?: string;
   timeoutMs?: number;
-  protectedValues?: readonly string[];
+  protectedValues?: readonly (string | undefined)[] | (() => readonly (string | undefined)[]);
 }
 
 /**
@@ -235,11 +240,17 @@ export interface TinfoilEhbpSpeechTranscriberOptions {
  */
 export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider {
   readonly model: string;
-  private readonly expandedSecrets: string[];
+  private readonly resolveExpandedSecrets: () => readonly string[];
 
   constructor(private readonly options: TinfoilEhbpSpeechTranscriberOptions) {
     this.model = options.model?.trim() || options.transport.models.speechTranscription;
-    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+    const protectedValues = options.protectedValues;
+    if (typeof protectedValues === 'function') {
+      this.resolveExpandedSecrets = () => expandProtectedSecrets(protectedValues());
+    } else {
+      const expanded = expandProtectedSecrets(protectedValues ?? []);
+      this.resolveExpandedSecrets = () => expanded;
+    }
   }
 
   /** Explicitly fails closed: `/v1/realtime` WS is gated in confidential blind-proxy mode. */
@@ -275,6 +286,7 @@ export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider
         signal,
       });
       if (!response.ok) {
+        await maybeThrowTinfoilEntitlementError(response);
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential transcription failed');
       }
@@ -289,7 +301,7 @@ export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider
         throw new Error('Invalid confidential transcription response');
       }
       usage = usageOf(body.usage);
-      const text = sanitizeTranscript(body.text, this.expandedSecrets);
+      const text = sanitizeTranscript(body.text, this.resolveExpandedSecrets());
       const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
       const durationSeconds =
         typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;

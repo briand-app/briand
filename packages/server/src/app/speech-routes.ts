@@ -13,6 +13,7 @@ import { requireExactFields, requireText } from './types.js';
 export interface SpeechRouteControl {
   activeInFlightCount: () => number;
   abortAll: () => void;
+  abortRpc?: (owner: string, rpcId: string) => void;
 }
 
 export function mountSpeechRoutes(
@@ -28,6 +29,7 @@ export function mountSpeechRoutes(
   const { auth, entitlementLedger, usageLedger, speechTranscriber, speechSynthesizer } = deps;
   const speechPending = new Map<string, Set<AbortController>>();
   const ttsPending = new Map<string, Set<AbortController>>();
+  const activeByRpcKey = new Map<string, () => void>();
 
   const mapPendingCount = (map: Map<string, Set<AbortController>>) => {
     let total = 0;
@@ -94,12 +96,20 @@ export function mountSpeechRoutes(
       options.pendingMap.set(owner, bucket);
       res.locals[options.ownerLocalKey] = owner;
       res.locals[options.controllerLocalKey] = controller;
+      const rpcId = req.get('x-briand-loopback-rpc-id')?.trim();
+      const rpcKey = rpcId ? `${owner}\0${rpcId}` : undefined;
       const release = () => {
+        if (rpcKey && activeByRpcKey.get(rpcKey) === abortAndRelease) activeByRpcKey.delete(rpcKey);
         const set = options.pendingMap.get(owner);
         if (!set) return;
         set.delete(controller);
         if (set.size === 0) options.pendingMap.delete(owner);
       };
+      const abortAndRelease = () => {
+        release();
+        if (!controller.signal.aborted) controller.abort();
+      };
+      if (rpcKey) activeByRpcKey.set(rpcKey, abortAndRelease);
       res.once('finish', release);
       res.once('close', () => {
         if (!res.writableEnded) controller.abort();
@@ -260,7 +270,12 @@ export function mountSpeechRoutes(
 
   return {
     activeInFlightCount,
+    abortRpc: (owner: string, rpcId: string) => {
+      const trimmed = rpcId.trim();
+      if (trimmed) activeByRpcKey.get(`${owner}\0${trimmed}`)?.();
+    },
     abortAll: () => {
+      activeByRpcKey.clear();
       for (const map of [speechPending, ttsPending]) {
         for (const controllers of map.values()) for (const controller of controllers) controller.abort();
       }
