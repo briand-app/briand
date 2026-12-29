@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -446,4 +446,27 @@ test('run_code forwards JobWaitError from attachment read and write-attachment v
   assert.equal((writeRes.result as { status: string }).status, 'waiting_permission');
   assert.equal(writeCtx.waits.length, 1);
   assert.equal(writeCtx.hasNonSaveMutationWait, true);
+});
+
+test('executeCodeLocally rejects symlinked outputs directory without reading external files', async () => {
+  const outside = await mkdtemp(join(tmpdir(), 'briand-code-sbx-out-'));
+  const work = await mkdtemp(join(tmpdir(), 'briand-code-sbx-work-'));
+  try {
+    await writeFile(join(outside, '_result.json'), JSON.stringify({ ok: true, result: 'LEAKED_SECRET' }));
+    await writeFile(join(outside, 'secret.txt'), 'LEAKED_SECRET');
+    await symlink(outside, join(work, 'outputs'));
+
+    const { readRegularFileInsideDirNoFollow, readdirInsideDirNoFollow } = await import('./worker-sandbox.js');
+    await assert.rejects(
+      () => readRegularFileInsideDirNoFollow(work, ['outputs', '_result.json']),
+      err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+    );
+    await assert.rejects(
+      () => readdirInsideDirNoFollow(work, ['outputs']),
+      err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+    );
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
 });

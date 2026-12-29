@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, resolve, sep } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright-core';
 import { utcDateString } from '../../microapp-fixtures.js';
+import { readRegularFileInsideDirNoFollow } from '../../worker-sandbox.js';
+
+const MAX_DIST_SERVE_BYTES = 16 * 1024 * 1024;
 
 const CHROMIUM_ARGS = [
   '--no-sandbox',
@@ -249,8 +251,8 @@ function parseDistHeaders(raw: string): Record<string, string> {
 
 export async function startDistServer(distDir: string): Promise<{ server: Server; baseUrl: string }> {
   const root = resolve(distDir);
-  const extraHeaders = await readFile(resolve(root, '_headers'), 'utf8')
-    .then(parseDistHeaders)
+  const extraHeaders = await readRegularFileInsideDirNoFollow(root, ['_headers'], 64 * 1024)
+    .then(bytes => parseDistHeaders(bytes.toString('utf8')))
     .catch(() => ({}));
 
   const server = createServer(async (req, res) => {
@@ -263,7 +265,13 @@ export async function startDistServer(distDir: string): Promise<{ server: Server
         res.end();
         return;
       }
-      const data = await readFile(targetPath);
+      const segments = pathname.split('/').filter(Boolean);
+      if (segments.length === 0) {
+        res.writeHead(404, { Connection: 'close' });
+        res.end();
+        return;
+      }
+      const data = await readRegularFileInsideDirNoFollow(root, segments, MAX_DIST_SERVE_BYTES);
       res.writeHead(200, {
         ...extraHeaders,
         'Content-Type': MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream',

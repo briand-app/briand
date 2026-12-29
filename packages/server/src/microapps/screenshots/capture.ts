@@ -1,8 +1,7 @@
-import { readFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
-import { join } from 'node:path';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
+import { readRegularFileInsideDirNoFollow } from '../../worker-sandbox.js';
 import {
   attachOfflineRoutes,
   closeDistServer,
@@ -26,6 +25,7 @@ import {
   RUNAWAY_TOTAL_API_THRESHOLD,
 } from './index.js';
 
+const MAX_FIXTURES_BYTES = 12 * 1024 * 1024;
 const DISPLAY_FIELD_KEYS = new Set(
   'title name headline label symbol displayName fullName firstName lastName venue location placeName summary merchant category company author city topic'.split(
     ' ',
@@ -370,7 +370,9 @@ export async function captureAppPreviewsWithReport(
   let demoRecordCount = 0;
   try {
     ({ tokens: demoDisplayTokens, recordCount: demoRecordCount } = extractFixtureDisplayTokens(
-      JSON.parse(await readFile(join(distDir, 'fixtures.json'), 'utf8')),
+      JSON.parse(
+        (await readRegularFileInsideDirNoFollow(distDir, ['fixtures.json'], MAX_FIXTURES_BYTES)).toString('utf8'),
+      ),
     ));
   } catch {
     // Missing or unreadable fixtures.json skips automatic demo-data grounding checks.

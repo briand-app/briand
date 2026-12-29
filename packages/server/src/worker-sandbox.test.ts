@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -12,6 +12,8 @@ import {
   checkUserNamespacesDisabled,
   executeHardenedSandbox,
   executeSandboxedCommand,
+  readdirInsideDirNoFollow,
+  readRegularFileInsideDirNoFollow,
   verifyToolAllowed,
   type HardenedSandboxLaunchPlan,
 } from './worker-sandbox.js';
@@ -73,10 +75,21 @@ describe('Worker sandbox (legacy process-sandbox compatibility)', () => {
 });
 
 describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systrap)', () => {
-  it('verifies user.max_user_namespaces=0, tool profile allowlists, and workDir isolation', async () => {
+  it('verifies unprivileged user namespace disablement, tool profile allowlists, and workDir isolation', async () => {
     assert.equal(
-      checkUserNamespacesDisabled(() => '0\n'),
+      checkUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '0\n' : '64\n')),
       true,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(p => {
+        if (p.endsWith('unprivileged_userns_clone')) throw new Error('missing');
+        return '0\n';
+      }),
+      true,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(p => (p.endsWith('unprivileged_userns_clone') ? '1\n' : '64\n')),
+      false,
     );
     assert.equal(
       checkUserNamespacesDisabled(() => '31337\n'),
@@ -90,12 +103,27 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
     );
 
     verifyToolAllowed('run_code', 'node');
+    verifyToolAllowed('run_code', process.execPath);
     verifyToolAllowed('build_mjs', '/usr/bin/node');
+    verifyToolAllowed('build_mjs', '/usr/local/bin/node');
     verifyToolAllowed('pdftoppm', '/usr/bin/pdftoppm');
     verifyToolAllowed('ffmpeg', '/usr/bin/ffmpeg');
+    verifyToolAllowed('ffmpeg', '/opt/homebrew/bin/ffmpeg');
     verifyToolAllowed('sharp', 'node');
     assert.throws(() => verifyToolAllowed('pdftoppm', '/bin/sh'), { code: 'SHELL_FORBIDDEN' });
+    assert.throws(() => verifyToolAllowed('run_code', '/work/sh'), { code: 'SHELL_FORBIDDEN' });
     assert.throws(() => verifyToolAllowed('pdftoppm', 'ffmpeg'), { code: 'TOOL_PROFILE_DENIED' });
+    for (const badExe of [
+      '/work/node',
+      '/tmp/node',
+      './node',
+      '/usr/bin/../tmp/node',
+      '/usr/bin/./node',
+      '/usr/bin/node/',
+      '/var/lib/briand/node',
+    ]) {
+      assert.throws(() => verifyToolAllowed('run_code', badExe), { code: 'TOOL_PROFILE_DENIED' }, badExe);
+    }
 
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-iso-'));
     try {
@@ -116,6 +144,9 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       assert.equal(policy.defaultAction, 'SCMP_ACT_ERRNO');
       assert.equal(policy.blockNetworkSockets, true);
       assert.equal(policy.noNewPrivs, true);
+      for (const allowed of ['getsockopt', 'getsockname', 'socketpair']) {
+        assert.equal(policy.allowedSyscalls.includes(allowed), true, `${profile} must allow ${allowed}`);
+      }
       for (const denied of [
         'ptrace',
         'process_vm_readv',
@@ -192,34 +223,21 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
     }
   });
 
-  it('produces hardened gVisor runsc systrap OCI plans and ns-seccomp plans with UID drop and masked paths', async () => {
+  it('requires daemon socket for gvisor-runsc and produces hardened ns-seccomp plans with UID drop and masked paths', async () => {
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-plan-'));
     const keyDir = join(tempBase, 'ram-keys');
     const stagingDir = join(tempBase, 'staging');
     const workDir = join(tempBase, 'work');
     try {
-      let capturedRunsc: HardenedSandboxLaunchPlan | undefined;
-      const runscRes = await executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
-        profile: 'sharp',
-        backend: 'gvisor-runsc',
-        forbiddenPaths: [keyDir],
-        stagingDir: join(stagingDir, 'gvisor'),
-        readSysctl: () => '0\n',
-        binaryExists: p => p === '/usr/bin/runsc',
-        launcher: plan => {
-          capturedRunsc = plan;
-          return { executable: process.execPath, args: ['-e', 'console.log("mock-runsc")'], env: plan.env };
-        },
-      });
-      assert.equal(runscRes.isolationMode, 'gvisor-runsc');
-      assert.ok(capturedRunsc);
-      assert.ok(capturedRunsc!.args.includes('--platform=systrap'));
-      assert.ok(capturedRunsc!.args.includes('--network=none'));
-      assert.ok(capturedRunsc!.maskedPaths.includes(keyDir));
-      assert.equal((capturedRunsc!.ociConfig as { root: { readonly: boolean } }).root.readonly, true);
-      assert.equal(
-        (capturedRunsc!.ociConfig as { process: { noNewPrivileges: boolean } }).process.noNewPrivileges,
-        true,
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
+            profile: 'sharp',
+            backend: 'gvisor-runsc',
+            readSysctl: () => '0\n',
+            binaryExists: () => false,
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
       );
 
       let capturedNs: HardenedSandboxLaunchPlan | undefined;
@@ -246,10 +264,54 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
         capturedNs!.args.some(arg => arg.startsWith('--seccomp-filter=')),
         false,
       );
-      assert.equal(existsSync(join(stagingDir, 'gvisor')), false);
       assert.equal(existsSync(join(stagingDir, 'ns')), false);
     } finally {
       await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('readRegularFileInsideDirNoFollow and readdirInsideDirNoFollow block symlinked files, dirs, and traversal', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'enbox-anc-work-'));
+    const outsideDir = await mkdtemp(join(tmpdir(), 'enbox-anc-out-'));
+    try {
+      await mkdir(join(workDir, 'outputs', 'subdir'), { recursive: true });
+      await writeFile(join(workDir, 'outputs', 'ok.txt'), 'safe');
+      await symlink(join(workDir, 'outputs', 'ok.txt'), join(workDir, 'outputs', 'link.txt'));
+      await writeFile(join(outsideDir, 'secret.txt'), 'HOST_SECRET');
+      await symlink(outsideDir, join(workDir, 'dist'));
+
+      assert.equal(
+        (await readRegularFileInsideDirNoFollow(workDir, ['outputs', 'ok.txt'], 10)).toString('utf8'),
+        'safe',
+      );
+      assert.ok((await readdirInsideDirNoFollow(workDir, ['outputs'])).includes('ok.txt'));
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'ok.txt'], 2),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'link.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', 'subdir']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_NOT_REGULAR',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['dist', 'secret.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readdirInsideDirNoFollow(workDir, ['dist']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+      await assert.rejects(
+        () => readRegularFileInsideDirNoFollow(workDir, ['outputs', '..', 'outputs', 'ok.txt']),
+        err => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_SYMLINK_ESCAPE',
+      );
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

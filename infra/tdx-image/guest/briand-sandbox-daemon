@@ -1,0 +1,981 @@
+#!/usr/bin/env node
+// Minimal root-owned Unix-socket supervisor daemon for gVisor (`runsc`) sandboxing.
+//
+// `briand-worker.service` runs as unprivileged `briand` (UID 1000) with
+// `NoNewPrivileges=yes` and `kernel.unprivileged_userns_clone=0`, so it cannot invoke
+// `runsc --rootless=false` directly. This daemon keeps `runsc` mediation strictly
+// root-owned over `/run/briand-sandbox.sock` (`0660 root:briand`) with
+// `PrivateNetwork=yes` (zero network access).
+//
+// Zero user code, args, stdout, or stderr are ever logged.
+'use strict';
+
+const { spawn, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+
+const SOCKET_PATH = process.env.BRIAND_SANDBOX_SOCKET || '/run/briand-sandbox.sock';
+const SOCKET_GROUP = process.env.BRIAND_SOCKET_GROUP || 'briand';
+const RUNSC_PATH = process.env.BRIAND_RUNSC_PATH || '/usr/bin/runsc';
+const ALLOWED_WORKDIR_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_ROOTS || '/tmp,/var/lib/briand')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const ALLOWED_RO_BIND_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_RO_ROOTS || '/opt/briand-worker/node_modules')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const MAX_REQUEST_BYTES = 65_536;
+const READ_TIMEOUT_MS = 5_000;
+const POST_RESPONSE_TIMEOUT_MS = 2_000;
+const MAX_CONCURRENT = 2;
+const MAX_CONNECTIONS = 32;
+const SANDBOX_UID = 65_534;
+const SANDBOX_GID = 65_534;
+const WORKER_UID = 1000;
+const DEFAULT_HOST_RO_DIRS = ['/usr', '/lib', '/lib64', '/bin'];
+const ALLOWED_BIN_DIRS = ['/usr/bin', '/usr/local/bin', '/bin'];
+
+const ALWAYS_BLOCKED_SYSCALLS = new Set([
+  'ptrace', 'process_vm_readv', 'process_vm_writev', 'userfaultfd', 'memfd_secret',
+  'keyctl', 'add_key', 'request_key', 'bpf', 'perf_event_open', 'kexec_load',
+  'kexec_file_load', 'init_module', 'finit_module', 'delete_module', 'mount',
+  'umount2', 'pivot_root', 'unshare', 'setns', 'chroot', 'open_by_handle_at',
+  'name_to_handle_at', 'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+  'socket', 'connect', 'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom',
+  'reboot', 'swapon', 'swapoff', 'settimeofday', 'clock_settime',
+]);
+
+const BASE_SAFE_SYSCALLS = [
+  'read', 'write', 'openat', 'close', 'stat', 'fstat', 'lstat', 'newfstatat', 'lseek',
+  'mmap', 'mprotect', 'munmap', 'brk', 'rt_sigaction', 'rt_sigprocmask', 'rt_sigreturn',
+  'sigaltstack', 'ioctl', 'pread64', 'pwrite64', 'readv', 'writev', 'access', 'faccessat',
+  'faccessat2', 'pipe', 'pipe2', 'dup', 'dup2', 'dup3', 'fcntl', 'flock', 'fsync',
+  'fdatasync', 'truncate', 'ftruncate', 'getdents', 'getdents64', 'getcwd', 'chdir',
+  'fchdir', 'rename', 'renameat', 'renameat2', 'mkdir', 'mkdirat', 'rmdir', 'unlink',
+  'unlinkat', 'symlink', 'symlinkat', 'readlink', 'readlinkat', 'chmod', 'fchmod',
+  'fchmodat', 'utimensat', 'statx', 'futex', 'set_tid_address', 'set_robust_list',
+  'get_robust_list', 'rseq', 'getpid', 'gettid', 'getppid', 'getuid', 'geteuid', 'getgid',
+  'getegid', 'getgroups', 'exit', 'exit_group', 'wait4', 'waitid', 'clock_gettime',
+  'clock_getres', 'gettimeofday', 'nanosleep', 'clock_nanosleep', 'epoll_create',
+  'epoll_create1', 'epoll_ctl', 'epoll_wait', 'epoll_pwait', 'eventfd', 'eventfd2',
+  'poll', 'ppoll', 'select', 'pselect6', 'getrandom', 'prlimit64', 'getrlimit',
+  'arch_prctl', 'sched_yield', 'sched_getaffinity', 'madvise', 'membarrier', 'preadv',
+  'pwritev', 'statfs', 'fstatfs', 'sysinfo', 'uname', 'prctl', 'clone', 'execve',
+  'sigaction', 'fadvise64', 'getsockopt', 'getsockname', 'socketpair',
+];
+
+const PROFILE_EXTRA_SYSCALLS = {
+  run_code: ['clone3', 'tkill', 'tgkill'],
+  build_mjs: ['clone3', 'tkill', 'tgkill', 'vfork', 'fork'],
+  pdftoppm: ['clone3', 'tkill', 'tgkill'],
+  ffmpeg: ['clone3', 'tkill', 'tgkill', 'futex_waitv'],
+  sharp: ['clone3', 'tkill', 'tgkill'],
+};
+
+const PROFILE_ALLOWED_BINARIES = {
+  run_code: ['node', 'bun'],
+  build_mjs: ['node', 'bun'],
+  pdftoppm: ['pdftoppm'],
+  ffmpeg: ['ffmpeg', 'ffprobe'],
+  sharp: ['node', 'bun'],
+};
+
+function logEvent(event, code, profile) {
+  const rec = { event, ts: new Date().toISOString() };
+  if (code) rec.code = code;
+  if (profile) rec.profile = profile;
+  process.stdout.write(`${JSON.stringify(rec)}\n`);
+}
+
+function resolveGroupId(groupName) {
+  if (/^\d+$/.test(groupName)) return Number.parseInt(groupName, 10);
+  const lines = fs.readFileSync('/etc/group', 'utf8').split('\n');
+  for (const line of lines) {
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    if (parts[0] === groupName && parts.length >= 3) {
+      const gid = Number.parseInt(parts[2], 10);
+      if (Number.isInteger(gid) && gid >= 0) return gid;
+    }
+  }
+  throw new Error('SOCKET_GROUP_NOT_FOUND');
+}
+
+function isUserNamespacesDisabled(readSysctl = p => fs.readFileSync(p, 'utf8')) {
+  try {
+    if (readSysctl('/proc/sys/kernel/unprivileged_userns_clone').trim() === '0') return true;
+  } catch {
+    // Fallback to user.max_user_namespaces on kernels without unprivileged_userns_clone.
+  }
+  try {
+    return readSysctl('/proc/sys/user/max_user_namespaces').trim() === '0';
+  } catch {
+    return false;
+  }
+}
+
+function isStrictlyInside(candidate, root) {
+  const normRoot = root.endsWith('/') ? root : `${root}/`;
+  return candidate.startsWith(normRoot);
+}
+
+function isInsideOrEqual(candidate, root) {
+  return candidate === root || isStrictlyInside(candidate, root);
+}
+
+function safeRealpath(target) {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function allowedSyscallsFor(profile) {
+  const extra = PROFILE_EXTRA_SYSCALLS[profile] || [];
+  return [...new Set([...BASE_SAFE_SYSCALLS, ...extra])]
+    .filter(name => !ALWAYS_BLOCKED_SYSCALLS.has(name))
+    .sort();
+}
+
+function validateRequest(raw, options = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'INVALID_REQUEST', error: 'Request must be a JSON object.' };
+  }
+  const enforceUserNs = options.enforceUserNs !== false;
+  if (enforceUserNs && !isUserNamespacesDisabled(options.readSysctl)) {
+    return {
+      ok: false,
+      code: 'USER_NAMESPACES_ENABLED',
+      error: 'Unprivileged user namespaces must be disabled (kernel.unprivileged_userns_clone=0 or user.max_user_namespaces=0).',
+    };
+  }
+  const profile = raw.profile;
+  if (typeof profile !== 'string' || !Object.prototype.hasOwnProperty.call(PROFILE_ALLOWED_BINARIES, profile)) {
+    return { ok: false, code: 'INVALID_PROFILE', error: 'Unsupported sandbox profile.' };
+  }
+  if (!Array.isArray(raw.command) || raw.command.length === 0 || raw.command.length > 64) {
+    return { ok: false, code: 'INVALID_COMMAND', error: 'Command must be a non-empty array of strings.' };
+  }
+  for (const arg of raw.command) {
+    if (typeof arg !== 'string' || arg.length === 0 || arg.length > 4096 || arg.includes('\u0000')) {
+      return { ok: false, code: 'INVALID_COMMAND', error: 'Command contains invalid argument.' };
+    }
+  }
+  const exe = raw.command[0];
+  const exeBase = path.posix.basename(exe);
+  if (exeBase === 'sh' || exeBase === 'bash' || exeBase === 'dash' || exeBase === 'zsh') {
+    return { ok: false, code: 'SHELL_FORBIDDEN', error: 'Shell interpreters are forbidden.' };
+  }
+  const isBareExe = !exe.includes('/') && !exe.includes('\\');
+  const isCanonicalAllowedPath =
+    !isBareExe &&
+    !exe.includes('\\') &&
+    !exe.endsWith('/') &&
+    path.posix.isAbsolute(exe) &&
+    path.posix.normalize(exe) === exe &&
+    ALLOWED_BIN_DIRS.includes(path.posix.dirname(exe));
+  if (!PROFILE_ALLOWED_BINARIES[profile].includes(exeBase) || (!isBareExe && !isCanonicalAllowedPath)) {
+    return { ok: false, code: 'TOOL_PROFILE_DENIED', error: 'Executable not permitted for profile.' };
+  }
+  if (typeof raw.workDir !== 'string' || !path.isAbsolute(raw.workDir) || raw.workDir.includes('\u0000')) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir must be an absolute path.' };
+  }
+  const workDirReal = safeRealpath(raw.workDir);
+  if (!workDirReal) {
+    return { ok: false, code: 'WORKDIR_NOT_FOUND', error: 'workDir does not exist.' };
+  }
+  const allowedRoots = (options.allowedWorkDirRoots || ALLOWED_WORKDIR_ROOTS)
+    .map(safeRealpath)
+    .filter(Boolean);
+  if (!allowedRoots.some(root => isStrictlyInside(workDirReal, root))) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir outside allowed roots.' };
+  }
+  let workStat;
+  try {
+    workStat = fs.lstatSync(workDirReal);
+  } catch {
+    return { ok: false, code: 'WORKDIR_NOT_FOUND', error: 'workDir does not exist.' };
+  }
+  if (!workStat.isDirectory() || workStat.isSymbolicLink()) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir must be a directory.' };
+  }
+  if (typeof process.getuid === 'function' && process.getuid() === 0 && workStat.uid !== WORKER_UID) {
+    return { ok: false, code: 'WORKDIR_OWNER_MISMATCH', error: 'workDir must be owned by briand.' };
+  }
+
+  const roBinds = [];
+  if (raw.roBinds !== undefined) {
+    if (!Array.isArray(raw.roBinds) || raw.roBinds.length > 2) {
+      return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBinds must be an array of at most 2 entries.' };
+    }
+    if (raw.roBinds.length > 0 && profile !== 'build_mjs') {
+      return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBinds only permitted for build_mjs.' };
+    }
+    const allowedRoRoots = (options.allowedRoBindRoots || ALLOWED_RO_BIND_ROOTS)
+      .map(safeRealpath)
+      .filter(Boolean);
+    for (const bind of raw.roBinds) {
+      if (!bind || typeof bind !== 'object' || typeof bind.source !== 'string' || typeof bind.destination !== 'string') {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'Malformed roBind entry.' };
+      }
+      const destMatch = /^\/deps\/([a-zA-Z0-9][a-zA-Z0-9._-]*)$/.exec(bind.destination);
+      if (!destMatch || destMatch[1] === '.' || destMatch[1] === '..') {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'Invalid roBind destination.' };
+      }
+      const sourceReal = safeRealpath(bind.source);
+      if (!sourceReal || !allowedRoRoots.some(root => isInsideOrEqual(sourceReal, root))) {
+        return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBind source outside allowed roots.' };
+      }
+      let srcStat;
+      try {
+        srcStat = fs.statSync(sourceReal);
+      } catch {
+        return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBind source does not exist.' };
+      }
+      if (!srcStat.isDirectory()) {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBind source must be a directory.' };
+      }
+      roBinds.push({ source: sourceReal, destination: bind.destination });
+    }
+  }
+
+  const clampInt = (val, fallback, min, max) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(val)));
+  };
+
+  return {
+    ok: true,
+    value: {
+      profile,
+      command: [...raw.command],
+      workDir: workDirReal,
+      allowedWorkDirRoots: allowedRoots,
+      workUid: workStat.uid,
+      workGid: workStat.gid,
+      roBinds,
+      timeoutMs: clampInt(raw.timeoutMs, 10_000, 100, 60_000),
+      maxOutputBytes: clampInt(raw.maxOutputBytes, 32_768, 1024, 131_072),
+      strictMaxOutput: Boolean(raw.strictMaxOutput),
+      memoryLimitMb: clampInt(raw.memoryLimitMb, 512, 64, 2048),
+      maxPids: clampInt(raw.maxPids, 64, 8, 256),
+      maxOpenFiles: clampInt(raw.maxOpenFiles, 256, 32, 1024),
+      maxFileSizeMb: clampInt(raw.maxFileSizeMb, 64, 4, 256),
+    },
+  };
+}
+
+const DIR_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const ENTRY_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0);
+
+function openWorkDirPinned(workDirReal, allowedRoots) {
+  const rootReal = allowedRoots.find(root => isStrictlyInside(workDirReal, root));
+  if (!rootReal) {
+    throw new Error('WORKDIR_NOT_ISOLATED');
+  }
+  const rel = path.relative(rootReal, workDirReal);
+  const segments = rel.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..')) {
+    throw new Error('WORKDIR_NOT_ISOLATED');
+  }
+  let curFd = fs.openSync(rootReal, DIR_OPEN_FLAGS);
+  let parentFd = -1;
+  let workFd = -1;
+  try {
+    for (let i = 0; i < segments.length - 1; i++) {
+      const nextFd = fs.openSync(`/proc/self/fd/${curFd}/${segments[i]}`, DIR_OPEN_FLAGS);
+      fs.closeSync(curFd);
+      curFd = nextFd;
+    }
+    parentFd = curFd;
+    curFd = -1;
+    const baseName = segments[segments.length - 1];
+    workFd = fs.openSync(`/proc/self/fd/${parentFd}/${baseName}`, DIR_OPEN_FLAGS);
+    const workStat = fs.fstatSync(workFd);
+    if (!workStat.isDirectory()) {
+      throw new Error('WORKDIR_NOT_ISOLATED');
+    }
+    if (typeof process.getuid === 'function' && process.getuid() === 0 && workStat.uid !== WORKER_UID) {
+      throw new Error('WORKDIR_OWNER_MISMATCH');
+    }
+    return { workFd, parentFd, baseName, workStat };
+  } catch (err) {
+    if (workFd !== -1) try { fs.closeSync(workFd); } catch {}
+    if (parentFd !== -1) try { fs.closeSync(parentFd); } catch {}
+    if (curFd !== -1) try { fs.closeSync(curFd); } catch {}
+    throw err;
+  }
+}
+
+function chownWorkTreeFd(dirFd, uid, gid, strict = true) {
+  fs.fchownSync(dirFd, uid, gid);
+  if (!strict) {
+    const dirStat = fs.fstatSync(dirFd);
+    if ((dirStat.mode & 0o700) !== 0o700) {
+      fs.fchmodSync(dirFd, (dirStat.mode & 0o777) | 0o700);
+    }
+  }
+  for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
+    const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
+    let childFd;
+    try {
+      childFd = fs.openSync(entryPath, ENTRY_OPEN_FLAGS);
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        if (!strict) continue;
+        const target = fs.readlinkSync(entryPath);
+        if (/^\/deps\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(target)) continue;
+        if (path.isAbsolute(target) || target.split('/').includes('..')) {
+          throw new Error('SYMLINK_ESCAPE_REJECTED');
+        }
+        continue;
+      }
+      throw err;
+    }
+    try {
+      const st = fs.fstatSync(childFd);
+      if (st.isDirectory()) {
+        chownWorkTreeFd(childFd, uid, gid, strict);
+      } else if (st.isFile()) {
+        fs.fchownSync(childFd, uid, gid);
+      }
+    } finally {
+      fs.closeSync(childFd);
+    }
+  }
+}
+
+function removeWorkTreeFd(dirFd) {
+  for (const entry of fs.readdirSync(`/proc/self/fd/${dirFd}`)) {
+    const entryPath = `/proc/self/fd/${dirFd}/${entry}`;
+    let childFd;
+    try {
+      childFd = fs.openSync(entryPath, DIR_OPEN_FLAGS);
+    } catch (err) {
+      if (err && (err.code === 'ENOTDIR' || err.code === 'ELOOP')) {
+        fs.unlinkSync(entryPath);
+        continue;
+      }
+      throw err;
+    }
+    try {
+      removeWorkTreeFd(childFd);
+    } finally {
+      fs.closeSync(childFd);
+    }
+    fs.rmdirSync(entryPath);
+  }
+}
+
+function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
+  const mounts = [
+    { destination: '/proc', type: 'proc', source: 'proc', options: ['nosuid', 'noexec', 'nodev'] },
+    { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
+    { destination: '/work', type: 'bind', source: workSource, options: ['rbind', 'nosuid', 'nodev', 'noexec'] },
+  ];
+  for (const hostDir of DEFAULT_HOST_RO_DIRS) {
+    if (!fs.existsSync(hostDir)) continue;
+    const dst = path.join(rootfsDir, hostDir.slice(1));
+    if (fs.lstatSync(hostDir).isSymbolicLink()) {
+      const target = fs.readlinkSync(hostDir);
+      fs.symlinkSync(target, dst);
+      continue;
+    }
+    fs.mkdirSync(dst, { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: hostDir,
+      type: 'bind',
+      source: hostDir,
+      options: ['rbind', 'ro', 'nosuid', 'nodev'],
+    });
+  }
+  const depsRoot = path.join(rootfsDir, 'deps');
+  for (const bind of req.roBinds) {
+    const dstDir = path.resolve(rootfsDir, bind.destination.slice(1));
+    if (!isStrictlyInside(dstDir, depsRoot)) {
+      throw new Error('INVALID_RO_BINDS');
+    }
+    fs.mkdirSync(dstDir, { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: bind.destination,
+      type: 'bind',
+      source: bind.source,
+      options: ['rbind', 'ro', 'nosuid', 'nodev'],
+    });
+  }
+  fs.mkdirSync(path.join(rootfsDir, 'proc'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'tmp'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'work'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'dev'), { recursive: true, mode: 0o755 });
+
+  return {
+    ociVersion: '1.0.2',
+    process: {
+      terminal: false,
+      user: { uid: SANDBOX_UID, gid: SANDBOX_GID },
+      args: req.command,
+      env: ['HOME=/work', 'TMPDIR=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
+      cwd: '/work',
+      noNewPrivileges: true,
+      capabilities: { bounding: [], effective: [], inheritable: [], permitted: [], ambient: [] },
+      rlimits: [
+        { type: 'RLIMIT_NOFILE', hard: req.maxOpenFiles, soft: req.maxOpenFiles },
+        { type: 'RLIMIT_NPROC', hard: req.maxPids, soft: req.maxPids },
+        { type: 'RLIMIT_FSIZE', hard: req.maxFileSizeMb * 1024 * 1024, soft: req.maxFileSizeMb * 1024 * 1024 },
+      ],
+    },
+    root: { path: 'rootfs', readonly: true },
+    mounts,
+    linux: {
+      namespaces: [{ type: 'pid' }, { type: 'network' }, { type: 'ipc' }, { type: 'uts' }, { type: 'mount' }],
+      resources: {
+        memory: { limit: req.memoryLimitMb * 1024 * 1024 },
+        pids: { limit: req.maxPids },
+      },
+      maskedPaths: [
+        '/sys/kernel/config',
+        '/sys/firmware/acpi',
+        '/dev/tdx_guest',
+        '/run/briand-tdx-quote.sock',
+        '/run/briand-sandbox.sock',
+        '/run/briand-worker',
+        '/proc/kcore',
+        '/proc/kallsyms',
+        '/proc/timer_list',
+        '/proc/sched_debug',
+      ],
+      readonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger'],
+      seccomp: {
+        defaultAction: 'SCMP_ACT_ERRNO',
+        defaultErrnoRet: 1,
+        architectures: ['SCMP_ARCH_X86_64', 'SCMP_ARCH_AARCH64'],
+        syscalls: [{ names: allowedSyscallsFor(req.profile), action: 'SCMP_ACT_ALLOW' }],
+      },
+    },
+  };
+}
+
+function clampOutput(buf, maxBytes) {
+  if (buf.byteLength <= maxBytes) return buf.toString('utf8');
+  return buf.subarray(0, maxBytes).toString('utf8');
+}
+
+function buildRunscArgs(bundleDir, containerId) {
+  return [
+    '--platform=systrap',
+    '--network=none',
+    '--ignore-cgroups=false',
+    '--rootless=false',
+    'run',
+    '--bundle',
+    bundleDir,
+    containerId,
+  ];
+}
+
+function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run', hooks = {}) {
+  const started = Date.now();
+  const containerId = `briand-${req.profile}-${crypto.randomBytes(6).toString('hex')}`;
+  let stagingDir = null;
+  let rootfsDir = null;
+  let workMountDir = null;
+  let chowned = false;
+  let runscStarted = false;
+  let containerDeleted = false;
+  let workMounted = false;
+  let pinned = null;
+  let cleanedFds = false;
+
+  const deleteContainer = () => {
+    try {
+      const res = spawnSync(runscPath, ['delete', '-force', containerId], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        encoding: 'utf8',
+        timeout: 5_000,
+      });
+      if (!res.error && (res.status === 0 || /not found|does not exist/i.test(res.stderr || ''))) {
+        containerDeleted = true;
+        return { ok: true, timedOut: false };
+      }
+      return { ok: false, timedOut: Boolean(res.error && res.error.code === 'ETIMEDOUT') };
+    } catch {
+      return { ok: false, timedOut: false };
+    }
+  };
+
+  const closePinnedFds = () => {
+    if (!pinned || cleanedFds) return;
+    cleanedFds = true;
+    try { fs.closeSync(pinned.workFd); } catch {}
+    try { fs.closeSync(pinned.parentFd); } catch {}
+  };
+
+  const cleanup = (removeWorkDir = false, abnormalExit = false) => {
+    if (runscStarted && !containerDeleted) {
+      let del = deleteContainer();
+      if (!del.ok && abnormalExit) {
+        del = deleteContainer();
+      }
+      if (!del.ok && (abnormalExit || del.timedOut)) {
+        logEvent('sandbox_delete_failed', del.timedOut ? 'RUNSC_DELETE_TIMEOUT' : 'RUNSC_DELETE_FAILED', req.profile);
+      }
+    }
+    let safeToRemoveStaging = true;
+    if (workMounted && workMountDir) {
+      let unmounted = false;
+      if (typeof hooks.umountWorkDir === 'function') {
+        try {
+          unmounted = hooks.umountWorkDir(workMountDir) !== false;
+        } catch {
+          unmounted = false;
+        }
+      } else {
+        const u1 = spawnSync('umount', ['--no-canonicalize', workMountDir], { stdio: 'ignore', timeout: 5_000 });
+        if (!u1.error && u1.status === 0) {
+          unmounted = true;
+        } else {
+          const u2 = spawnSync('umount', ['--no-canonicalize', '-l', workMountDir], { stdio: 'ignore', timeout: 5_000 });
+          unmounted = !u2.error && u2.status === 0;
+        }
+      }
+      if (unmounted) {
+        workMounted = false;
+      } else {
+        safeToRemoveStaging = false;
+      }
+    }
+    if (pinned && !cleanedFds) {
+      if (removeWorkDir) {
+        try {
+          removeWorkTreeFd(pinned.workFd);
+        } catch {
+          // ignore
+        }
+        if (typeof process.getuid === 'function' && process.getuid() === 0) {
+          try {
+            fs.fchownSync(pinned.workFd, req.workUid, req.workGid);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          const entryPath = `/proc/self/fd/${pinned.parentFd}/${pinned.baseName}`;
+          const st = fs.lstatSync(entryPath);
+          if (st.isDirectory() && st.dev === pinned.workStat.dev && st.ino === pinned.workStat.ino) {
+            fs.rmdirSync(entryPath);
+          }
+        } catch {
+          // ignore
+        }
+      } else if (chowned) {
+        try {
+          chownWorkTreeFd(pinned.workFd, req.workUid, req.workGid, false);
+        } catch {
+          // ignore
+        }
+      }
+      closePinnedFds();
+    }
+    if (stagingDir) {
+      if (safeToRemoveStaging) {
+        try {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      } else {
+        try { fs.rmSync(path.join(stagingDir, 'config.json'), { force: true }); } catch {}
+        if (rootfsDir) {
+          try { fs.rmSync(rootfsDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+  };
+
+  return new Promise(resolve => {
+    try {
+      stagingDir = fs.mkdtempSync(path.join(stagingParent, 'briand-sbx-'));
+      rootfsDir = path.join(stagingDir, 'rootfs');
+      workMountDir = path.join(stagingDir, 'work');
+      fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
+      const allowedRoots = req.allowedWorkDirRoots || ALLOWED_WORKDIR_ROOTS.map(safeRealpath).filter(Boolean);
+      pinned = openWorkDirPinned(req.workDir, allowedRoots);
+      if (signal && signal.aborted) {
+        cleanup(true);
+        resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+        return;
+      }
+      if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        chowned = true;
+        chownWorkTreeFd(pinned.workFd, SANDBOX_UID, SANDBOX_GID, true);
+      }
+      const useBindMount =
+        typeof hooks.bindMountWorkDir === 'function' ||
+        (typeof process.getuid === 'function' && process.getuid() === 0);
+      let workSource = req.workDir;
+      if (useBindMount) {
+        fs.mkdirSync(workMountDir, { mode: 0o700 });
+        const fdPath = `/proc/${process.pid}/fd/${pinned.workFd}`;
+        if (typeof hooks.bindMountWorkDir === 'function') {
+          hooks.bindMountWorkDir(fdPath, workMountDir);
+        } else {
+          const m = spawnSync('mount', ['--no-canonicalize', '--bind', fdPath, workMountDir], {
+            stdio: 'ignore',
+            timeout: 5_000,
+          });
+          if (m.error || m.status !== 0) {
+            throw new Error('SANDBOX_MOUNT_FAILED');
+          }
+        }
+        workMounted = true;
+        workSource = workMountDir;
+      }
+      const config = buildOciConfig(req, rootfsDir, workSource);
+      fs.writeFileSync(path.join(stagingDir, 'config.json'), JSON.stringify(config), { mode: 0o600 });
+    } catch (err) {
+      cleanup(Boolean(signal && signal.aborted));
+      const raw = err && typeof err.message === 'string' ? err.message : '';
+      const code = /^[A-Z0-9_]{1,48}$/.test(raw) ? raw : 'SANDBOX_PREPARE_FAILED';
+      resolve({ ok: false, code, error: 'Failed to prepare gVisor sandbox bundle.' });
+      return;
+    }
+
+    if (signal && signal.aborted) {
+      cleanup(true);
+      resolve({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+      return;
+    }
+
+    const args = buildRunscArgs(stagingDir, containerId);
+    let timedOut = false;
+    let aborted = false;
+    let overflow = false;
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    let settled = false;
+
+    runscStarted = true;
+    const child = spawn(runscPath, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    const killChild = () => {
+      if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // process group may have already exited
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
+    const terminateContainer = () => {
+      killChild();
+      if (runscStarted && !containerDeleted) {
+        deleteContainer();
+      }
+    };
+    const onAbort = () => {
+      if (aborted || settled) return;
+      aborted = true;
+      terminateContainer();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      if (timedOut || settled) return;
+      timedOut = true;
+      terminateContainer();
+    }, req.timeoutMs);
+
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      cleanup(aborted, aborted || timedOut || overflow);
+      resolve(result);
+    };
+
+    child.stdout.on('data', chunk => {
+      if (req.strictMaxOutput && outLen + chunk.byteLength > req.maxOutputBytes) {
+        if (!overflow) {
+          overflow = true;
+          terminateContainer();
+        }
+        return;
+      }
+      if (outLen < req.maxOutputBytes * 2) {
+        outChunks.push(chunk);
+        outLen += chunk.byteLength;
+      }
+    });
+    child.stderr.on('data', chunk => {
+      if (errLen < req.maxOutputBytes * 2) {
+        errChunks.push(chunk);
+        errLen += chunk.byteLength;
+      }
+    });
+    child.on('error', () => {
+      finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Failed to invoke runsc.' });
+    });
+    child.on('close', code => {
+      if (aborted) {
+        finish({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
+        return;
+      }
+      if (timedOut) {
+        finish({ ok: false, code: 'SANDBOX_TIMEOUT', error: `Sandbox command timed out after ${req.timeoutMs}ms.` });
+        return;
+      }
+      if (overflow) {
+        finish({ ok: false, code: 'SANDBOX_OUTPUT_OVERFLOW', error: 'Sandbox stdout exceeded cap.' });
+        return;
+      }
+      finish({
+        ok: true,
+        exitCode: code ?? 1,
+        stdout: clampOutput(Buffer.concat(outChunks), req.maxOutputBytes),
+        stderr: clampOutput(Buffer.concat(errChunks), req.maxOutputBytes),
+        durationMs: Math.max(1, Date.now() - started),
+        isolationMode: 'gvisor-runsc',
+        profile: req.profile,
+      });
+    });
+  });
+}
+
+function createDaemonServer(options = {}) {
+  const runscPath = options.runscPath || RUNSC_PATH;
+  const maxConcurrent = options.maxConcurrent || MAX_CONCURRENT;
+  const maxConnections = options.maxConnections || MAX_CONNECTIONS;
+  const postResponseTimeoutMs = options.postResponseTimeoutMs || POST_RESPONSE_TIMEOUT_MS;
+  const validateOptions = options.validateOptions || {};
+  const stagingParent = options.stagingParent || '/run';
+  const runHooks = {
+    bindMountWorkDir: options.bindMountWorkDir,
+    umountWorkDir: options.umountWorkDir,
+  };
+  let active = 0;
+  let shuttingDown = false;
+  const sockets = new Set();
+
+  const server = net.createServer({ allowHalfOpen: true }, socket => {
+    sockets.add(socket);
+    const abortController = new AbortController();
+    let done = false;
+    let dispatched = false;
+    let total = 0;
+    const chunks = [];
+    let closeTimer = null;
+
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (closeTimer) {
+        clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    };
+
+    const respond = (payload, code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code) logEvent('sandbox_rejected', code, payload.profile);
+      try {
+        socket.end(`${JSON.stringify(payload)}\n`);
+        closeTimer = setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, postResponseTimeoutMs);
+        closeTimer.unref();
+      } catch {
+        socket.destroy();
+      }
+    };
+
+    const dispatchBuffer = buf => {
+      if (done || dispatched) return;
+      dispatched = true;
+      clearTimeout(timer);
+      if (shuttingDown) {
+        respond({ ok: false, code: 'SHUTTING_DOWN', error: 'Sandbox daemon is shutting down.' }, 'SHUTTING_DOWN');
+        return;
+      }
+      if (active >= maxConcurrent) {
+        respond({ ok: false, code: 'SANDBOX_BUSY', error: 'Sandbox daemon is at capacity.' }, 'SANDBOX_BUSY');
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(buf.toString('utf8'));
+      } catch {
+        respond({ ok: false, code: 'INVALID_JSON', error: 'Malformed JSON request.' }, 'INVALID_JSON');
+        return;
+      }
+      const checked = validateRequest(parsed, validateOptions);
+      if (!checked.ok) {
+        respond({ ok: false, code: checked.code, error: checked.error }, checked.code);
+        return;
+      }
+      active++;
+      let runPromise;
+      try {
+        runPromise = runWithRunsc(checked.value, runscPath, abortController.signal, stagingParent, runHooks);
+      } catch {
+        active--;
+        logEvent('sandbox_failed', 'SANDBOX_PREPARE_FAILED', checked.value.profile);
+        respond({ ok: false, code: 'SANDBOX_PREPARE_FAILED', error: 'Failed to prepare gVisor sandbox bundle.' });
+        return;
+      }
+      runPromise
+        .then(
+          result => {
+            if (!result.ok) logEvent('sandbox_failed', result.code, checked.value.profile);
+            respond(result);
+          },
+          () => {
+            logEvent('sandbox_failed', 'SANDBOX_EXEC_ERROR', checked.value.profile);
+            respond({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Sandbox execution failed.' });
+          },
+        )
+        .finally(() => {
+          active--;
+        });
+    };
+
+    const abortRequest = () => {
+      if (!done) {
+        done = true;
+        clearTimers();
+        abortController.abort();
+      }
+    };
+
+    const timer = setTimeout(() => respond({ ok: false, code: 'READ_TIMEOUT', error: 'Timed out reading request.' }, 'READ_TIMEOUT'), READ_TIMEOUT_MS);
+    socket.on('close', () => {
+      clearTimers();
+      sockets.delete(socket);
+      abortRequest();
+    });
+    socket.on('error', () => {
+      clearTimers();
+      abortRequest();
+      socket.destroy();
+    });
+    socket.on('data', chunk => {
+      if (done || dispatched) return;
+      total += chunk.byteLength;
+      if (total > MAX_REQUEST_BYTES) {
+        respond({ ok: false, code: 'REQUEST_TOO_LARGE', error: 'Request exceeded 64 KiB.' }, 'REQUEST_TOO_LARGE');
+        return;
+      }
+      const newlineIdx = chunk.indexOf(0x0a);
+      if (newlineIdx !== -1) {
+        chunks.push(chunk.subarray(0, newlineIdx));
+        dispatchBuffer(Buffer.concat(chunks));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    socket.on('end', () => {
+      if (done) return;
+      if (dispatched) {
+        // Newline-delimited client disconnected (or crashed) while waiting for result.
+        abortRequest();
+        socket.destroy();
+        return;
+      }
+      dispatchBuffer(Buffer.concat(chunks));
+    });
+  });
+  server.maxConnections = maxConnections;
+
+  return {
+    server,
+    sockets,
+    beginShutdown() {
+      shuttingDown = true;
+    },
+    getActive() {
+      return active;
+    },
+  };
+}
+
+function main() {
+  if (!fs.existsSync(RUNSC_PATH)) {
+    logEvent('daemon_fatal', 'RUNSC_NOT_FOUND');
+    process.exit(1);
+  }
+  const socketGid = resolveGroupId(SOCKET_GROUP);
+  fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
+  try {
+    fs.unlinkSync(SOCKET_PATH);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  let shuttingDown = false;
+  const prevUmask = process.umask(0o117);
+  const { server, sockets, beginShutdown } = createDaemonServer();
+
+  server.on('error', () => {
+    process.umask(prevUmask);
+    logEvent('daemon_fatal', 'LISTEN_FAILED');
+    process.exit(1);
+  });
+  server.listen(SOCKET_PATH, () => {
+    try {
+      process.umask(prevUmask);
+      fs.chownSync(SOCKET_PATH, 0, socketGid);
+      fs.chmodSync(SOCKET_PATH, 0o660);
+      logEvent('daemon_started', 'READY');
+    } catch {
+      logEvent('daemon_fatal', 'SOCKET_PERM_FAILED');
+      try { fs.unlinkSync(SOCKET_PATH); } catch {}
+      process.exit(1);
+    }
+  });
+
+  const shutdown = signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    beginShutdown();
+    logEvent('daemon_stopping', signal);
+    for (const sock of sockets) sock.destroy();
+    try { fs.unlinkSync(SOCKET_PATH); } catch {}
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+if (require.main === module) {
+  try {
+    main();
+  } catch {
+    logEvent('daemon_fatal', 'STARTUP_FAILED');
+    process.exit(1);
+  }
+}
+
+module.exports = {
+  validateRequest,
+  buildOciConfig,
+  buildRunscArgs,
+  openWorkDirPinned,
+  chownWorkTreeFd,
+  removeWorkTreeFd,
+  allowedSyscallsFor,
+  isUserNamespacesDisabled,
+  createDaemonServer,
+  runWithRunsc,
+};

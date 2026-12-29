@@ -23,7 +23,13 @@ import {
 } from './microapps/screenshots/index.js';
 import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { executeHardenedSandbox, executeSandboxedCommand } from './worker-sandbox.js';
+import {
+  WorkerSandboxSecurityError,
+  assertDirInsideNoFollow,
+  executeHardenedSandbox,
+  executeSandboxedCommand,
+  readRegularFileInsideDirNoFollow,
+} from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -487,7 +493,8 @@ export class MicroAppArtifactStore {
         buildArgs.push('--check-planned-writes');
       }
       if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
-      await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
+      const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
+      await symlink(requireStrong ? '/deps/node_modules' : dependencyDir, join(workDir, 'node_modules'), 'dir');
       const buildOpts = {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
@@ -495,29 +502,46 @@ export class MicroAppArtifactStore {
         activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
       };
-      const result =
-        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
-          ? await executeHardenedSandbox(workDir, buildArgs, {
-              ...buildOpts,
-              profile: 'build_mjs',
-              requireStrongIsolation: true,
-            })
-          : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
+      const result = requireStrong
+        ? await executeHardenedSandbox(workDir, buildArgs, {
+            ...buildOpts,
+            profile: 'build_mjs',
+            requireStrongIsolation: true,
+            memoryLimitMb: 1536,
+            maxPids: 128,
+            maxOpenFiles: 512,
+            roBinds: [{ source: dependencyDir, destination: '/deps/node_modules' }],
+          })
+        : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
       if (result.exitCode !== 0)
         throw new MicroAppBuildError(
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,
           'APP_BUILD_INVALID',
         );
-      const rawFiles = await Promise.all(
-        distFiles.map(async name => ({ path: name, bytes: await readFile(join(workDir, 'dist', name)) })),
-      );
-      const total = rawFiles.reduce((sum, file) => sum + file.bytes.length, 0);
-      const oversizedFile = rawFiles.find(file => file.bytes.length > MAX_ARTIFACT_FILE_BYTES);
-      if (oversizedFile || total > MAX_ARTIFACT_TOTAL_BYTES) {
-        throw artifactTooLargeError(
-          total,
-          oversizedFile ? { path: oversizedFile.path, size: oversizedFile.bytes.length } : undefined,
-        );
+      const rawFiles: Array<{ path: string; bytes: Buffer }> = [];
+      let total = 0;
+      for (const name of distFiles) {
+        let bytes: Buffer;
+        try {
+          bytes = await readRegularFileInsideDirNoFollow(
+            workDir,
+            ['dist', ...name.split('/').filter(Boolean)],
+            MAX_ARTIFACT_FILE_BYTES,
+          );
+        } catch (err) {
+          if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_OUTPUT_OVERFLOW') {
+            throw artifactTooLargeError(total + MAX_ARTIFACT_FILE_BYTES + 1, {
+              path: name,
+              size: MAX_ARTIFACT_FILE_BYTES + 1,
+            });
+          }
+          throw err;
+        }
+        total += bytes.length;
+        if (total > MAX_ARTIFACT_TOTAL_BYTES) {
+          throw artifactTooLargeError(total);
+        }
+        rawFiles.push({ path: name, bytes });
       }
       const files: AppArtifact['files'] = rawFiles.map(({ path, bytes }) => ({
         path,
@@ -528,6 +552,7 @@ export class MicroAppArtifactStore {
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
       let verification: AppVerificationSummary;
       if (this.options.capturePreviews) {
+        await assertDirInsideNoFollow(workDir, ['dist']);
         const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
           requireWalletUi: input.requireWalletUi,
         });

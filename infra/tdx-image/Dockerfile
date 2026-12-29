@@ -17,6 +17,8 @@ ARG NODE_VERSION=24.24.0
 ARG NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
 ARG BUN_VERSION=1.3.14
 ARG BUN_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
+ARG GVISOR_RELEASE=20261226
+ARG GVISOR_SHA512=e6dac9fa577727c787cdbc8bfa720e186acd1e2a3f5c7772bacff555d5b92c1ebda102de45f68f252341e80b04f6086ae5a8ec2a8d5da84763628f833738850c
 ARG BRIAND_REF=dev
 ARG SOURCE_DATE_EPOCH=1766707200
 ARG DEBUG_SERIAL=0
@@ -48,17 +50,19 @@ RUN set -euo pipefail \
  && rm -f /tmp/bootstrap-ca.crt
 
 # ------------------------------------------------------------------------------
-# Stage 1: Fetch and SHA-256-verify Node 24 LTS and Bun binaries
+# Stage 1: Fetch and digest-verify Node 24 LTS, Bun, and gVisor runsc binaries
 # ------------------------------------------------------------------------------
 FROM snapshot-base AS tool-fetch
 ARG NODE_VERSION
 ARG NODE_SHA256
 ARG BUN_VERSION
 ARG BUN_SHA256
+ARG GVISOR_RELEASE
+ARG GVISOR_SHA512
 
 RUN set -euo pipefail \
- && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends curl unzip xz-utils >/dev/null \
- && mkdir -p /tools/node /tools/bun \
+ && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends curl unzip xz-utils zstd >/dev/null \
+ && mkdir -p /tools/node /tools/bun /tools/gvisor \
  && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
  && tar -xJf /tmp/node.tar.xz -C /tools/node --strip-components=1 \
@@ -68,7 +72,12 @@ RUN set -euo pipefail \
  && unzip -q /tmp/bun.zip -d /tmp/bun-unpack \
  && mv /tmp/bun-unpack/bun-linux-x64/bun /tools/bun/bun \
  && chmod 0755 /tools/bun/bun \
- && rm -rf /tmp/node.tar.xz /tmp/bun.zip /tmp/bun-unpack
+ && curl -fsSL "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.zstd" -o /tmp/gvisor.tar.zstd \
+ && echo "${GVISOR_SHA512}  /tmp/gvisor.tar.zstd" | sha512sum -c - \
+ && tar --zstd -xf /tmp/gvisor.tar.zstd -C /tools/gvisor runsc gvisor-bin \
+ && chmod 0755 /tools/gvisor/runsc \
+ && find /tools/gvisor/gvisor-bin -type f -exec chmod 0755 {} + \
+ && rm -rf /tmp/node.tar.xz /tmp/bun.zip /tmp/bun-unpack /tmp/gvisor.tar.zstd
 
 # ------------------------------------------------------------------------------
 # Stage 2: Install and prune Briand worker payload (Bun is build-stage only)
@@ -111,23 +120,15 @@ RUN set -euo pipefail \
       /opt/briand-worker/node_modules/vite-plugin-pwa \
       /opt/briand-worker/node_modules/workbox-* \
       /opt/briand-worker/node_modules/@fontsource-variable \
-      /opt/briand-worker/node_modules/recharts \
-      /opt/briand-worker/node_modules/leaflet \
-      /opt/briand-worker/node_modules/react \
-      /opt/briand-worker/node_modules/react-dom \
-      /opt/briand-worker/node_modules/lucide-react \
       /opt/briand-worker/node_modules/qrcode.react \
       /opt/briand-worker/node_modules/react-markdown \
       /opt/briand-worker/node_modules/remark-gfm \
       /opt/briand-worker/node_modules/concurrently \
-      /opt/briand-worker/node_modules/typescript \
-      /opt/briand-worker/node_modules/@types \
  && find /opt/briand-worker/packages -type f -name '*.test.ts' -delete \
  && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
  && test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild \
  && chown -R 0:0 /opt/briand-worker \
  && chmod -R a=rX,u+w /opt/briand-worker \
- && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
  && find /opt/briand-worker -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 # ------------------------------------------------------------------------------
@@ -149,9 +150,12 @@ RUN set -euo pipefail \
  && echo "UTC" > /etc/timezone
 
 COPY --from=tool-fetch /tools/node/bin/node /usr/bin/node
+COPY --from=tool-fetch /tools/gvisor/runsc /usr/bin/runsc
+COPY --from=tool-fetch /tools/gvisor/gvisor-bin /usr/bin/gvisor-bin
 COPY --from=payload-builder /opt/briand-worker /opt/briand-worker
 
 COPY infra/tdx-image/guest/briand-tdx-quote-daemon /usr/local/bin/briand-tdx-quote-daemon
+COPY infra/tdx-image/guest/briand-sandbox-daemon /usr/local/bin/briand-sandbox-daemon
 COPY infra/tdx-image/guest/briand-lease-watchdog /usr/local/bin/briand-lease-watchdog
 COPY infra/tdx-image/guest/briand-fetch-meta-and-lock /usr/local/bin/briand-fetch-meta-and-lock
 COPY infra/tdx-image/guest/briand-debug-proof /tmp/briand-debug-proof

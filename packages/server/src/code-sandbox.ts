@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -7,7 +7,13 @@ import {
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
 import { SANDBOX_RUNNER_SCRIPT } from './code-sandbox/vm-bootstrap.js';
-import { executeHardenedSandbox, executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import {
+  executeHardenedSandbox,
+  executeSandboxedCommand,
+  readdirInsideDirNoFollow,
+  readRegularFileInsideDirNoFollow,
+  WorkerSandboxSecurityError,
+} from './worker-sandbox.js';
 
 const MAX_CODE_CHARS = 24_000;
 const MAX_INPUT_DATA_BYTES = 4 * 1024 * 1024;
@@ -119,11 +125,13 @@ export async function executeCodeLocally(
     }
 
     let execResult;
+    const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
+    const fsRoot = requireStrong ? '/work' : workDir;
     const sandboxCmd = [
       process.execPath,
       '--permission',
-      `--allow-fs-read=${workDir}`,
-      `--allow-fs-write=${workDir}`,
+      `--allow-fs-read=${fsRoot}`,
+      `--allow-fs-write=${fsRoot}`,
       '--disallow-code-generation-from-strings',
       '--max-old-space-size=256',
       '--no-addons',
@@ -135,14 +143,13 @@ export async function executeCodeLocally(
       signal: options.signal,
     };
     try {
-      execResult =
-        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
-          ? await executeHardenedSandbox(workDir, sandboxCmd, {
-              ...sandboxOpts,
-              profile: 'run_code',
-              requireStrongIsolation: true,
-            })
-          : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
+      execResult = requireStrong
+        ? await executeHardenedSandbox(workDir, sandboxCmd, {
+            ...sandboxOpts,
+            profile: 'run_code',
+            requireStrongIsolation: true,
+          })
+        : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {
@@ -157,10 +164,14 @@ export async function executeCodeLocally(
       throw err;
     }
 
-    const outputsDir = join(workDir, 'outputs');
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
     try {
-      parsedResult = JSON.parse(await readFile(join(outputsDir, '_result.json'), 'utf8')) as {
+      const resultBytes = await readRegularFileInsideDirNoFollow(
+        workDir,
+        ['outputs', '_result.json'],
+        MAX_OUTPUT_FILE_BYTES,
+      );
+      parsedResult = JSON.parse(resultBytes.toString('utf8')) as {
         ok?: boolean;
         result?: unknown;
         error?: string;
@@ -186,10 +197,12 @@ export async function executeCodeLocally(
 
     const outputFiles: CodeSandboxOutputFile[] = [];
     if (parsedResult.ok) {
-      const names = (await readdir(outputsDir)).filter(name => name !== '_result.json').slice(0, MAX_OUTPUT_FILES);
+      const names = (await readdirInsideDirNoFollow(workDir, ['outputs']))
+        .filter(name => name !== '_result.json')
+        .slice(0, MAX_OUTPUT_FILES);
       for (const name of names) {
-        const bytes = await readFile(join(outputsDir, name));
-        if (!bytes.byteLength || bytes.byteLength > MAX_OUTPUT_FILE_BYTES) continue;
+        const bytes = await readRegularFileInsideDirNoFollow(workDir, ['outputs', name], MAX_OUTPUT_FILE_BYTES);
+        if (!bytes.byteLength) continue;
         const validatedMime = validateBackgroundTextAttachment(bytes, 'application/octet-stream', name);
         if (!validatedMime || !(ALLOWED_BACKGROUND_TEXT_MIMES as readonly string[]).includes(validatedMime)) {
           throw new Error(`Unsupported generated file type: ${name}`);
