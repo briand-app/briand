@@ -13,8 +13,6 @@ import {
   postRelayHandshake,
 } from '@enbox/connect';
 import type {
-  DidRpcRequest,
-  DidRpcResponse,
   DwnReplicationApplyRequest,
   DwnRpcRequest,
   DwnRpcResponse,
@@ -67,9 +65,6 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
     async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
       const raw = structuredClone(request.message) as GenericMessage;
       return harness.dwn.applyReplicatedMessage(request.targetDid, raw);
-    },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not used' } };
     },
     async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
       return {
