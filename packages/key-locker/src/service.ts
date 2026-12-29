@@ -9,6 +9,7 @@ import { sealPeerHandoffState, unsealPeerHandoffState, type EncryptedPeerHandoff
 import {
   KeyLockerError,
   assertReleaseGovernanceResult,
+  assertStaticCredentialBundle,
   type ActiveLease,
   type AttestationEvidence,
   type AttestationVerifier,
@@ -150,9 +151,10 @@ export class KeyLockerService {
     }
   }
 
-  /** Updates the static ~16 KB bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
+  /** Updates the static bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
   async putBundle(bundle: StaticCredentialBundle): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
     this.assertActive();
+    assertStaticCredentialBundle(bundle);
     if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
       this.records.delete(bundle.ownerDid);
       await this.replicate();

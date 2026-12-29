@@ -36,7 +36,16 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY
     }
     chunks.push(buf);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new KeyLockerError('Malformed JSON request body.', 'INVALID_JSON', 400);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new KeyLockerError('JSON request body must be an object.', 'INVALID_JSON', 400);
+  }
+  return parsed as T;
 }
 
 function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {

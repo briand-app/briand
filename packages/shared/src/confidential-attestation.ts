@@ -433,11 +433,12 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
     return 'Production release manifest must not disable dm-verity (systemd.verity=0).';
   }
   const expectedRootToken = `roothash=${measurements.expectedDmVerityRootHash}`;
-  const hasRootHashToken = measurements.expectedCmdline
+  const rootHashTokens = measurements.expectedCmdline
     .split(/\s+/)
-    .some(token => token.replace(/^["']|["']$/g, '') === expectedRootToken);
-  if (!hasRootHashToken) {
-    return 'Production expectedCmdline must contain exact roothash=<expectedDmVerityRootHash>.';
+    .map(token => token.replace(/^["']|["']$/g, ''))
+    .filter(token => token.startsWith('roothash='));
+  if (rootHashTokens.length !== 1 || rootHashTokens[0] !== expectedRootToken) {
+    return 'Production expectedCmdline must contain exactly one roothash=<expectedDmVerityRootHash> token.';
   }
   if (
     !Array.isArray(measurements.allowedGcpProjects) ||

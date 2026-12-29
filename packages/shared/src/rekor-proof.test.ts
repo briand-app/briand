@@ -97,31 +97,26 @@ async function makeP256LoggingKey(keyId: string) {
   return { privateKey: pair.privateKey, spkiDer, pinned, signDer };
 }
 
-async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519', customOrigin?: string) {
-  const pair = (
-    algorithm === 'ES256'
-      ? await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
-      : await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])
-  ) as CryptoKeyPair;
+async function createFakeRekorLog(customOrigin?: string) {
+  const pair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
   const spkiDer = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
   const logId = Buffer.from(sha256Buf(spkiDer)).toString('hex');
-  const origin =
-    customOrigin ?? `rekor.test.invalid - ${algorithm === 'ES256' ? '1193050959916656506' : '2293050959916656507'}`;
+  const origin = customOrigin ?? 'rekor.sigstore.dev - 1193050959916656506';
   const pinned: PinnedRekorLogKey = {
     logId,
     origin,
     publicKeySpkiDerBase64: Buffer.from(spkiDer).toString('base64'),
-    algorithm,
+    algorithm: 'ES256',
   };
 
   async function signRaw(msg: Uint8Array): Promise<Uint8Array> {
-    if (algorithm === 'ES256') {
-      const p1363 = new Uint8Array(
-        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, msg as BufferSource),
-      );
-      return p1363ToDerEcdsa(p1363);
-    }
-    return new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, msg as BufferSource));
+    const p1363 = new Uint8Array(
+      await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, msg as BufferSource),
+    );
+    return p1363ToDerEcdsa(p1363);
   }
 
   async function createProof(input: {
@@ -162,7 +157,7 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519', customOrigin?:
     const noteBody = `${activeOrigin}\n${treeSize}\n${rootB64}`;
     const noteSig = await signRaw(Buffer.from(`${noteBody}\n`, 'utf8'));
     const c2spKeyName = activeOrigin.split(/\s+/)[0]!;
-    const keyHint = await computeC2spKeyHint(spkiDer, algorithm, c2spKeyName);
+    const keyHint = await computeC2spKeyHint(spkiDer);
     const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.from(concat(keyHint, noteSig)).toString('base64')}\n`;
 
     const setPayload = serializeRekorSetPayload({
@@ -238,117 +233,115 @@ test('verifyRekorTransparencyProof verifies sharded P-256 hashedrekord entries a
   const pinnedLogger = await makeP256LoggingKey('rekor-p256-1');
   const throwawayLogger = await makeP256LoggingKey('attacker-throwaway-p256');
 
-  for (const alg of ['ES256', 'Ed25519'] as const) {
-    const log = await createFakeRekorLog(alg, 'rekor.sigstore.dev - 1193050959916656506');
-    const shard2Origin = 'rekor.sigstore.dev - 2605736670972794746';
-    const pinnedShards: PinnedRekorLogKey[] = [log.pinned, { ...log.pinned, origin: shard2Origin }];
-    const integratedTime = BASE_TIME - REKOR_COOLING_OFF_SECONDS;
+  const log = await createFakeRekorLog('rekor.sigstore.dev - 1193050959916656506');
+  const shard2Origin = 'rekor.sigstore.dev - 2605736670972794746';
+  const pinnedShards: PinnedRekorLogKey[] = [log.pinned, { ...log.pinned, origin: shard2Origin }];
+  const integratedTime = BASE_TIME - REKOR_COOLING_OFF_SECONDS;
 
-    const proof = await log.createProof({
-      manifestBytes,
-      integratedTime,
-      loggingKey: pinnedLogger,
-      treeSize: 7,
-      inclusionLogIndex: 4,
-      globalLogIndex: 4_616_970_053,
-      originOverride: shard2Origin,
-    });
+  const proof = await log.createProof({
+    manifestBytes,
+    integratedTime,
+    loggingKey: pinnedLogger,
+    treeSize: 7,
+    inclusionLogIndex: 4,
+    globalLogIndex: 4_616_970_053,
+    originOverride: shard2Origin,
+  });
 
-    const ok = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof,
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(ok.ok, true, `${alg} sharded proof on shard 2 must pass`);
-    assert.ok(proof.checkpoint.includes('\n\n\u2014 rekor.sigstore.dev '));
-    if (ok.ok) {
-      assert.equal(ok.origin, shard2Origin);
-      assert.equal(ok.logIndex, 4_616_970_053);
-      assert.equal(ok.inclusionLogIndex, 4);
-      assert.equal(ok.loggingKeyId, 'rekor-p256-1');
-    }
-
-    // Explicitly passing empty pinnedLoggingKeys must fail closed.
-    const emptyPin = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof,
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(emptyPin.ok, false);
-
-    // Rekor entry signed by an unpinned throwaway P-256 key fails closed!
-    const hiddenProof = await log.createProof({
-      manifestBytes,
-      integratedTime,
-      loggingKey: throwawayLogger,
-      treeSize: 7,
-      inclusionLogIndex: 4,
-      globalLogIndex: 4_616_970_054,
-      originOverride: shard2Origin,
-    });
-    const hiddenRes = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof: hiddenProof,
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(hiddenRes.ok, false);
-    if (!hiddenRes.ok) assert.equal(hiddenRes.code, 'TRANSPARENCY_PROOF_INVALID');
-
-    // Swapping global logIndex into SET fails SET verification
-    const wrongGlobalIdx = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof: { ...proof, logIndex: proof.inclusionLogIndex },
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(wrongGlobalIdx.ok, false);
-    if (!wrongGlobalIdx.ok) assert.equal(wrongGlobalIdx.code, 'TRANSPARENCY_PROOF_INVALID');
-
-    // 47h 59m 59s old fails closed with COOLING_OFF_PERIOD_NOT_ELAPSED
-    const tooYoung = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof,
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME - 1,
-      enforceCoolingOff: true,
-    });
-    assert.equal(tooYoung.ok, false);
-    if (!tooYoung.ok) assert.equal(tooYoung.code, 'COOLING_OFF_PERIOD_NOT_ELAPSED');
-
-    // Backdating integratedTime without valid SET fails with TRANSPARENCY_PROOF_INVALID
-    const backdated = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof: { ...proof, integratedTime: integratedTime - 3600 },
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(backdated.ok, false);
-    if (!backdated.ok) assert.equal(backdated.code, 'TRANSPARENCY_PROOF_INVALID');
-
-    // Missing proof fails with TRANSPARENCY_PROOF_MISSING
-    const missing = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof: undefined,
-      pinnedLogs: pinnedShards,
-      pinnedLoggingKeys: [pinnedLogger.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(missing.ok, false);
-    if (!missing.ok) assert.equal(missing.code, 'TRANSPARENCY_PROOF_MISSING');
+  const ok = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof,
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(ok.ok, true, 'ES256 sharded proof on shard 2 must pass');
+  assert.ok(proof.checkpoint.includes('\n\n\u2014 rekor.sigstore.dev '));
+  if (ok.ok) {
+    assert.equal(ok.origin, shard2Origin);
+    assert.equal(ok.logIndex, 4_616_970_053);
+    assert.equal(ok.inclusionLogIndex, 4);
+    assert.equal(ok.loggingKeyId, 'rekor-p256-1');
   }
+
+  // Explicitly passing empty pinnedLoggingKeys must fail closed.
+  const emptyPin = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof,
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(emptyPin.ok, false);
+
+  // Rekor entry signed by an unpinned throwaway P-256 key fails closed!
+  const hiddenProof = await log.createProof({
+    manifestBytes,
+    integratedTime,
+    loggingKey: throwawayLogger,
+    treeSize: 7,
+    inclusionLogIndex: 4,
+    globalLogIndex: 4_616_970_054,
+    originOverride: shard2Origin,
+  });
+  const hiddenRes = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof: hiddenProof,
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(hiddenRes.ok, false);
+  if (!hiddenRes.ok) assert.equal(hiddenRes.code, 'TRANSPARENCY_PROOF_INVALID');
+
+  // Swapping global logIndex into SET fails SET verification
+  const wrongGlobalIdx = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof: { ...proof, logIndex: proof.inclusionLogIndex },
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(wrongGlobalIdx.ok, false);
+  if (!wrongGlobalIdx.ok) assert.equal(wrongGlobalIdx.code, 'TRANSPARENCY_PROOF_INVALID');
+
+  // 47h 59m 59s old fails closed with COOLING_OFF_PERIOD_NOT_ELAPSED
+  const tooYoung = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof,
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME - 1,
+    enforceCoolingOff: true,
+  });
+  assert.equal(tooYoung.ok, false);
+  if (!tooYoung.ok) assert.equal(tooYoung.code, 'COOLING_OFF_PERIOD_NOT_ELAPSED');
+
+  // Backdating integratedTime without valid SET fails with TRANSPARENCY_PROOF_INVALID
+  const backdated = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof: { ...proof, integratedTime: integratedTime - 3600 },
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(backdated.ok, false);
+  if (!backdated.ok) assert.equal(backdated.code, 'TRANSPARENCY_PROOF_INVALID');
+
+  // Missing proof fails with TRANSPARENCY_PROOF_MISSING
+  const missing = await verifyRekorTransparencyProof({
+    manifestBytes,
+    proof: undefined,
+    pinnedLogs: pinnedShards,
+    pinnedLoggingKeys: [pinnedLogger.pinned],
+    referenceTimeSeconds: BASE_TIME,
+    enforceCoolingOff: true,
+  });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.code, 'TRANSPARENCY_PROOF_MISSING');
 });

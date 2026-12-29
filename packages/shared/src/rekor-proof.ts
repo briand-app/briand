@@ -32,15 +32,15 @@ const REKOR_MAX_FUTURE_SKEW_SECONDS = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
 export interface PinnedRekorLogKey {
-  /** 64-hex SHA-256 of the log public key's SubjectPublicKeyInfo (SPKI) DER bytes (Rekor `logID`). */
+  /** 64-hex SHA-256 of the Rekor v1 log public key's SubjectPublicKeyInfo (SPKI) DER bytes (Rekor `logID`). */
   logId: string;
   /** Expected C2SP checkpoint origin line (e.g. `rekor.sigstore.dev - 1193050959916656506`). */
   origin: string;
-  /** Base64-encoded SubjectPublicKeyInfo (SPKI) DER public key bytes. */
+  /** Base64-encoded SubjectPublicKeyInfo (SPKI) DER public key bytes (ECDSA P-256). */
   publicKeySpkiDerBase64: string;
-  /** Signature algorithm of the Rekor log key. */
-  algorithm: 'ES256' | 'Ed25519';
-  /** Optional C2SP checkpoint signer key name (defaults to `origin`). */
+  /** Signature algorithm of the Sigstore Rekor v1 log key (ECDSA P-256 / ES256). */
+  algorithm: 'ES256';
+  /** Optional C2SP checkpoint signer key name (defaults to `origin.split(/\s+/)[0]`, e.g. `rekor.sigstore.dev`). */
   keyName?: string;
 }
 
@@ -289,46 +289,30 @@ export async function verifyRfc6962InclusionProof(
   return constantTimeEqualStr(toHex(cur), expectedRootHex.toLowerCase());
 }
 
-/** Computes a C2SP checkpoint 4-byte key hint from SPKI DER bytes. */
-export async function computeC2spKeyHint(
-  spkiDer: Uint8Array,
-  algorithm: 'ES256' | 'Ed25519',
-  keyName: string,
-): Promise<Uint8Array> {
-  if (algorithm === 'ES256') {
-    return (await sha256(spkiDer)).subarray(0, 4);
-  }
-  const rawPub = spkiDer.byteLength === 44 ? spkiDer.subarray(12) : spkiDer;
-  return (await sha256(concatBytes(textEncoder.encode(`${keyName}\n`), new Uint8Array([0x01]), rawPub))).subarray(0, 4);
+/** Computes a Rekor v1 ES256 C2SP checkpoint 4-byte key hint (`SHA-256(spkiDer)[0..4]`). */
+export async function computeC2spKeyHint(spkiDer: Uint8Array): Promise<Uint8Array> {
+  return (await sha256(spkiDer)).subarray(0, 4);
 }
 
-async function importRekorVerifyKey(spkiDer: Uint8Array, algorithm: 'ES256' | 'Ed25519'): Promise<CryptoKey> {
-  if (algorithm === 'ES256') {
-    return crypto.subtle.importKey('spki', spkiDer as BufferSource, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
-      'verify',
-    ]);
-  }
-  return crypto.subtle.importKey('spki', spkiDer as BufferSource, { name: 'Ed25519' }, false, ['verify']);
+async function importRekorVerifyKey(spkiDer: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey('spki', spkiDer as BufferSource, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
+    'verify',
+  ]);
 }
 
-async function verifySignatureWithPinnedKey(
+async function verifyEs256DerSignature(
   verifyKey: CryptoKey,
-  algorithm: 'ES256' | 'Ed25519',
   signatureBytes: Uint8Array,
   messageBytes: Uint8Array,
 ): Promise<boolean> {
-  if (algorithm === 'ES256') {
-    const p1363 = derEcdsaSigToP1363(signatureBytes, 32);
-    if (!p1363) return false;
-    return crypto.subtle.verify(
-      { name: 'ECDSA', hash: 'SHA-256' },
-      verifyKey,
-      p1363 as BufferSource,
-      messageBytes as BufferSource,
-    );
-  }
-  if (signatureBytes.byteLength !== 64) return false;
-  return crypto.subtle.verify('Ed25519', verifyKey, signatureBytes as BufferSource, messageBytes as BufferSource);
+  const p1363 = derEcdsaSigToP1363(signatureBytes, 32);
+  if (!p1363) return false;
+  return crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    verifyKey,
+    p1363 as BufferSource,
+    messageBytes as BufferSource,
+  );
 }
 
 /** Parses the first origin line from a C2SP Signed Note checkpoint. */
@@ -382,7 +366,7 @@ async function verifyC2spCheckpoint(
   if (!expectedKeyName || /\s/.test(expectedKeyName)) {
     return { ok: false, reason: 'Invalid pinned Rekor C2SP checkpoint keyName.' };
   }
-  const expectedHint = await computeC2spKeyHint(spkiDer, pinnedLog.algorithm, expectedKeyName);
+  const expectedHint = await computeC2spKeyHint(spkiDer);
   const signedNoteBytes = textEncoder.encode(`${noteBody}\n`);
 
   const sigLines = sigSection.split('\n').filter(line => line.length > 0);
@@ -398,7 +382,7 @@ async function verifyC2spCheckpoint(
     if (!raw || raw.byteLength <= 4) continue;
     if (!constantTimeEqualBytes(raw.subarray(0, 4), expectedHint)) continue;
     const sigBytes = raw.subarray(4);
-    if (await verifySignatureWithPinnedKey(verifyKey, pinnedLog.algorithm, sigBytes, signedNoteBytes)) {
+    if (await verifyEs256DerSignature(verifyKey, sigBytes, signedNoteBytes)) {
       return { ok: true };
     }
   }
@@ -481,11 +465,11 @@ export async function verifyRekorTransparencyProof(input: {
   const pinnedLog = input.pinnedLogs.find(
     entry => entry.logId.toLowerCase() === normalizedLogId && entry.origin === checkpointOrigin,
   );
-  if (!pinnedLog) {
+  if (!pinnedLog || pinnedLog.algorithm !== 'ES256') {
     return {
       ok: false,
       code: 'TRANSPARENCY_PROOF_INVALID',
-      reason: `Untrusted Rekor shard (${normalizedLogId} / ${checkpointOrigin}).`,
+      reason: `Untrusted or unsupported Rekor v1 shard (${normalizedLogId} / ${checkpointOrigin}).`,
     };
   }
 
@@ -597,7 +581,7 @@ export async function verifyRekorTransparencyProof(input: {
     }
     let loggingVerifyKey: CryptoKey;
     try {
-      loggingVerifyKey = await importRekorVerifyKey(matchedKey.spkiDer, 'ES256');
+      loggingVerifyKey = await importRekorVerifyKey(matchedKey.spkiDer);
     } catch {
       return {
         ok: false,
@@ -605,12 +589,7 @@ export async function verifyRekorTransparencyProof(input: {
         reason: 'Failed to import pinned ECDSA P-256 Rekor logging key.',
       };
     }
-    const entrySigValid = await verifySignatureWithPinnedKey(
-      loggingVerifyKey,
-      'ES256',
-      entrySigDer,
-      input.manifestBytes,
-    );
+    const entrySigValid = await verifyEs256DerSignature(loggingVerifyKey, entrySigDer, input.manifestBytes);
     if (!entrySigValid) {
       return {
         ok: false,
@@ -636,7 +615,7 @@ export async function verifyRekorTransparencyProof(input: {
   // 4. Import pinned Rekor key and verify C2SP signed checkpoint.
   let verifyKey: CryptoKey;
   try {
-    verifyKey = await importRekorVerifyKey(spkiDer, pinnedLog.algorithm);
+    verifyKey = await importRekorVerifyKey(spkiDer);
   } catch {
     return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: 'Failed to import pinned Rekor public key.' };
   }
@@ -663,7 +642,7 @@ export async function verifyRekorTransparencyProof(input: {
     logId: normalizedLogId,
     logIndex: proof.logIndex,
   });
-  const setOk = await verifySignatureWithPinnedKey(verifyKey, pinnedLog.algorithm, setSigBytes, setPayload);
+  const setOk = await verifyEs256DerSignature(verifyKey, setSigBytes, setPayload);
   if (!setOk) {
     return {
       ok: false,

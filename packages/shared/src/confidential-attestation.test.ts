@@ -703,16 +703,19 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
   const s3 = await makeManifestSigner('signer-3');
   const pinnedKeys = [s1.pinned, s2.pinned, s3.pinned];
 
-  // Create a test Ed25519 Rekor log key + dedicated ECDSA P-256 Rekor logging key
-  const rekorPair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+  // Create a test Rekor v1 ES256 log key + dedicated ECDSA P-256 Rekor logging key
+  const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
   const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
   const rekorLogId = Buffer.from(await crypto.subtle.digest('SHA-256', rekorSpki as BufferSource)).toString('hex');
-  const origin = 'rekor.test.invalid - 999';
+  const origin = 'rekor.sigstore.dev - 1193050959916656506';
   const pinnedRekor: PinnedRekorLogKey = {
     logId: rekorLogId,
     origin,
     publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
-    algorithm: 'Ed25519',
+    algorithm: 'ES256',
   };
 
   function p1363ToDer(raw: Uint8Array): Uint8Array {
@@ -774,11 +777,17 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
     );
     const rootHex = Buffer.from(leafHash).toString('hex');
     const noteBody = `${origin}\n1\n${Buffer.from(leafHash).toString('base64')}`;
-    const noteSig = new Uint8Array(
-      await crypto.subtle.sign('Ed25519', rekorPair.privateKey, Buffer.from(`${noteBody}\n`, 'utf8')),
+    const noteSig = p1363ToDer(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          rekorPair.privateKey,
+          Buffer.from(`${noteBody}\n`, 'utf8'),
+        ),
+      ),
     );
     const c2spKeyName = origin.split(/\s+/)[0]!;
-    const keyHint = await computeC2spKeyHint(rekorSpki, 'Ed25519', c2spKeyName);
+    const keyHint = await computeC2spKeyHint(rekorSpki);
     const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
     const globalLogIndex = 4_616_970_053;
     const setPayload = serializeRekorSetPayload({
@@ -787,8 +796,10 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
       logId: rekorLogId,
       logIndex: globalLogIndex,
     });
-    const setSig = new Uint8Array(
-      await crypto.subtle.sign('Ed25519', rekorPair.privateKey, setPayload as BufferSource),
+    const setSig = p1363ToDer(
+      new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rekorPair.privateKey, setPayload as BufferSource),
+      ),
     );
     return {
       entryBodyBase64,

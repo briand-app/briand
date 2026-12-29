@@ -669,6 +669,23 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
         }),
       });
       assert.equal(wakeRes.status, 200);
+
+      // Malformed JSON and invalid bundle shapes return clean 400s instead of 500s.
+      const badJsonRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{not-valid-json',
+      });
+      assert.equal(badJsonRes.status, 400);
+      assert.equal(((await badJsonRes.json()) as { code?: string }).code, 'INVALID_JSON');
+
+      const badBundleRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerDid: null }),
+      });
+      assert.equal(badBundleRes.status, 400);
+      assert.equal(((await badBundleRes.json()) as { code?: string }).code, 'INVALID_BUNDLE_PAYLOAD');
     } finally {
       srv.close();
     }
@@ -841,7 +858,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       const noteBody = `${origin}\n1\n${leafHash.toString('base64')}`;
       const noteSig = await signRekor(Buffer.from(`${noteBody}\n`, 'utf8'));
       const c2spKeyName = origin.split(/\s+/)[0]!;
-      const keyHint = await computeC2spKeyHint(rekorSpki, 'ES256', c2spKeyName);
+      const keyHint = await computeC2spKeyHint(rekorSpki);
       const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
       const globalLogIndex = 4_616_970_053;
       const setPayload = serializeRekorSetPayload({
