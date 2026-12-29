@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import {
   getBuildFingerprint,
   getExpectedReleaseChannel,
+  getExpectedTrustRootsSha256,
   getImageBuildTimeSeconds,
   getPinnedManifestKeys,
 } from './config';
@@ -121,6 +122,7 @@ export async function verifyWorkerAttestation(params: {
   browserTimeSeconds?: number;
   maxClockSkewSeconds?: number;
   expectedChannel?: ReleaseManifestPayload['channel'];
+  expectedTrustRootsSha256?: string;
   requireCcel?: boolean;
   shouldPublish?: () => boolean;
   suppressFailureCodes?: readonly string[];
@@ -205,6 +207,7 @@ export async function verifyWorkerAttestation(params: {
       browserTimeSeconds,
       maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
       expectedChannel: params.expectedChannel ?? getExpectedReleaseChannel(),
+      expectedTrustRootsSha256: params.expectedTrustRootsSha256 ?? getExpectedTrustRootsSha256(),
       requireCcel: params.requireCcel ?? true,
     },
     backend,

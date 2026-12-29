@@ -62,6 +62,7 @@ function makePayload(overrides?: Partial<ReleaseManifestPayload>): ReleaseManife
       rejectMigratable: true,
     },
     trustRootsSha256: '44'.repeat(32),
+    secureBootMode: 'custom-uefi',
     buildFingerprint: 'sha256:deadbeef',
     ...overrides,
   };
@@ -102,8 +103,79 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   const ok = await verifySignedReleaseManifest(signed, [pinned], {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    expectedTrustRootsSha256: payload.trustRootsSha256,
   });
   assert.equal(ok.ok, true);
+
+  // Pinned trustRootsSha256 mismatch rejected
+  const badRoots = await verifySignedReleaseManifest(signed, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+    expectedTrustRootsSha256: 'ff'.repeat(32),
+  });
+  assert.equal(badRoots.ok, false);
+  if (!badRoots.ok) assert.equal(badRoots.code, 'TRUST_ROOTS_MISMATCH');
+
+  // Production manifest without custom-uefi Secure Boot rejected (including omitted secureBootMode)
+  const sbOffSigned = await signReleaseManifest(makePayload({ secureBootMode: 'off' }), privateKey, pinned.keyId);
+  const sbOff = await verifySignedReleaseManifest(sbOffSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(sbOff.ok, false);
+  if (!sbOff.ok) assert.equal(sbOff.code, 'INSECURE_BOOT_MODE');
+
+  const sbOmittedSigned = await signReleaseManifest(
+    makePayload({ secureBootMode: undefined }),
+    privateKey,
+    pinned.keyId,
+  );
+  const sbOmitted = await verifySignedReleaseManifest(sbOmittedSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(sbOmitted.ok, false);
+  if (!sbOmitted.ok) assert.equal(sbOmitted.code, 'INSECURE_BOOT_MODE');
+
+  // Malformed secureBootMode fails payload shape validation on both prod and non-prod channels
+  for (const channel of ['private-experimental', 'private-staging', 'private-dev'] as const) {
+    const badModeSigned = await signReleaseManifest(
+      makePayload({ channel, secureBootMode: 'legacy-bios' as unknown as 'custom-uefi' }),
+      privateKey,
+      pinned.keyId,
+    );
+    const badModeRes = await verifySignedReleaseManifest(badModeSigned, [pinned], {
+      nowSeconds: NOW_TS,
+      expectedChannel: channel,
+    });
+    assert.equal(badModeRes.ok, false, `malformed secureBootMode must fail for ${channel}`);
+    if (!badModeRes.ok) assert.equal(badModeRes.code, 'INVALID_MANIFEST');
+  }
+
+  // Non-production channels allow valid secureBootMode='off'
+  const devOffSigned = await signReleaseManifest(
+    makePayload({ channel: 'private-dev', secureBootMode: 'off' }),
+    privateKey,
+    pinned.keyId,
+  );
+  const devOffRes = await verifySignedReleaseManifest(devOffSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-dev',
+  });
+  assert.equal(devOffRes.ok, true);
+
+  // Forged/invalid signature must fail on signature before policy codes (INSECURE_BOOT_MODE / TRUST_ROOTS_MISMATCH)
+  const forgedBadPolicy = await verifySignedReleaseManifest(
+    { ...sbOffSigned, signature: encodeBase64Url(new Uint8Array(64)) },
+    [pinned],
+    {
+      nowSeconds: NOW_TS,
+      expectedChannel: 'private-experimental',
+      expectedTrustRootsSha256: 'ff'.repeat(32),
+    },
+  );
+  assert.equal(forgedBadPolicy.ok, false);
+  if (!forgedBadPolicy.ok) assert.equal(forgedBadPolicy.code, 'MANIFEST_SIGNATURE_INVALID');
 
   // Untrusted keyId
   const wrongKey = await verifySignedReleaseManifest(signed, [{ ...pinned, keyId: 'other-key' }], {

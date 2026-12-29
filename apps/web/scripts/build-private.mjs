@@ -56,10 +56,21 @@ async function hashDirectoryAssets(rootDir, currentDir = rootDir, out = {}) {
   return out;
 }
 
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
 export async function finalizePrivateStaticBuild(output = resolve('dist-private')) {
   for (const forbidden of ['_worker.js', '_routes.json']) {
     if (existsSync(resolve(output, forbidden))) {
       throw new Error(`Pure static private.briand.app artifact must not contain ${forbidden}.`);
+    }
+  }
+
+  if (process.env.ALLOW_UNPINNED_TRUST_ROOTS !== '1') {
+    const trustRootsPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256?.trim() ?? '';
+    if (!HEX_64_RE.test(trustRootsPin)) {
+      throw new Error(
+        'Production confidential web builds must set VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 to the 64-hex trustRootsSha256 digest (SHA-256 of canonical JSON over manifestKeyId, manifestPublicKeyX, PK/KEK/DB DER SHA-256s, and tinfoilPinnedOrigin; or set ALLOW_UNPINNED_TRUST_ROOTS=1 for local dev).',
+      );
     }
   }
 

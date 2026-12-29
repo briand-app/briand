@@ -299,6 +299,7 @@ jobs:
         env:
           VITE_CONFIDENTIAL_MODE: "1"
           VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"ci-pin","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}}]'
+          VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6"
         run: bun run --filter @briand/web build:private
 
       - name: Verify standard web build emits zero WASM files

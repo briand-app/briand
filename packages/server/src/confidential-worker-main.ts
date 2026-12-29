@@ -168,6 +168,7 @@ export async function loadSignedReleaseManifest(options: {
         const verified = await verifySignedReleaseManifest(candidate, pinnedKeys, {
           nowSeconds: options.nowSeconds,
           expectedChannel: options.expectedChannel,
+          expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
         });
         if (verified.ok) {
           return candidate;
@@ -190,6 +191,7 @@ export async function loadSignedReleaseManifest(options: {
     const verified = await verifySignedReleaseManifest(localCandidate, pinnedKeys, {
       nowSeconds: options.nowSeconds,
       expectedChannel: options.expectedChannel,
+      expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
     });
     if (verified.ok) {
       return localCandidate;

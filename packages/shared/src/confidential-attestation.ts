@@ -210,6 +210,8 @@ export type AttestationFailureCode =
   | 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD'
   | 'CLOCK_SKEW_EXCEEDED'
   | 'CHANNEL_MISMATCH'
+  | 'INSECURE_BOOT_MODE'
+  | 'TRUST_ROOTS_MISMATCH'
   | 'GCP_PZID_REJECTED'
   | 'CCEL_MISSING'
   | 'QUOTE_VERIFICATION_FAILED';
@@ -319,6 +321,13 @@ function validateManifestPayload(payload: ReleaseManifestPayload): string | unde
     }
   }
   if (!HEX_64_RE.test(payload.trustRootsSha256)) return 'trustRootsSha256 must be 64 lowercase hex chars.';
+  if (
+    payload.secureBootMode !== undefined &&
+    payload.secureBootMode !== 'custom-uefi' &&
+    payload.secureBootMode !== 'off'
+  ) {
+    return 'secureBootMode must be "custom-uefi" or "off" when specified.';
+  }
   if (typeof payload.buildFingerprint !== 'string' || !payload.buildFingerprint) {
     return 'buildFingerprint is required.';
   }
@@ -382,6 +391,15 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
   return undefined;
 }
 
+function constantTimeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /**
  * Verifies a `SignedReleaseManifest` strictly against caller-pinned Ed25519 public keys.
  * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, manifest expiry,
@@ -390,7 +408,12 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
 export async function verifySignedReleaseManifest(
   manifest: SignedReleaseManifest,
   pinnedPublicKeys: readonly PinnedManifestPublicKey[],
-  options?: { nowSeconds?: number; expectedChannel?: ReleaseManifestPayload['channel']; skipExpiryCheck?: boolean },
+  options?: {
+    nowSeconds?: number;
+    expectedChannel?: ReleaseManifestPayload['channel'];
+    skipExpiryCheck?: boolean;
+    expectedTrustRootsSha256?: string;
+  },
 ): Promise<ManifestVerificationResult> {
   if (!manifest || typeof manifest !== 'object') {
     return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing signed release manifest.' };
@@ -398,6 +421,22 @@ export async function verifySignedReleaseManifest(
   const shapeErr = validateManifestPayload(manifest.payload);
   if (shapeErr) {
     return { ok: false, code: 'INVALID_MANIFEST', reason: shapeErr };
+  }
+  const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
+  if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
+    return { ok: false, code: 'MANIFEST_KEY_UNTRUSTED', reason: `Untrusted manifest keyId: ${manifest.keyId}.` };
+  }
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = decodeBase64Url(manifest.signature, 64);
+  } catch {
+    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
+  }
+  const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
+  const message = serializeReleaseManifestPayload(manifest.payload);
+  const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
+  if (!valid) {
+    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
   }
   const policy = manifest.payload.tdAttributesPolicy;
   if (
@@ -432,22 +471,26 @@ export async function verifySignedReleaseManifest(
     if (strictErr) {
       return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
     }
+    if (manifest.payload.secureBootMode !== 'custom-uefi') {
+      return {
+        ok: false,
+        code: 'INSECURE_BOOT_MODE',
+        reason: 'Production release manifest must enforce secureBootMode="custom-uefi".',
+      };
+    }
   }
-  const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
-  if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
-    return { ok: false, code: 'MANIFEST_KEY_UNTRUSTED', reason: `Untrusted manifest keyId: ${manifest.keyId}.` };
-  }
-  let sigBytes: Uint8Array;
-  try {
-    sigBytes = decodeBase64Url(manifest.signature, 64);
-  } catch {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
-  }
-  const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
-  const message = serializeReleaseManifestPayload(manifest.payload);
-  const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
-  if (!valid) {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
+  if (options?.expectedTrustRootsSha256 !== undefined) {
+    const expectedTrustRoots = options.expectedTrustRootsSha256.trim().toLowerCase();
+    if (
+      !HEX_64_RE.test(expectedTrustRoots) ||
+      !constantTimeEqualStr(manifest.payload.trustRootsSha256, expectedTrustRoots)
+    ) {
+      return {
+        ok: false,
+        code: 'TRUST_ROOTS_MISMATCH',
+        reason: 'Release manifest trustRootsSha256 does not match the pinned trust roots digest.',
+      };
+    }
   }
   if (!options?.skipExpiryCheck) {
     const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -551,6 +594,7 @@ export async function verifyAttestationEvidence(
     browserTimeSeconds: number;
     maxClockSkewSeconds?: number;
     expectedChannel?: ReleaseManifestPayload['channel'];
+    expectedTrustRootsSha256?: string;
     requireCcel?: boolean;
   },
   verifierBackend: TdxVerifierBackend,
@@ -575,6 +619,7 @@ export async function verifyAttestationEvidence(
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     expectedChannel,
+    expectedTrustRootsSha256: params.expectedTrustRootsSha256,
     skipExpiryCheck: true,
   });
   if (!manifestResult.ok) {

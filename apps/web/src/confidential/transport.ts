@@ -133,6 +133,8 @@ function writeSavedConfidentialSession(ownerDid: string, session: SavedConfident
 
 const VM_FAULT_ATTESTATION_CODES: ReadonlySet<string> = new Set([
   'BUILD_FINGERPRINT_MISMATCH',
+  'INSECURE_BOOT_MODE',
+  'TRUST_ROOTS_MISMATCH',
   'INVALID_MANIFEST',
   'MANIFEST_POLICY_WEAK',
   'MANIFEST_KEY_UNTRUSTED',

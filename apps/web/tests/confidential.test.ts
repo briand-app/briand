@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { finalizePrivateStaticBuild } from '../scripts/build-private.mjs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import AppLiveFrame, { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
@@ -31,6 +33,7 @@ import {
   setConfidentialApiOriginForTesting,
   setConfidentialModeForTesting,
   setExpectedReleaseChannelForTesting,
+  setExpectedTrustRootsSha256ForTesting,
   setImageBuildTimeForTesting,
   setKeyLockerEnabledForTesting,
   setPinnedManifestKeysForTesting,
@@ -150,6 +153,7 @@ async function makeSignedManifest(
       rejectMigratable: true,
     },
     trustRootsSha256: 'cc'.repeat(32),
+    secureBootMode: 'custom-uefi',
     buildFingerprint: 'sha256:test-fingerprint',
     ...rest,
   };
@@ -1140,6 +1144,62 @@ describe('offline attestation verification & clock sanity', () => {
     });
     expect(unpinnedRes.ok).toBe(false);
     if (!unpinnedRes.ok) expect(unpinnedRes.code).toBe('MANIFEST_KEY_UNTRUSTED');
+
+    // Runtime trust-root pin via config override (matching succeeds, mismatch/malformed rejects).
+    try {
+      setExpectedTrustRootsSha256ForTesting(manifest.payload.trustRootsSha256.toUpperCase());
+      const pinnedOk = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinnedOk.ok).toBe(true);
+
+      setExpectedTrustRootsSha256ForTesting('ff'.repeat(32));
+      const pinMismatch = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinMismatch.ok).toBe(false);
+      if (!pinMismatch.ok) expect(pinMismatch.code).toBe('TRUST_ROOTS_MISMATCH');
+
+      setExpectedTrustRootsSha256ForTesting('not-a-sha256');
+      const pinMalformed = await verifyWorkerAttestation({
+        evidence,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId,
+        pinnedManifestKeys: [pinnedKey],
+        browserTimeSeconds: NOW_SEC,
+      });
+      expect(pinMalformed.ok).toBe(false);
+      if (!pinMalformed.ok) expect(pinMalformed.code).toBe('TRUST_ROOTS_MISMATCH');
+    } finally {
+      setExpectedTrustRootsSha256ForTesting(undefined);
+    }
+
+    // Production manifest with secureBootMode='off' fails closed with INSECURE_BOOT_MODE.
+    const sbOffManifest = await makeSignedManifest({
+      secureBootMode: 'off',
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    const sbOffRes = await verifyWorkerAttestation({
+      evidence: { ...evidence, manifest: sbOffManifest.manifest },
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId,
+      pinnedManifestKeys: [sbOffManifest.pinnedKey],
+      browserTimeSeconds: NOW_SEC,
+    });
+    expect(sbOffRes.ok).toBe(false);
+    if (!sbOffRes.ok) expect(sbOffRes.code).toBe('INSECURE_BOOT_MODE');
   });
 });
 
@@ -3344,6 +3404,8 @@ describe('private static build headers & manifest', () => {
     }
     for (const fault of [
       'BUILD_FINGERPRINT_MISMATCH',
+      'INSECURE_BOOT_MODE',
+      'TRUST_ROOTS_MISMATCH',
       'MANIFEST_SIGNATURE_INVALID',
       'MR_TD_MISMATCH',
       'RT_MR_MISMATCH',
@@ -3868,5 +3930,40 @@ describe('private static build headers & manifest', () => {
       origIsOpen.mockRestore();
       clearCachedWorkspaceUserKey(owner);
     }
+  });
+
+  it('fails closed in finalizePrivateStaticBuild when VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 is missing or malformed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'briand-priv-build-'));
+    const origPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+    const origAllow = process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+    try {
+      writeFileSync(
+        join(dir, 'manifest.webmanifest'),
+        JSON.stringify({ name: 'Briand', share_target: { action: '/share-target' } }),
+      );
+      delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+      delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
+
+      process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = 'not-a-sha256';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
+
+      process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
+        '0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6';
+      await finalizePrivateStaticBuild(dir);
+      const manifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8'));
+      expect('share_target' in manifest).toBe(false);
+    } finally {
+      if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+      else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
+      if (origAllow === undefined) delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+      else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  afterAll(() => {
+    setConfidentialModeForTesting(undefined);
+    setExpectedTrustRootsSha256ForTesting(undefined);
   });
 });
