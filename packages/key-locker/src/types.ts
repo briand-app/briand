@@ -1,6 +1,6 @@
 import type { AttestationEvidenceBundle } from '../../shared/src/confidential-attestation.js';
 import type { SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
-import { validateKeyLockerDelegatedScope } from '../../shared/src/key-locker-scope.js';
+import { assertDedicatedKeyLockerDelegateSession } from '../../shared/src/key-locker-scope.js';
 import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
 
 /**
@@ -209,7 +209,10 @@ const FORBIDDEN_BUNDLE_KEYS = new Set([
   'database',
 ]);
 
-export function assertStaticCredentialBundle(bundle: StaticCredentialBundle): Uint8Array {
+export function assertStaticCredentialBundle(
+  bundle: StaticCredentialBundle,
+  interactiveDelegateDid?: string,
+): Uint8Array {
   if (
     !bundle ||
     typeof bundle.ownerDid !== 'string' ||
@@ -243,7 +246,11 @@ export function assertStaticCredentialBundle(bundle: StaticCredentialBundle): Ui
       );
     }
   }
-  const scopeCheck = validateKeyLockerDelegatedScope(bundle.delegatedDwnSession, bundle.allowedProtocols);
+  const scopeCheck = assertDedicatedKeyLockerDelegateSession(
+    bundle.delegatedDwnSession,
+    bundle.allowedProtocols,
+    interactiveDelegateDid,
+  );
   if (!scopeCheck.ok) {
     throw new KeyLockerError(
       scopeCheck.reason ?? 'Credential bundle exceeds Key Locker least-privilege scope.',

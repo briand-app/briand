@@ -6,10 +6,19 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
+  DEFAULT_PINNED_MANIFEST_KEYS,
+  PRODUCTION_MIN_MANIFEST_SIGNATURES,
   verifySignedReleaseManifest,
   type PinnedManifestPublicKey,
   type ReleaseManifestPayload,
+  type ReleaseManifestRole,
 } from '@briand/shared/confidential-attestation';
+import {
+  DEFAULT_PINNED_REKOR_LOGGING_KEYS,
+  DEFAULT_PINNED_REKOR_LOGS,
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
+} from '@briand/shared/rekor-proof';
 import { MAX_RPC_REASSEMBLED_BYTES } from '@briand/shared/confidential-channel';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { DwnInterface } from '@enbox/agent';
@@ -73,16 +82,7 @@ const DEFAULT_LOCAL_MANIFEST_PATH = '/etc/briand/release-manifest.signed.json';
 const DEFAULT_RELAY_ORIGIN = 'wss://private-api.briand.app';
 export const MAX_CONFIDENTIAL_BINARY_RPC_BYTES = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
 
-export const DEFAULT_PINNED_MANIFEST_KEYS: readonly PinnedManifestPublicKey[] = [
-  {
-    keyId: 'briand-release-2026-12',
-    publicKeyJwk: {
-      kty: 'OKP',
-      crv: 'Ed25519',
-      x: 'ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0',
-    },
-  },
-];
+export { DEFAULT_PINNED_MANIFEST_KEYS };
 
 function resolvePinnedManifestKeys(override?: readonly PinnedManifestPublicKey[]): readonly PinnedManifestPublicKey[] {
   if (override?.length) return override;
@@ -100,7 +100,7 @@ function resolvePinnedManifestKeys(override?: readonly PinnedManifestPublicKey[]
   }
   if (
     !Array.isArray(parsed) ||
-    parsed.length === 0 ||
+    parsed.length < PRODUCTION_MIN_MANIFEST_SIGNATURES ||
     parsed.some(
       entry =>
         !entry ||
@@ -113,12 +113,68 @@ function resolvePinnedManifestKeys(override?: readonly PinnedManifestPublicKey[]
     )
   ) {
     throw new ConfidentialSecurityError(
-      'BRIAND_MANIFEST_KEYS_JSON must be a non-empty array of Ed25519 PinnedManifestPublicKey entries.',
+      `BRIAND_MANIFEST_KEYS_JSON must be an array of at least ${PRODUCTION_MIN_MANIFEST_SIGNATURES} Ed25519 PinnedManifestPublicKey entries.`,
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  const distinctX = new Set((parsed as PinnedManifestPublicKey[]).map(entry => entry.publicKeyJwk.x)).size;
+  if (distinctX < PRODUCTION_MIN_MANIFEST_SIGNATURES) {
+    throw new ConfidentialSecurityError(
+      `BRIAND_MANIFEST_KEYS_JSON must contain at least ${PRODUCTION_MIN_MANIFEST_SIGNATURES} distinct Ed25519 public keys.`,
       'INVALID_MANIFEST_PIN_CONFIG',
       500,
     );
   }
   return parsed as PinnedManifestPublicKey[];
+}
+
+function resolvePinnedRekorLogs(override?: readonly PinnedRekorLogKey[]): readonly PinnedRekorLogKey[] {
+  if (override?.length) return override;
+  const raw = process.env.BRIAND_REKOR_LOGS_JSON?.trim();
+  if (!raw) return DEFAULT_PINNED_REKOR_LOGS;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfidentialSecurityError(
+      'BRIAND_REKOR_LOGS_JSON is not valid JSON.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new ConfidentialSecurityError(
+      'BRIAND_REKOR_LOGS_JSON must be a non-empty array of PinnedRekorLogKey entries.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  return parsed as PinnedRekorLogKey[];
+}
+
+function resolvePinnedRekorLoggingKeys(override?: readonly PinnedRekorLoggingKey[]): readonly PinnedRekorLoggingKey[] {
+  if (override?.length) return override;
+  const raw = process.env.BRIAND_REKOR_LOGGING_KEYS_JSON?.trim();
+  if (!raw) return DEFAULT_PINNED_REKOR_LOGGING_KEYS;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfidentialSecurityError(
+      'BRIAND_REKOR_LOGGING_KEYS_JSON is not valid JSON.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new ConfidentialSecurityError(
+      'BRIAND_REKOR_LOGGING_KEYS_JSON must be a non-empty array of PinnedRekorLoggingKey entries.',
+      'INVALID_MANIFEST_PIN_CONFIG',
+      500,
+    );
+  }
+  return parsed as PinnedRekorLoggingKey[];
 }
 
 export interface GuestInstanceMetadata {
@@ -160,6 +216,10 @@ export async function loadSignedReleaseManifest(options: {
   fetchImpl?: typeof fetch;
   retryDelayMs?: number;
   pinnedPublicKeys?: readonly PinnedManifestPublicKey[];
+  pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+  pinnedRekorLoggingKeys?: readonly PinnedRekorLoggingKey[];
+  expectedRole?: ReleaseManifestRole;
+  minSignatures?: number;
   nowSeconds?: number;
   expectedChannel?: ReleaseManifestPayload['channel'];
 }): Promise<SignedReleaseManifest> {
@@ -167,6 +227,22 @@ export async function loadSignedReleaseManifest(options: {
   const localPath = options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH;
   const fetchImpl = options.fetchImpl ?? fetch;
   const pinnedKeys = resolvePinnedManifestKeys(options.pinnedPublicKeys);
+  const pinnedRekorLogs = resolvePinnedRekorLogs(options.pinnedRekorLogs);
+  const pinnedRekorLoggingKeys = resolvePinnedRekorLoggingKeys(options.pinnedRekorLoggingKeys);
+  const expectedChannel = options.expectedChannel ?? 'private-experimental';
+  const expectedRole = options.expectedRole ?? 'worker';
+  const minSignatures =
+    options.minSignatures ?? (expectedChannel === 'private-experimental' ? PRODUCTION_MIN_MANIFEST_SIGNATURES : 1);
+  const verifyOpts = {
+    nowSeconds: options.nowSeconds,
+    expectedChannel,
+    expectedRole,
+    minSignatures,
+    pinnedRekorLogs,
+    pinnedRekorLoggingKeys,
+    requireRekorCoolingOff: false,
+    expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
+  };
   const baseDelayMs = Math.max(0, options.retryDelayMs ?? 500);
   const maxAttempts = 5;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -180,11 +256,7 @@ export async function loadSignedReleaseManifest(options: {
       });
       if (res.ok) {
         const candidate = (await res.json()) as SignedReleaseManifest;
-        const verified = await verifySignedReleaseManifest(candidate, pinnedKeys, {
-          nowSeconds: options.nowSeconds,
-          expectedChannel: options.expectedChannel,
-          expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
-        });
+        const verified = await verifySignedReleaseManifest(candidate, pinnedKeys, verifyOpts);
         if (verified.ok) {
           return candidate;
         }
@@ -203,11 +275,7 @@ export async function loadSignedReleaseManifest(options: {
   }
   if (existsSync(localPath)) {
     const localCandidate = JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;
-    const verified = await verifySignedReleaseManifest(localCandidate, pinnedKeys, {
-      nowSeconds: options.nowSeconds,
-      expectedChannel: options.expectedChannel,
-      expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
-    });
+    const verified = await verifySignedReleaseManifest(localCandidate, pinnedKeys, verifyOpts);
     if (verified.ok) {
       return localCandidate;
     }

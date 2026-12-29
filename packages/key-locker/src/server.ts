@@ -114,8 +114,22 @@ export function createKeyLockerHttpServer(service: KeyLockerService, options: Ke
         return;
       }
       if (method === 'POST' && path === '/kl/v1/bundle') {
-        const body = await readJsonBody<Parameters<KeyLockerService['putBundle']>[0]>(req, MAX_BUNDLE_BODY_BYTES);
-        sendJson(res, 200, await service.putBundle(body));
+        const body = await readJsonBody<{
+          bundle: Parameters<KeyLockerService['putBundle']>[0];
+          interactiveDelegateDid: string;
+        }>(req, MAX_BUNDLE_BODY_BYTES);
+        if (typeof body.interactiveDelegateDid !== 'string' || !body.interactiveDelegateDid.trim().startsWith('did:')) {
+          throw new KeyLockerError(
+            'POST /kl/v1/bundle requires { bundle, interactiveDelegateDid } with a valid DID.',
+            'INVALID_REQUEST',
+            400,
+          );
+        }
+        sendJson(
+          res,
+          200,
+          await service.putBundle(body.bundle, { interactiveDelegateDid: body.interactiveDelegateDid }),
+        );
         return;
       }
       if (method === 'POST' && path === '/kl/v1/opt-out') {

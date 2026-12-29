@@ -48,11 +48,124 @@ async function makeManifestSigner(keyId = 'release-key-1') {
   return { privateKey: pair.privateKey, pinned };
 }
 
+function p1363ToDer(raw: Uint8Array): Uint8Array {
+  const encInt = (b: Uint8Array) => {
+    let i = 0;
+    while (i < b.length - 1 && b[i] === 0) i += 1;
+    let sl = b.subarray(i);
+    if ((sl[0]! & 0x80) !== 0) sl = Buffer.concat([Buffer.from([0x00]), sl]);
+    return Buffer.concat([Buffer.from([0x02, sl.length]), sl]);
+  };
+  const body = Buffer.concat([encInt(raw.subarray(0, 32)), encInt(raw.subarray(32, 64))]);
+  return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+}
+
+async function makeTestRekorAuthority() {
+  const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
+  const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
+  const rekorLogId = Buffer.from(await crypto.subtle.digest('SHA-256', rekorSpki as BufferSource)).toString('hex');
+  const origin = 'rekor.sigstore.dev - 1193050959916656506';
+  const pinnedLog: PinnedRekorLogKey = {
+    logId: rekorLogId,
+    origin,
+    publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
+    algorithm: 'ES256',
+  };
+  const loggingPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
+  const loggingSpki = new Uint8Array(await crypto.subtle.exportKey('spki', loggingPair.publicKey));
+  const pinnedLoggingKey: PinnedRekorLoggingKey = {
+    keyId: 'rekor-p256-1',
+    publicKeySpkiDerBase64: Buffer.from(loggingSpki).toString('base64'),
+    algorithm: 'ES256',
+  };
+  async function makeProof(
+    payload: ReleaseManifestPayload,
+    integratedTime = NOW_TS - 30,
+  ): Promise<RekorTransparencyProof> {
+    const manifestBytes = serializeReleaseManifestPayload(payload);
+    const manifestHash = Buffer.from(await crypto.subtle.digest('SHA-256', manifestBytes as BufferSource)).toString(
+      'hex',
+    );
+    const entrySigDer = p1363ToDer(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          loggingPair.privateKey,
+          manifestBytes as BufferSource,
+        ),
+      ),
+    );
+    const entryBytes = Buffer.from(
+      JSON.stringify({
+        apiVersion: '0.0.1',
+        kind: 'hashedrekord',
+        spec: {
+          data: { hash: { algorithm: 'sha256', value: manifestHash } },
+          signature: {
+            content: Buffer.from(entrySigDer).toString('base64'),
+            publicKey: { content: encodeSpkiDerToRekorPemBase64(loggingSpki) },
+          },
+        },
+      }),
+      'utf8',
+    );
+    const entryBodyBase64 = entryBytes.toString('base64');
+    const leafHash = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from([0x00]), entryBytes])),
+    );
+    const rootHex = Buffer.from(leafHash).toString('hex');
+    const noteBody = `${origin}\n1\n${Buffer.from(leafHash).toString('base64')}`;
+    const noteSig = p1363ToDer(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          rekorPair.privateKey,
+          Buffer.from(`${noteBody}\n`, 'utf8'),
+        ),
+      ),
+    );
+    const keyHint = await computeC2spKeyHint(rekorSpki);
+    const checkpoint = `${noteBody}\n\n\u2014 rekor.sigstore.dev ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+    const globalLogIndex = 4_616_970_053;
+    const setPayload = serializeRekorSetPayload({
+      entryBodyBase64,
+      integratedTime,
+      logId: rekorLogId,
+      logIndex: globalLogIndex,
+    });
+    const setSig = p1363ToDer(
+      new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rekorPair.privateKey, setPayload as BufferSource),
+      ),
+    );
+    return {
+      entryBodyBase64,
+      logId: rekorLogId,
+      logIndex: globalLogIndex,
+      inclusionLogIndex: 0,
+      treeSize: 1,
+      rootHash: rootHex,
+      hashes: [],
+      checkpoint,
+      integratedTime,
+      signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
+    };
+  }
+  return { pinnedLog, pinnedLoggingKey, makeProof };
+}
+
 function makePayload(overrides?: Partial<ReleaseManifestPayload>): ReleaseManifestPayload {
   return {
     schemaVersion: 1,
     releaseId: '2026.12.26-rc1',
     channel: 'private-experimental',
+    role: 'worker',
     imageBuildTimeSeconds: BUILD_TS,
     expiresAtSeconds: BUILD_TS + 30 * 86_400,
     measurements: {
@@ -60,7 +173,7 @@ function makePayload(overrides?: Partial<ReleaseManifestPayload>): ReleaseManife
       rtMr0: RT_MR0,
       rtMr1: RT_MR1,
       rtMr2: RT_MR2,
-      expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH}`,
+      expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=worker`,
       expectedDmVerityRootHash: ROOT_HASH,
       allowedMrOwners: [MR_OWNER],
       allowedGcpProjects: [GCP_PROJECT_NUMBER],
@@ -107,69 +220,104 @@ function makeStubBackend(resultOverride?: Partial<{ ok: boolean; code: string; r
 }
 
 test('signed release manifest enforces pinned key, signature, expiry, channel, and TDAttributes policy', async () => {
-  const { privateKey, pinned } = await makeManifestSigner();
-  const payload = makePayload();
-  const signed = await signReleaseManifest(payload, privateKey, pinned.keyId);
+  const s1 = await makeManifestSigner('release-key-1');
+  const s2 = await makeManifestSigner('release-key-2');
+  const rekor = await makeTestRekorAuthority();
+  const pinnedKeys = [s1.pinned, s2.pinned];
+  const signers = [
+    { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+    { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+  ];
+  const rekorOpts = {
+    pinnedRekorLogs: [rekor.pinnedLog],
+    pinnedRekorLoggingKeys: [rekor.pinnedLoggingKey],
+  };
+  const cosignProd = async (p: ReleaseManifestPayload) =>
+    cosignReleaseManifest(p, signers, { transparencyProof: await rekor.makeProof(p) });
 
-  const ok = await verifySignedReleaseManifest(signed, [pinned], {
+  const payload = makePayload();
+  const signed = await cosignProd(payload);
+
+  // Valid 2-of-2 + fresh Rekor proof passes Option 1 interactive verification immediately.
+  const ok = await verifySignedReleaseManifest(signed, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
     expectedTrustRootsSha256: payload.trustRootsSha256,
+    ...rekorOpts,
   });
   assert.equal(ok.ok, true);
 
+  // Production default unconditionally rejects 1-signature manifests and missing Rekor proofs!
+  const singleProd = await signReleaseManifest(payload, s1.privateKey, s1.pinned.keyId);
+  const singleFail = await verifySignedReleaseManifest(singleProd, pinnedKeys, { nowSeconds: NOW_TS, ...rekorOpts });
+  assert.equal(singleFail.ok, false);
+  if (!singleFail.ok) assert.equal(singleFail.code, 'MANIFEST_QUORUM_NOT_MET');
+
+  const noRekorProd = await cosignReleaseManifest(payload, signers);
+  const noRekorFail = await verifySignedReleaseManifest(noRekorProd, pinnedKeys, { nowSeconds: NOW_TS, ...rekorOpts });
+  assert.equal(noRekorFail.ok, false);
+  if (!noRekorFail.ok) assert.equal(noRekorFail.code, 'TRANSPARENCY_PROOF_MISSING');
+
+  // Fresh Rekor proof passes Option 1 interactive (requireRekorCoolingOff: false) but fails Key Locker (true).
+  const klYoung = await verifySignedReleaseManifest(signed, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    ...rekorOpts,
+    requireRekorCoolingOff: true,
+  });
+  assert.equal(klYoung.ok, false);
+  if (!klYoung.ok) assert.equal(klYoung.code, 'COOLING_OFF_PERIOD_NOT_ELAPSED');
+
   // Pinned trustRootsSha256 mismatch rejected
-  const badRoots = await verifySignedReleaseManifest(signed, [pinned], {
+  const badRoots = await verifySignedReleaseManifest(signed, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
     expectedTrustRootsSha256: 'ff'.repeat(32),
+    ...rekorOpts,
   });
   assert.equal(badRoots.ok, false);
   if (!badRoots.ok) assert.equal(badRoots.code, 'TRUST_ROOTS_MISMATCH');
 
   // Production manifest without custom-uefi Secure Boot rejected (including omitted secureBootMode)
-  const sbOffSigned = await signReleaseManifest(makePayload({ secureBootMode: 'off' }), privateKey, pinned.keyId);
-  const sbOff = await verifySignedReleaseManifest(sbOffSigned, [pinned], {
+  const sbOffSigned = await cosignProd(makePayload({ secureBootMode: 'off' }));
+  const sbOff = await verifySignedReleaseManifest(sbOffSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    ...rekorOpts,
   });
   assert.equal(sbOff.ok, false);
   if (!sbOff.ok) assert.equal(sbOff.code, 'INSECURE_BOOT_MODE');
 
-  const sbOmittedSigned = await signReleaseManifest(
-    makePayload({ secureBootMode: undefined }),
-    privateKey,
-    pinned.keyId,
-  );
-  const sbOmitted = await verifySignedReleaseManifest(sbOmittedSigned, [pinned], {
+  const sbOmittedSigned = await cosignProd(makePayload({ secureBootMode: undefined }));
+  const sbOmitted = await verifySignedReleaseManifest(sbOmittedSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    ...rekorOpts,
   });
   assert.equal(sbOmitted.ok, false);
   if (!sbOmitted.ok) assert.equal(sbOmitted.code, 'INSECURE_BOOT_MODE');
 
   // Malformed secureBootMode fails payload shape validation on both prod and non-prod channels
   for (const channel of ['private-experimental', 'private-staging', 'private-dev'] as const) {
-    const badModeSigned = await signReleaseManifest(
+    const badModeSigned = await cosignReleaseManifest(
       makePayload({ channel, secureBootMode: 'legacy-bios' as unknown as 'custom-uefi' }),
-      privateKey,
-      pinned.keyId,
+      signers,
     );
-    const badModeRes = await verifySignedReleaseManifest(badModeSigned, [pinned], {
+    const badModeRes = await verifySignedReleaseManifest(badModeSigned, pinnedKeys, {
       nowSeconds: NOW_TS,
       expectedChannel: channel,
+      ...rekorOpts,
     });
     assert.equal(badModeRes.ok, false, `malformed secureBootMode must fail for ${channel}`);
     if (!badModeRes.ok) assert.equal(badModeRes.code, 'INVALID_MANIFEST');
   }
 
-  // Non-production channels allow valid secureBootMode='off'
+  // Non-production channels allow single signer and valid secureBootMode='off'
   const devOffSigned = await signReleaseManifest(
     makePayload({ channel: 'private-dev', secureBootMode: 'off' }),
-    privateKey,
-    pinned.keyId,
+    s1.privateKey,
+    s1.pinned.keyId,
   );
-  const devOffRes = await verifySignedReleaseManifest(devOffSigned, [pinned], {
+  const devOffRes = await verifySignedReleaseManifest(devOffSigned, [s1.pinned], {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-dev',
   });
@@ -177,20 +325,29 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
 
   // Forged/invalid signature must fail on signature before policy codes (INSECURE_BOOT_MODE / TRUST_ROOTS_MISMATCH)
   const forgedBadPolicy = await verifySignedReleaseManifest(
-    { ...sbOffSigned, signature: encodeBase64Url(new Uint8Array(64)) },
-    [pinned],
+    {
+      ...sbOffSigned,
+      signature: encodeBase64Url(new Uint8Array(64)),
+      signatures: [
+        { keyId: s1.pinned.keyId, signature: encodeBase64Url(new Uint8Array(64)) },
+        sbOffSigned.signatures![1]!,
+      ],
+    },
+    pinnedKeys,
     {
       nowSeconds: NOW_TS,
       expectedChannel: 'private-experimental',
       expectedTrustRootsSha256: 'ff'.repeat(32),
+      ...rekorOpts,
     },
   );
   assert.equal(forgedBadPolicy.ok, false);
   if (!forgedBadPolicy.ok) assert.equal(forgedBadPolicy.code, 'MANIFEST_SIGNATURE_INVALID');
 
   // Untrusted keyId
-  const wrongKey = await verifySignedReleaseManifest(signed, [{ ...pinned, keyId: 'other-key' }], {
+  const wrongKey = await verifySignedReleaseManifest(signed, [{ ...s1.pinned, keyId: 'other-key' }], {
     nowSeconds: NOW_TS,
+    ...rekorOpts,
   });
   assert.equal(wrongKey.ok, false);
   if (!wrongKey.ok) assert.equal(wrongKey.code, 'MANIFEST_KEY_UNTRUSTED');
@@ -198,21 +355,22 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   // Tampered payload
   const tampered = await verifySignedReleaseManifest(
     { ...signed, payload: { ...payload, releaseId: 'tampered' } },
-    [pinned],
-    { nowSeconds: NOW_TS },
+    pinnedKeys,
+    { nowSeconds: NOW_TS, ...rekorOpts },
   );
   assert.equal(tampered.ok, false);
   if (!tampered.ok) assert.equal(tampered.code, 'MANIFEST_SIGNATURE_INVALID');
 
   // Expired manifest
-  const expired = await verifySignedReleaseManifest(signed, [pinned], {
+  const expired = await verifySignedReleaseManifest(signed, pinnedKeys, {
     nowSeconds: payload.expiresAtSeconds + 1,
+    ...rekorOpts,
   });
   assert.equal(expired.ok, false);
   if (!expired.ok) assert.equal(expired.code, 'MANIFEST_EXPIRED');
 
   // Weak policy (DEBUG allowed) rejected even with valid signature
-  const weakSigned = await signReleaseManifest(
+  const weakSigned = await cosignProd(
     makePayload({
       tdAttributesPolicy: {
         requireDebugOff: false as unknown as true,
@@ -220,10 +378,8 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
         requireSeptVeDisable: true,
       },
     }),
-    privateKey,
-    pinned.keyId,
   );
-  const weakRes = await verifySignedReleaseManifest(weakSigned, [pinned], { nowSeconds: NOW_TS });
+  const weakRes = await verifySignedReleaseManifest(weakSigned, pinnedKeys, { nowSeconds: NOW_TS, ...rekorOpts });
   assert.equal(weakRes.ok, false);
   if (!weakRes.ok) assert.equal(weakRes.code, 'MANIFEST_POLICY_WEAK');
 
@@ -232,50 +388,59 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
     const base = makePayload();
     const measurements = { ...base.measurements };
     delete measurements[field];
-    const missingRtMr = await signReleaseManifest({ ...base, measurements }, privateKey, pinned.keyId);
-    const res = await verifySignedReleaseManifest(missingRtMr, [pinned], {
+    const missingRtMr = await cosignProd({ ...base, measurements });
+    const res = await verifySignedReleaseManifest(missingRtMr, pinnedKeys, {
       nowSeconds: NOW_TS,
       expectedChannel: 'private-experimental',
+      ...rekorOpts,
     });
     assert.equal(res.ok, false, `missing ${field} must fail`);
     if (!res.ok) assert.equal(res.code, 'MANIFEST_POLICY_WEAK');
   }
 
   // Strict production policy: systemd.verity=0 rejected
-  const verityOffSigned = await signReleaseManifest(
+  const verityOffSigned = await cosignProd(
     makePayload({
       measurements: {
         ...makePayload().measurements,
-        expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} systemd.verity=0`,
+        expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=worker systemd.verity=0`,
       },
     }),
-    privateKey,
-    pinned.keyId,
   );
-  const verityOffRes = await verifySignedReleaseManifest(verityOffSigned, [pinned], {
+  const verityOffRes = await verifySignedReleaseManifest(verityOffSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    ...rekorOpts,
   });
   assert.equal(verityOffRes.ok, false);
   if (!verityOffRes.ok) assert.equal(verityOffRes.code, 'MANIFEST_POLICY_WEAK');
 
   // Strict production policy: missing roothash=<expectedDmVerityRootHash> rejected
-  const noRootSigned = await signReleaseManifest(
+  const noRootSigned = await cosignProd(
     makePayload({
       measurements: {
         ...makePayload().measurements,
-        expectedCmdline: 'console=ttyS0 root=/dev/sda1',
+        expectedCmdline: 'console=ttyS0 root=/dev/sda1 briand.role=worker',
       },
     }),
-    privateKey,
-    pinned.keyId,
   );
-  const noRootRes = await verifySignedReleaseManifest(noRootSigned, [pinned], {
+  const noRootRes = await verifySignedReleaseManifest(noRootSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    ...rekorOpts,
   });
   assert.equal(noRootRes.ok, false);
   if (!noRootRes.ok) assert.equal(noRootRes.code, 'MANIFEST_POLICY_WEAK');
+
+  // Strict production policy: missing role rejected
+  const noRoleSigned = await cosignProd(makePayload({ role: undefined }));
+  const noRoleRes = await verifySignedReleaseManifest(noRoleSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+    ...rekorOpts,
+  });
+  assert.equal(noRoleRes.ok, false);
+  if (!noRoleRes.ok) assert.equal(noRoleRes.code, 'MANIFEST_POLICY_WEAK');
 
   // Staging manifest rejected when private-experimental is expected
   const stagingSigned = await signReleaseManifest(
@@ -287,33 +452,35 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
         expectedDmVerityRootHash: ROOT_HASH,
       },
     }),
-    privateKey,
-    pinned.keyId,
+    s1.privateKey,
+    s1.pinned.keyId,
   );
-  const stagingAsProd = await verifySignedReleaseManifest(stagingSigned, [pinned], {
+  const stagingAsProd = await verifySignedReleaseManifest(stagingSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    ...rekorOpts,
   });
   assert.equal(stagingAsProd.ok, false);
-  if (!stagingAsProd.ok) assert.equal(stagingAsProd.code, 'INVALID_MANIFEST');
+  if (!stagingAsProd.ok) assert.equal(stagingAsProd.code, 'MANIFEST_QUORUM_NOT_MET');
   // Staging manifest passes only when private-staging is explicitly expected
-  const stagingOk = await verifySignedReleaseManifest(stagingSigned, [pinned], {
+  const stagingOk = await verifySignedReleaseManifest(stagingSigned, pinnedKeys, {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-staging',
   });
   assert.equal(stagingOk.ok, true);
 
   // Strict production policy: non-numeric allowedGcpProjects and rejectMigratable: false rejected
-  const nonNumericProj = await signReleaseManifest(
+  const nonNumericProj = await cosignProd(
     makePayload({ measurements: { ...makePayload().measurements, allowedGcpProjects: ['enbox-517120'] } }),
-    privateKey,
-    pinned.keyId,
   );
-  const nonNumericRes = await verifySignedReleaseManifest(nonNumericProj, [pinned], { nowSeconds: NOW_TS });
+  const nonNumericRes = await verifySignedReleaseManifest(nonNumericProj, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    ...rekorOpts,
+  });
   assert.equal(nonNumericRes.ok, false);
   if (!nonNumericRes.ok) assert.equal(nonNumericRes.code, 'MANIFEST_POLICY_WEAK');
 
-  const migratableOk = await signReleaseManifest(
+  const migratableOk = await cosignProd(
     makePayload({
       tdAttributesPolicy: {
         requireDebugOff: true,
@@ -322,27 +489,28 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
         rejectMigratable: false,
       },
     }),
-    privateKey,
-    pinned.keyId,
   );
-  const migRes = await verifySignedReleaseManifest(migratableOk, [pinned], { nowSeconds: NOW_TS });
+  const migRes = await verifySignedReleaseManifest(migratableOk, pinnedKeys, { nowSeconds: NOW_TS, ...rekorOpts });
   assert.equal(migRes.ok, false);
   if (!migRes.ok) assert.equal(migRes.code, 'MANIFEST_POLICY_WEAK');
 
   // Empty allowedMrOwners: [] rejected with INVALID_POLICY (never skips MR_OWNER)
-  const emptyOwners = await signReleaseManifest(
+  const emptyOwners = await cosignProd(
     makePayload({ measurements: { ...makePayload().measurements, allowedMrOwners: [] } }),
-    privateKey,
-    pinned.keyId,
   );
-  const emptyOwnersRes = await verifySignedReleaseManifest(emptyOwners, [pinned], { nowSeconds: NOW_TS });
+  const emptyOwnersRes = await verifySignedReleaseManifest(emptyOwners, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    ...rekorOpts,
+  });
   assert.equal(emptyOwnersRes.ok, false);
   if (!emptyOwnersRes.ok) assert.equal(emptyOwnersRes.code, 'INVALID_POLICY');
 
   // Omitted expectedChannel defaults to 'private-experimental' (staging manifest rejected by default)
-  const stagingDefault = await verifySignedReleaseManifest(stagingSigned, [pinned], { nowSeconds: NOW_TS });
+  const stagingDefault = await verifySignedReleaseManifest(stagingSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    ...rekorOpts,
+  });
   assert.equal(stagingDefault.ok, false);
-  if (!stagingDefault.ok) assert.equal(stagingDefault.code, 'INVALID_MANIFEST');
 });
 
 test('clock sanity check enforces image build floor and ±5–10 min browser buffer', () => {
@@ -400,8 +568,23 @@ test('clock sanity check enforces image build floor and ±5–10 min browser buf
 });
 
 test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds and fails closed', async () => {
-  const { privateKey, pinned } = await makeManifestSigner();
-  const signedManifest = await signReleaseManifest(makePayload(), privateKey, pinned.keyId);
+  const s1 = await makeManifestSigner('release-key-1');
+  const s2 = await makeManifestSigner('release-key-2');
+  const rekor = await makeTestRekorAuthority();
+  const pinnedKeys = [s1.pinned, s2.pinned];
+  const basePayload = makePayload();
+  const signedManifest = await cosignReleaseManifest(
+    basePayload,
+    [
+      { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+      { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+    ],
+    { transparencyProof: await rekor.makeProof(basePayload) },
+  );
+  const rekorParams = {
+    pinnedRekorLogs: [rekor.pinnedLog],
+    pinnedRekorLoggingKeys: [rekor.pinnedLoggingKey],
+  };
   const browserKeys = await generateX25519RawKeyPair();
   const workerKeys = await generateX25519RawKeyPair();
   const challengeB = generateChallengeB();
@@ -442,7 +625,8 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-att-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: NOW_TS,
     },
     backend,
@@ -458,7 +642,8 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-att-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: NOW_TS,
     },
     backend,
@@ -482,7 +667,8 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-att-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: NOW_TS,
     },
     backend,
@@ -503,7 +689,8 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
         pkB: browserKeys.publicKeyBase64Url,
         sessionId: 'sess-att-1',
         expectedRole: 'worker',
-        pinnedManifestKeys: [pinned],
+        pinnedManifestKeys: pinnedKeys,
+        ...rekorParams,
         browserTimeSeconds: NOW_TS,
       },
       backend,
@@ -521,7 +708,8 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-att-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: NOW_TS,
     },
     debugFail.backend,
@@ -556,12 +744,22 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
   );
 
   // Confirm verifyAttestationEvidence enforces claimed GCP PZID against quoted MR_OWNER
-  const { privateKey, pinned } = await makeManifestSigner();
-  const signedManifest = await signReleaseManifest(
-    makePayload({ measurements: { ...makePayload().measurements, allowedMrOwners: [sbOff] } }),
-    privateKey,
-    pinned.keyId,
-  );
+  const s1 = await makeManifestSigner('release-key-1');
+  const s2 = await makeManifestSigner('release-key-2');
+  const rekor = await makeTestRekorAuthority();
+  const pinnedKeys = [s1.pinned, s2.pinned];
+  const signers = [
+    { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+    { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+  ];
+  const rekorParams = {
+    pinnedRekorLogs: [rekor.pinnedLog],
+    pinnedRekorLoggingKeys: [rekor.pinnedLoggingKey],
+  };
+  const pzidPayload = makePayload({ measurements: { ...makePayload().measurements, allowedMrOwners: [sbOff] } });
+  const signedManifest = await cosignReleaseManifest(pzidPayload, signers, {
+    transparencyProof: await rekor.makeProof(pzidPayload),
+  });
   const browserKeys = await generateX25519RawKeyPair();
   const workerKeys = await generateX25519RawKeyPair();
   const mismatch = await verifyAttestationEvidence(
@@ -597,7 +795,8 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-pzid-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: NOW_TS,
     },
     makeStubBackend().backend,
@@ -611,7 +810,10 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
   );
 
   // Far-future browser clock (past manifest expiry while guest clock is current) reports CLOCK_SKEW_EXCEEDED, not MANIFEST_EXPIRED.
-  const futureClockSigned = await signReleaseManifest(makePayload(), privateKey, pinned.keyId);
+  const futurePayload = makePayload();
+  const futureClockSigned = await cosignReleaseManifest(futurePayload, signers, {
+    transparencyProof: await rekor.makeProof(futurePayload),
+  });
   const futureClockRes = await verifyAttestationEvidence(
     {
       schemaVersion: 1,
@@ -645,7 +847,8 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-future-clock-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: futureClockSigned.payload.expiresAtSeconds + 86_400,
     },
     makeStubBackend().backend,
@@ -688,7 +891,8 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
       pkB: browserKeys.publicKeyBase64Url,
       sessionId: 'sess-expired-both-1',
       expectedRole: 'worker',
-      pinnedManifestKeys: [pinned],
+      pinnedManifestKeys: pinnedKeys,
+      ...rekorParams,
       browserTimeSeconds: expiredBothTime,
     },
     makeStubBackend().backend,

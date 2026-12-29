@@ -40,6 +40,8 @@ import {
   setImageBuildTimeForTesting,
   setKeyLockerEnabledForTesting,
   setPinnedManifestKeysForTesting,
+  setPinnedRekorLoggingKeysForTesting,
+  setPinnedRekorLogsForTesting,
 } from '../src/confidential/config';
 import {
   BRIAND_PRIVATE_PROTOCOL_URI,
@@ -51,19 +53,22 @@ import {
   WORKSPACE_SECRETS_PROTOCOL_URI,
   WorkspaceSecretsProtocol,
   checkClockSanity,
+  computeC2spKeyHint,
   computeGcpMrOwner,
   computeReportDataCommitment,
   constantTimeEqual,
+  cosignReleaseManifest,
   createConfidentialChannel,
   decryptQueueEnvelope,
   deriveUserKeyId,
+  encodeSpkiDerToRekorPemBase64,
   encryptQueueEnvelope,
   generateWorkspaceUserKey,
   generateX25519RawKeyPair,
   sealWorkerCredentials,
   selectCanonicalUserKeyRecord,
+  serializeRekorSetPayload,
   serializeReleaseManifestPayload,
-  signReleaseManifest,
   standardAppHasSharedAccessWarning,
   unsealWorkerCredentials,
   validateWorkspaceUserKeyRecord,
@@ -71,6 +76,9 @@ import {
   type ConfidentialChannelBinding,
   type ConfidentialChannelFrame,
   type PinnedManifestPublicKey,
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
+  type RekorTransparencyProof,
   type ReleaseManifestMeasurements,
   type ReleaseManifestPayload,
   type SignedReleaseManifest,
@@ -117,11 +125,134 @@ const TEST_MEASUREMENTS: ReleaseManifestMeasurements = {
   rtMr1: '22'.repeat(48),
   rtMr2: '33'.repeat(48),
   rtMr3: '44'.repeat(48),
-  expectedCmdline: `console=ttyS0 root=/dev/dm-0 ro roothash=${'dd'.repeat(32)}`,
+  expectedCmdline: `console=ttyS0 root=/dev/dm-0 ro roothash=${'dd'.repeat(32)} briand.role=worker`,
   expectedDmVerityRootHash: 'dd'.repeat(32),
   allowedGcpProjects: [TEST_PROJECT_NUMBER],
   allowedGcpZones: [TEST_ZONE],
 };
+
+function p1363ToDer(raw: Uint8Array): Uint8Array {
+  const encInt = (b: Uint8Array) => {
+    let i = 0;
+    while (i < b.length - 1 && b[i] === 0) i += 1;
+    let sl = b.subarray(i);
+    if ((sl[0]! & 0x80) !== 0) sl = Buffer.concat([Buffer.from([0x00]), sl]);
+    return Buffer.concat([Buffer.from([0x02, sl.length]), sl]);
+  };
+  const body = Buffer.concat([encInt(raw.subarray(0, 32)), encInt(raw.subarray(32, 64))]);
+  return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+}
+
+let cachedTestRekorPromise:
+  | Promise<{
+      pinnedLog: PinnedRekorLogKey;
+      pinnedLoggingKey: PinnedRekorLoggingKey;
+      makeProof: (payload: ReleaseManifestPayload, integratedTime?: number) => Promise<RekorTransparencyProof>;
+    }>
+  | undefined;
+
+function getTestRekorAuthority() {
+  cachedTestRekorPromise ??= (async () => {
+    const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
+    const rekorLogId = Buffer.from(await crypto.subtle.digest('SHA-256', rekorSpki as BufferSource)).toString('hex');
+    const origin = 'rekor.sigstore.dev - 4550998590437189948';
+    const pinnedLog: PinnedRekorLogKey = {
+      logId: rekorLogId,
+      origin,
+      publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
+      algorithm: 'ES256',
+    };
+    const loggingPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const loggingSpki = new Uint8Array(await crypto.subtle.exportKey('spki', loggingPair.publicKey));
+    const pinnedLoggingKey: PinnedRekorLoggingKey = {
+      keyId: 'web-test-rekor-p256',
+      publicKeySpkiDerBase64: Buffer.from(loggingSpki).toString('base64'),
+      algorithm: 'ES256',
+    };
+    const makeProof = async (
+      payload: ReleaseManifestPayload,
+      integratedTime = Math.min(NOW_SEC, Math.floor(Date.now() / 1000)) - 30,
+    ): Promise<RekorTransparencyProof> => {
+      const msgBytes = serializeReleaseManifestPayload(payload);
+      const msgHash = Buffer.from(await crypto.subtle.digest('SHA-256', msgBytes as BufferSource)).toString('hex');
+      const entrySig = p1363ToDer(
+        new Uint8Array(
+          await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            loggingPair.privateKey,
+            msgBytes as BufferSource,
+          ),
+        ),
+      );
+      const entryBytes = Buffer.from(
+        JSON.stringify({
+          apiVersion: '0.0.1',
+          kind: 'hashedrekord',
+          spec: {
+            data: { hash: { algorithm: 'sha256', value: msgHash } },
+            signature: {
+              content: Buffer.from(entrySig).toString('base64'),
+              publicKey: { content: encodeSpkiDerToRekorPemBase64(loggingSpki) },
+            },
+          },
+        }),
+        'utf8',
+      );
+      const entryBodyBase64 = entryBytes.toString('base64');
+      const leafHash = new Uint8Array(
+        await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from([0x00]), entryBytes])),
+      );
+      const noteBody = `${origin}\n1\n${Buffer.from(leafHash).toString('base64')}`;
+      const noteSig = p1363ToDer(
+        new Uint8Array(
+          await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            rekorPair.privateKey,
+            Buffer.from(`${noteBody}\n`, 'utf8'),
+          ),
+        ),
+      );
+      const keyHint = await computeC2spKeyHint(rekorSpki);
+      const checkpoint = `${noteBody}\n\n\u2014 rekor.sigstore.dev ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+      const setPayload = serializeRekorSetPayload({
+        entryBodyBase64,
+        integratedTime,
+        logId: rekorLogId,
+        logIndex: 4_616_970_053,
+      });
+      const setSig = p1363ToDer(
+        new Uint8Array(
+          await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            rekorPair.privateKey,
+            setPayload as BufferSource,
+          ),
+        ),
+      );
+      return {
+        entryBodyBase64,
+        logId: rekorLogId,
+        logIndex: 4_616_970_053,
+        inclusionLogIndex: 0,
+        treeSize: 1,
+        rootHash: Buffer.from(leafHash).toString('hex'),
+        hashes: [],
+        checkpoint,
+        integratedTime,
+        signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
+      };
+    };
+    return { pinnedLog, pinnedLoggingKey, makeProof };
+  })();
+  return cachedTestRekorPromise;
+}
 
 async function makeSignedManifest(
   overrides: Partial<Omit<ReleaseManifestPayload, 'measurements'>> & {
@@ -131,6 +262,7 @@ async function makeSignedManifest(
 ): Promise<{
   manifest: SignedReleaseManifest;
   pinnedKey: PinnedManifestPublicKey;
+  pinnedKeys: PinnedManifestPublicKey[];
   privateKey: CryptoKey;
 }> {
   const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
@@ -138,11 +270,18 @@ async function makeSignedManifest(
   if (jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519' || typeof jwk.x !== 'string') {
     throw new Error('Unexpected Ed25519 JWK shape.');
   }
+  const pair2 = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+  const jwk2 = await crypto.subtle.exportKey('jwk', pair2.publicKey);
+  if (jwk2.kty !== 'OKP' || jwk2.crv !== 'Ed25519' || typeof jwk2.x !== 'string') {
+    throw new Error('Unexpected Ed25519 JWK shape.');
+  }
+  const keyId2 = `${keyId}-cosign-2`;
   const { measurements: measurementOverrides, ...rest } = overrides;
   const payload: ReleaseManifestPayload = {
     schemaVersion: 1,
     releaseId: 'rel-2026-12-26',
     channel: 'private-experimental',
+    role: 'worker',
     imageBuildTimeSeconds: BUILD_SEC,
     expiresAtSeconds: NOW_SEC + 86_400,
     measurements: {
@@ -160,10 +299,27 @@ async function makeSignedManifest(
     buildFingerprint: 'sha256:test-fingerprint',
     ...rest,
   };
-  const manifest = await signReleaseManifest(payload, pair.privateKey, keyId);
+  const rekor = await getTestRekorAuthority();
+  setPinnedRekorLogsForTesting([rekor.pinnedLog]);
+  setPinnedRekorLoggingKeysForTesting([rekor.pinnedLoggingKey]);
+  const proof = await rekor.makeProof(payload);
+  const manifest = await cosignReleaseManifest(
+    payload,
+    [
+      { keyId, privateKey: pair.privateKey },
+      { keyId: keyId2, privateKey: pair2.privateKey },
+    ],
+    { transparencyProof: proof },
+  );
+  const pinnedKey: PinnedManifestPublicKey = { keyId, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x } };
+  const pinnedKey2: PinnedManifestPublicKey = {
+    keyId: keyId2,
+    publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk2.x },
+  };
   return {
     manifest,
-    pinnedKey: { keyId, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x } },
+    pinnedKey,
+    pinnedKeys: [pinnedKey, pinnedKey2],
     privateKey: pair.privateKey,
   };
 }
@@ -850,6 +1006,8 @@ describe('offline attestation verification & clock sanity', () => {
     setTdxVerifierBackendForTesting(undefined);
     setTdxVerifierLoaderForTesting(undefined);
     setPinnedManifestKeysForTesting(undefined);
+    setPinnedRekorLogsForTesting(undefined);
+    setPinnedRekorLoggingKeysForTesting(undefined);
     setImageBuildTimeForTesting(undefined);
     setExpectedReleaseChannelForTesting(undefined);
     verificationStore.reset();
@@ -1024,7 +1182,7 @@ describe('offline attestation verification & clock sanity', () => {
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } });
+    const { manifest, pinnedKeys } = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } });
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -1061,7 +1219,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(okRes.ok).toBe(true);
@@ -1076,7 +1234,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(debugRes.ok).toBe(false);
@@ -1089,7 +1247,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(rtmrRes.ok).toBe(false);
@@ -1102,7 +1260,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(ccelRes.ok).toBe(false);
@@ -1116,7 +1274,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB: wrongChallenge,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(challengeRes.ok).toBe(false);
@@ -1129,7 +1287,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(tamperedRes.ok).toBe(false);
@@ -1142,7 +1300,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [pinnedKey],
+      pinnedManifestKeys: pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(unpinnedRes.ok).toBe(false);
@@ -1156,7 +1314,7 @@ describe('offline attestation verification & clock sanity', () => {
         challengeB,
         pkB: browserKeys.publicKeyBase64Url,
         sessionId,
-        pinnedManifestKeys: [pinnedKey],
+        pinnedManifestKeys: pinnedKeys,
         browserTimeSeconds: NOW_SEC,
       });
       expect(pinnedOk.ok).toBe(true);
@@ -1167,7 +1325,7 @@ describe('offline attestation verification & clock sanity', () => {
         challengeB,
         pkB: browserKeys.publicKeyBase64Url,
         sessionId,
-        pinnedManifestKeys: [pinnedKey],
+        pinnedManifestKeys: pinnedKeys,
         browserTimeSeconds: NOW_SEC,
       });
       expect(pinMismatch.ok).toBe(false);
@@ -1179,7 +1337,7 @@ describe('offline attestation verification & clock sanity', () => {
         challengeB,
         pkB: browserKeys.publicKeyBase64Url,
         sessionId,
-        pinnedManifestKeys: [pinnedKey],
+        pinnedManifestKeys: pinnedKeys,
         browserTimeSeconds: NOW_SEC,
       });
       expect(pinMalformed.ok).toBe(false);
@@ -1198,7 +1356,7 @@ describe('offline attestation verification & clock sanity', () => {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       sessionId,
-      pinnedManifestKeys: [sbOffManifest.pinnedKey],
+      pinnedManifestKeys: sbOffManifest.pinnedKeys,
       browserTimeSeconds: NOW_SEC,
     });
     expect(sbOffRes.ok).toBe(false);
@@ -1343,6 +1501,8 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     setConfidentialApiOriginForTesting(undefined);
     setTdxVerifierBackendForTesting(undefined);
     setPinnedManifestKeysForTesting(undefined);
+    setPinnedRekorLogsForTesting(undefined);
+    setPinnedRekorLoggingKeysForTesting(undefined);
     setImageBuildTimeForTesting(undefined);
     verificationStore.reset();
   });
@@ -1361,12 +1521,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
       expiresAtSeconds: nowSec + 86_400,
       measurements: { allowedMrOwners: [mrOwner] },
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
 
     const workerKeys = await generateX25519RawKeyPair();
     const userKey = await generateWorkspaceUserKey();
@@ -1794,12 +1954,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
       expiresAtSeconds: nowSec + 86_400,
       measurements: { allowedMrOwners: [mrOwner] },
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
 
     const workerKeys = await generateX25519RawKeyPair();
     const userKey = await generateWorkspaceUserKey();
@@ -2135,12 +2295,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
       expiresAtSeconds: nowSec + 86_400,
       measurements: { allowedMrOwners: [mrOwner] },
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
 
     const workerKeys = await generateX25519RawKeyPair();
     const userKey = await generateWorkspaceUserKey();
@@ -2274,12 +2434,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
       expiresAtSeconds: nowSec + 86_400,
       measurements: { allowedMrOwners: [mrOwner] },
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
 
     const workerKeys = await generateX25519RawKeyPair();
     const userKey = await generateWorkspaceUserKey();
@@ -3178,7 +3338,7 @@ describe('private static build headers & manifest', () => {
       zone: TEST_ZONE,
       instanceId: TEST_INSTANCE_ID,
     });
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
       expiresAtSeconds: nowSec + 86_400,
       measurements: { allowedMrOwners: [mrOwner] },
@@ -3216,7 +3376,7 @@ describe('private static build headers & manifest', () => {
         challengeB,
         pkB: browserKeys.publicKeyBase64Url,
         sessionId: 'sess-superseded',
-        pinnedManifestKeys: [pinnedKey],
+        pinnedManifestKeys: pinnedKeys,
         browserTimeSeconds: nowSec,
         shouldPublish: () => false,
       });
@@ -3628,11 +3788,11 @@ describe('private static build headers & manifest', () => {
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const nowSec = Math.floor(Date.now() / 1000);
     setImageBuildTimeForTesting(nowSec - 600);
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: nowSec - 300,
       expiresAtSeconds: nowSec + 3600,
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
     const mrOwner = await computeGcpMrOwner({
       projectNumber: TEST_PROJECT_NUMBER,
       zone: TEST_ZONE,
@@ -3834,11 +3994,11 @@ describe('private static build headers & manifest', () => {
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const nowSec = Math.floor(Date.now() / 1000);
     setImageBuildTimeForTesting(nowSec - 600);
-    const { manifest, pinnedKey } = await makeSignedManifest({
+    const { manifest, pinnedKeys } = await makeSignedManifest({
       imageBuildTimeSeconds: nowSec - 300,
       expiresAtSeconds: nowSec + 3600,
     });
-    setPinnedManifestKeysForTesting([pinnedKey]);
+    setPinnedManifestKeysForTesting(pinnedKeys);
     const mrOwner = await computeGcpMrOwner({
       projectNumber: TEST_PROJECT_NUMBER,
       zone: TEST_ZONE,

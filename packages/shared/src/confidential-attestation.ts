@@ -7,11 +7,44 @@ import {
   encodeBase64Url,
 } from './confidential-channel.js';
 import {
+  DEFAULT_PINNED_REKOR_LOGGING_KEYS,
+  DEFAULT_PINNED_REKOR_LOGS,
   type PinnedRekorLogKey,
   type PinnedRekorLoggingKey,
   type RekorTransparencyProof,
   verifyRekorTransparencyProof,
 } from './rekor-proof.js';
+
+/** Minimum distinct Ed25519 cosigners unconditionally required on every production release manifest. */
+export const PRODUCTION_MIN_MANIFEST_SIGNATURES = 2;
+
+/** Default 2-of-3 pinned Ed25519 release-manifest cosigner public keys for `private-experimental`. */
+export const DEFAULT_PINNED_MANIFEST_KEYS: readonly PinnedManifestPublicKey[] = [
+  {
+    keyId: 'briand-release-2026-12',
+    publicKeyJwk: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: 'ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0',
+    },
+  },
+  {
+    keyId: 'briand-release-cosign-2',
+    publicKeyJwk: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: '0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g',
+    },
+  },
+  {
+    keyId: 'briand-release-cosign-3',
+    publicKeyJwk: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: 'Ilbq-H6j7sNgK1MMTBHtEZlztMcLzDbHE9RCv6cPFKM',
+    },
+  },
+];
 
 export const CLOCK_SKEW_MIN_SECONDS = 300;
 export const CLOCK_SKEW_DEFAULT_SECONDS = 450;
@@ -440,6 +473,17 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
   if (rootHashTokens.length !== 1 || rootHashTokens[0] !== expectedRootToken) {
     return 'Production expectedCmdline must contain exactly one roothash=<expectedDmVerityRootHash> token.';
   }
+  if (payload.role !== 'worker' && payload.role !== 'key-locker') {
+    return 'Production release manifest must declare role ("worker" or "key-locker").';
+  }
+  const expectedRoleToken = `briand.role=${payload.role}`;
+  const roleTokens = measurements.expectedCmdline
+    .split(/\s+/)
+    .map(token => token.replace(/^["']|["']$/g, ''))
+    .filter(token => token.startsWith('briand.role='));
+  if (roleTokens.length !== 1 || roleTokens[0] !== expectedRoleToken) {
+    return `Production expectedCmdline must contain exactly one "${expectedRoleToken}" token.`;
+  }
   if (
     !Array.isArray(measurements.allowedGcpProjects) ||
     measurements.allowedGcpProjects.length === 0 ||
@@ -497,13 +541,32 @@ export async function verifySignedReleaseManifest(
   if (!manifest || typeof manifest !== 'object') {
     return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing signed release manifest.' };
   }
+  if (
+    !Object.keys(manifest).every(
+      k => k === 'payload' || k === 'keyId' || k === 'signature' || k === 'signatures' || k === 'transparencyProof',
+    )
+  ) {
+    return { ok: false, code: 'INVALID_MANIFEST', reason: 'Manifest contains unexpected top-level keys.' };
+  }
   const shapeErr = validateManifestPayload(manifest.payload);
   if (shapeErr) {
     return { ok: false, code: 'INVALID_MANIFEST', reason: shapeErr };
   }
-  const minSignatures = options?.minSignatures ?? 1;
-  if (!Number.isSafeInteger(minSignatures) || minSignatures < 1) {
-    return { ok: false, code: 'INVALID_POLICY', reason: 'minSignatures must be a positive integer.' };
+  const expectedChannel = options?.expectedChannel ?? 'private-experimental';
+  const isProduction = isProductionManifestPolicy(manifest.payload.channel, expectedChannel);
+  const minSignatures = options?.minSignatures ?? (isProduction ? PRODUCTION_MIN_MANIFEST_SIGNATURES : 1);
+  if (
+    !Number.isSafeInteger(minSignatures) ||
+    minSignatures < 1 ||
+    (isProduction && minSignatures < PRODUCTION_MIN_MANIFEST_SIGNATURES)
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_POLICY',
+      reason: isProduction
+        ? `Production release manifests require at least ${PRODUCTION_MIN_MANIFEST_SIGNATURES} distinct cosigners.`
+        : 'minSignatures must be a positive integer.',
+    };
   }
 
   const candidates: ReleaseManifestSignature[] = [];
@@ -511,20 +574,34 @@ export async function verifySignedReleaseManifest(
     if (!Array.isArray(manifest.signatures) || manifest.signatures.length === 0 || manifest.signatures.length > 16) {
       return { ok: false, code: 'INVALID_MANIFEST', reason: 'Manifest signatures array must contain 1–16 entries.' };
     }
+    const seenEntryKeyIds = new Set<string>();
     for (const entry of manifest.signatures) {
-      if (!entry || typeof entry.keyId !== 'string' || !entry.keyId || typeof entry.signature !== 'string') {
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        !Object.keys(entry).every(k => k === 'keyId' || k === 'signature') ||
+        typeof entry.keyId !== 'string' ||
+        !entry.keyId ||
+        seenEntryKeyIds.has(entry.keyId) ||
+        typeof entry.signature !== 'string'
+      ) {
         return { ok: false, code: 'INVALID_MANIFEST', reason: 'Malformed entry in manifest signatures.' };
       }
+      seenEntryKeyIds.add(entry.keyId);
       candidates.push({ keyId: entry.keyId, signature: entry.signature });
     }
     if (
-      typeof manifest.keyId === 'string' &&
-      manifest.keyId &&
-      typeof manifest.signature === 'string' &&
-      manifest.signature &&
+      typeof manifest.keyId !== 'string' ||
+      !manifest.keyId ||
+      typeof manifest.signature !== 'string' ||
+      !manifest.signature ||
       !candidates.some(c => c.keyId === manifest.keyId && c.signature === manifest.signature)
     ) {
-      candidates.push({ keyId: manifest.keyId, signature: manifest.signature });
+      return {
+        ok: false,
+        code: 'INVALID_MANIFEST',
+        reason: 'Top-level manifest keyId/signature must match an entry in signatures[].',
+      };
     }
   } else {
     if (typeof manifest.keyId !== 'string' || !manifest.keyId || typeof manifest.signature !== 'string') {
@@ -604,7 +681,6 @@ export async function verifySignedReleaseManifest(
       reason: 'allowedMrOwners must not be empty when specified.',
     };
   }
-  const expectedChannel = options?.expectedChannel ?? 'private-experimental';
   if (manifest.payload.channel !== expectedChannel) {
     return {
       ok: false,
@@ -633,7 +709,7 @@ export async function verifySignedReleaseManifest(
       };
     }
   }
-  if (isProductionManifestPolicy(manifest.payload.channel, expectedChannel)) {
+  if (isProduction) {
     const strictErr = validateStrictProductionPolicy(manifest.payload);
     if (strictErr) {
       return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
@@ -666,28 +742,31 @@ export async function verifySignedReleaseManifest(
     }
   }
   let rekorIntegratedTimeSeconds: number | undefined;
-  if (options?.requireRekorCoolingOff) {
-    if (!options.pinnedRekorLogs || options.pinnedRekorLogs.length === 0) {
+  const requireRekorProof = isProduction || options?.requireRekorCoolingOff === true;
+  if (requireRekorProof) {
+    const pinnedRekorLogs = options?.pinnedRekorLogs ?? DEFAULT_PINNED_REKOR_LOGS;
+    const pinnedRekorLoggingKeys = options?.pinnedRekorLoggingKeys ?? DEFAULT_PINNED_REKOR_LOGGING_KEYS;
+    if (!pinnedRekorLogs || pinnedRekorLogs.length === 0) {
       return {
         ok: false,
         code: 'INVALID_POLICY',
-        reason: 'pinnedRekorLogs must be non-empty when requireRekorCoolingOff is enabled.',
+        reason: 'pinnedRekorLogs must be non-empty when Rekor verification is enabled.',
       };
     }
-    if (!options.pinnedRekorLoggingKeys || options.pinnedRekorLoggingKeys.length === 0) {
+    if (!pinnedRekorLoggingKeys || pinnedRekorLoggingKeys.length === 0) {
       return {
         ok: false,
         code: 'INVALID_POLICY',
-        reason: 'pinnedRekorLoggingKeys must be non-empty when requireRekorCoolingOff is enabled.',
+        reason: 'pinnedRekorLoggingKeys must be non-empty when Rekor verification is enabled.',
       };
     }
     const rekor = await verifyRekorTransparencyProof({
       manifestBytes: message,
       proof: manifest.transparencyProof,
-      pinnedLogs: options.pinnedRekorLogs,
-      pinnedLoggingKeys: options.pinnedRekorLoggingKeys,
+      pinnedLogs: pinnedRekorLogs,
+      pinnedLoggingKeys: pinnedRekorLoggingKeys,
       referenceTimeSeconds: nowSeconds,
-      enforceCoolingOff: true,
+      enforceCoolingOff: options?.requireRekorCoolingOff === true,
     });
     if (!rekor.ok) {
       return { ok: false, code: rekor.code, reason: rekor.reason };
@@ -826,10 +905,7 @@ export async function verifyAttestationEvidence(
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const effectiveManifestRole =
     params.expectedManifestRole ??
-    (bundle.manifest?.payload?.role !== undefined &&
-    (params.expectedRole === 'worker' || params.expectedRole === 'key-locker')
-      ? params.expectedRole
-      : undefined);
+    (params.expectedRole === 'worker' || params.expectedRole === 'key-locker' ? params.expectedRole : undefined);
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     nowSeconds: params.browserTimeSeconds,
     expectedChannel,

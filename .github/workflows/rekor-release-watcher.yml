@@ -11,9 +11,9 @@ on:
         required: false
         default: 'https://private.briand.app/.well-known/briand-release-manifest.json'
       require_rekor:
-        description: 'Fail if transparencyProof is missing (empty inherits BRIAND_REQUIRE_REKOR_AUDIT)'
+        description: 'Fail if transparencyProof is missing (defaults to true)'
         required: false
-        default: ''
+        default: 'true'
 
 permissions:
   contents: read
@@ -36,9 +36,9 @@ jobs:
       - name: Audit live manifest and pinned Rekor logging keys against Sigstore Rekor and public git history
         env:
           MANIFEST_URL: ${{ inputs.manifest_url || 'https://private.briand.app/.well-known/briand-release-manifest.json' }}
-          REQUIRE_REKOR: ${{ inputs.require_rekor || vars.BRIAND_REQUIRE_REKOR_AUDIT || 'false' }}
-          PINNED_MANIFEST_KEYS_JSON: ${{ vars.BRIAND_PINNED_RELEASE_KEYS_JSON || '' }}
-          PINNED_REKOR_LOGGING_KEYS_JSON: ${{ vars.BRIAND_PINNED_REKOR_LOGGING_KEYS_JSON || '' }}
+          REQUIRE_REKOR: ${{ inputs.require_rekor || vars.BRIAND_REQUIRE_REKOR_AUDIT || 'true' }}
+          PINNED_MANIFEST_KEYS_JSON: ${{ vars.BRIAND_PINNED_RELEASE_KEYS_JSON || '[{"keyId":"briand-release-2026-12","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}},{"keyId":"briand-release-cosign-2","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g"}},{"keyId":"briand-release-cosign-3","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"Ilbq-H6j7sNgK1MMTBHtEZlztMcLzDbHE9RCv6cPFKM"}}]' }}
+          PINNED_REKOR_LOGGING_KEYS_JSON: ${{ vars.BRIAND_PINNED_REKOR_LOGGING_KEYS_JSON || '[{"keyId":"briand-rekor-p256-2026-12","publicKeySpkiDerBase64":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDLyFeGeSCJPUsmbVpnPOuGjML/s/29R46hM3NfxnTcBYJVbKFx7nJ+OZd3C7sA78cKZ8p71NP6jRyRTrnzNNuA==","algorithm":"ES256"}]' }}
           STAGED_RELEASE_SHA256S: ${{ vars.BRIAND_STAGED_RELEASE_SHA256S || '' }}
         run: |
           node --input-type=module <<'EOF'
@@ -97,27 +97,27 @@ jobs:
               ? manifest.signatures
               : [{ keyId: manifest.keyId, signature: manifest.signature }];
 
-          // Cryptographically verify every Ed25519 manifest signature matching a pinned key.
-          if (requireRekor && pinnedManifestKeys.length === 0) {
-            throw new Error('BRIAND_PINNED_RELEASE_KEYS_JSON must be configured when require_rekor=true.');
+          // Always require >= 2 distinct cryptographically verified pinned Ed25519 cosigners + worker role.
+          if (pinnedManifestKeys.length < 2) {
+            throw new Error('BRIAND_PINNED_RELEASE_KEYS_JSON must configure at least 2 distinct pinned Ed25519 cosigners.');
           }
-          if (pinnedManifestKeys.length > 0) {
-            const verifiedX = new Set();
-            for (const s of sigs) {
-              const pinned = pinnedManifestKeys.find(k => k.keyId === s?.keyId);
-              if (!pinned) continue;
-              const pub = createPublicKey({ format: 'jwk', key: pinned.publicKeyJwk });
-              const ok = verify(null, message, pub, Buffer.from(String(s.signature || ''), 'base64url'));
-              if (!ok) {
-                throw new Error(`Invalid Ed25519 signature on live manifest for keyId=${s.keyId}`);
-              }
-              verifiedX.add(pinned.publicKeyJwk.x);
+          if (payload.role !== 'worker') {
+            throw new Error(`Live worker release manifest must declare role="worker"; got "${payload.role ?? 'unset'}".`);
+          }
+          const verifiedX = new Set();
+          for (const s of sigs) {
+            const pinned = pinnedManifestKeys.find(k => k.keyId === s?.keyId);
+            if (!pinned) continue;
+            const pub = createPublicKey({ format: 'jwk', key: pinned.publicKeyJwk });
+            const ok = verify(null, message, pub, Buffer.from(String(s.signature || ''), 'base64url'));
+            if (!ok) {
+              throw new Error(`Invalid Ed25519 signature on live manifest for keyId=${s.keyId}`);
             }
-            console.log(`Cryptographically verified ${verifiedX.size} distinct pinned manifest signer(s).`);
-            const minRequired = requireRekor ? 2 : 1;
-            if (verifiedX.size < minRequired) {
-              throw new Error(`Expected >= ${minRequired} cryptographically verified pinned signer(s); got ${verifiedX.size}.`);
-            }
+            verifiedX.add(pinned.publicKeyJwk.x);
+          }
+          console.log(`Cryptographically verified ${verifiedX.size} distinct pinned manifest signer(s).`);
+          if (verifiedX.size < 2) {
+            throw new Error(`Expected >= 2 cryptographically verified pinned cosigners; got ${verifiedX.size}.`);
           }
 
           // Require the release commit token to exist in this public repository (search both fields so a 64-hex buildFingerprint doesn't shadow releaseId).

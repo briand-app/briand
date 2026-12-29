@@ -58,7 +58,21 @@ import type { Enbox } from '@enbox/api';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { signReleaseManifest, type PinnedManifestPublicKey } from '@briand/shared/confidential-attestation';
+import {
+  cosignReleaseManifest,
+  serializeReleaseManifestPayload,
+  signReleaseManifest,
+  type PinnedManifestPublicKey,
+  type ReleaseManifestPayload,
+} from '@briand/shared/confidential-attestation';
+import {
+  computeC2spKeyHint,
+  encodeSpkiDerToRekorPemBase64,
+  serializeRekorSetPayload,
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
+  type RekorTransparencyProof,
+} from '@briand/shared/rekor-proof';
 import { createBackgroundRouter } from './background-routes.js';
 import { mountSpeechRoutes } from './app/speech-routes.js';
 import { SpeechSynthesisError } from './speech-synthesis.js';
@@ -2099,8 +2113,25 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       crv: 'Ed25519';
       x: string;
     };
-    const pinnedKeys: PinnedManifestPublicKey[] = [{ keyId: 'test-manifest-key', publicKeyJwk: pubJwk }];
-    const signedManifest = await signReleaseManifest(TEST_MANIFEST.payload, keyPair.privateKey, 'test-manifest-key');
+    const keyPair2 = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+    const pubJwk2 = (await crypto.subtle.exportKey('jwk', keyPair2.publicKey)) as {
+      kty: 'OKP';
+      crv: 'Ed25519';
+      x: string;
+    };
+    const pinnedKeys: PinnedManifestPublicKey[] = [
+      { keyId: 'test-manifest-key', publicKeyJwk: pubJwk },
+      { keyId: 'test-manifest-key-2', publicKeyJwk: pubJwk2 },
+    ];
+    const devPayload: ReleaseManifestPayload = {
+      ...TEST_MANIFEST.payload,
+      role: 'worker',
+      measurements: {
+        ...TEST_MANIFEST.payload.measurements,
+        expectedCmdline: `${TEST_MANIFEST.payload.measurements.expectedCmdline} briand.role=worker`,
+      },
+    };
+    const signedManifest = await signReleaseManifest(devPayload, keyPair.privateKey, 'test-manifest-key');
     let attempts = 0;
     const loaded = await loadSignedReleaseManifest({
       manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
@@ -2160,39 +2191,157 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         { code: 'RELEASE_MANIFEST_UNAVAILABLE' },
       );
 
-      // Worker trust-root pin enforcement (BRIAND_EXPECTED_TRUST_ROOTS_SHA256) on remote + local fallback,
+      // Worker trust-root pin, 2-of-3 cosigning, role binding, Rekor proof (Option 1 immediate),
       // and custom-uefi Secure Boot enforcement on private-experimental manifests.
       const prevPinEnv = process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256;
       try {
-        const prodPayload = {
+        const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+          'sign',
+          'verify',
+        ])) as CryptoKeyPair;
+        const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
+        const rekorLogId = Buffer.from(await crypto.subtle.digest('SHA-256', rekorSpki as BufferSource)).toString(
+          'hex',
+        );
+        const rekorOrigin = 'rekor.sigstore.dev - 4550998590437189948';
+        const pinnedRekorLogs: PinnedRekorLogKey[] = [
+          {
+            logId: rekorLogId,
+            origin: rekorOrigin,
+            publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
+            algorithm: 'ES256',
+          },
+        ];
+        const loggingPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+          'sign',
+          'verify',
+        ])) as CryptoKeyPair;
+        const loggingSpki = new Uint8Array(await crypto.subtle.exportKey('spki', loggingPair.publicKey));
+        const pinnedRekorLoggingKeys: PinnedRekorLoggingKey[] = [
+          {
+            keyId: 'worker-rekor-p256',
+            publicKeySpkiDerBase64: Buffer.from(loggingSpki).toString('base64'),
+            algorithm: 'ES256',
+          },
+        ];
+        const p1363ToDer = (raw: Uint8Array): Uint8Array => {
+          const encInt = (b: Uint8Array) => {
+            let i = 0;
+            while (i < b.length - 1 && b[i] === 0) i += 1;
+            let sl = b.subarray(i);
+            if ((sl[0]! & 0x80) !== 0) sl = Buffer.concat([Buffer.from([0x00]), sl]);
+            return Buffer.concat([Buffer.from([0x02, sl.length]), sl]);
+          };
+          const body = Buffer.concat([encInt(raw.subarray(0, 32)), encInt(raw.subarray(32, 64))]);
+          return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+        };
+        const cosignProd = async (p: ReleaseManifestPayload) => {
+          const msgBytes = serializeReleaseManifestPayload(p);
+          const msgHash = Buffer.from(await crypto.subtle.digest('SHA-256', msgBytes as BufferSource)).toString('hex');
+          const entrySig = p1363ToDer(
+            new Uint8Array(
+              await crypto.subtle.sign(
+                { name: 'ECDSA', hash: 'SHA-256' },
+                loggingPair.privateKey,
+                msgBytes as BufferSource,
+              ),
+            ),
+          );
+          const entryBytes = Buffer.from(
+            JSON.stringify({
+              apiVersion: '0.0.1',
+              kind: 'hashedrekord',
+              spec: {
+                data: { hash: { algorithm: 'sha256', value: msgHash } },
+                signature: {
+                  content: Buffer.from(entrySig).toString('base64'),
+                  publicKey: { content: encodeSpkiDerToRekorPemBase64(loggingSpki) },
+                },
+              },
+            }),
+            'utf8',
+          );
+          const entryBodyBase64 = entryBytes.toString('base64');
+          const leafHash = new Uint8Array(
+            await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from([0x00]), entryBytes])),
+          );
+          const noteBody = `${rekorOrigin}\n1\n${Buffer.from(leafHash).toString('base64')}`;
+          const noteSig = p1363ToDer(
+            new Uint8Array(
+              await crypto.subtle.sign(
+                { name: 'ECDSA', hash: 'SHA-256' },
+                rekorPair.privateKey,
+                Buffer.from(`${noteBody}\n`, 'utf8'),
+              ),
+            ),
+          );
+          const keyHint = await computeC2spKeyHint(rekorSpki);
+          const checkpoint = `${noteBody}\n\n\u2014 rekor.sigstore.dev ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+          const setPayload = serializeRekorSetPayload({
+            entryBodyBase64,
+            integratedTime: NOW_SEC - 30,
+            logId: rekorLogId,
+            logIndex: 4_616_970_053,
+          });
+          const setSig = p1363ToDer(
+            new Uint8Array(
+              await crypto.subtle.sign(
+                { name: 'ECDSA', hash: 'SHA-256' },
+                rekorPair.privateKey,
+                setPayload as BufferSource,
+              ),
+            ),
+          );
+          const proof: RekorTransparencyProof = {
+            entryBodyBase64,
+            logId: rekorLogId,
+            logIndex: 4_616_970_053,
+            inclusionLogIndex: 0,
+            treeSize: 1,
+            rootHash: Buffer.from(leafHash).toString('hex'),
+            hashes: [],
+            checkpoint,
+            integratedTime: NOW_SEC - 30,
+            signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
+          };
+          return cosignReleaseManifest(
+            p,
+            [
+              { keyId: 'test-manifest-key', privateKey: keyPair.privateKey },
+              { keyId: 'test-manifest-key-2', privateKey: keyPair2.privateKey },
+            ],
+            { transparencyProof: proof },
+          );
+        };
+
+        const prodPayload: ReleaseManifestPayload = {
           ...TEST_MANIFEST.payload,
-          channel: 'private-experimental' as const,
+          channel: 'private-experimental',
+          role: 'worker',
           measurements: {
             ...TEST_MANIFEST.payload.measurements,
             rtMr0: 'a1'.repeat(48),
             rtMr1: 'a2'.repeat(48),
             rtMr2: 'a3'.repeat(48),
-            expectedCmdline: `console=null panic=1 roothash=${TEST_MANIFEST.payload.measurements.expectedDmVerityRootHash}`,
+            expectedCmdline: `console=null panic=1 roothash=${TEST_MANIFEST.payload.measurements.expectedDmVerityRootHash} briand.role=worker`,
             allowedGcpProjects: ['1018323314383'],
             allowedGcpZones: ['us-central1-a'],
           },
-          secureBootMode: 'custom-uefi' as const,
+          secureBootMode: 'custom-uefi',
         };
-        const prodSigned = await signReleaseManifest(prodPayload, keyPair.privateKey, 'test-manifest-key');
-        const prodOffSigned = await signReleaseManifest(
-          { ...prodPayload, secureBootMode: 'off' as const },
-          keyPair.privateKey,
-          'test-manifest-key',
-        );
+        const prodSigned = await cosignProd(prodPayload);
+        const prodOffSigned = await cosignProd({ ...prodPayload, secureBootMode: 'off' });
         const prodLocalPath = join(manifestDir, 'prod-manifest.signed.json');
         await writeFile(prodLocalPath, JSON.stringify(prodSigned), 'utf8');
 
-        // Matching pin succeeds on remote fetch.
+        // Matching pin + 2-of-2 + fresh Rekor proof succeeds on remote fetch immediately (Option 1).
         process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256 = prodPayload.trustRootsSha256.toUpperCase();
         const pinnedRemote = await loadSignedReleaseManifest({
           manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
           localPath: '/nonexistent/briand-release-manifest.json',
           pinnedPublicKeys: pinnedKeys,
+          pinnedRekorLogs,
+          pinnedRekorLoggingKeys,
           nowSeconds: NOW_SEC,
           expectedChannel: 'private-experimental',
           retryDelayMs: 0,
@@ -2204,16 +2353,34 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         });
         assert.equal(pinnedRemote.signature, prodSigned.signature);
 
-        // Mismatched remote trustRootsSha256 falls back to matching local file.
-        const wrongRootsRemote = await signReleaseManifest(
-          { ...prodPayload, trustRootsSha256: '12'.repeat(32) },
-          keyPair.privateKey,
-          'test-manifest-key',
+        // Single-signed production manifest fails closed with MANIFEST_QUORUM_NOT_MET.
+        const singleProd = await signReleaseManifest(prodPayload, keyPair.privateKey, 'test-manifest-key');
+        const singleLocalPath = join(manifestDir, 'single-prod-manifest.signed.json');
+        await writeFile(singleLocalPath, JSON.stringify(singleProd), 'utf8');
+        await assert.rejects(
+          () =>
+            loadSignedReleaseManifest({
+              manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+              localPath: singleLocalPath,
+              pinnedPublicKeys: pinnedKeys,
+              pinnedRekorLogs,
+              pinnedRekorLoggingKeys,
+              nowSeconds: NOW_SEC,
+              expectedChannel: 'private-experimental',
+              retryDelayMs: 0,
+              fetchImpl: async () => new Response('unavailable', { status: 503 }),
+            }),
+          { code: 'MANIFEST_QUORUM_NOT_MET' },
         );
+
+        // Mismatched remote trustRootsSha256 falls back to matching local file.
+        const wrongRootsRemote = await cosignProd({ ...prodPayload, trustRootsSha256: '12'.repeat(32) });
         const fallbackLocal = await loadSignedReleaseManifest({
           manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
           localPath: prodLocalPath,
           pinnedPublicKeys: pinnedKeys,
+          pinnedRekorLogs,
+          pinnedRekorLoggingKeys,
           nowSeconds: NOW_SEC,
           expectedChannel: 'private-experimental',
           retryDelayMs: 0,
@@ -2233,6 +2400,8 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
               manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
               localPath: prodLocalPath,
               pinnedPublicKeys: pinnedKeys,
+              pinnedRekorLogs,
+              pinnedRekorLoggingKeys,
               nowSeconds: NOW_SEC,
               expectedChannel: 'private-experimental',
               retryDelayMs: 0,
@@ -2251,6 +2420,8 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
               manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
               localPath: prodOffLocalPath,
               pinnedPublicKeys: pinnedKeys,
+              pinnedRekorLogs,
+              pinnedRekorLoggingKeys,
               nowSeconds: NOW_SEC,
               expectedChannel: 'private-experimental',
               retryDelayMs: 0,

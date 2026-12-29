@@ -1,4 +1,12 @@
-import { BRIAND_PRIVATE_PROTOCOL_URI, type PinnedManifestPublicKey, type ReleaseManifestPayload } from './contracts';
+import {
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  DEFAULT_PINNED_REKOR_LOGGING_KEYS,
+  DEFAULT_PINNED_REKOR_LOGS,
+  type PinnedManifestPublicKey,
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
+  type ReleaseManifestPayload,
+} from './contracts';
 
 export const STANDARD_BRIAND_PROTOCOL_URI = 'https://briand.app/modules/briand/v1';
 
@@ -14,6 +22,8 @@ let imageBuildTimeOverride: number | undefined;
 let relayOriginOverride: string | undefined;
 let expectedReleaseChannelOverride: ReleaseManifestPayload['channel'] | undefined;
 let expectedTrustRootsSha256Override: string | undefined;
+let pinnedRekorLogsOverride: readonly PinnedRekorLogKey[] | undefined;
+let pinnedRekorLoggingKeysOverride: readonly PinnedRekorLoggingKey[] | undefined;
 let keyLockerEnabledOverride: boolean | undefined;
 
 const VALID_RELEASE_CHANNELS = new Set<ReleaseManifestPayload['channel']>([
@@ -135,6 +145,42 @@ export function getExpectedTrustRootsSha256(): string | undefined {
 
 export function setExpectedTrustRootsSha256ForTesting(sha256: string | undefined): void {
   expectedTrustRootsSha256Override = sha256 === undefined ? undefined : sha256.trim().toLowerCase();
+}
+
+export function getPinnedRekorLogs(): readonly PinnedRekorLogKey[] {
+  if (pinnedRekorLogsOverride !== undefined) return pinnedRekorLogsOverride;
+  return DEFAULT_PINNED_REKOR_LOGS;
+}
+
+export function setPinnedRekorLogsForTesting(logs: readonly PinnedRekorLogKey[] | undefined): void {
+  pinnedRekorLogsOverride = logs;
+}
+
+export function getPinnedRekorLoggingKeys(): readonly PinnedRekorLoggingKey[] {
+  if (pinnedRekorLoggingKeysOverride !== undefined) return pinnedRekorLoggingKeysOverride;
+  const raw = readEnvFlag('VITE_CONFIDENTIAL_REKOR_LOGGING_KEYS');
+  if (!raw?.trim()) return DEFAULT_PINNED_REKOR_LOGGING_KEYS;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is PinnedRekorLoggingKey => {
+      if (!item || typeof item !== 'object') return false;
+      const entry = item as Partial<PinnedRekorLoggingKey>;
+      return (
+        typeof entry.keyId === 'string' &&
+        entry.keyId.length > 0 &&
+        typeof entry.publicKeySpkiDerBase64 === 'string' &&
+        entry.publicKeySpkiDerBase64.length > 0 &&
+        entry.algorithm === 'ES256'
+      );
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function setPinnedRekorLoggingKeysForTesting(keys: readonly PinnedRekorLoggingKey[] | undefined): void {
+  pinnedRekorLoggingKeysOverride = keys;
 }
 
 export function isKeyLockerEnabled(): boolean {

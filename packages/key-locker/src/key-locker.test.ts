@@ -43,6 +43,7 @@ import { createKeyLockerAttestationVerifier } from './verifier.js';
 const NOW_MS = 1_766_800_000_000;
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 const BUILD_SEC = NOW_SEC - 3_600;
+const INTERACTIVE_OPT = { interactiveDelegateDid: 'did:jwk:interactive-browser' } as const;
 
 function makeNarrowGrants() {
   return buildKeyLockerPermissionScopes(['https://briand.app/modules/briand-private/v1']).map((scope, idx) => ({
@@ -181,6 +182,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
           scopeProtocols: fullCatalogProtocols,
         },
       }),
+      INTERACTIVE_OPT,
     );
     assert.equal(sdkSized.stored, true);
 
@@ -195,17 +197,22 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
               blob: 'x'.repeat(800_000),
             },
           }),
+          INTERACTIVE_OPT,
         ),
       { code: 'BUNDLE_TOO_LARGE' },
     );
     // Reject mutable SQLite snapshot fields.
     await assert.rejects(
-      () => kl.putBundle({ ...makeBundle('did:dht:alice'), sqlite: 'raw-db' } as unknown as StaticCredentialBundle),
+      () =>
+        kl.putBundle(
+          { ...makeBundle('did:dht:alice'), sqlite: 'raw-db' } as unknown as StaticCredentialBundle,
+          INTERACTIVE_OPT,
+        ),
       { code: 'INVALID_BUNDLE_PAYLOAD' },
     );
 
     const bundle = makeBundle('did:dht:alice');
-    const stored = await kl.putBundle(bundle);
+    const stored = await kl.putBundle(bundle, INTERACTIVE_OPT);
     assert.equal(stored.stored, true);
 
     const worker = await generatePeerKeyPair();
@@ -308,7 +315,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       },
       nowMs: () => NOW_MS,
     });
-    await kl.putBundle(makeBundle('did:dht:frank'));
+    await kl.putBundle(makeBundle('did:dht:frank'), INTERACTIVE_OPT);
     const chal = kl.issueChallenge('wake');
     // All-zero X25519 key passes mock verifier but fails inside sealWorkerCredentials.
     await assert.rejects(() =>
@@ -337,7 +344,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       },
       nowMs: () => NOW_MS,
     });
-    await kl.putBundle(makeBundle('did:dht:bob'));
+    await kl.putBundle(makeBundle('did:dht:bob'), INTERACTIVE_OPT);
     const w = await generatePeerKeyPair();
 
     revState = { revoked: true, reason: 'revoked' };
@@ -370,7 +377,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     const opt = await kl.setZeroStorageOptOut('did:dht:bob', true);
     assert.equal(opt.deletedBundle, true);
     assert.equal(kl.hasBundle('did:dht:bob'), false);
-    const putAgain = await kl.putBundle(makeBundle('did:dht:bob'));
+    const putAgain = await kl.putBundle(makeBundle('did:dht:bob'), INTERACTIVE_OPT);
     assert.deepEqual(putAgain, { stored: false, reason: 'zero_storage_opt_out' });
     const c3 = kl.issueChallenge('wake');
     await assert.rejects(
@@ -399,8 +406,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     });
     const aliceBundle = makeBundle('did:dht:alice');
     const carolBundle = makeBundle('did:dht:carol');
-    await kl.putBundle(aliceBundle);
-    await kl.putBundle(carolBundle);
+    await kl.putBundle(aliceBundle, INTERACTIVE_OPT);
+    await kl.putBundle(carolBundle, INTERACTIVE_OPT);
 
     const oldBackup = kl.exportEncryptedBackupSnapshot();
     const oldAliceRecord = oldBackup.records.find(r => r.ownerDid === 'did:dht:alice')!;
@@ -417,7 +424,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(carolLive.keyVersion, 2);
     assert.equal(kl.attemptDecryptBackupRecord(carolLive).kUser, carolBundle.kUser);
 
-    await assert.rejects(() => kl.putBundle(aliceBundle), { code: 'PURGED_GRANT_GENERATION' });
+    await assert.rejects(() => kl.putBundle(aliceBundle, INTERACTIVE_OPT), { code: 'PURGED_GRANT_GENERATION' });
   });
 
   it('fences replacement VMs until active lease expires and checks bundle expiry & revocation on renewLease', async () => {
@@ -436,7 +443,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       fencingGraceMs: 2_000,
       nowMs: () => clock,
     });
-    await kl.putBundle(makeBundle('did:dht:dana', { expiresAt: NOW_MS + 15_000 }));
+    await kl.putBundle(makeBundle('did:dht:dana', { expiresAt: NOW_MS + 15_000 }), INTERACTIVE_OPT);
     const w1 = await generatePeerKeyPair();
     const w2 = await generatePeerKeyPair();
 
@@ -479,7 +486,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(renew.reason, 'lease_expired');
 
     // Store fresh bundle & confirm revoked renewal kills lease, then bundle expiry kills renewal.
-    await kl.putBundle(makeBundle('did:dht:eve', { expiresAt: clock + 5_000 }));
+    await kl.putBundle(makeBundle('did:dht:eve', { expiresAt: clock + 5_000 }), INTERACTIVE_OPT);
     const c3 = kl.issueChallenge('wake');
     const eveLease = await kl.wakeUnwrap({
       ownerDid: 'did:dht:eve',
@@ -497,7 +504,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(renewRev.reason, 'delegation_revoked');
 
     revState = { revoked: false };
-    await kl.putBundle(makeBundle('did:dht:gabe', { expiresAt: clock + 5_000 }));
+    await kl.putBundle(makeBundle('did:dht:gabe', { expiresAt: clock + 5_000 }), INTERACTIVE_OPT);
     const c4 = kl.issueChallenge('wake');
     const gabeLease = await kl.wakeUnwrap({
       ownerDid: 'did:dht:gabe',
@@ -544,7 +551,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     });
 
     const bundle = makeBundle('did:dht:erin');
-    await zoneA.putBundle(bundle);
+    await zoneA.putBundle(bundle, INTERACTIVE_OPT);
     const w = await generatePeerKeyPair();
     await assert.rejects(
       () =>
@@ -659,7 +666,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.ok(chalJson.challengeB.length >= 32);
 
       // /kl/v1/wake accepts >64 KiB payloads (up to 1 MiB) for real GCP CCEL + PCS collateral + Rekor proof.
-      await kl.putBundle(makeBundle('did:dht:large-ccel'));
+      await kl.putBundle(makeBundle('did:dht:large-ccel'), INTERACTIVE_OPT);
       const largeWorker = await generatePeerKeyPair();
       const wakeRes = await fetch(`${baseUrl}/kl/v1/wake`, {
         method: 'POST',
@@ -676,7 +683,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       });
       assert.equal(wakeRes.status, 200);
 
-      // Malformed JSON and invalid bundle shapes return clean 400s instead of 500s.
+      // Malformed JSON, missing interactiveDelegateDid, reused interactive delegate, and invalid bundle shapes
+      // return clean 400/403s instead of 500s.
       const badJsonRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -685,13 +693,39 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal(badJsonRes.status, 400);
       assert.equal(((await badJsonRes.json()) as { code?: string }).code, 'INVALID_JSON');
 
+      const missingInteractiveRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: makeBundle('did:dht:http-ok') }),
+      });
+      assert.equal(missingInteractiveRes.status, 400);
+      assert.equal(((await missingInteractiveRes.json()) as { code?: string }).code, 'INVALID_REQUEST');
+
       const badBundleRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ownerDid: null }),
+        body: JSON.stringify({ bundle: { ownerDid: null }, interactiveDelegateDid: 'did:jwk:browser' }),
       });
       assert.equal(badBundleRes.status, 400);
       assert.equal(((await badBundleRes.json()) as { code?: string }).code, 'INVALID_BUNDLE_PAYLOAD');
+
+      const httpBundle = makeBundle('did:dht:http-sep');
+      const reusedDelegateUri = (httpBundle.delegatedDwnSession.delegatePortableDid as { uri: string }).uri;
+      const sharedDelegateRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: httpBundle, interactiveDelegateDid: reusedDelegateUri }),
+      });
+      assert.equal(sharedDelegateRes.status, 403);
+      assert.equal(((await sharedDelegateRes.json()) as { code?: string }).code, 'SHARED_DELEGATE_FORBIDDEN');
+
+      const dedicatedOkRes = await fetch(`${baseUrl}/kl/v1/bundle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: httpBundle, interactiveDelegateDid: 'did:jwk:browser-distinct' }),
+      });
+      assert.equal(dedicatedOkRes.status, 200);
+      assert.equal(((await dedicatedOkRes.json()) as { stored?: boolean }).stored, true);
     } finally {
       srv.close();
     }
@@ -720,6 +754,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
           makeBundle('did:dht:overbroad-1', {
             allowedProtocols: ['https://briand.app/modules/workspace-secrets/v1'],
           }),
+          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -728,11 +763,13 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
         kl.putBundle(
           makeBundle('did:dht:overbroad-2', {
             delegatedDwnSession: {
+              delegatePortableDid: { uri: 'did:jwk:overbroad-2' },
               delegateGrants: [
                 encodeGrant({ interface: 'Records', method: 'Write', module: 'https://schemas.enbox.org/tasks/v1' }),
               ],
             },
           }),
+          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -741,6 +778,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
         kl.putBundle(
           makeBundle('did:dht:overbroad-3', {
             delegatedDwnSession: {
+              delegatePortableDid: { uri: 'did:jwk:overbroad-3' },
               delegateGrants: [
                 encodeGrant({
                   interface: 'Records',
@@ -750,6 +788,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
               ],
             },
           }),
+          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -956,7 +995,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       nowMs: () => NOW_MS,
     });
     const aliceBundle = makeBundle('did:dht:alice-gov');
-    await kl.putBundle(aliceBundle);
+    await kl.putBundle(aliceBundle, INTERACTIVE_OPT);
 
     function wrapEvidence(
       pkW: string,

@@ -55,6 +55,52 @@ export interface PinnedRekorLoggingKey {
   algorithm: 'ES256';
 }
 
+const SIGSTORE_REKOR_V1_LOG_ID = 'c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d';
+const SIGSTORE_REKOR_V1_SPKI_DER_BASE64 =
+  'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==';
+
+/** Official Sigstore Rekor v1 (`rekor.sigstore.dev`) shards pinned for offline verification. */
+export const DEFAULT_PINNED_REKOR_LOGS: readonly PinnedRekorLogKey[] = [
+  {
+    logId: SIGSTORE_REKOR_V1_LOG_ID,
+    origin: 'rekor.sigstore.dev - 4550998590437189948',
+    publicKeySpkiDerBase64: SIGSTORE_REKOR_V1_SPKI_DER_BASE64,
+    algorithm: 'ES256',
+    keyName: 'rekor.sigstore.dev',
+  },
+  {
+    logId: SIGSTORE_REKOR_V1_LOG_ID,
+    origin: 'rekor.sigstore.dev - 1193050959916656506',
+    publicKeySpkiDerBase64: SIGSTORE_REKOR_V1_SPKI_DER_BASE64,
+    algorithm: 'ES256',
+    keyName: 'rekor.sigstore.dev',
+  },
+  {
+    logId: SIGSTORE_REKOR_V1_LOG_ID,
+    origin: 'rekor.sigstore.dev - 2605736670972794746',
+    publicKeySpkiDerBase64: SIGSTORE_REKOR_V1_SPKI_DER_BASE64,
+    algorithm: 'ES256',
+    keyName: 'rekor.sigstore.dev',
+  },
+  {
+    logId: SIGSTORE_REKOR_V1_LOG_ID,
+    origin: 'rekor.sigstore.dev - 3904496407287907110',
+    publicKeySpkiDerBase64: SIGSTORE_REKOR_V1_SPKI_DER_BASE64,
+    algorithm: 'ES256',
+    keyName: 'rekor.sigstore.dev',
+  },
+];
+
+/** Default pinned Briand ECDSA P-256 Rekor release logging public key(s). */
+export const DEFAULT_PINNED_REKOR_LOGGING_KEYS: readonly PinnedRekorLoggingKey[] = [
+  {
+    keyId: 'briand-rekor-p256-2026-12',
+    publicKeySpkiDerBase64:
+      'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDLyFeGeSCJPUsmbVpnPOuGjML/s/29R46hM3NfxnTcBYJVbKFx7nJ+OZd3C7sA78cKZ8p71NP6jRyRTrnzNNuA==',
+    algorithm: 'ES256',
+  },
+];
+
 /**
  * Offline-verifiable Rekor v1 transparency proof embedded on a `SignedReleaseManifest`.
  * Preserves BOTH Rekor indices:

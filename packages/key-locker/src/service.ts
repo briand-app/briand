@@ -151,9 +151,21 @@ export class KeyLockerService {
   }
 
   /** Updates the static bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
-  async putBundle(bundle: StaticCredentialBundle): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
+  async putBundle(
+    bundle: StaticCredentialBundle,
+    options: { interactiveDelegateDid: string },
+  ): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
     this.assertActive();
-    assertStaticCredentialBundle(bundle);
+    const interactiveDelegateDid =
+      typeof options?.interactiveDelegateDid === 'string' ? options.interactiveDelegateDid.trim() : '';
+    if (!interactiveDelegateDid.startsWith('did:')) {
+      throw new KeyLockerError(
+        'interactiveDelegateDid must be provided as a valid DID to enforce dedicated Key Locker delegate separation.',
+        'INVALID_REQUEST',
+        400,
+      );
+    }
+    assertStaticCredentialBundle(bundle, interactiveDelegateDid);
     if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
       this.records.delete(bundle.ownerDid);
       await this.replicate();
