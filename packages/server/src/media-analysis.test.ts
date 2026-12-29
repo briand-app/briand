@@ -616,4 +616,71 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
       err.status === 400 &&
       /took too long/i.test(err.message),
   );
+
+  // RLIMIT_FSIZE (SIGXFSZ, exit code 153) keeps complete earlier pages and drops the truncated final page.
+  const partial153 = await renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+    signal: signal(),
+    maxPages: 4,
+    sandboxExecutor: async (workDir, cmd, opts) => {
+      await writeFile(join(workDir, 'page-1.jpg'), Buffer.from([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]));
+      await writeFile(join(workDir, 'page-2.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04])); // truncated without EOI
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 153,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+  });
+  assert.equal(partial153.pages.length, 1);
+  assert.equal(partial153.truncated, true);
+
+  // Exit 153 on page 1 reports "page exceeded maximum preview size", never "password-protected/damaged".
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async (workDir, cmd, opts) => {
+          await writeFile(join(workDir, 'page-1.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04]));
+          return {
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 153,
+            stdout: '',
+            stderr: '',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          };
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /exceeded the maximum preview size/i.test(err.message),
+  );
+
+  // Launcher/missing-binary exit 127 maps to 503 unavailable instead of corrupt PDF.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async (workDir, cmd, opts) => ({
+          command: [...cmd],
+          cwd: workDir,
+          exitCode: 127,
+          stdout: '',
+          stderr: 'not found',
+          durationMs: 1,
+          isolationMode: 'gvisor-runsc',
+          profile: opts.profile,
+        }),
+      }),
+    err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
+  );
 });

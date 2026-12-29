@@ -385,7 +385,16 @@ export async function renderPdfPagesInSandbox(
         'PDF inspection is temporarily unavailable. Please try again.',
       );
     }
-    if (execResult.exitCode !== 0) {
+    if (execResult.exitCode === 126 || execResult.exitCode === 127) {
+      throw new AttachmentAnalysisError(
+        'unavailable',
+        zeroUsage(),
+        503,
+        'PDF inspection is temporarily unavailable. Please try again.',
+      );
+    }
+    const hitFileSizeLimit = execResult.exitCode === 153;
+    if (execResult.exitCode !== 0 && !hitFileSizeLimit) {
       throw new AttachmentAnalysisError(
         'unsupported-media',
         zeroUsage(),
@@ -421,11 +430,13 @@ export async function renderPdfPagesInSandbox(
         'unsupported-media',
         zeroUsage(),
         400,
-        'No readable pages were found in this PDF.',
+        hitFileSizeLimit
+          ? 'A page in this PDF exceeded the maximum preview size.'
+          : 'No readable pages were found in this PDF.',
       );
     }
 
-    let truncated = pageFiles.length > maxPages;
+    let truncated = hitFileSizeLimit || pageFiles.length > maxPages;
     const selected = pageFiles.slice(0, maxPages);
     const pages: Buffer[] = [];
     let totalBytes = 0;
@@ -435,15 +446,37 @@ export async function renderPdfPagesInSandbox(
         bytes = await readRegularFileInsideDirNoFollow(workDir, [file.name], maxPageBytes);
       } catch (err) {
         if (err instanceof WorkerSandboxSecurityError) {
-          const msg =
-            err.code === 'SANDBOX_OUTPUT_OVERFLOW'
-              ? 'A page in this PDF exceeded the maximum preview size.'
-              : 'Could not read rendered PDF page safely.';
-          throw new AttachmentAnalysisError('unsupported-media', zeroUsage(), 400, msg);
+          if (err.code === 'SANDBOX_OUTPUT_OVERFLOW') {
+            if (pages.length > 0) {
+              truncated = true;
+              break;
+            }
+            throw new AttachmentAnalysisError(
+              'unsupported-media',
+              zeroUsage(),
+              400,
+              'A page in this PDF exceeded the maximum preview size.',
+            );
+          }
+          throw new AttachmentAnalysisError(
+            'unsupported-media',
+            zeroUsage(),
+            400,
+            'Could not read rendered PDF page safely.',
+          );
         }
         throw err;
       }
       if (!bytes.byteLength) continue;
+      // If pdftoppm was stopped mid-page by RLIMIT_FSIZE (SIGXFSZ / exit 153), drop a partial
+      // JPEG lacking its EOI marker (0xFF 0xD9) while keeping any complete earlier pages.
+      if (
+        hitFileSizeLimit &&
+        (bytes.byteLength < 4 || bytes[bytes.byteLength - 2] !== 0xff || bytes[bytes.byteLength - 1] !== 0xd9)
+      ) {
+        truncated = true;
+        break;
+      }
       if (totalBytes + bytes.byteLength > maxTotalBytes) {
         truncated = true;
         break;
@@ -456,7 +489,9 @@ export async function renderPdfPagesInSandbox(
         'unsupported-media',
         zeroUsage(),
         400,
-        'No readable pages were found in this PDF.',
+        hitFileSizeLimit
+          ? 'A page in this PDF exceeded the maximum preview size.'
+          : 'No readable pages were found in this PDF.',
       );
     }
     return { pages, truncated };

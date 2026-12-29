@@ -32,7 +32,7 @@ import {
   type SafetyStage,
 } from './safety-classifier.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
-import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
+import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer, renderPdfPagesInSandbox } from './media-analysis.js';
 import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
 import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
@@ -549,14 +549,40 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
       assert.equal(imgRes.text, `Observed ${CANARY_SECRET}`);
 
       // Corrupt/unrenderable PDF fails with unsupported-media without invoking hosted file-parser plugin
+      const corruptPdfAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+        transport,
+        safety: {
+          check: async () => ({
+            allowed: true,
+            categories: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'guard',
+            version: SAFETY_POLICY_VERSION,
+            durationMs: 1,
+          }),
+        },
+        pdfRenderer: (pdfBytes, opts) =>
+          renderPdfPagesInSandbox(pdfBytes, {
+            ...opts,
+            sandboxExecutor: async (workDir, cmd, execOpts) => ({
+              command: [...cmd],
+              cwd: workDir,
+              exitCode: 1,
+              stdout: '',
+              stderr: "Syntax Error: Couldn't read xref table",
+              durationMs: 1,
+              isolationMode: 'gvisor-runsc',
+              profile: execOpts.profile,
+            }),
+          }),
+      });
       await assert.rejects(
         () =>
-          analyzer.analyze(
+          corruptPdfAnalyzer.analyze(
             { filename: 'doc.pdf', mimeType: 'application/pdf', data: makePdfBase64(), question: 'Read it.' },
             { signal: new AbortController().signal },
           ),
-        (err: unknown) =>
-          err instanceof AttachmentAnalysisError && (err.code === 'unsupported-media' || err.code === 'unavailable'),
+        (err: unknown) => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
       );
 
       // Valid PDF rendered locally via sandboxed pdftoppm sends page JPEGs over EHBP with zero file-parser plugins
