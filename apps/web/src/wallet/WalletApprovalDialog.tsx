@@ -31,6 +31,7 @@ import './wallet-approval.css';
 export interface WalletApprovalRequest {
   appName: string;
   appIcon: string;
+  applicationId?: string;
   walletUrl: string;
   relayWalletPath: string;
   permissionRequests: ConnectPermissionRequest[];
@@ -288,7 +289,7 @@ function WalletApprovalDialog({
     walletUrl,
     appName: request.appName,
     appIcon: request.appIcon,
-    applicationId: location.origin,
+    applicationId: request.applicationId ?? location.origin,
     permissionRequests: request.permissionRequests,
     ...(request.delegatePortableDid ? { delegatePortableDid: request.delegatePortableDid } : {}),
     ...(isRefreshRequest(request) ? { requestType: 'refresh' as const } : {}),

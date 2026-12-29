@@ -89,6 +89,7 @@ export default function BackgroundActivityPanel({
   onDismissMemory,
   jobId,
   receiptId,
+  keyLockerReady,
 }: {
   initializing?: boolean;
   connected: boolean;
@@ -105,6 +106,7 @@ export default function BackgroundActivityPanel({
   onDismissMemory?(memory: Memory): Promise<void>;
   jobId?: string;
   receiptId?: string;
+  keyLockerReady?: boolean;
 }) {
   const focusedWork = useBackgroundJobs(ownerDid, connected && Boolean(jobId), jobId);
   const { jobs, error: jobError, loading: loadingJobs, reload } = jobId ? focusedWork : backgroundWork;
@@ -567,7 +569,12 @@ export default function BackgroundActivityPanel({
         </div>
       )}
       {!jobId && inboxTab === 'briefings' && (
-        <RoutinesPanel ownerDid={ownerDid} connected={connected} onUnreadChange={setUnreadBriefings} />
+        <RoutinesPanel
+          ownerDid={ownerDid}
+          connected={connected}
+          keyLockerReady={keyLockerReady}
+          onUnreadChange={setUnreadBriefings}
+        />
       )}
       {(jobId || inboxTab === 'activity') && (
         <>

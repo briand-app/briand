@@ -431,7 +431,17 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
 
   upsertPushSubscription(
     owner: string,
-    sub: { id: string; endpoint: string; p256dh: string; auth: string; label: string; endpointHost: string },
+    sub: {
+      id: string;
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      label: string;
+      endpointHost: string;
+      createdAt?: string;
+      lastDeliveredAt?: string;
+      lastError?: string;
+    },
   ): PushSubscriptionPublic {
     boundedText(owner, 'owner', 2048);
     boundedText(sub.endpoint, 'push endpoint', 2048);
@@ -442,7 +452,9 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
         .get(owner, endpointHash) as { id: string; created_at: number } | undefined;
       const now = this.now();
       const id = existing?.id ?? sub.id;
-      const createdMs = existing?.created_at ?? now;
+      const parsedCreated = sub.createdAt ? Date.parse(sub.createdAt) : Number.NaN;
+      const createdMs =
+        existing?.created_at ?? (Number.isFinite(parsedCreated) && parsedCreated > 0 ? parsedCreated : now);
       if (!existing) {
         const countRow = this.db
           .prepare('SELECT COUNT(*) AS count FROM background_push_subscriptions WHERE owner_did=?')
@@ -462,7 +474,11 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
         auth: sub.auth,
         label: sub.label.slice(0, 80) || 'Browser device',
         endpointHost: sub.endpointHost.slice(0, 120),
-        createdAt: iso(createdMs),
+        createdAt: sub.createdAt && Number.isFinite(parsedCreated) ? sub.createdAt : iso(createdMs),
+        ...(typeof sub.lastDeliveredAt === 'string' && sub.lastDeliveredAt
+          ? { lastDeliveredAt: sub.lastDeliveredAt }
+          : {}),
+        ...(typeof sub.lastError === 'string' && sub.lastError ? { lastError: sub.lastError.slice(0, 160) } : {}),
       };
       this.db
         .prepare(
@@ -471,6 +487,7 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
            ON CONFLICT(owner_did, endpoint_hash) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
         )
         .run(id, owner, endpointHash, this.seal(owner, id, 'push-sub', stored), createdMs, now);
+      this.emitStateChange(owner, 'notification-prefs');
       return toPublicPushSub(stored);
     });
   }
@@ -489,11 +506,14 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
       this.db
         .prepare('UPDATE background_push_subscriptions SET payload=?, updated_at=? WHERE owner_did=? AND id=?')
         .run(this.seal(owner, id, 'push-sub', next), this.now(), owner, id);
+      this.emitStateChange(owner, 'notification-prefs');
     });
   }
 
   deletePushSubscription(owner: string, id: string): boolean {
-    return this.deleteOwnedRow('background_push_subscriptions', owner, id);
+    const deleted = this.deleteOwnedRow('background_push_subscriptions', owner, id);
+    if (deleted) this.emitStateChange(owner, 'notification-prefs');
+    return deleted;
   }
 
   getNotificationPreferences(owner: string): NotificationPreferences {

@@ -110,6 +110,7 @@ export interface Status {
   ttsReady?: boolean;
   ttsDefaultVoice?: string;
   ttsVoices?: SpeechVoiceOption[];
+  keyLockerReady?: boolean;
   version?: string;
   authenticated?: boolean;
   principal?: string;

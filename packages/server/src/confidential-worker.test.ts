@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { buildKeyLockerPermissionScopes } from '@briand/shared/key-locker-scope';
+import { KeyLockerClient } from '../../key-locker/src/client.js';
+import { createKeyLockerHttpServer, listenKeyLockerServer } from '../../key-locker/src/server.js';
+import { KeyLockerService } from '../../key-locker/src/service.js';
+import { KEY_LOCKER_COOLING_OFF_SECONDS, deriveConfidentialWorkspaceId } from '../../key-locker/src/types.js';
 import {
   clearIntelPcsCollateralCache,
   fetchIntelPcsCollateralForQuote,
@@ -148,6 +154,7 @@ const TEST_MANIFEST: SignedReleaseManifest = {
 const STRICT_WORKER_KEYS: Record<WorkerToRelayMessage['type'], string[]> = {
   worker_hello: ['type', 'v', 'sessionId', 'instanceId', 'zone', 'imageBuildSha', 'pkW', 'guestTimeMs'],
   worker_attestation: ['type', 'v', 'sessionId', 'deviceId', 'pkW', 'quoteHash', 'evidence'],
+  worker_wake_attestation: ['type', 'v', 'sessionId', 'pkW', 'quoteHash', 'evidence'],
   ciphertext_frame: ['type', 'v', 'sessionId', 'deviceId', 'frame'],
   worker_status: ['type', 'v', 'sessionId', 'state', 'activeJobs', 'connectedDevices'],
   worker_drain_complete: ['type', 'v', 'sessionId'],
@@ -5483,6 +5490,1430 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     } finally {
       loopbackServer.close();
       await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  const makeNarrowWakeGrants = (prefix = 'grant-wake') =>
+    buildKeyLockerPermissionScopes([BRIAND_PRIVATE_PROTOCOL_URI]).map((scope, idx) => ({
+      recordId: `${prefix}-${idx}`,
+      encodedData: Buffer.from(JSON.stringify({ scope }), 'utf8').toString('base64url'),
+    }));
+
+  const waitUntil = async (cond: () => boolean, maxAttempts = 100, stepMs = 15): Promise<void> => {
+    for (let i = 0; i < maxAttempts && !cond(); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+  };
+
+  const makeStubQueueClient = (
+    putWakeSchedule: ConfidentialQueueClient['putWakeSchedule'] = async () => ({ ok: true }),
+  ): ConfidentialQueueClient => ({
+    putCheckpoint: async () => ({ ok: true }),
+    confirmCheckpoint: async () => ({ ok: true }),
+    putResult: async () => ({ ok: true }),
+    putError: async () => ({ ok: true }),
+    postEvent: async () => ({ ok: true }),
+    putWakeSchedule,
+  });
+
+  const startTestKeyLockerServer = async (opts?: {
+    sessionId?: string;
+    quoteSeed?: string;
+    isCoolingOffRejected?: () => boolean;
+  }) => {
+    const klSessionId = opts?.sessionId ?? 'kl-wake-test';
+    const klKeys = await generateX25519RawKeyPair();
+    const klService = new KeyLockerService({
+      zone: 'us-central1-a',
+      role: 'active',
+      nowMs: () => NOW_MS,
+      leaseDurationMs: 60_000,
+      verifier: {
+        async verify({ evidence, expectedRole, expectedChallengeB, referenceTimeSeconds }) {
+          if (evidence.role !== expectedRole) return { ok: false, code: 'ROLE_MISMATCH' };
+          if (expectedChallengeB && evidence.challengeB !== expectedChallengeB) {
+            return { ok: false, code: 'CHALLENGE_INVALID' };
+          }
+          return {
+            ok: true,
+            quoteHash: createHash('sha256').update(Buffer.from(evidence.quote, 'base64url')).digest('hex'),
+            verifiedKeyIds: ['release-key-1', 'release-key-2'],
+            rekorIntegratedTimeSeconds: opts?.isCoolingOffRejected?.()
+              ? referenceTimeSeconds - 60
+              : referenceTimeSeconds - KEY_LOCKER_COOLING_OFF_SECONDS - 60,
+            verifiedRole: expectedRole,
+            verifiedPkB: klKeys.publicKeyBase64Url,
+          };
+        },
+      },
+      revocationChecker: {
+        async check() {
+          return { revoked: false };
+        },
+      },
+    });
+    const klServer = createKeyLockerHttpServer(klService, {
+      tdxAuth: {
+        keyLockerSessionId: klSessionId,
+        keyLockerPrivateKey: klKeys.privateKey,
+        keyLockerPublicKeyBase64Url: klKeys.publicKeyBase64Url,
+        verifyWorkerAuth: {
+          async verify({ evidence, expectedRole }) {
+            return {
+              ok: true,
+              quoteHash: createHash('sha256').update(Buffer.from(evidence.quote, 'base64url')).digest('hex'),
+              verifiedRole: expectedRole,
+              verifiedPkB: klKeys.publicKeyBase64Url,
+            };
+          },
+        },
+        generateSelfEvidence: async () => ({
+          schemaVersion: 1,
+          quote: Buffer.from(opts?.quoteSeed ?? 'kl-self-quote').toString('base64url'),
+          collateral: TEST_MANIFEST as never,
+          guestTimeSeconds: NOW_SEC,
+          pkW: klKeys.publicKeyBase64Url,
+          sessionId: klSessionId,
+          role: 'key-locker',
+          manifest: TEST_MANIFEST,
+        }),
+      },
+    });
+    const klAddr = await listenKeyLockerServer(klServer);
+    return {
+      klService,
+      klServer,
+      klKeys,
+      baseUrl: `http://${klAddr.host}:${klAddr.port}`,
+      close: () => new Promise<void>(resolve => klServer.close(() => resolve())),
+    };
+  };
+
+  type TestWakeRuntimeOpts = Omit<
+    Partial<ConstructorParameters<typeof ConfidentialWorkerRuntime>[0]>,
+    'sessionId' | 'workDir'
+  > & {
+    sessionId: string;
+    workDir: string;
+    openWs?: boolean;
+    overrideUnattendedWakeDrainMs?: number;
+    track?: ConfidentialWorkerRuntime[];
+  };
+
+  const createTestWakeRuntime = async (opts: TestWakeRuntimeOpts) => {
+    const { openWs = true, overrideUnattendedWakeDrainMs, track, sessionId, workDir, ...overrides } = opts;
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId,
+      relayUrl: `wss://private-api.briand.app/v1/sessions/${sessionId}/worker`,
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      createKeyLockerClient: baseUrl => new KeyLockerClient({ baseUrl, allowLoopback: true, nowMs: () => NOW_MS }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, requireTmpfs: false, requireMetadataBlocked: false },
+      ...overrides,
+    });
+    if (overrideUnattendedWakeDrainMs !== undefined) {
+      (runtime as unknown as { unattendedWakeDrainMs: number }).unattendedWakeDrainMs = overrideUnattendedWakeDrainMs;
+    }
+    track?.push(runtime);
+    await runtime.start();
+    if (openWs) {
+      harness.open();
+      await harness.waitForSent('worker_hello');
+    }
+    return { harness, runtime };
+  };
+
+  const deliverWakeStartAndRelayReady = async (
+    harness: ReturnType<typeof makeFakeWsHarness>,
+    opts: {
+      sessionId: string;
+      workspaceId: string;
+      relayPkB: string;
+      keyLockerUrl: string;
+      workerProxyToken: string;
+      wakeReason?: 'routine' | 'memory.dream' | 'push' | 'mcp';
+      vapidSecret?: string;
+    },
+  ) => {
+    harness.deliver({
+      type: 'wake_start',
+      v: 1,
+      sessionId: opts.sessionId,
+      workspaceId: opts.workspaceId,
+      wakeReason: opts.wakeReason ?? 'routine',
+      wakeChallenge: randomSessionChallenge(),
+      relayPkB: opts.relayPkB,
+    });
+    const wakeAtt = await harness.waitForSent('worker_wake_attestation');
+    harness.deliver({
+      type: 'relay_ready',
+      v: 1,
+      sessionId: opts.sessionId,
+      workerProxyToken: opts.workerProxyToken,
+      proxyBaseUrl: 'https://private-api.briand.app',
+      maxSpendMicroUsd: 10_000_000,
+      leaseExpiresAtMs: NOW_MS + 60_000,
+      keyLockerUrl: opts.keyLockerUrl,
+      ...(opts.vapidSecret ? { vapidSecret: opts.vapidSecret } : {}),
+    });
+    return wakeAtt;
+  };
+
+  const startInteractiveWakeRuntime = async (
+    opts: TestWakeRuntimeOpts & {
+      ownerDid: string;
+      kUser: Uint8Array;
+      keyId: string;
+      deviceId: string;
+      delegateUri: string;
+      requestId: string;
+      relayReady?: { workerProxyToken: string; keyLockerUrl: string };
+    },
+  ) => {
+    const { ownerDid, kUser, keyId, deviceId, delegateUri, requestId, relayReady, ...rtOpts } = opts;
+    const { harness, runtime } = await createTestWakeRuntime(rtOpts);
+    if (relayReady) {
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: opts.sessionId,
+        workerProxyToken: relayReady.workerProxyToken,
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 10_000_000,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+        keyLockerUrl: relayReady.keyLockerUrl,
+      });
+    }
+    const browser = await performBrowserHandshake(harness, opts.sessionId, deviceId, true);
+    const sealEnv = await sealWorkerCredentials(browser.binding, browser.binding.pkW, {
+      ownerDid,
+      grantGeneration: 1,
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+      delegatedDwnSession: { delegatePortableDid: { uri: delegateUri } },
+      kUser: encodeBase64Url(kUser),
+      keyId,
+      peerTimeSeconds: NOW_SEC,
+    });
+    harness.deliver({
+      type: 'ciphertext_frame',
+      v: 1,
+      sessionId: opts.sessionId,
+      deviceId,
+      frame: await browser.channel.sealFrame('session.seal', { requestId, envelope: sealEnv }),
+    });
+    await harness.waitForSent('ciphertext_frame', 1);
+    return { harness, runtime, browser };
+  };
+
+  const sealDirectWakeBundle = async (
+    runtime: ConfidentialWorkerRuntime,
+    opts: {
+      sessionId: string;
+      ownerDid: string;
+      kUser: Uint8Array;
+      keyId: string;
+      klPkB: string;
+      delegateUri: string;
+      leaseId: string;
+      quoteHashFill: string;
+      narrowGrants: ReturnType<typeof makeNarrowWakeGrants>;
+    },
+  ) => {
+    const pkW = (runtime as unknown as { workerKeys: { publicKeyBase64Url: string } }).workerKeys.publicKeyBase64Url;
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: opts.sessionId,
+      quoteHash: opts.quoteHashFill.repeat(32),
+      challengeB: randomSessionChallenge(),
+      pkB: opts.klPkB,
+      pkW,
+      role: 'key-locker',
+      peerRole: 'worker',
+    };
+    return sealWorkerCredentials(binding, pkW, {
+      ownerDid: opts.ownerDid,
+      grantGeneration: 1,
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+      delegatedDwnSession: {
+        delegatePortableDid: { uri: opts.delegateUri },
+        delegateGrants: opts.narrowGrants,
+      },
+      kUser: encodeBase64Url(opts.kUser),
+      keyId: opts.keyId,
+      peerTimeSeconds: NOW_SEC,
+      wake: {
+        reason: 'routine',
+        leaseId: opts.leaseId,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+        keyLockerEpoch: 1,
+      },
+    });
+  };
+
+  const sendDeviceJoin = async (
+    harness: ReturnType<typeof makeFakeWsHarness>,
+    opts: {
+      sessionId: string;
+      deviceId: string;
+      requestId: string;
+      ownerDid: string;
+      delegateDid: string;
+      kUser: Uint8Array;
+      keyId: string;
+    },
+  ) => {
+    const dev = await performBrowserHandshake(harness, opts.sessionId, opts.deviceId, false);
+    const kUserProof = await computeDeviceJoinKUserProof(opts.kUser, {
+      sessionId: opts.sessionId,
+      deviceId: opts.deviceId,
+      challengeB: dev.binding.challengeB,
+      pkB: dev.binding.pkB,
+      pkW: dev.binding.pkW,
+      delegateDid: opts.delegateDid,
+    });
+    const prevFrames = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+    harness.deliver({
+      type: 'ciphertext_frame',
+      v: 1,
+      sessionId: opts.sessionId,
+      deviceId: opts.deviceId,
+      frame: await dev.channel.sealFrame('device_join', {
+        requestId: opts.requestId,
+        ownerDid: opts.ownerDid,
+        delegateDid: opts.delegateDid,
+        keyId: opts.keyId,
+        kUserProof,
+        peerTimeSeconds: NOW_SEC,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: opts.delegateDid } },
+      }),
+    });
+    const replyFrame = await harness.waitForSent('ciphertext_frame', prevFrames + 1);
+    const opened = await dev.channel.openFrame((replyFrame as { frame: any }).frame);
+    return { dev, replyFrame, opened };
+  };
+
+  const upsertTestRoutineSchedule = (
+    runtime: ConfidentialWorkerRuntime,
+    opts: {
+      id: string;
+      ownerDid: string;
+      title: string;
+      nextRunAt: number;
+      routineId: string;
+      enabled?: boolean;
+    },
+  ) => {
+    runtime.getWorkspace()!.coordinator.jobs.upsertSchedule({
+      id: opts.id,
+      ownerDid: opts.ownerDid,
+      kind: 'routine.run',
+      title: opts.title,
+      intervalMs: 3_600_000,
+      nextRunAt: opts.nextRunAt,
+      enabled: opts.enabled ?? true,
+      input: { routineId: opts.routineId },
+    });
+  };
+
+  it('completes browserless wake_start -> worker_wake_attestation -> Key Locker unwrap -> lease-deadline file -> wake schedule sync -> clean drain', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-e2e-'));
+    const deadlineFile = join(workDir, 'lease-deadline');
+    const ownerDid = 'did:dht:unattendedwake01';
+    const workspaceId = deriveConfidentialWorkspaceId(ownerDid);
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const relayKeys = await generateX25519RawKeyPair();
+    const kl = await startTestKeyLockerServer({ sessionId: 'kl-wake-test' });
+    await kl.klService.putBundle(
+      {
+        ownerDid,
+        keyId,
+        kUser: encodeBase64Url(kUser),
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:kl-dedicated-wake' },
+          delegateGrants: makeNarrowWakeGrants('grant-wake'),
+          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        },
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        grantGeneration: 1,
+        issuedAt: NOW_MS - 1_000,
+        expiresAt: NOW_MS + 3_600_000,
+        permittedWakeReasons: ['routine', 'memory.dream'],
+      },
+      { interactiveDelegateDid: 'did:jwk:interactive-browser-tab' },
+    );
+
+    const wakeSchedulesPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+    const audits: AuditEvent[] = [];
+    const runtimes: ConfidentialWorkerRuntime[] = [];
+
+    try {
+      const { harness, runtime } = await createTestWakeRuntime({
+        sessionId: 'sess-wake-e2e-01',
+        workDir,
+        leaseDeadlineFilePath: deadlineFile,
+        queueClient: makeStubQueueClient(async payload => {
+          wakeSchedulesPublished.push(payload);
+          return { ok: true };
+        }),
+        unattendedWakeDrainMs: 15_000,
+        onAudit: ev => audits.push(ev),
+        track: runtimes,
+      });
+
+      // 1. Relay sends wake_start with opaque workspaceId only (zero ownerDid!) -> worker attests -> relay_ready carries keyLockerUrl + vapidSecret
+      const wakeAtt = await deliverWakeStartAndRelayReady(harness, {
+        sessionId: 'sess-wake-e2e-01',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_wake_test_token_0123456789abcdef',
+        vapidSecret: 'test-vapid-secret-for-confidential-worker-0123456789',
+      });
+      assertExactWorkerEnvelope(wakeAtt);
+      assert.equal(wakeAtt.sessionId, 'sess-wake-e2e-01');
+      assert.ok(wakeAtt.quoteHash.length === 64);
+
+      // 2. Wait until worker unwraps credentials from Key Locker and becomes active
+      await waitUntil(() => Boolean(runtime.getOwnerDid()), 333);
+      assert.equal(runtime.getOwnerDid(), ownerDid);
+      assert.ok(runtime.getWebPush(), 'WebPushService should initialize from relay_ready.vapidSecret');
+      assert.ok(existsSync(deadlineFile), 'OS lease-watchdog deadline file must be written on wake grant');
+      const deadlineSec = Number(readFileSync(deadlineFile, 'utf8').trim());
+      assert.equal(deadlineSec, Math.floor((NOW_MS + 60_000 - 2_000) / 1000));
+      assert.ok(wakeSchedulesPublished.length >= 1, 'initial wake schedule sync should publish to relay');
+      assert.ok(kl.klService.getActiveLease(ownerDid), 'Key Locker must hold active fencing lease');
+
+      // 3. Clean shutdown releases Key Locker lease and unlinks deadline file
+      await runtime.initiateShutdown('unattended_wake_drained');
+      assert.equal(kl.klService.getActiveLease(ownerDid), undefined, 'lease must be released on clean drain');
+      assert.equal(existsSync(deadlineFile), false, 'lease-deadline file must be removed on shutdown');
+      assert.ok(audits.some(a => a.event === 'wake_started'));
+      assert.ok(audits.some(a => a.event === 'credentials_unsealed'));
+    } finally {
+      for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
+      await kl.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps OS lease-deadline armed and skips DWN/relay writes on lease_expiring, and releases Key Locker lease cleanly on interactive device_join takeover', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-takeover-'));
+    const deadlineFileA = join(workDir, 'lease-deadline-a');
+    const deadlineFileB = join(workDir, 'lease-deadline-b');
+    const ownerDid = 'did:dht:takeover01';
+    const workspaceId = deriveConfidentialWorkspaceId(ownerDid);
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const relayKeys = await generateX25519RawKeyPair();
+    const narrowGrants = makeNarrowWakeGrants('grant-takeover');
+    const kl = await startTestKeyLockerServer({ sessionId: 'kl-takeover-test', quoteSeed: 'kl-quote-takeover' });
+    await kl.klService.putBundle(
+      {
+        ownerDid,
+        keyId,
+        kUser: encodeBase64Url(kUser),
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:kl-takeover-wake' },
+          delegateGrants: narrowGrants,
+          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        },
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        grantGeneration: 1,
+        issuedAt: NOW_MS - 1_000,
+        expiresAt: NOW_MS + 3_600_000,
+        permittedWakeReasons: ['routine'],
+      },
+      { interactiveDelegateDid: 'did:jwk:interactive-takeover-tab' },
+    );
+    const runtimes: ConfidentialWorkerRuntime[] = [];
+
+    try {
+      // Part 1: Interactive `device_join` takeover releases Key Locker lease & removes deadline file,
+      // so a subsequent Key Locker purge does NOT terminate the interactive workspace.
+      const { harness: harnessA, runtime: rtA } = await createTestWakeRuntime({
+        sessionId: 'sess-takeover-a',
+        workDir: join(workDir, 'a'),
+        leaseDeadlineFilePath: deadlineFileA,
+        dwnBackend: makeMockDwn({
+          async refreshSession(creds) {
+            return { modules: creds.allowedProtocols };
+          },
+        }),
+        leaseRenewIntervalMs: 40,
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessA, {
+        sessionId: 'sess-takeover-a',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_takeover_token_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(rtA.getOwnerDid() && existsSync(deadlineFileA)));
+      assert.equal(rtA.getOwnerDid(), ownerDid);
+      assert.ok(kl.klService.getActiveLease(ownerDid));
+      assert.equal(existsSync(deadlineFileA), true);
+
+      // Browser joins via `device_join` with its own interactive delegated session -> upgrades & releases wake lease!
+      await sendDeviceJoin(harnessA, {
+        sessionId: 'sess-takeover-a',
+        deviceId: 'dv_takeover_1',
+        requestId: 'join-1',
+        ownerDid,
+        delegateDid: 'did:jwk:interactive-takeover-tab',
+        kUser,
+        keyId,
+      });
+      assert.equal(kl.klService.getActiveLease(ownerDid), undefined, 'device_join takeover must release wake lease');
+      assert.equal(existsSync(deadlineFileA), false, 'lease-deadline file must be removed once wake lease released');
+      await kl.klService.purgeOwner(ownerDid, { shredNow: true });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(rtA.isShuttingDown(), false, 'purging Key Locker after interactive takeover must not kill session');
+      await rtA.initiateShutdown('explicit_stop');
+
+      // Part 2: Fenced `lease_expiring` shutdown skips putWakeSchedule & releaseLease and leaves lease-deadline intact.
+      await kl.klService.putBundle(
+        {
+          ownerDid,
+          keyId,
+          kUser: encodeBase64Url(kUser),
+          delegatedDwnSession: {
+            delegatePortableDid: { uri: 'did:jwk:kl-fenced-wake' },
+            delegateGrants: narrowGrants,
+            scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          grantGeneration: 2,
+          issuedAt: NOW_MS - 1_000,
+          expiresAt: NOW_MS + 3_600_000,
+          permittedWakeReasons: ['routine'],
+        },
+        { interactiveDelegateDid: 'did:jwk:interactive-takeover-tab' },
+      );
+      let wakePuts = 0;
+      const { harness: harnessB, runtime: rtB } = await createTestWakeRuntime({
+        sessionId: 'sess-takeover-b',
+        workDir: join(workDir, 'b'),
+        leaseDeadlineFilePath: deadlineFileB,
+        queueClient: makeStubQueueClient(async () => {
+          wakePuts += 1;
+          return { ok: true };
+        }),
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessB, {
+        sessionId: 'sess-takeover-b',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_fenced_token_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(rtB.getOwnerDid() && existsSync(deadlineFileB)));
+      assert.equal(existsSync(deadlineFileB), true);
+      const putsBeforeFenced = wakePuts;
+      await rtB.initiateShutdown('lease_expiring');
+      assert.equal(wakePuts, putsBeforeFenced, 'fenced lease_expiring shutdown must not publish wake schedule');
+      assert.ok(kl.klService.getActiveLease(ownerDid), 'lease_expiring shutdown must not release fencing lease');
+      assert.equal(existsSync(deadlineFileB), true, 'lease_expiring shutdown must leave OS lease-deadline armed');
+
+      // Part 3: Stale in-flight renewLease resolving AFTER interactive takeover must neither kill
+      // the interactive VM nor re-write /run/briand-worker/lease-deadline; and device_join refresh
+      // errors return join_rejected cleanly instead of hanging.
+      let resolveStaleRenew!: (res: { ok: boolean; leaseExpiresAtMs?: number; reason?: string }) => void;
+      let renewStarted!: () => void;
+      const renewStartedPromise = new Promise<void>(resolve => {
+        renewStarted = resolve;
+      });
+      const deadlineFileC = join(workDir, 'lease-deadline-c');
+      let failNextRefresh = true;
+      const { harness: harnessC, runtime: rtC } = await createTestWakeRuntime({
+        sessionId: 'sess-takeover-c',
+        workDir: join(workDir, 'c'),
+        leaseDeadlineFilePath: deadlineFileC,
+        dwnBackend: makeMockDwn({
+          async refreshSession(creds) {
+            if (failNextRefresh) {
+              failNextRefresh = false;
+              throw new Error('transient refresh failure');
+            }
+            return { modules: creds.allowedProtocols };
+          },
+        }),
+        leaseClient: {
+          async renewLease() {
+            renewStarted();
+            return new Promise(resolve => {
+              resolveStaleRenew = resolve;
+            });
+          },
+          async releaseLease() {},
+        },
+        leaseRenewIntervalMs: 25,
+        track: runtimes,
+      });
+      const klKeysC = await generateX25519RawKeyPair();
+      const wakeBundleC = await sealDirectWakeBundle(rtC, {
+        sessionId: 'sess-takeover-c',
+        ownerDid,
+        kUser,
+        keyId,
+        klPkB: klKeysC.publicKeyBase64Url,
+        delegateUri: 'did:jwk:kl-stale-renew',
+        leaseId: 'lease-stale-1',
+        quoteHashFill: 'ab',
+        narrowGrants,
+      });
+      await rtC.activateFromWakeGrant({ sealedBundle: wakeBundleC });
+      await renewStartedPromise;
+      assert.equal(existsSync(deadlineFileC), true);
+
+      // First device_join fails refreshSession -> sends join_rejected instead of hanging.
+      const failJoin = await sendDeviceJoin(harnessC, {
+        sessionId: 'sess-takeover-c',
+        deviceId: 'dv_fail_join',
+        requestId: 'join-fail-1',
+        ownerDid,
+        delegateDid: 'did:jwk:interactive-c1',
+        kUser,
+        keyId,
+      });
+      assert.equal(failJoin.opened.type, 'join_rejected');
+
+      // Second device_join succeeds while renewLease is STILL in flight -> disarms lease-deadline immediately.
+      await sendDeviceJoin(harnessC, {
+        sessionId: 'sess-takeover-c',
+        deviceId: 'dv_ok_join',
+        requestId: 'join-ok-1',
+        ownerDid,
+        delegateDid: 'did:jwk:interactive-c2',
+        kUser,
+        keyId,
+      });
+      assert.equal(existsSync(deadlineFileC), false);
+
+      // Now resolve the stale in-flight renewLease -> must NOT re-write deadlineFileC or shut down rtC!
+      resolveStaleRenew({ ok: true, leaseExpiresAtMs: NOW_MS + 120_000 });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      assert.equal(rtC.isShuttingDown(), false);
+      assert.equal(existsSync(deadlineFileC), false);
+      await rtC.initiateShutdown('explicit_stop');
+    } finally {
+      for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
+      await kl.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-drains unattended wakes with nothing to run or failed hydration, gates wake schedules on enrollment, and clears schedules only on terminal wake errors', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-fixes-'));
+    const ownerDid = 'did:dht:alice-wake-fixes-01';
+    const workspaceId = `ws_${sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`)).slice(0, 32)}`;
+    const kUser = new Uint8Array(32).fill(0x5b);
+    const keyId = await deriveUserKeyId(kUser);
+    const relayKeys = await generateX25519RawKeyPair();
+    const narrowGrants = makeNarrowWakeGrants('grant-fixes');
+
+    let coolingOffReject = false;
+    const kl = await startTestKeyLockerServer({
+      sessionId: 'kl-wake-fixes-test',
+      quoteSeed: 'kl-fixes-quote',
+      isCoolingOffRejected: () => coolingOffReject,
+    });
+    const recordWakeClient = (published: Array<{ nextWakeAtMs: number | null; wakeReason?: string }>) =>
+      makeStubQueueClient(async payload => {
+        published.push({
+          nextWakeAtMs: payload.nextWakeAtMs,
+          ...(payload.wakeReason ? { wakeReason: payload.wakeReason } : {}),
+        });
+        return { ok: true };
+      });
+    const runtimes: ConfidentialWorkerRuntime[] = [];
+
+    try {
+      // 1. Unattended wake with BUNDLE_NOT_FOUND clears relay wake schedule immediately and shuts down.
+      const terminalPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+      let terminalPoweroff: ShutdownReason | undefined;
+      const { harness: harnessTerm } = await createTestWakeRuntime({
+        sessionId: 'sess-wake-term-01',
+        workDir: join(workDir, 'term'),
+        queueClient: recordWakeClient(terminalPublished),
+        poweroff: async reason => {
+          terminalPoweroff = reason;
+        },
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessTerm, {
+        sessionId: 'sess-wake-term-01',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_term_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(terminalPoweroff));
+      assert.equal(terminalPoweroff, 'unattended_wake_drained');
+      assert.deepEqual(terminalPublished, [{ nextWakeAtMs: null }]);
+
+      // 2. Interactive unenrolled owner with enabled routine does NOT publish wake schedules;
+      // enrolling publishes it, and purging clears it with { nextWakeAtMs: null }.
+      const enrollPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+      const { runtime: rtInt } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-int-01',
+        workDir: join(workDir, 'int'),
+        queueClient: recordWakeClient(enrollPublished),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_int_1',
+        delegateUri: 'did:jwk:interactive-enroll-tab',
+        requestId: 'seal-1',
+        relayReady: { workerProxyToken: 'wpt_int_0123456789abcdef', keyLockerUrl: kl.baseUrl },
+        track: runtimes,
+      });
+      // Add an enabled future routine while owner is NOT enrolled in Key Locker.
+      const futureWakeMs = NOW_MS + 3_600_000;
+      upsertTestRoutineSchedule(rtInt, {
+        id: 'sched-wake-gate-1',
+        ownerDid,
+        title: 'Daily digest',
+        nextRunAt: futureWakeMs,
+        routineId: 'routine-1',
+      });
+      await new Promise(resolve => setTimeout(resolve, 120));
+      assert.equal(enrollPublished.length, 0, 'unenrolled owner must not publish wake schedule');
+
+      // Enrollment publishes the routine's nextWakeAtMs immediately.
+      rtInt.setKeyLockerEnrolled(true);
+      await waitUntil(() => enrollPublished.length > 0, 50);
+      assert.deepEqual(enrollPublished, [{ nextWakeAtMs: futureWakeMs, wakeReason: 'routine' }]);
+
+      // Purge / opt-out clears the relay schedule with { nextWakeAtMs: null }.
+      rtInt.setKeyLockerEnrolled(false, { clearIfUnenrolled: true });
+      await waitUntil(() => enrollPublished.length >= 2, 50);
+      assert.deepEqual(enrollPublished[1], { nextWakeAtMs: null });
+      await rtInt.initiateShutdown('explicit_stop');
+      assert.equal(enrollPublished.length, 2, 'clean shutdown while unenrolled must not re-publish');
+
+      // 3. Enroll owner, then verify COOLING_OFF_PERIOD_NOT_ELAPSED does NOT clear relay wake schedule.
+      await kl.klService.putBundle(
+        {
+          ownerDid,
+          keyId,
+          kUser: encodeBase64Url(kUser),
+          delegatedDwnSession: {
+            delegatePortableDid: { uri: 'did:jwk:kl-fixes-wake' },
+            delegateGrants: narrowGrants,
+            scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          grantGeneration: 1,
+          issuedAt: NOW_MS - 1_000,
+          expiresAt: NOW_MS + 3_600_000,
+          permittedWakeReasons: ['routine', 'memory.dream'],
+        },
+        { interactiveDelegateDid: 'did:jwk:interactive-enroll-tab' },
+      );
+      coolingOffReject = true;
+      const coolPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+      let coolPoweroff: ShutdownReason | undefined;
+      const { harness: harnessCool } = await createTestWakeRuntime({
+        sessionId: 'sess-wake-cool-01',
+        workDir: join(workDir, 'cool'),
+        queueClient: recordWakeClient(coolPublished),
+        poweroff: async reason => {
+          coolPoweroff = reason;
+        },
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessCool, {
+        sessionId: 'sess-wake-cool-01',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_cool_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(coolPoweroff));
+      assert.equal(coolPoweroff, 'unattended_wake_drained');
+      assert.equal(coolPublished.length, 0, 'COOLING_OFF_PERIOD_NOT_ELAPSED must leave relay retry schedule intact');
+      coolingOffReject = false;
+
+      // 4. Unattended wake with NO due work automatically arms idleTimer after bindingInFlight clears
+      // and calls poweroff('unattended_wake_drained') without any manual initiateShutdown call!
+      let autoDrainReason: ShutdownReason | undefined;
+      const { harness: harnessDrain } = await createTestWakeRuntime({
+        sessionId: 'sess-wake-autodrain-01',
+        workDir: join(workDir, 'autodrain'),
+        queueClient: recordWakeClient([]),
+        overrideUnattendedWakeDrainMs: 60,
+        poweroff: async reason => {
+          autoDrainReason = reason;
+        },
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessDrain, {
+        sessionId: 'sess-wake-autodrain-01',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_drain_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(autoDrainReason), 100, 20);
+      assert.equal(autoDrainReason, 'unattended_wake_drained', 'empty wake must auto-drain on idleTimer');
+      assert.equal(kl.klService.getActiveLease(ownerDid), undefined, 'auto-drain must release Key Locker lease');
+
+      // 5. Unattended wake whose DWN state hydration fails STILL auto-drains AND skips putWakeSchedule
+      // so Cloudflare's fallback retry remains armed.
+      const hydrateFailPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+      let hydrateFailReason: ShutdownReason | undefined;
+      const { harness: harnessHyd } = await createTestWakeRuntime({
+        sessionId: 'sess-wake-hydfail-01',
+        workDir: join(workDir, 'hydfail'),
+        dwnBackend: makeMockDwn({
+          async execute() {
+            throw new Error('DWN_UNAVAILABLE');
+          },
+        }),
+        stateSyncHydrateRetryDelaysMs: [5],
+        queueClient: recordWakeClient(hydrateFailPublished),
+        overrideUnattendedWakeDrainMs: 60,
+        poweroff: async reason => {
+          hydrateFailReason = reason;
+        },
+        track: runtimes,
+      });
+      await deliverWakeStartAndRelayReady(harnessHyd, {
+        sessionId: 'sess-wake-hydfail-01',
+        workspaceId,
+        relayPkB: relayKeys.publicKeyBase64Url,
+        keyLockerUrl: kl.baseUrl,
+        workerProxyToken: 'wpt_hydfail_0123456789abcdef',
+      });
+      await waitUntil(() => Boolean(hydrateFailReason), 100, 20);
+      assert.equal(hydrateFailReason, 'unattended_wake_drained', 'hydrate-failed wake must still auto-drain');
+      assert.equal(hydrateFailPublished.length, 0, 'hydrate-failed wake must not clobber relay fallback schedule');
+
+      // 6. Routine added while Key Locker is transiently down: shutdown retries the enrollment
+      // check once Key Locker recovers and publishes the routine's wake schedule.
+      let klDown = true;
+      const outagePublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
+      const { runtime: rtOutage } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-outage-01',
+        workDir: join(workDir, 'outage'),
+        queueClient: recordWakeClient(outagePublished),
+        createKeyLockerClient: baseUrl =>
+          new KeyLockerClient({
+            baseUrl,
+            allowLoopback: true,
+            nowMs: () => NOW_MS,
+            fetchImpl: async (url, init) => {
+              if (klDown) throw new Error('ECONNREFUSED');
+              return fetch(url, init);
+            },
+          }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_outage_1',
+        delegateUri: 'did:jwk:interactive-outage-tab',
+        requestId: 'seal-outage-1',
+        relayReady: { workerProxyToken: 'wpt_outage_0123456789abcdef', keyLockerUrl: kl.baseUrl },
+        track: runtimes,
+      });
+      const outageWakeMs = NOW_MS + 7_200_000;
+      upsertTestRoutineSchedule(rtOutage, {
+        id: 'sched-outage-1',
+        ownerDid,
+        title: 'Outage test routine',
+        nextRunAt: outageWakeMs,
+        routineId: 'routine-outage-1',
+      });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(outagePublished.length, 0, 'unreachable Key Locker must skip publishing without clobbering');
+
+      // Key Locker recovers before tab closes -> shutdown retries enrollment check & publishes schedule!
+      klDown = false;
+      await rtOutage.initiateShutdown('tabs_closed_drained');
+      assert.deepEqual(outagePublished, [{ nextWakeAtMs: outageWakeMs, wakeReason: 'routine' }]);
+    } finally {
+      for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
+      await kl.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on unwritable OS lease-deadline file, serializes wake schedule shutdown flush, and persists push delivery history', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-hardening-'));
+    const ownerDid = 'did:dht:alice-hardening-01';
+    const kUser = new Uint8Array(32).fill(0x6c);
+    const keyId = await deriveUserKeyId(kUser);
+    const klKeys = await generateX25519RawKeyPair();
+    const narrowGrants = makeNarrowWakeGrants('grant-hardening');
+    const runtimes: ConfidentialWorkerRuntime[] = [];
+
+    try {
+      // 1. Unwritable initial leaseDeadlineFilePath fails closed BEFORE starting jobs.
+      const { runtime: rtFail } = await createTestWakeRuntime({
+        sessionId: 'sess-wd-fail-01',
+        workDir: join(workDir, 'wd-fail'),
+        leaseDeadlineFilePath: join(workDir, 'nonexistent-parent-dir', 'lease-deadline'),
+        openWs: false,
+        track: runtimes,
+      });
+      const failBundle = await sealDirectWakeBundle(rtFail, {
+        sessionId: 'sess-wd-fail-01',
+        ownerDid,
+        kUser,
+        keyId,
+        klPkB: klKeys.publicKeyBase64Url,
+        delegateUri: 'did:jwk:kl-wd-fail',
+        leaseId: 'lease-wd-fail-1',
+        quoteHashFill: 'cc',
+        narrowGrants,
+      });
+      await assert.rejects(() => rtFail.activateFromWakeGrant({ sealedBundle: failBundle }), {
+        code: 'LEASE_WATCHDOG_ARM_FAILED',
+      });
+      await rtFail.initiateShutdown('explicit_stop');
+
+      // 2. Renewal write failure preserves the last confirmed deadline (does not advance JS timer past OS deadline).
+      const renewDir = join(workDir, 'wd-renew');
+      const renewDeadline = join(renewDir, 'lease-deadline');
+      const renewAudits: AuditEvent[] = [];
+      let renewCalls = 0;
+      const { runtime: rtRenew } = await createTestWakeRuntime({
+        sessionId: 'sess-wd-renew-01',
+        workDir: renewDir,
+        leaseDeadlineFilePath: renewDeadline,
+        leaseClient: {
+          async renewLease() {
+            renewCalls += 1;
+            return { ok: true, leaseExpiresAtMs: NOW_MS + 180_000 };
+          },
+          async releaseLease() {},
+        },
+        leaseRenewIntervalMs: 30,
+        onAudit: ev => renewAudits.push(ev),
+        openWs: false,
+        track: runtimes,
+      });
+      const renewBundle = await sealDirectWakeBundle(rtRenew, {
+        sessionId: 'sess-wd-renew-01',
+        ownerDid,
+        kUser,
+        keyId,
+        klPkB: klKeys.publicKeyBase64Url,
+        delegateUri: 'did:jwk:kl-wd-renew',
+        leaseId: 'lease-wd-renew-1',
+        quoteHashFill: 'dd',
+        narrowGrants,
+      });
+      await rtRenew.activateFromWakeGrant({ sealedBundle: renewBundle });
+      const initialSec = Number(readFileSync(renewDeadline, 'utf8').trim());
+      // Replace target with a directory so renameSync fails on renewal write.
+      await rm(renewDeadline, { force: true });
+      await mkdir(renewDeadline);
+      await waitUntil(() => renewCalls > 0, 40);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      assert.ok(renewAudits.some(a => a.event === 'lease_renew_error' && a.code === 'LEASE_WATCHDOG_WRITE_FAILED'));
+      assert.equal(
+        (rtRenew as unknown as { leaseExpiresAtMs?: number }).leaseExpiresAtMs,
+        NOW_MS + 60_000,
+        'failed renewal file write must preserve last confirmed leaseExpiresAtMs',
+      );
+      assert.equal(initialSec, Math.floor((NOW_MS + 60_000 - 2_000) / 1000));
+      await rm(renewDeadline, { recursive: true, force: true });
+      await rtRenew.initiateShutdown('explicit_stop');
+
+      // 3. Single serialized wake publisher: delayed initial PUT + cancel + shutdown arrives in exact order,
+      //    and non-ok PUT does NOT advance lastPublishedWakeKey.
+      const deliveredWakeOrder: Array<number | null> = [];
+      let releaseFirstPut!: () => void;
+      let firstPutStarted!: () => void;
+      const firstPutStartedPromise = new Promise<void>(resolve => {
+        firstPutStarted = resolve;
+      });
+      let putSeq = 0;
+      const { runtime: rtSer } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-ser-01',
+        workDir: join(workDir, 'wake-ser'),
+        queueClient: makeStubQueueClient(async payload => {
+          putSeq += 1;
+          if (putSeq === 1) {
+            firstPutStarted();
+            await new Promise<void>(resolve => {
+              releaseFirstPut = resolve;
+            });
+          }
+          deliveredWakeOrder.push(payload.nextWakeAtMs);
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_ser_1',
+        delegateUri: 'did:jwk:ser-tab',
+        requestId: 'seal-ser-1',
+        track: runtimes,
+      });
+      const schedTime = NOW_MS + 3_600_000;
+      upsertTestRoutineSchedule(rtSer, {
+        id: 'sched-ser-1',
+        ownerDid,
+        title: 'Serialized routine',
+        nextRunAt: schedTime,
+        routineId: 'r-ser',
+      });
+      rtSer.setKeyLockerEnrolled(true);
+      await firstPutStartedPromise;
+      // Disable schedule and initiate shutdown while first PUT is still in flight.
+      upsertTestRoutineSchedule(rtSer, {
+        id: 'sched-ser-1',
+        ownerDid,
+        title: 'Serialized routine',
+        nextRunAt: schedTime,
+        routineId: 'r-ser',
+        enabled: false,
+      });
+      const shutdownPromise = rtSer.initiateShutdown('explicit_stop');
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(deliveredWakeOrder.length, 0, 'shutdown must wait for in-flight wake PUT instead of racing');
+      releaseFirstPut();
+      await shutdownPromise;
+      assert.deepEqual(deliveredWakeOrder, [schedTime, null], 'cancellation must arrive strictly after stale PUT');
+
+      // 3b. Reverse sequence (delayed initial empty PUT -> add routine -> explicit shutdown) delivers [null, newSched]
+      //     with strictly increasing clientSeq so the relay rejects stale reordered writes after client timeouts!
+      const reverseOrder: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      let releaseEmptyPut!: () => void;
+      let emptyPutStarted!: () => void;
+      const emptyPutStartedPromise = new Promise<void>(resolve => {
+        emptyPutStarted = resolve;
+      });
+      let revSeq = 0;
+      const { runtime: rtRev } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-rev-01',
+        workDir: join(workDir, 'wake-rev'),
+        queueClient: makeStubQueueClient(async payload => {
+          revSeq += 1;
+          if (revSeq === 1) {
+            emptyPutStarted();
+            await new Promise<void>(resolve => {
+              releaseEmptyPut = resolve;
+            });
+          }
+          reverseOrder.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_rev_1',
+        delegateUri: 'did:jwk:rev-tab',
+        requestId: 'seal-rev-1',
+        track: runtimes,
+      });
+      // Start with empty schedule (triggers PUT #1 for null) while enrolled.
+      rtRev.setKeyLockerEnrolled(true);
+      await emptyPutStartedPromise;
+      const newRoutineWakeMs = NOW_MS + 9_000_000;
+      upsertTestRoutineSchedule(rtRev, {
+        id: 'sched-rev-1',
+        ownerDid,
+        title: 'Delayed clear then new routine',
+        nextRunAt: newRoutineWakeMs,
+        routineId: 'r-rev',
+      });
+      const revShutdown = rtRev.initiateShutdown('explicit_stop');
+      await new Promise(resolve => setTimeout(resolve, 25));
+      releaseEmptyPut();
+      await revShutdown;
+      assert.deepEqual(
+        reverseOrder,
+        [
+          { nextWakeAtMs: null, clientSeq: 1 },
+          { nextWakeAtMs: newRoutineWakeMs, clientSeq: 2 },
+        ],
+        'new routine wake alarm must carry strictly higher clientSeq after delayed clear',
+      );
+
+      // 3c. Stalled PUT exceeding wakeFlushTimeoutMs emits WAKE_SCHEDULE_FLUSH_FAILED audit warning.
+      const timeoutAudits: AuditEvent[] = [];
+      let releaseStalledPut!: () => void;
+      let stalledPutStarted!: () => void;
+      const stalledPutStartedPromise = new Promise<void>(resolve => {
+        stalledPutStarted = resolve;
+      });
+      const { runtime: rtTimeout } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-timeout-01',
+        workDir: join(workDir, 'wake-timeout'),
+        wakeFlushTimeoutMs: 60,
+        onAudit: ev => timeoutAudits.push(ev),
+        queueClient: makeStubQueueClient(async () => {
+          stalledPutStarted();
+          await new Promise<void>(resolve => {
+            releaseStalledPut = resolve;
+          });
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_to_1',
+        delegateUri: 'did:jwk:to-tab',
+        requestId: 'seal-to-1',
+        track: runtimes,
+      });
+      rtTimeout.setKeyLockerEnrolled(true);
+      await stalledPutStartedPromise;
+      await rtTimeout.initiateShutdown('explicit_stop');
+      releaseStalledPut();
+      assert.ok(
+        timeoutAudits.some(a => a.event === 'state_sync_warning' && a.code === 'WAKE_SCHEDULE_FLUSH_FAILED'),
+        'timed-out shutdown wake flush must surface WAKE_SCHEDULE_FLUSH_FAILED',
+      );
+
+      // 3d. Lost relay response after server commit MUST invalidate lastPublishedWakeKey so restoring
+      //     the original alarm (or cancelling back to empty) still sends a fresh correcting clientSeq!
+      const lostRespWrites: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      let dropNextWakeResponse = false;
+      const { runtime: rtLost } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-wake-lost-01',
+        workDir: join(workDir, 'wake-lost'),
+        queueClient: makeStubQueueClient(async payload => {
+          // Simulate server committing the write, then losing the HTTP response before reaching worker.
+          lostRespWrites.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          if (dropNextWakeResponse) {
+            dropNextWakeResponse = false;
+            throw new Error('Simulated dropped response after relay commit');
+          }
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_lost_1',
+        delegateUri: 'did:jwk:lost-tab',
+        requestId: 'seal-lost-1',
+        track: runtimes,
+      });
+      const alarmT1 = NOW_MS + 4_800_000;
+      const setLostSchedule = (enabled: boolean) =>
+        upsertTestRoutineSchedule(rtLost, {
+          id: 'sched-lost-1',
+          ownerDid,
+          title: 'Lost response routine',
+          nextRunAt: alarmT1,
+          routineId: 'r-lost',
+          enabled,
+        });
+      setLostSchedule(true);
+      rtLost.setKeyLockerEnrolled(true);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(lostRespWrites, [{ nextWakeAtMs: alarmT1, clientSeq: 1 }]);
+
+      // Direction 1: Clear commits on relay, response drops -> restore alarmT1 -> MUST send clientSeq=3!
+      dropNextWakeResponse = true;
+      setLostSchedule(false);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      setLostSchedule(true);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(lostRespWrites, [
+        { nextWakeAtMs: alarmT1, clientSeq: 1 },
+        { nextWakeAtMs: null, clientSeq: 2 },
+        { nextWakeAtMs: alarmT1, clientSeq: 3 },
+      ]);
+
+      // Direction 2: Start from acknowledged clear -> arm commits, response drops -> cancel -> shutdown MUST send clear (seq=6)!
+      setLostSchedule(false);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      dropNextWakeResponse = true;
+      setLostSchedule(true);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      setLostSchedule(false);
+      await rtLost.initiateShutdown('explicit_stop');
+      assert.deepEqual(lostRespWrites.slice(-3), [
+        { nextWakeAtMs: null, clientSeq: 4 },
+        { nextWakeAtMs: alarmT1, clientSeq: 5 },
+        { nextWakeAtMs: null, clientSeq: 6 },
+      ]);
+
+      // 4. Push delivery history emits notification-prefs state change so fresh workers keep lastDeliveredAt/lastError.
+      const pushEvents: string[] = [];
+      const freshDir = join(workDir, 'push-persist');
+      await mkdir(freshDir, { recursive: true });
+      const { BackgroundJobLedger } = await import('./background-jobs.js');
+      const pushLedger = new BackgroundJobLedger({
+        path: join(freshDir, 'jobs.sqlite'),
+        secret: new Uint8Array(32).fill(0x2a),
+        onStateChange: (_owner, domain) => pushEvents.push(domain),
+      });
+      try {
+        const savedSub = pushLedger.upsertPushSubscription(ownerDid, {
+          id: 'push-sub-delivery-1',
+          endpoint: 'https://push.example/sub/delivery-test',
+          endpointHost: 'push.example',
+          label: 'Test Browser',
+          p256dh: 'p256dh-key',
+          auth: 'auth-key',
+        });
+        pushEvents.length = 0;
+        pushLedger.updatePushSubscriptionDelivery(ownerDid, savedSub.id, {
+          lastDeliveredAt: '2026-12-29T12:00:00.000Z',
+          lastError: null,
+        });
+        assert.deepEqual(pushEvents, ['notification-prefs']);
+        assert.equal(pushLedger.listPushSubscriptions(ownerDid)[0]?.lastDeliveredAt, '2026-12-29T12:00:00.000Z');
+      } finally {
+        pushLedger.close();
+      }
+    } finally {
+      for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards Key Locker enrollment epoch across delayed /status reads, concurrent actions, wake-sync fetches, and wake grants', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-kl-epoch-'));
+    const ownerDid = 'did:dht:alice-kl-epoch-01';
+    const kUser = new Uint8Array(32).fill(0x5b);
+    const keyId = await deriveUserKeyId(kUser);
+    const klKeys = await generateX25519RawKeyPair();
+    const narrowGrants = makeNarrowWakeGrants('grant-epoch');
+    const runtimes: ConfidentialWorkerRuntime[] = [];
+
+    try {
+      // 1. Delayed pre-enrollment GET /confidential/key-locker/status completing AFTER POST /action enrollment
+      //    must NOT clear the newly published wake schedule (`setKeyLockerEnrolled(..., { expectedEpoch })`).
+      const epochPublished: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      const { runtime: rtEpoch } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-kl-epoch-01',
+        workDir: join(workDir, 'epoch-status'),
+        queueClient: makeStubQueueClient(async payload => {
+          epochPublished.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_epoch_1',
+        delegateUri: 'did:jwk:epoch-tab',
+        requestId: 'seal-epoch-1',
+        track: runtimes,
+      });
+      const alarmMs = NOW_MS + 3_600_000;
+      upsertTestRoutineSchedule(rtEpoch, {
+        id: 'sched-epoch-1',
+        ownerDid,
+        title: 'Epoch guard routine',
+        nextRunAt: alarmMs,
+        routineId: 'r-epoch',
+      });
+      // Capture epoch BEFORE delayed GET /status; then POST /action enrollment succeeds and bumps epoch.
+      const preEnrollEpoch = rtEpoch.getKeyLockerEnrollmentEpoch();
+      rtEpoch.setKeyLockerEnrolled(true, { clearIfUnenrolled: true });
+      const postEnrollEpoch = rtEpoch.getKeyLockerEnrollmentEpoch();
+      assert.equal(postEnrollEpoch, preEnrollEpoch + 1, 'authoritative action mutation must increment epoch');
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(epochPublished, [{ nextWakeAtMs: alarmMs, clientSeq: 1 }]);
+
+      // Delayed pre-enrollment GET /status resolves with enrolled=false -> MUST be discarded!
+      rtEpoch.setKeyLockerEnrolled(false, { expectedEpoch: preEnrollEpoch });
+      assert.equal(rtEpoch.getKeyLockerEnrollmentEpoch(), postEnrollEpoch);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(
+        epochPublished,
+        [{ nextWakeAtMs: alarmMs, clientSeq: 1 }],
+        'stale pre-enrollment /status must not clear newly published wake schedule',
+      );
+
+      // Fresh status read with matching expectedEpoch applies without advancing epoch and clears schedule.
+      rtEpoch.setKeyLockerEnrolled(false, { expectedEpoch: postEnrollEpoch });
+      assert.equal(rtEpoch.getKeyLockerEnrollmentEpoch(), postEnrollEpoch);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(epochPublished, [
+        { nextWakeAtMs: alarmMs, clientSeq: 1 },
+        { nextWakeAtMs: null, clientSeq: 2 },
+      ]);
+      // Stale read from even earlier epoch still cannot flip it back to enrolled.
+      rtEpoch.setKeyLockerEnrolled(true, { expectedEpoch: preEnrollEpoch });
+      await rtEpoch.initiateShutdown('explicit_stop');
+      assert.deepEqual(epochPublished, [
+        { nextWakeAtMs: alarmMs, clientSeq: 1 },
+        { nextWakeAtMs: null, clientSeq: 2 },
+      ]);
+
+      // 2. Stale in-flight resolveKeyLockerEnrolledForWakeSync() across concurrent notifyKeyLockerActionCompleted()
+      //    discards stale enrolled=false and immediately re-fetches via the wakeSyncDirty loop.
+      const syncPublished: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      let statusCalls = 0;
+      let markFirstStatusStarted!: () => void;
+      const firstStatusStarted = new Promise<void>(resolve => {
+        markFirstStatusStarted = resolve;
+      });
+      let resolveFirstStatus!: (status: { enrolled: boolean; zeroStorageOptOut: boolean }) => void;
+      const { runtime: rtSync } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-kl-sync-01',
+        workDir: join(workDir, 'epoch-sync-notify'),
+        keyLockerClient: {
+          ensureWorkerToken: async () => 'wt-sync-1',
+          getOwnerStatus: async () => {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              markFirstStatusStarted();
+              return new Promise<{ enrolled: boolean; zeroStorageOptOut: boolean }>(resolve => {
+                resolveFirstStatus = resolve;
+              });
+            }
+            return { enrolled: true, zeroStorageOptOut: false };
+          },
+          zeroize: () => {},
+        } as unknown as KeyLockerClient,
+        queueClient: makeStubQueueClient(async payload => {
+          syncPublished.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_sync_1',
+        delegateUri: 'did:jwk:sync-tab-1',
+        requestId: 'seal-sync-1',
+        track: runtimes,
+      });
+      // Initial wake sync is now awaiting getOwnerStatus() call #1.
+      await firstStatusStarted;
+      const syncAlarmMs = NOW_MS + 5_400_000;
+      upsertTestRoutineSchedule(rtSync, {
+        id: 'sched-sync-1',
+        ownerDid,
+        title: 'Sync notify routine',
+        nextRunAt: syncAlarmMs,
+        routineId: 'r-sync-1',
+      });
+      const epochBeforeNotify = rtSync.getKeyLockerEnrollmentEpoch();
+      rtSync.notifyKeyLockerActionCompleted();
+      assert.equal(rtSync.getKeyLockerEnrollmentEpoch(), epochBeforeNotify + 1);
+      // Resolve pre-action getOwnerStatus() call #1 with stale enrolled=false.
+      resolveFirstStatus({ enrolled: false, zeroStorageOptOut: false });
+      await new Promise(resolve => setTimeout(resolve, 35));
+      // Assert BEFORE initiateShutdown so finalFlush cannot mask a broken wakeSyncDirty re-fetch loop.
+      assert.equal(statusCalls, 2, 'wakeSyncDirty loop must re-fetch after stale status read is discarded');
+      assert.deepEqual(
+        syncPublished,
+        [{ nextWakeAtMs: syncAlarmMs, clientSeq: 1 }],
+        'stale pre-action getOwnerStatus must never publish a clear or block post-action enrollment sync',
+      );
+      await rtSync.initiateShutdown('explicit_stop');
+      assert.equal(statusCalls, 2);
+      assert.deepEqual(syncPublished, [{ nextWakeAtMs: syncAlarmMs, clientSeq: 1 }]);
+
+      // 3. Stale in-flight resolveKeyLockerEnrolledForWakeSync() across concurrent authoritative setKeyLockerEnrolled(true)
+      //    preserves the authoritative enrollment and publishes the wake schedule without clearing.
+      const syncPublished2: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      let statusCalls2 = 0;
+      let markStatus2Started!: () => void;
+      const status2Started = new Promise<void>(resolve => {
+        markStatus2Started = resolve;
+      });
+      let resolveStatus2!: (status: { enrolled: boolean; zeroStorageOptOut: boolean }) => void;
+      const { runtime: rtSync2 } = await startInteractiveWakeRuntime({
+        sessionId: 'sess-kl-sync-02',
+        workDir: join(workDir, 'epoch-sync-action'),
+        keyLockerClient: {
+          ensureWorkerToken: async () => 'wt-sync-2',
+          getOwnerStatus: async () => {
+            statusCalls2 += 1;
+            markStatus2Started();
+            return new Promise<{ enrolled: boolean; zeroStorageOptOut: boolean }>(resolve => {
+              resolveStatus2 = resolve;
+            });
+          },
+          zeroize: () => {},
+        } as unknown as KeyLockerClient,
+        queueClient: makeStubQueueClient(async payload => {
+          syncPublished2.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          return { ok: true };
+        }),
+        ownerDid,
+        kUser,
+        keyId,
+        deviceId: 'dv_sync_2',
+        delegateUri: 'did:jwk:sync-tab-2',
+        requestId: 'seal-sync-2',
+        track: runtimes,
+      });
+      await status2Started;
+      const syncAlarmMs2 = NOW_MS + 7_200_000;
+      upsertTestRoutineSchedule(rtSync2, {
+        id: 'sched-sync-2',
+        ownerDid,
+        title: 'Sync action routine',
+        nextRunAt: syncAlarmMs2,
+        routineId: 'r-sync-2',
+      });
+      // Concurrent POST /action enrollment completes while getOwnerStatus is still in flight.
+      rtSync2.setKeyLockerEnrolled(true, { clearIfUnenrolled: true });
+      resolveStatus2({ enrolled: false, zeroStorageOptOut: false });
+      await new Promise(resolve => setTimeout(resolve, 35));
+      // Assert BEFORE initiateShutdown so finalFlush cannot mask a broken wakeSyncDirty loop.
+      assert.equal(statusCalls2, 1);
+      assert.deepEqual(syncPublished2, [{ nextWakeAtMs: syncAlarmMs2, clientSeq: 1 }]);
+      await rtSync2.initiateShutdown('explicit_stop');
+      assert.equal(statusCalls2, 1);
+      assert.deepEqual(syncPublished2, [{ nextWakeAtMs: syncAlarmMs2, clientSeq: 1 }]);
+
+      // 4. activateFromWakeGrant increments enrollment epoch so any stale expectedEpoch read is discarded.
+      const wakePublished: Array<{ nextWakeAtMs: number | null; clientSeq?: number }> = [];
+      const { runtime: rtWake } = await createTestWakeRuntime({
+        sessionId: 'sess-kl-wake-epoch-01',
+        workDir: join(workDir, 'epoch-wake-grant'),
+        queueClient: makeStubQueueClient(async payload => {
+          wakePublished.push({ nextWakeAtMs: payload.nextWakeAtMs, clientSeq: payload.clientSeq });
+          return { ok: true };
+        }),
+        openWs: false,
+        track: runtimes,
+      });
+      const epochBeforeWake = rtWake.getKeyLockerEnrollmentEpoch();
+      const wakeBundle = await sealDirectWakeBundle(rtWake, {
+        sessionId: 'sess-kl-wake-epoch-01',
+        ownerDid,
+        kUser,
+        keyId,
+        klPkB: klKeys.publicKeyBase64Url,
+        delegateUri: 'did:jwk:kl-wake-epoch',
+        leaseId: 'lease-wake-epoch-1',
+        quoteHashFill: 'ee',
+        narrowGrants,
+      });
+      await rtWake.activateFromWakeGrant({ sealedBundle: wakeBundle });
+      assert.equal(rtWake.getKeyLockerEnrollmentEpoch(), epochBeforeWake + 1);
+      const wakeAlarmMs = NOW_MS + 9_000_000;
+      upsertTestRoutineSchedule(rtWake, {
+        id: 'sched-wake-epoch-1',
+        ownerDid,
+        title: 'Wake epoch routine',
+        nextRunAt: wakeAlarmMs,
+        routineId: 'r-wake-epoch',
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      rtWake.setKeyLockerEnrolled(false, { expectedEpoch: epochBeforeWake });
+      await rtWake.initiateShutdown('explicit_stop');
+      assert.equal(wakePublished[wakePublished.length - 1]?.nextWakeAtMs, wakeAlarmMs);
+    } finally {
+      for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
       await rm(workDir, { recursive: true, force: true });
     }
   });

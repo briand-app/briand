@@ -2053,13 +2053,6 @@ export class ConfidentialTransport {
       writeStoredKeyLockerOptOut(ownerDid, prev);
       throw err;
     }
-    if (this.isSessionOpen(ownerDid)) {
-      await this.encryptedFetch('/confidential/key-locker', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ zeroStorageOptOut: optOut }),
-      }).catch(() => {});
-    }
     return optOut;
   }
 

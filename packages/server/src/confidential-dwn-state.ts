@@ -412,10 +412,52 @@ export class ConfidentialDwnStateSync {
         return;
       }
 
-      if (domain === 'notification-prefs' && isRecord(value.prefs) && !localDirty) {
-        this.options.ledger.setNotificationPreferences(owner, value.prefs as Partial<NotificationPreferences>);
+      if (domain === 'notification-prefs') {
+        if (!localDirty && isRecord(value.prefs)) {
+          this.options.ledger.setNotificationPreferences(owner, value.prefs as Partial<NotificationPreferences>);
+        }
+        if (Array.isArray(value.subscriptions)) {
+          const existingEndpoints = localDirty
+            ? new Set(this.options.ledger.listPushSubscriptions(owner).map(s => s.endpoint))
+            : undefined;
+          this.upsertHydratedPushSubscriptions(owner, value.subscriptions, existingEndpoints);
+        }
       }
     });
+  }
+
+  private upsertHydratedPushSubscriptions(
+    owner: string,
+    rawSubs: readonly unknown[],
+    skipEndpoints?: ReadonlySet<string>,
+  ): void {
+    for (const rawSub of rawSubs) {
+      if (
+        !isRecord(rawSub) ||
+        typeof rawSub.id !== 'string' ||
+        typeof rawSub.endpoint !== 'string' ||
+        typeof rawSub.p256dh !== 'string' ||
+        typeof rawSub.auth !== 'string'
+      ) {
+        continue;
+      }
+      if (skipEndpoints?.has(rawSub.endpoint)) continue;
+      try {
+        this.options.ledger.upsertPushSubscription(owner, {
+          id: rawSub.id,
+          endpoint: rawSub.endpoint,
+          p256dh: rawSub.p256dh,
+          auth: rawSub.auth,
+          label: typeof rawSub.label === 'string' ? rawSub.label : 'Browser device',
+          endpointHost: typeof rawSub.endpointHost === 'string' ? rawSub.endpointHost : '',
+          ...(typeof rawSub.createdAt === 'string' ? { createdAt: rawSub.createdAt } : {}),
+          ...(typeof rawSub.lastDeliveredAt === 'string' ? { lastDeliveredAt: rawSub.lastDeliveredAt } : {}),
+          ...(typeof rawSub.lastError === 'string' ? { lastError: rawSub.lastError } : {}),
+        });
+      } catch {
+        // Ignore malformed or over-limit entries during hydration/merge.
+      }
+    }
   }
 
   private buildDomainValue(domain: LedgerStateDomain): Record<string, unknown> {
@@ -479,7 +521,11 @@ export class ConfidentialDwnStateSync {
       };
     }
 
-    return { schemaVersion: 1, prefs: this.options.ledger.getNotificationPreferences(owner) };
+    return {
+      schemaVersion: 1,
+      prefs: this.options.ledger.getNotificationPreferences(owner),
+      subscriptions: this.options.ledger.listPushSubscriptions(owner),
+    };
   }
 
   private triggerDomainWrite(domain: LedgerStateDomain): Promise<void> {
@@ -723,6 +769,18 @@ export class ConfidentialDwnStateSync {
           }
         }
         this.options.ledger.setNotificationPreferences(owner, patch);
+        const mergedSubs = this.mergeByIdThreeWay(
+          Array.isArray(baseValue?.subscriptions) ? baseValue.subscriptions : [],
+          Array.isArray(localValue.subscriptions) ? localValue.subscriptions : [],
+          Array.isArray(remoteValue.subscriptions) ? remoteValue.subscriptions : [],
+        );
+        const keepSubIds = new Set(mergedSubs.map(item => String(item.id)));
+        for (const existing of this.options.ledger.listPushSubscriptions(owner)) {
+          if (!keepSubIds.has(existing.id)) {
+            this.options.ledger.deletePushSubscription(owner, existing.id);
+          }
+        }
+        this.upsertHydratedPushSubscriptions(owner, mergedSubs);
       }
     });
   }

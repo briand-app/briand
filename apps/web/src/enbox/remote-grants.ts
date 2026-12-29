@@ -1,14 +1,24 @@
+import type { ConnectPermissionRequest } from '@enbox/connect';
 import { DwnInterface, ensureDelegateX25519PrivateKey } from '@enbox/agent';
 import { type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
-import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
+import { BearerDid } from '@enbox/dids';
+import { DataStream, PermissionsModule, RecordsQuery } from '@enbox/dwn-sdk-js';
+import {
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  BriandPrivateProtocol,
+  normalizeModuleUri,
+} from '@briand/shared/briand-private-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import {
   assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
+  isGrantScopeAllowedForKeyLocker,
+  isWalletSelfRevocationGrant,
   stripWalletSelfRevocationGrants,
   type KeyLockerPermissionScope,
 } from '@briand/shared/key-locker-scope';
+import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
@@ -18,6 +28,7 @@ import {
 } from '../browser-protocols';
 import { isConfidentialMode } from '../confidential/config';
 import { detectStandardSharedCollections, getActiveInternalWorkspaceBundle } from '../confidential/vault';
+import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { baseIdentityBundles, buildApplicationManifest, mergeStoredSessionRevocations } from './auth-helpers';
 import type { BrowserDataClient } from './client';
 import { ACCESS_RANK, BrowserDataError, type ApprovedBundle } from './types';
@@ -355,23 +366,6 @@ export async function exportDelegatedSessionPayloadForClient(
 }
 
 /**
- * Returns the exact narrow DWN permission scopes required to mint a dedicated Key Locker
- * `delegateDid` in the user's wallet (separate from the browser's interactive `delegateDid`).
- */
-export async function buildKeyLockerEnrollmentScopesForClient(
-  client: BrowserDataClient,
-  expectedOwner?: string,
-): Promise<KeyLockerPermissionScope[]> {
-  const api = await client.access(expectedOwner);
-  const bundles = await client.approvedBundles();
-  const readModules = bundles.map(bundle => bundle.definition.module);
-  if (api.connectedDid !== client.snapshot.did) {
-    throw new BrowserDataError('The connected wallet changed.', 409);
-  }
-  return buildKeyLockerPermissionScopes(readModules);
-}
-
-/**
  * Validates and compacts a dedicated Key Locker delegate session for storage in Key Locker.
  * Strips ONLY wallet-minted per-grant self-revocation grants paired in `sessionRevocations`
  * together with `sessionRevocations` (preserving `moduleRequests` so custom collections work on wake),
@@ -400,6 +394,294 @@ export function prepareDedicatedKeyLockerSessionPayload<
     throw new BrowserDataError(check.reason ?? 'Delegated session is not eligible for Key Locker storage.', 403);
   }
   return compact;
+}
+
+const grantPayloadDecoder = new TextDecoder();
+
+function decodeGrantPayload<T extends Record<string, unknown>>(raw: string): T {
+  return JSON.parse(grantPayloadDecoder.decode(Convert.base64Url(raw).toUint8Array())) as T;
+}
+
+function extractEarliestGrantExpiryMs(grants: readonly unknown[]): number {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const raw of grants) {
+    if (!raw || typeof raw !== 'object') continue;
+    const encoded = (raw as { encodedData?: unknown }).encodedData;
+    if (typeof encoded !== 'string' || !encoded) continue;
+    try {
+      const decoded = decodeGrantPayload<{ dateExpires?: unknown }>(encoded);
+      if (typeof decoded?.dateExpires === 'string') {
+        const ts = Date.parse(decoded.dateExpires);
+        if (Number.isFinite(ts) && ts > 0 && ts < earliest) earliest = ts;
+      }
+    } catch {
+      /* ignore malformed entry; validated by prepareDedicatedKeyLockerSessionPayload */
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : Date.now() + 90 * 24 * 3600_000;
+}
+
+/**
+ * Defense-in-depth remote DWN audit after wallet approval for a dedicated Key Locker delegate.
+ * Queries the owner's remote DWNs as `delegatePortableDid` for all active permission grants issued
+ * to it and fails closed if any non-self-revocation grant exceeds the strict Key Locker allowlist
+ * (catching unpatched wallets whose cross-device grant inheritance silently grants broad scopes).
+ */
+export async function verifyRemoteKeyLockerDelegateGrants(params: {
+  ownerDid: string;
+  delegatePortableDid: Parameters<typeof BearerDid.import>[0]['portableDid'];
+  dwnEndpoints: readonly string[];
+  sendDwnRequest: (req: { dwnUrl: string; targetDid: string; message: Record<string, unknown> }) => Promise<{
+    status: { code: number };
+    entries?: Array<{ recordId?: string; encodedData?: string }>;
+    cursor?: unknown;
+  }>;
+  nowMs?: number;
+}): Promise<void> {
+  if (params.dwnEndpoints.length === 0) {
+    throw new BrowserDataError(
+      'Could not resolve your remote storage endpoints to verify the new background delegate permissions.',
+      503,
+    );
+  }
+  const did = await BearerDid.import({ portableDid: params.delegatePortableDid });
+  const bearerSigner = await did.getSigner();
+  const signer = {
+    keyId: bearerSigner.keyId,
+    algorithm: bearerSigner.algorithm,
+    sign: (data: Uint8Array) => bearerSigner.sign({ data }),
+  };
+  const nowMs = params.nowMs ?? Date.now();
+  const MAX_PAGES = 16;
+  let verifiedAnyEndpoint = false;
+  for (const dwnUrl of params.dwnEndpoints) {
+    let cursor: unknown;
+    let endpointOk = true;
+    let endpointActiveGrants = 0;
+    let pageCount = 0;
+    while (true) {
+      if (pageCount >= MAX_PAGES) {
+        throw new BrowserDataError(
+          'Too many remote grant pages returned while verifying background delegate permissions.',
+          503,
+        );
+      }
+      pageCount += 1;
+      const query = await RecordsQuery.create({
+        filter: {
+          module: PermissionsModule.uri,
+          modulePath: PermissionsModule.grantPath,
+          recipient: did.uri,
+        },
+        ...(cursor !== undefined ? { pagination: { cursor: cursor as never } } : {}),
+        signer,
+      });
+      let reply: {
+        status: { code: number };
+        entries?: Array<{ recordId?: string; encodedData?: string }>;
+        cursor?: unknown;
+      };
+      try {
+        reply = await params.sendDwnRequest({
+          dwnUrl,
+          targetDid: params.ownerDid,
+          message: query.message as unknown as Record<string, unknown>,
+        });
+      } catch {
+        endpointOk = false;
+        break;
+      }
+      if (reply.status?.code !== 200) {
+        endpointOk = false;
+        break;
+      }
+      for (const entry of reply.entries ?? []) {
+        if (!entry || typeof entry.encodedData !== 'string' || !entry.encodedData) {
+          throw new BrowserDataError(
+            'Remote storage returned a delegate grant without inline payload; refusing unverified background permission.',
+            503,
+          );
+        }
+        if (isWalletSelfRevocationGrant(entry)) continue;
+        let decoded: { dateExpires?: unknown; scope?: Record<string, unknown> } | undefined;
+        try {
+          decoded = decodeGrantPayload<{ dateExpires?: unknown; scope?: Record<string, unknown> }>(entry.encodedData);
+        } catch {
+          throw new BrowserDataError(
+            'Remote storage returned an unreadable delegate grant; refusing unverified background permission.',
+            503,
+          );
+        }
+        if (typeof decoded?.dateExpires === 'string') {
+          const exp = Date.parse(decoded.dateExpires);
+          if (Number.isFinite(exp) && exp <= nowMs) continue;
+        }
+        endpointActiveGrants += 1;
+        const check = isGrantScopeAllowedForKeyLocker(decoded?.scope ?? {});
+        if (!check.allowed) {
+          throw new BrowserDataError(
+            `Your Enbox Wallet granted broader permissions to the background delegate than allowed (${check.reason}). Update Enbox Wallet or disable cross-device access inheritance and retry.`,
+            403,
+          );
+        }
+      }
+      if (reply.cursor == null) break;
+      cursor = reply.cursor;
+    }
+    if (endpointOk && endpointActiveGrants > 0) verifiedAnyEndpoint = true;
+  }
+  if (!verifiedAnyEndpoint) {
+    throw new BrowserDataError(
+      'Could not verify the new background delegate permissions on your remote storage. Retry once connected.',
+      503,
+    );
+  }
+}
+
+/**
+ * Opens the Enbox wallet approval dialog to mint a brand-new, dedicated narrow `delegateDid`
+ * exclusively for 24/7 Key Locker unattended wakes. Never modifies the active interactive
+ * browser `AuthManager` session, and validates delegate separation + strict allowlist scopes.
+ */
+export async function mintDedicatedKeyLockerSessionForClient(
+  client: BrowserDataClient,
+  expectedOwner?: string,
+): Promise<{
+  ownerDid: string;
+  interactiveDelegateDid: string;
+  delegatedDwnSession: Record<string, unknown>;
+  allowedProtocols: string[];
+  expiresAt: number;
+}> {
+  const api = await client.access(expectedOwner);
+  const ownerDid = api.connectedDid;
+  const interactiveDelegateDid = api.delegateDid;
+  if (!interactiveDelegateDid || interactiveDelegateDid === ownerDid) {
+    throw new BrowserDataError('Reconnect your wallet before enabling background wakes.', 401);
+  }
+  const bundles = await client.approvedBundles();
+  const byModuleUri = new Map<string, Record<string, unknown>>();
+  byModuleUri.set(
+    BRIAND_PRIVATE_PROTOCOL_URI,
+    stripModuleAgentGuidance(BriandPrivateProtocol.definition as unknown as Record<string, unknown>),
+  );
+  for (const bundle of bundles) {
+    const normalized = bundle.definition.module ? normalizeModuleUri(bundle.definition.module) : undefined;
+    if (normalized && !byModuleUri.has(normalized)) {
+      byModuleUri.set(normalized, stripModuleAgentGuidance(bundle.definition as unknown as Record<string, unknown>));
+    }
+  }
+  const narrowScopes = buildKeyLockerPermissionScopes([...byModuleUri.keys()]);
+  const scopesByModule = new Map<string, KeyLockerPermissionScope[]>();
+  for (const scope of narrowScopes) {
+    const list = scopesByModule.get(scope.module) ?? [];
+    list.push(scope);
+    scopesByModule.set(scope.module, list);
+  }
+  const permissionRequests: ConnectPermissionRequest[] = [];
+  for (const [uri, scopes] of scopesByModule) {
+    const definition = byModuleUri.get(uri);
+    if (!definition) continue;
+    permissionRequests.push({
+      moduleDefinition: definition as unknown as ConnectPermissionRequest['moduleDefinition'],
+      permissionScopes: scopes as unknown as ConnectPermissionRequest['permissionScopes'],
+    });
+  }
+
+  const { requestWalletApproval } = await import('../wallet/WalletApprovalDialog');
+  const result = await requestWalletApproval({
+    appName: 'Private Briand (Background Wakes)',
+    appIcon: new URL('/favicon.svg', location.origin).href,
+    // Isolate from the interactive browser session's `location.origin` applicationId so wallets
+    // never inherit broad interactive grants into or fan out future writes onto the Key Locker delegate.
+    applicationId: `${location.origin}#key-locker`,
+    walletUrl: DEFAULT_WALLET_URL,
+    relayWalletPath: '/connect/app',
+    permissionRequests,
+    expectedProviderDid: ownerDid,
+    renewing: false,
+    added: [...scopesByModule.keys()],
+    reason: {
+      purpose:
+        'Issue a dedicated background permission (read-only access to your collections and limited writes to Briand’s private vault) so Private Briand can run scheduled routines, Memory Dream, and push alerts while your browser is closed.',
+    },
+  });
+  if (!result || !result.delegatePortableDid || !result.delegateGrants?.length) {
+    throw new BrowserDataError('Wallet approval was cancelled before background wakes could be enabled.', 400);
+  }
+  if (result.connectedDid !== ownerDid || client.snapshot.did !== ownerDid || client.enbox !== api) {
+    throw new BrowserDataError('Approved wallet identity does not match your connected session.', 409);
+  }
+  // Derive actually-granted protocols from the signed delegate grants (in case the user unchecked a collection).
+  const grantedSet = new Set<string>();
+  for (const raw of result.delegateGrants) {
+    if (!raw || typeof raw !== 'object') continue;
+    const encoded = (raw as { encodedData?: unknown }).encodedData;
+    if (typeof encoded !== 'string' || !encoded) continue;
+    try {
+      const decoded = decodeGrantPayload<{ scope?: { module?: unknown; protocol?: unknown } }>(encoded);
+      const rawUri =
+        typeof decoded?.scope?.module === 'string'
+          ? decoded.scope.module
+          : typeof decoded?.scope?.protocol === 'string'
+            ? decoded.scope.protocol
+            : undefined;
+      const uri = rawUri ? normalizeModuleUri(rawUri) : undefined;
+      if (uri) grantedSet.add(uri);
+    } catch {
+      /* validated below by prepareDedicatedKeyLockerSessionPayload */
+    }
+  }
+  const scopeProtocols = [...scopesByModule.keys()].filter(uri => grantedSet.has(uri));
+  if (!scopeProtocols.includes(BRIAND_PRIVATE_PROTOCOL_URI)) {
+    throw new BrowserDataError(
+      'Background wakes require permission for your private Briand vault. Re-approve and keep Private Briand enabled.',
+      403,
+    );
+  }
+  const grantedModuleRequests: Array<{ module: Record<string, unknown>; permissions: ModuleAccess[] }> =
+    scopeProtocols.flatMap(uri => {
+      const definition = byModuleUri.get(uri);
+      return definition
+        ? [{ module: definition, permissions: uri === BRIAND_PRIVATE_PROTOCOL_URI ? ['read', 'write'] : ['read'] }]
+        : [];
+    });
+  const { portableDid } = await ensureDelegateX25519PrivateKey(result.delegatePortableDid);
+  const dwnEndpoints = await api.agent.dwn.getRemoteDwnEndpointUrls(ownerDid);
+  const rawSession = {
+    ownerDid,
+    providerDid: ownerDid,
+    delegatePortableDid: portableDid,
+    delegateGrants: result.delegateGrants,
+    sessionRevocations: result.sessionRevocations ?? [],
+    dwnEndpoints,
+    scopeProtocols,
+    moduleRequests: grantedModuleRequests,
+    createdAt: new Date().toISOString(),
+  };
+  const compact = prepareDedicatedKeyLockerSessionPayload(rawSession, interactiveDelegateDid);
+  const rpc = (api.agent as { rpc?: { sendDwnRequest?: unknown } }).rpc;
+  if (typeof rpc?.sendDwnRequest !== 'function') {
+    throw new BrowserDataError(
+      'Remote storage RPC is unavailable; refusing to enroll unverified background delegate permissions.',
+      503,
+    );
+  }
+  await verifyRemoteKeyLockerDelegateGrants({
+    ownerDid,
+    delegatePortableDid: portableDid,
+    dwnEndpoints,
+    sendDwnRequest: rpc.sendDwnRequest.bind(rpc) as Parameters<
+      typeof verifyRemoteKeyLockerDelegateGrants
+    >[0]['sendDwnRequest'],
+  });
+  return {
+    ownerDid,
+    interactiveDelegateDid,
+    delegatedDwnSession: compact as unknown as Record<string, unknown>,
+    allowedProtocols: scopeProtocols,
+    expiresAt: extractEarliestGrantExpiryMs(compact.delegateGrants),
+  };
 }
 
 /** Reuse the wallet approval already given to Briand. Credentials exist only

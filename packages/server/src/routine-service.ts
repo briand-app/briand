@@ -87,7 +87,7 @@ const ROUTINE_SYSTEM_PROMPT =
 
 export interface RoutineServiceOptions {
   safety?: Pick<SafetyChecker, 'check'>;
-  webPush?: WebPushService;
+  webPush?: WebPushService | (() => WebPushService | undefined);
   searchTools?: () => readonly InferenceTool[];
   webFetchTool?: () => InferenceTool;
   canRunRoutine?: (ownerDid: string) => boolean;
@@ -572,11 +572,11 @@ export class RoutineService {
       rescheduleNext();
       this.emitChanged(owner);
 
-      const shouldPush =
-        Boolean(this.options.webPush) && updatedRoutine.notifyPush && (routine.kind === 'briefing' || triggered);
+      const webPush = typeof this.options.webPush === 'function' ? this.options.webPush() : this.options.webPush;
+      const shouldPush = Boolean(webPush) && updatedRoutine.notifyPush && (routine.kind === 'briefing' || triggered);
       if (shouldPush) {
         // Lock-screen privacy: keep push bodies high-level with a deep link; never expose raw DWN data.
-        await this.options.webPush!.notifyOwner(owner, routine.kind === 'watch' ? 'watch_alert' : 'routine_briefing', {
+        await webPush!.notifyOwner(owner, routine.kind === 'watch' ? 'watch_alert' : 'routine_briefing', {
           title: routine.kind === 'watch' ? `Alert: ${updatedRoutine.name}` : updatedRoutine.name,
           body: rawHeadline.slice(0, 120) || 'Open Briand Inbox to read your update.',
           url: '/?view=activity&tab=briefings',

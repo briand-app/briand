@@ -24,6 +24,7 @@ import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { KeyLockerError } from '../../key-locker/src/types.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { mountSpeechRoutes, type SpeechRouteControl } from './app/speech-routes.js';
 import type { InferenceAuth } from './inference-auth.js';
@@ -323,7 +324,7 @@ export class LazyTinfoilSuite {
 
   constructor(
     private readonly sessionId: string,
-    private readonly getBraveApiKey: () => string | undefined = () => undefined,
+    private readonly getExtraProtectedValues: () => readonly (string | undefined)[] = () => [],
   ) {}
 
   setRelayGrant(workerProxyToken: string, proxyBaseUrl: string): void {
@@ -353,7 +354,8 @@ export class LazyTinfoilSuite {
         .then(transport => {
           const safety = new TinfoilEhbpSafetyClassifier({ transport });
           const rawProvider = new TinfoilEhbpProvider(transport);
-          const provider = new GuardedInferenceProvider(rawProvider, safety, () => [this.token, this.getBraveApiKey()]);
+          const protectedValues = () => [this.token, ...this.getExtraProtectedValues()];
+          const provider = new GuardedInferenceProvider(rawProvider, safety, protectedValues);
           return {
             transport,
             rawProvider,
@@ -363,12 +365,12 @@ export class LazyTinfoilSuite {
             media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
             speechTranscriber: new TinfoilEhbpSpeechTranscriber({
               transport,
-              protectedValues: () => [this.token, this.getBraveApiKey()],
+              protectedValues,
             }),
             speechSynthesizer: new TinfoilEhbpSpeechSynthesizer({
               transport,
               maxAudioBytes: MAX_CONFIDENTIAL_BINARY_RPC_BYTES,
-              protectedValues: () => [this.token, this.getBraveApiKey()],
+              protectedValues,
             }),
           };
         })
@@ -475,6 +477,7 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
     if (
       err instanceof EntitlementError ||
       err instanceof ConfidentialSecurityError ||
+      err instanceof KeyLockerError ||
       err instanceof SpeechTranscriptionError ||
       err instanceof SpeechSynthesisError
     ) {
@@ -718,7 +721,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   }
 
   let braveApiKey: string | undefined;
-  const tinfoil = new LazyTinfoilSuite(meta.sessionId, () => braveApiKey);
+  let vapidSecret: string | undefined;
+  const tinfoil = new LazyTinfoilSuite(meta.sessionId, () => [braveApiKey, vapidSecret]);
   const braveSearch = new ConfidentialBraveWebSearch({
     getApiKey: () => braveApiKey,
   });
@@ -867,9 +871,13 @@ export async function runConfidentialWorkerMain(): Promise<void> {
               session: currentSession,
               backgroundWrites: true,
             },
-            { verify },
+            { verify, retain: true },
           );
-          return { enbox: handle.enbox, allowedModules: currentAllowed };
+          return {
+            enbox: handle.enbox,
+            allowedModules: currentAllowed,
+            release: () => sessionPool.releaseHandle(handle),
+          };
         },
         verifyDeviceDelegate: verifyLiveDelegate,
         probeRecordVersion: probeLiveRecordVersion,
@@ -940,8 +948,147 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           auth: loopbackAuth,
           workspace,
           changes,
+          webPush: () => runtime.getWebPush(),
         }),
       );
+      // Key Locker proxy routes: forward browser attestation & HPKE-sealed actions verbatim to the VPC Key Locker
+      // with owner-bound workerToken auth (retrying once on 401 after HA failover evicts the cached token).
+      const klRouter = express.Router();
+      const withKeyLockerAuth = async <T>(
+        fn: (ctx: {
+          kl: NonNullable<ReturnType<ConfidentialWorkerRuntime['getKeyLockerClient']>>;
+          ownerDid: string;
+          workerToken: string;
+        }) => Promise<T>,
+        retryOn401: boolean,
+      ): Promise<T> => {
+        const kl = runtime.getKeyLockerClient();
+        const ownerDid = runtime.getOwnerDid();
+        if (!kl) {
+          throw new ConfidentialSecurityError(
+            'Key Locker is not enabled on this deployment.',
+            'KEY_LOCKER_DISABLED',
+            503,
+          );
+        }
+        if (!ownerDid) {
+          throw new ConfidentialSecurityError('Workspace owner session is not bound.', 'NOT_READY', 401);
+        }
+        const run = async () => {
+          const workerToken = await kl.ensureWorkerToken(ownerDid, (challengeB, keyLockerPkB) =>
+            runtime.buildKeyLockerWorkerEvidence(challengeB, keyLockerPkB),
+          );
+          return fn({ kl, ownerDid, workerToken });
+        };
+        try {
+          return await run();
+        } catch (err) {
+          if (
+            retryOn401 &&
+            typeof (err as { status?: unknown })?.status === 'number' &&
+            (err as { status: number }).status === 401
+          ) {
+            return run();
+          }
+          throw err;
+        }
+      };
+      klRouter.get('/status', async (_req, res, next) => {
+        try {
+          if (!runtime.getKeyLockerClient() || !runtime.getOwnerDid()) {
+            res.json({ available: false, enrolled: false, zeroStorageOptOut: false, nextGrantGeneration: 1 });
+            return;
+          }
+          const startEpoch = runtime.getKeyLockerEnrollmentEpoch();
+          const status = await withKeyLockerAuth(
+            ({ kl, ownerDid, workerToken }) => kl.getOwnerStatus({ ownerDid, workerToken }),
+            true,
+          );
+          runtime.setKeyLockerEnrolled(Boolean(status.enrolled && !status.zeroStorageOptOut), {
+            expectedEpoch: startEpoch,
+          });
+          res.json({ available: true, ...status });
+        } catch (err) {
+          next(err);
+        }
+      });
+      klRouter.post('/attestation', async (req, res, next) => {
+        try {
+          const body = (req.body ?? {}) as { challengeB?: unknown; pkB?: unknown };
+          if (typeof body.challengeB !== 'string' || typeof body.pkB !== 'string') {
+            throw new ConfidentialSecurityError('challengeB and pkB are required.', 'INVALID_REQUEST', 400);
+          }
+          const challengeB = body.challengeB;
+          const pkB = body.pkB;
+          const att = await withKeyLockerAuth(
+            ({ kl, workerToken }) => kl.fetchBrowserAttestation({ challengeB, pkB, workerToken }),
+            true,
+          );
+          res.json(att);
+        } catch (err) {
+          next(err);
+        }
+      });
+      let keyLockerActionChain: Promise<void> = Promise.resolve();
+      const serializeKeyLockerAction = <T>(work: () => Promise<T>): Promise<T> => {
+        const next = keyLockerActionChain.then(work, work);
+        keyLockerActionChain = next.then(
+          () => {},
+          () => {},
+        );
+        return next;
+      };
+      klRouter.post('/action', async (req, res, next) => {
+        try {
+          const body = (req.body ?? {}) as { challengeB?: unknown; sealedAction?: unknown; senderAuth?: unknown };
+          if (typeof body.challengeB !== 'string' || !body.sealedAction || typeof body.sealedAction !== 'object') {
+            throw new ConfidentialSecurityError('challengeB and sealedAction are required.', 'INVALID_REQUEST', 400);
+          }
+          const challengeB = body.challengeB;
+          const sealedAction = body.sealedAction as Parameters<
+            NonNullable<ReturnType<ConfidentialWorkerRuntime['getKeyLockerClient']>>['forwardBrowserAction']
+          >[0]['sealedAction'];
+          const senderAuth = typeof body.senderAuth === 'string' && body.senderAuth ? body.senderAuth : undefined;
+          const result = await serializeKeyLockerAction(async () => {
+            try {
+              if (runtime.isShuttingDown()) {
+                throw new ConfidentialSecurityError('Worker is shutting down.', 'SHUTTING_DOWN', 503);
+              }
+              const forwarded = await withKeyLockerAuth(
+                ({ kl, workerToken }) => kl.forwardBrowserAction({ challengeB, sealedAction, senderAuth, workerToken }),
+                false,
+              );
+              const status = (forwarded as { status?: { enrolled?: boolean; zeroStorageOptOut?: boolean } })?.status;
+              if (status && typeof status === 'object') {
+                runtime.setKeyLockerEnrolled(Boolean(status.enrolled && !status.zeroStorageOptOut), {
+                  clearIfUnenrolled: true,
+                });
+              } else {
+                runtime.notifyKeyLockerActionCompleted();
+              }
+              return forwarded;
+            } catch (err) {
+              // On uncertain/ambiguous Key Locker outcomes (e.g. 503 REPLICATION_FENCE_FAILED where Referee may have
+              // committed before the reply dropped), invalidate cached enrollment so wake sync reconciles cleanly.
+              const errStatus = (err as { status?: unknown } | undefined)?.status;
+              const errCode = (err as { code?: unknown } | undefined)?.code;
+              if (
+                errCode !== 'SHUTTING_DOWN' &&
+                (errCode === 'REPLICATION_FENCE_FAILED' ||
+                  (typeof errStatus === 'number' && errStatus >= 500) ||
+                  typeof errStatus !== 'number')
+              ) {
+                runtime.notifyKeyLockerActionCompleted();
+              }
+              throw err;
+            }
+          });
+          res.json(result);
+        } catch (err) {
+          next(err);
+        }
+      });
+      app.use('/confidential/key-locker', express.json({ limit: '2mb' }), klRouter);
       app.use(createLoopbackErrorHandler());
       const srv = createServer(app);
       await new Promise<void>((resolveListen, rejectListen) => {
@@ -983,6 +1130,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     relayUrl: `${relayOrigin}/v1/sessions/${encodeURIComponent(meta.sessionId)}/worker`,
     workDir,
     artifactRootDir,
+    leaseDeadlineFilePath: process.env.BRIAND_LEASE_DEADLINE_FILE || '/run/briand-worker/lease-deadline',
+    siteOrigin: process.env.BRIAND_SITE_ORIGIN || 'https://private.briand.app',
     manifest,
     quoteProvider,
     keepAlive: true,
@@ -1007,6 +1156,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       const nextBraveKey = ready.braveApiKey?.trim();
       if (nextBraveKey) {
         braveApiKey = nextBraveKey;
+      }
+      const nextVapidSecret = ready.vapidSecret?.trim();
+      if (nextVapidSecret) {
+        vapidSecret = nextVapidSecret;
       }
     },
     getAuthorizedModules: () => currentAllowed,
@@ -1080,6 +1233,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     poweroff: async () => {
       clearInterval(keepAliveTimer);
       braveApiKey = undefined;
+      vapidSecret = undefined;
       loopbackSecret = undefined;
       speechControl?.abortAll();
       await tinfoil.close();

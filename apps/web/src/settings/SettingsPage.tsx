@@ -37,6 +37,7 @@ export default function SettingsPage({
   ttsReady,
   ttsVoices,
   ttsVoice,
+  keyLockerReady,
   onSelectTtsVoice,
   onPreviewTtsVoice,
   onConnect,
@@ -59,6 +60,7 @@ export default function SettingsPage({
   ttsReady?: boolean;
   ttsVoices?: readonly SpeechVoiceOption[];
   ttsVoice?: string;
+  keyLockerReady?: boolean;
   onSelectTtsVoice?(voiceId: string): void;
   onPreviewTtsVoice?(voiceId: string, signal: AbortSignal): Promise<{ audio: ArrayBuffer; contentType: string }>;
   onConnect(): void;
@@ -305,6 +307,7 @@ export default function SettingsPage({
           ownerDid={ownerDid}
           needsRenewal={needsRenewal}
           tenantInactive={tenantInactive}
+          keyLockerReady={keyLockerReady}
         />
 
         {connected && !needsRenewal && (
@@ -313,9 +316,10 @@ export default function SettingsPage({
             ownerDid={ownerDid}
             needsRenewal={needsRenewal}
             tenantInactive={tenantInactive}
+            keyLockerReady={keyLockerReady}
           />
         )}
-        {isConfidentialMode() && <KeyLockerSettingsSection ownerDid={ownerDid} />}
+        {isConfidentialMode() && <KeyLockerSettingsSection ownerDid={ownerDid} keyLockerReady={keyLockerReady} />}
       </div>
       {hasPlan && (
         <div className="settings-group" ref={plan} tabIndex={-1} role="group" aria-label="Plan and storage">

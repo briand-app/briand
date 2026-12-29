@@ -48,6 +48,45 @@ export async function fetchPushConfig(): Promise<PushConfigResponse> {
   return backgroundApi<PushConfigResponse>('/push/config');
 }
 
+export function loadPushConfigWithFocusRetry(options: {
+  isCurrentOwner: () => boolean;
+  onLoaded: (cfg: PushConfigResponse) => void;
+}): () => void {
+  let active = true;
+  let loaded = false;
+  let inFlight = false;
+  const cleanupListeners = () => {
+    if (typeof window !== 'undefined') window.removeEventListener('focus', retryOnFocus);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', retryOnFocus);
+  };
+  const load = () => {
+    if (!active || loaded || inFlight) return;
+    inFlight = true;
+    void fetchPushConfig()
+      .then(cfg => {
+        if (!active || !options.isCurrentOwner()) return;
+        loaded = true;
+        cleanupListeners();
+        options.onLoaded(cfg);
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+  const retryOnFocus = () => {
+    if (loaded || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+    load();
+  };
+  if (typeof window !== 'undefined') window.addEventListener('focus', retryOnFocus);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', retryOnFocus);
+  load();
+  return () => {
+    active = false;
+    cleanupListeners();
+  };
+}
+
 export async function getExistingPushSubscription(): Promise<PushSubscription | null> {
   if (!isWebPushSupported()) return null;
   const reg = await navigator.serviceWorker.ready;

@@ -19,6 +19,21 @@ import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
+import {
+  getCachedKeyLockerStatus,
+  normalizeActionStatus,
+  purgeKeyLockerBundle,
+  readKeyLockerWasEnrolled,
+  refreshKeyLockerStatus,
+  resetKeyLockerStatusCacheForTesting,
+  sendSealedKeyLockerAction,
+  setKeyLockerOptOutSealed,
+  writeKeyLockerWasEnrolled,
+} from '../src/confidential/key-locker-client';
+import { RoutinesPanel } from '../src/inbox/RoutinesPanel';
+import { verifyRemoteKeyLockerDelegateGrants } from '../src/enbox/remote-grants';
+import { DidJwk } from '@enbox/dids';
+import { verifyEnvelopeSenderAuth } from '../src/confidential/contracts';
 import { PausedCheckpointsBanner, describePausedCheckpoints } from '../src/confidential/PausedCheckpointsBanner';
 import { executeCleanForget } from '../src/purge-service';
 import {
@@ -110,6 +125,7 @@ import {
   setTdxVerifierBackendForTesting,
   setTdxVerifierLoaderForTesting,
   verificationStore,
+  verifyKeyLockerAttestation,
   verifyWorkerAttestation,
 } from '../src/confidential/verifier';
 
@@ -4436,6 +4452,572 @@ describe('private static build headers & manifest', () => {
       origGetSnap.mockRestore();
       origStop.mockRestore();
       origOpen.mockRestore();
+    }
+  });
+
+  it('verifies Key Locker attestation offline with key-locker role & 48h Rekor delay without mutating worker verificationStore, and HPKE-seals browser actions directly to pkKL', async () => {
+    setConfidentialModeForTesting(true);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const klKeys = await generateX25519RawKeyPair();
+    const browserKeys = await generateX25519RawKeyPair();
+    const klCmdline = TEST_MEASUREMENTS.expectedCmdline.replace('briand.role=worker', 'briand.role=key-locker');
+    const rekor = await getTestRekorAuthority();
+    setPinnedRekorLogsForTesting([rekor.pinnedLog]);
+    setPinnedRekorLoggingKeysForTesting([rekor.pinnedLoggingKey]);
+    const klSign = await makeSignedManifest({
+      role: 'key-locker',
+      imageBuildTimeSeconds: nowSec - 200_000,
+      expiresAtSeconds: nowSec + 86_400 * 30,
+      measurements: { expectedCmdline: klCmdline },
+    });
+    const pinnedKeys = klSign.pinnedKeys;
+    const klManifest = {
+      ...klSign.manifest,
+      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - 175_000),
+    };
+    const youngKlManifest = {
+      ...klSign.manifest,
+      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - 600),
+    };
+    const workerSign = await makeSignedManifest({
+      role: 'worker',
+      imageBuildTimeSeconds: nowSec - 200_000,
+      expiresAtSeconds: nowSec + 86_400 * 30,
+    });
+    const workerManifest = {
+      ...workerSign.manifest,
+      transparencyProof: await rekor.makeProof(workerSign.manifest.payload, nowSec - 175_000),
+    };
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    setTdxVerifierBackendForTesting({
+      verify(request: TdxVerifyRequest) {
+        return {
+          ok: true,
+          tcbStatus: 'UpToDate',
+          advisoryIds: [],
+          mrTd: request.expectedMrTd,
+          mrOwner,
+          rtMrs: {
+            rtMr0: request.expectedRtMrs?.rtMr0 ?? '',
+            rtMr1: request.expectedRtMrs?.rtMr1 ?? '',
+            rtMr2: request.expectedRtMrs?.rtMr2 ?? '',
+            rtMr3: request.expectedRtMrs?.rtMr3 ?? '',
+          },
+          quoteVersion: 4,
+          ccelVerified: true,
+        };
+      },
+    });
+    verificationStore.publish({ phase: 'active', sessionId: 'worker-sess-keep' });
+
+    try {
+      const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+      const makeKlEvidence = (manifest: typeof klManifest, role: 'key-locker' | 'worker' = 'key-locker') =>
+        ({
+          schemaVersion: 1,
+          quote: toBase64Url(new Uint8Array(64).fill(9)),
+          ccel: toBase64Url(new Uint8Array([1, 2, 3, 4])),
+          collateral: dummyCollateral,
+          guestTimeSeconds: nowSec,
+          gcpPzid: {
+            projectId: 'enbox-517120',
+            projectNumber: TEST_PROJECT_NUMBER,
+            zone: TEST_ZONE,
+            instanceId: TEST_INSTANCE_ID,
+          },
+          pkW: klKeys.publicKeyBase64Url,
+          sessionId: 'kl-vm-01',
+          role,
+          manifest,
+        }) satisfies AttestationEvidenceBundle;
+
+      const verifyKl = (
+        manifest: typeof klManifest,
+        overrides: Partial<Parameters<typeof verifyKeyLockerAttestation>[0]> = {},
+      ) =>
+        verifyKeyLockerAttestation({
+          evidence: makeKlEvidence(manifest),
+          challengeB,
+          pkB: browserKeys.publicKeyBase64Url,
+          sessionId: 'kl-vm-01',
+          pinnedManifestKeys: pinnedKeys,
+          expectedTrustRootsSha256: manifest.payload.trustRootsSha256,
+          browserTimeSeconds: nowSec,
+          ...overrides,
+        });
+
+      const statusResp = (enrolled: boolean, extra: Record<string, unknown> = {}) =>
+        Response.json({ available: true, enrolled, zeroStorageOptOut: false, ...extra });
+
+      const makeKlFetchMock = (handlers: {
+        onStatus?: () => Promise<Response> | Response;
+        onAttestation?: (body: Record<string, any>) => void;
+        onAction: (body: Record<string, any>) => Promise<Response> | Response;
+      }) => {
+        return async (path: string, init?: RequestInit): Promise<Response> => {
+          if (path === '/confidential/key-locker/status' && handlers.onStatus) {
+            return handlers.onStatus();
+          }
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          if (path === '/confidential/key-locker/attestation') {
+            handlers.onAttestation?.(body);
+            return Response.json({
+              sessionId: 'kl-vm-01',
+              challengeB: body.challengeB,
+              pkKL: klKeys.publicKeyBase64Url,
+              evidence: makeKlEvidence(klManifest),
+            });
+          }
+          if (path === '/confidential/key-locker/action') {
+            return handlers.onAction(body);
+          }
+          return Response.json({}, { status: 404 });
+        };
+      };
+
+      // normalizeActionStatus never lets an untrusted `{ available: false }` in `res.status` override `available: true`
+      expect(
+        normalizeActionStatus(
+          { available: false, enrolled: true, zeroStorageOptOut: false, nextGrantGeneration: 3 } as never,
+          { enrolled: false, zeroStorageOptOut: true },
+        ),
+      ).toEqual({
+        available: true,
+        enrolled: true,
+        zeroStorageOptOut: false,
+        nextGrantGeneration: 3,
+      });
+
+      // 1. Valid key-locker manifest >48h old succeeds without touching worker verificationStore
+      const okRes = await verifyKl(klManifest);
+      expect(okRes.ok).toBe(true);
+      expect(verificationStore.getSnapshot().sessionId).toBe('worker-sess-keep');
+
+      // 2. Key Locker manifest <48h old fails COOLING_OFF_PERIOD_NOT_ELAPSED
+      const youngRes = await verifyKl(youngKlManifest);
+      expect(youngRes.ok).toBe(false);
+      if (!youngRes.ok) expect(youngRes.code).toBe('COOLING_OFF_PERIOD_NOT_ELAPSED');
+
+      // 3. Worker manifest presented as Key Locker fails ROLE_MISMATCH
+      const wrongRoleRes = await verifyKl(workerManifest, { pinnedManifestKeys: workerSign.pinnedKeys });
+      expect(wrongRoleRes.ok).toBe(false);
+      if (!wrongRoleRes.ok) expect(wrongRoleRes.code).toBe('ROLE_MISMATCH');
+
+      // 4. sendSealedKeyLockerAction HPKE-seals action directly to pkKL with skB senderAuth (opaque & unforgeable to VPC MITM)
+      let capturedSealed: any;
+      let capturedSenderAuth = '';
+      let capturedChallenge = '';
+      let capturedPkB = '';
+      const result = await sendSealedKeyLockerAction(
+        { action: 'set_opt_out', ownerDid: 'did:dht:alice-kl-ui', optOut: true },
+        {
+          verifyAttestation: async params =>
+            verifyKeyLockerAttestation({
+              ...params,
+              pinnedManifestKeys: pinnedKeys,
+              expectedTrustRootsSha256: klManifest.payload.trustRootsSha256,
+              browserTimeSeconds: nowSec,
+            }),
+          encryptedFetch: makeKlFetchMock({
+            onAttestation: body => {
+              capturedChallenge = body.challengeB;
+              capturedPkB = body.pkB;
+            },
+            onAction: body => {
+              capturedSealed = body.sealedAction;
+              capturedSenderAuth = body.senderAuth;
+              return Response.json({ ok: true, optOut: true, status: { enrolled: false, zeroStorageOptOut: true } });
+            },
+          }),
+        },
+      );
+      expect(result.status?.zeroStorageOptOut).toBe(true);
+      expect(capturedSealed).toBeDefined();
+      expect(capturedSealed.role).toBe('browser');
+      expect(capturedSealed.peerRole).toBe('key-locker');
+      expect(capturedSealed.pkB).toBe(capturedPkB);
+      expect(capturedSealed.pkW).toBe(klKeys.publicKeyBase64Url);
+      expect(capturedSealed.challengeB).toBe(capturedChallenge);
+      expect(
+        await verifyEnvelopeSenderAuth(
+          klKeys.privateKey,
+          capturedPkB,
+          {
+            version: CONFIDENTIAL_CHANNEL_VERSION,
+            sessionId: 'kl-vm-01',
+            quoteHash: okRes.ok ? okRes.quoteHash : '',
+            challengeB: capturedChallenge,
+            pkB: capturedPkB,
+            pkW: klKeys.publicKeyBase64Url,
+            role: 'browser',
+            peerRole: 'key-locker',
+          },
+          capturedSealed,
+          capturedSenderAuth,
+        ),
+      ).toBe(true);
+
+      // 5. setKeyLockerOptOutSealed fails closed when confidential session is closed (never leaves stale bundle in Key Locker)
+      const isOpenSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+      try {
+        await expect(setKeyLockerOptOutSealed('did:dht:alice-kl-ui', true)).rejects.toThrow(/connecting/i);
+      } finally {
+        isOpenSpy.mockRestore();
+      }
+
+      // 6. verifyRemoteKeyLockerDelegateGrants fails closed when remote DWN holds inherited over-broad grants
+      const klDid = await DidJwk.create();
+      const klPortable = await klDid.export();
+      const encodeGrant = (scope: Record<string, unknown>) =>
+        Buffer.from(
+          JSON.stringify({ dateExpires: new Date(Date.now() + 86_400_000).toISOString(), scope }),
+          'utf8',
+        ).toString('base64url');
+      const narrowGrantEntry = (recordId: string) => ({
+        recordId,
+        encodedData: encodeGrant({
+          interface: 'Records',
+          method: 'Write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          modulePath: 'catalog',
+        }),
+      });
+      const overbroadGrantEntry = (recordId: string) => ({
+        recordId,
+        encodedData: encodeGrant({
+          interface: 'Records',
+          method: 'Read',
+          module: WORKSPACE_SECRETS_PROTOCOL_URI,
+        }),
+      });
+      const verifyGrants = (
+        sendDwnRequest: Parameters<typeof verifyRemoteKeyLockerDelegateGrants>[0]['sendDwnRequest'],
+        dwnEndpoints: readonly string[] = ['https://dwn.example'],
+      ) =>
+        verifyRemoteKeyLockerDelegateGrants({
+          ownerDid: 'did:dht:alice-kl-ui',
+          delegatePortableDid: klPortable,
+          dwnEndpoints,
+          sendDwnRequest,
+        });
+
+      await verifyGrants(async () => ({ status: { code: 200 }, entries: [narrowGrantEntry('g-narrow')] }));
+      await expect(
+        verifyGrants(async () => ({ status: { code: 200 }, entries: [overbroadGrantEntry('g-inherited-secret')] })),
+      ).rejects.toThrow(/broader permissions/i);
+      // Empty 200 OK (zero active grants returned) must fail closed rather than silently passing.
+      await expect(verifyGrants(async () => ({ status: { code: 200 }, entries: [] }))).rejects.toThrow(
+        /Could not verify/i,
+      );
+      // Empty dwnEndpoints, missing encodedData, and paginated page-2 over-broad grants all fail closed.
+      await expect(verifyGrants(async () => ({ status: { code: 200 }, entries: [] }), [])).rejects.toThrow(
+        /remote storage endpoints/i,
+      );
+      await expect(
+        verifyGrants(async () => ({ status: { code: 200 }, entries: [{ recordId: 'g-no-data' }] })),
+      ).rejects.toThrow(/without inline payload/i);
+      let pageReq = 0;
+      await expect(
+        verifyGrants(async () => {
+          pageReq += 1;
+          if (pageReq === 1) {
+            return {
+              status: { code: 200 },
+              cursor: { messageCid: 'cid-page-1', value: 'v1' },
+              entries: [narrowGrantEntry('g-narrow-p1')],
+            };
+          }
+          return { status: { code: 200 }, entries: [overbroadGrantEntry('g-overbroad-p2')] };
+        }),
+      ).rejects.toThrow(/broader permissions/i);
+      expect(pageReq).toBe(2);
+      // Per-endpoint completion: Endpoint A returns 1 narrow grant on page 1 then fails page 2 AND Endpoint B
+      // returns an empty 200 listing -> MUST reject with 503 (neither endpoint completed with active grants).
+      let endpointAPages = 0;
+      let endpointBCalls = 0;
+      let partialEndpointErr: unknown;
+      try {
+        await verifyGrants(
+          async ({ dwnUrl }) => {
+            if (dwnUrl === 'https://dwn-a.example') {
+              endpointAPages += 1;
+              if (endpointAPages === 1) {
+                return {
+                  status: { code: 200 },
+                  cursor: { messageCid: 'cid-a-p1', value: 'v1' },
+                  entries: [narrowGrantEntry('g-a-narrow-p1')],
+                };
+              }
+              return { status: { code: 503 } };
+            }
+            endpointBCalls += 1;
+            return { status: { code: 200 }, entries: [] };
+          },
+          ['https://dwn-a.example', 'https://dwn-b.example'],
+        );
+      } catch (err) {
+        partialEndpointErr = err;
+      }
+      expect(partialEndpointErr).toBeInstanceOf(Error);
+      expect((partialEndpointErr as { status?: number }).status).toBe(503);
+      expect((partialEndpointErr as Error).message).toMatch(/Could not verify/i);
+      expect(endpointAPages).toBe(2);
+      expect(endpointBCalls).toBe(1);
+
+      // Even after Endpoint A succeeds completely with active narrow grants, Endpoint B MUST still be checked
+      // so an over-broad grant on Endpoint B still throws 403.
+      let secondEndpointErr: unknown;
+      try {
+        await verifyGrants(
+          async ({ dwnUrl }) =>
+            dwnUrl === 'https://dwn-a.example'
+              ? { status: { code: 200 }, entries: [narrowGrantEntry('g-a-narrow')] }
+              : { status: { code: 200 }, entries: [overbroadGrantEntry('g-b-overbroad')] },
+          ['https://dwn-a.example', 'https://dwn-b.example'],
+        );
+      } catch (err) {
+        secondEndpointErr = err;
+      }
+      expect(secondEndpointErr).toBeInstanceOf(Error);
+      expect((secondEndpointErr as { status?: number }).status).toBe(403);
+      expect((secondEndpointErr as Error).message).toMatch(/broader permissions/i);
+
+      // 7. KeyLockerSettingsSection renders enrollment controls when keyLockerReady=true
+      const html = renderToStaticMarkup(
+        createElement(KeyLockerSettingsSection, { ownerDid: 'did:dht:alice-kl-ui', keyLockerReady: true }),
+      );
+      expect(html).toContain('key-locker-enroll-button');
+      expect(html).toContain('Enable background wakes');
+
+      // 8. Previously enrolled owner sees reset warning across Routines + Settings after Key Locker RAM reset,
+      //    and clearing wasEnrolled (e.g. via explicit purge/opt-out) removes the warning.
+      const resetOwner = 'did:dht:alice-kl-reset';
+      resetKeyLockerStatusCacheForTesting();
+      writeKeyLockerWasEnrolled(resetOwner, true);
+      let openOwner: string | undefined = resetOwner;
+      const statusOpenSpy = spyOn(confidentialTransport, 'isSessionOpen').mockImplementation(
+        owner => openOwner !== undefined && (!owner || owner === openOwner),
+      );
+      const fetchSpy = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(
+        statusResp(false, { nextGrantGeneration: 1 }),
+      );
+      try {
+        await refreshKeyLockerStatus(resetOwner);
+        const settingsResetHtml = renderToStaticMarkup(
+          createElement(KeyLockerSettingsSection, { ownerDid: resetOwner, keyLockerReady: true }),
+        );
+        expect(settingsResetHtml).toContain('key-locker-reset-warning');
+        expect(settingsResetHtml).toContain('Background wakes were turned off');
+        const routinesResetHtml = renderToStaticMarkup(
+          createElement(RoutinesPanel, { ownerDid: resetOwner, connected: true, keyLockerReady: true }),
+        );
+        expect(routinesResetHtml).toContain('routines-key-locker-reset');
+        expect(routinesResetHtml).toContain('Re-enable background wakes in Settings');
+
+        // Cross-device opt-out (Key Locker reports zeroStorageOptOut=true while localStorage optOut is still false)
+        // shows the paused opt-out banner rather than a false "Key Locker restarted" warning.
+        writeKeyLockerWasEnrolled(resetOwner, true);
+        fetchSpy.mockResolvedValueOnce(statusResp(false, { zeroStorageOptOut: true, nextGrantGeneration: 2 }));
+        await refreshKeyLockerStatus(resetOwner);
+        const routinesCrossDeviceOptOutHtml = renderToStaticMarkup(
+          createElement(RoutinesPanel, { ownerDid: resetOwner, connected: true, keyLockerReady: true }),
+        );
+        expect(routinesCrossDeviceOptOutHtml).toContain('routines-key-locker-paused');
+        expect(routinesCrossDeviceOptOutHtml).not.toContain('routines-key-locker-reset');
+
+        // Explicit purge / opt-out clears wasEnrolled -> no spurious reset notice.
+        writeKeyLockerWasEnrolled(resetOwner, false);
+        const routinesAfterPurgeHtml = renderToStaticMarkup(
+          createElement(RoutinesPanel, { ownerDid: resetOwner, connected: true, keyLockerReady: true }),
+        );
+        expect(routinesAfterPurgeHtml).not.toContain('routines-key-locker-reset');
+
+        // 9. Session-scoped cache & in-flight dedupe isolate across session switches and never repopulate after close.
+        const sessionOwner = 'did:dht:alice-kl-session-cache';
+        openOwner = sessionOwner;
+        resetKeyLockerStatusCacheForTesting();
+        let activeSess: string | undefined = 'sess-kl-1';
+        const sessSpy = spyOn(confidentialTransport, 'getActiveSessionId').mockImplementation(() => activeSess);
+        let statusFetches = 0;
+        let enrolledFlag = true;
+        fetchSpy.mockImplementation(async () => {
+          statusFetches += 1;
+          return statusResp(enrolledFlag, { nextGrantGeneration: 1 });
+        });
+        try {
+          await refreshKeyLockerStatus(sessionOwner);
+          expect(statusFetches).toBe(1);
+          // Throttled focus recheck within minIntervalMs reuses cached status.
+          await refreshKeyLockerStatus(sessionOwner, { minIntervalMs: 30_000 });
+          expect(statusFetches).toBe(1);
+          // Switching to a fresh session invalidates the stale positive cache and surfaces the reset warning.
+          activeSess = 'sess-kl-2';
+          enrolledFlag = false;
+          await refreshKeyLockerStatus(sessionOwner, { minIntervalMs: 30_000 });
+          expect(statusFetches).toBe(2);
+          const afterReconnectHtml = renderToStaticMarkup(
+            createElement(RoutinesPanel, { ownerDid: sessionOwner, connected: true, keyLockerReady: true }),
+          );
+          expect(afterReconnectHtml).toContain('routines-key-locker-reset');
+
+          // Concurrent in-flight request across session A -> B switch: B starts its own request, A's late response is dropped.
+          resetKeyLockerStatusCacheForTesting();
+          activeSess = 'sess-race-A';
+          let resolveA!: (res: Response) => void;
+          let resolveB!: (res: Response) => void;
+          let raceCalls = 0;
+          fetchSpy.mockImplementation(
+            () =>
+              new Promise<Response>(resolve => {
+                raceCalls += 1;
+                if (raceCalls === 1) resolveA = resolve;
+                else resolveB = resolve;
+              }),
+          );
+          const reqA = refreshKeyLockerStatus(sessionOwner);
+          // Same session deduplicates onto reqA.
+          const reqA2 = refreshKeyLockerStatus(sessionOwner);
+          expect(raceCalls).toBe(1);
+          // Switch to session B while A is still pending -> B gets its own request!
+          activeSess = 'sess-race-B';
+          const reqB = refreshKeyLockerStatus(sessionOwner);
+          expect(raceCalls).toBe(2);
+          resolveA(statusResp(true));
+          resolveB(statusResp(false));
+          expect(await reqA).toBeNull();
+          expect(await reqA2).toBeNull();
+          expect((await reqB)?.enrolled).toBe(false);
+          expect(getCachedKeyLockerStatus(sessionOwner)?.enrolled).toBe(false);
+
+          // Delayed completion after transport closes (`getActiveSessionId() === undefined`) must NOT repopulate cache.
+          resetKeyLockerStatusCacheForTesting();
+          activeSess = 'sess-closing';
+          let resolveClosed!: (res: Response) => void;
+          fetchSpy.mockImplementation(
+            () =>
+              new Promise<Response>(resolve => {
+                resolveClosed = resolve;
+              }),
+          );
+          const reqClosing = refreshKeyLockerStatus(sessionOwner);
+          activeSess = undefined;
+          resolveClosed(statusResp(true));
+          expect(await reqClosing).toBeNull();
+          expect(getCachedKeyLockerStatus(sessionOwner)).toBeNull();
+
+          // 10. Delayed pre-purge refreshKeyLockerStatus completing AFTER purgeKeyLockerBundle must NOT
+          //     overwrite cache back to enrolled=true or restore wasEnrolled.
+          setPinnedManifestKeysForTesting(pinnedKeys);
+          setExpectedTrustRootsSha256ForTesting(klManifest.payload.trustRootsSha256);
+          try {
+            const purgeOwner = 'did:dht:alice-kl-purge-race';
+            openOwner = purgeOwner;
+            resetKeyLockerStatusCacheForTesting();
+            activeSess = 'sess-purge-race';
+            writeKeyLockerWasEnrolled(purgeOwner, true);
+            let resolvePrePurgeStatus!: (res: Response) => void;
+            fetchSpy.mockImplementation(
+              makeKlFetchMock({
+                onStatus: () =>
+                  new Promise<Response>(resolve => {
+                    resolvePrePurgeStatus = resolve;
+                  }),
+                onAction: () =>
+                  Response.json({
+                    ok: true,
+                    status: { enrolled: false, zeroStorageOptOut: false, nextGrantGeneration: 2 },
+                  }),
+              }),
+            );
+            const prePurgeRefresh = refreshKeyLockerStatus(purgeOwner);
+            await purgeKeyLockerBundle(purgeOwner);
+            expect(getCachedKeyLockerStatus(purgeOwner)?.enrolled).toBe(false);
+            expect(readKeyLockerWasEnrolled(purgeOwner)).toBe(false);
+
+            // Stale pre-purge /status arrives late with enrolled=true -> dropped!
+            resolvePrePurgeStatus(statusResp(true, { nextGrantGeneration: 1 }));
+            expect(await prePurgeRefresh).toBeNull();
+            expect(getCachedKeyLockerStatus(purgeOwner)?.enrolled).toBe(false);
+            expect(readKeyLockerWasEnrolled(purgeOwner)).toBe(false);
+
+            // 11. Ambiguous 503 error on action detaches an older in-flight refreshKeyLockerStatus and
+            //     reconciles with a fresh post-action fetch.
+            const ambigOwner = 'did:dht:alice-kl-ambig-503';
+            openOwner = ambigOwner;
+            resetKeyLockerStatusCacheForTesting();
+            activeSess = 'sess-ambig-503';
+            let statusFetchCount = 0;
+            let resolveOlderStatus!: (res: Response) => void;
+            let resolveFreshStatus!: (res: Response) => void;
+            let markFreshStatusStarted!: () => void;
+            const freshStatusStarted = new Promise<void>(resolve => {
+              markFreshStatusStarted = resolve;
+            });
+            fetchSpy.mockImplementation(
+              makeKlFetchMock({
+                onStatus: () => {
+                  statusFetchCount += 1;
+                  const callNum = statusFetchCount;
+                  return new Promise<Response>(resolve => {
+                    if (callNum === 1) {
+                      resolveOlderStatus = resolve;
+                    } else {
+                      resolveFreshStatus = resolve;
+                      markFreshStatusStarted();
+                    }
+                  });
+                },
+                onAction: () =>
+                  Response.json(
+                    { error: 'Replication fence failed', code: 'REPLICATION_FENCE_FAILED' },
+                    { status: 503 },
+                  ),
+              }),
+            );
+            const olderRefresh = refreshKeyLockerStatus(ambigOwner);
+            expect(statusFetchCount).toBe(1);
+            await expect(purgeKeyLockerBundle(ambigOwner)).rejects.toThrow(/Replication fence failed/i);
+            await freshStatusStarted;
+            expect(statusFetchCount).toBe(2);
+            expect(getCachedKeyLockerStatus(ambigOwner)).toBeNull();
+
+            // Older pre-action refresh resolves first with stale enrolled=true -> dropped without clearing fresh inFlight.
+            resolveOlderStatus(statusResp(true, { nextGrantGeneration: 1 }));
+            expect(await olderRefresh).toBeNull();
+            expect(getCachedKeyLockerStatus(ambigOwner)).toBeNull();
+
+            // Fresh post-action refresh reconciles the cache to enrolled=false.
+            resolveFreshStatus(statusResp(false, { nextGrantGeneration: 2 }));
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(getCachedKeyLockerStatus(ambigOwner)?.enrolled).toBe(false);
+          } finally {
+            setPinnedManifestKeysForTesting(undefined);
+            setExpectedTrustRootsSha256ForTesting(undefined);
+          }
+          // Cross-owner guard: switching openOwner to Bob prevents refreshKeyLockerStatus(Alice) from caching Bob's status.
+          openOwner = 'did:dht:bob-other';
+          activeSess = 'sess-bob-1';
+          const callsBeforeCrossOwner = statusFetches;
+          expect(await refreshKeyLockerStatus(sessionOwner)).toBeNull();
+          expect(statusFetches).toBe(callsBeforeCrossOwner);
+          expect(getCachedKeyLockerStatus(sessionOwner)).toBeNull();
+        } finally {
+          sessSpy.mockRestore();
+        }
+      } finally {
+        statusOpenSpy.mockRestore();
+        fetchSpy.mockRestore();
+        resetKeyLockerStatusCacheForTesting();
+      }
+    } finally {
+      verificationStore.reset();
+      setTdxVerifierBackendForTesting(undefined);
+      setPinnedRekorLogsForTesting(undefined);
+      setPinnedRekorLoggingKeysForTesting(undefined);
     }
   });
 

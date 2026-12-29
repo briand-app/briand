@@ -1729,4 +1729,118 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       ledger.close();
     }
   });
+
+  it('persists Web Push subscriptions across VM restart and three-way merges concurrent add/delete without resurrecting deleted devices', async () => {
+    const store = new FakePrivateDwnStore();
+    const ownerDid = OWNER_DID;
+    const baseKey = crypto.getRandomValues(new Uint8Array(32));
+
+    // Worker 1 subscribes two devices and flushes to encrypted briand-private/v1 catalog.
+    const ledger1 = new BackgroundJobLedger({ path: ':memory:', secret: baseKey, now: () => NOW_MS });
+    const sync1 = new ConfidentialDwnStateSync({
+      ownerDid,
+      dwnBackend: store.asBackend(),
+      ledger: ledger1,
+      nowMs: () => NOW_MS,
+      debounceMs: 5,
+    });
+    try {
+      assert.equal(await sync1.hydrate(), true);
+      ledger1.upsertPushSubscription(ownerDid, {
+        id: 'push-dev-a',
+        endpoint: 'https://push.example/sub/a',
+        p256dh: 'p256dh-a',
+        auth: 'auth-a',
+        label: 'Phone A',
+        endpointHost: 'push.example',
+      });
+      ledger1.upsertPushSubscription(ownerDid, {
+        id: 'push-dev-b',
+        endpoint: 'https://push.example/sub/b',
+        p256dh: 'p256dh-b',
+        auth: 'auth-b',
+        label: 'Laptop B',
+        endpointHost: 'push.example',
+      });
+      sync1.markDirty('notification-prefs');
+      await sync1.flush(2_000);
+    } finally {
+      sync1.dispose();
+      ledger1.close();
+    }
+
+    // Worker 2 boots later (fresh RAM ledger, later clock), hydrates preserving original createdAt,
+    // while remote concurrently deletes `push-dev-b` and local adds `push-dev-c` -> 409 merge keeps A + C and does NOT resurrect B!
+    const ledger2 = new BackgroundJobLedger({ path: ':memory:', secret: baseKey, now: () => NOW_MS + 60_000 });
+    const baseBackend = store.asBackend();
+    let injectedConflict = false;
+    const sync2 = new ConfidentialDwnStateSync({
+      ownerDid,
+      dwnBackend: {
+        execute: async (op, assertActive, hooks) => {
+          if (op.operation === 'commit' && !injectedConflict) {
+            injectedConflict = true;
+            const current = [...store.records.values()].find(
+              r => (r.data as { key?: string }).key === STATE_KEY_BY_DOMAIN['notification-prefs'],
+            )!;
+            const currentVal = (current.data as { value: { prefs: unknown; subscriptions: Array<{ id: string }> } })
+              .value;
+            await baseBackend.execute(
+              {
+                operation: 'commit',
+                module: BRIAND_PRIVATE_PROTOCOL_URI,
+                path: 'catalog',
+                operationId: 'remote-delete-push-b',
+                recordId: current.id,
+                expectedDataCid: current.dataCid,
+                tags: { key: STATE_KEY_BY_DOMAIN['notification-prefs'] },
+                data: {
+                  key: STATE_KEY_BY_DOMAIN['notification-prefs'],
+                  value: {
+                    schemaVersion: 1,
+                    prefs: currentVal.prefs,
+                    subscriptions: currentVal.subscriptions.filter(s => s.id !== 'push-dev-b'),
+                  },
+                  updatedAt: new Date(NOW_MS + 61_000).toISOString(),
+                },
+              },
+              () => {},
+            );
+            throw Object.assign(new Error('conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+          }
+          return baseBackend.execute(op, assertActive, hooks);
+        },
+      },
+      ledger: ledger2,
+      nowMs: () => NOW_MS + 62_000,
+      debounceMs: 5,
+    });
+    try {
+      assert.equal(await sync2.hydrate(), true);
+      const hydratedA = ledger2.listPushSubscriptions(ownerDid).find(s => s.id === 'push-dev-a');
+      assert.equal(hydratedA?.createdAt, new Date(NOW_MS).toISOString(), 'hydration must preserve original createdAt');
+
+      ledger2.upsertPushSubscription(ownerDid, {
+        id: 'push-dev-c',
+        endpoint: 'https://push.example/sub/c',
+        p256dh: 'p256dh-c',
+        auth: 'auth-c',
+        label: 'Tablet C',
+        endpointHost: 'push.example',
+      });
+      sync2.markDirty('notification-prefs');
+      await sync2.flush(2_000);
+
+      assert.deepEqual(
+        ledger2
+          .listPushSubscriptions(ownerDid)
+          .map(s => s.id)
+          .sort(),
+        ['push-dev-a', 'push-dev-c'],
+      );
+    } finally {
+      sync2.dispose();
+      ledger2.close();
+    }
+  });
 });

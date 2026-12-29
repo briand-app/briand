@@ -37,10 +37,15 @@ export function createBackgroundRouter(options: {
   auth: InferenceAuth;
   workspace: BackgroundWorkspace;
   changes?: ChangeFeed;
-  webPush?: WebPushService;
+  webPush?: WebPushService | (() => WebPushService | undefined);
 }): Router {
   const router = Router();
   const { workspace } = options;
+  const requireWebPush = (): WebPushService => {
+    const webPush = typeof options.webPush === 'function' ? options.webPush() : options.webPush;
+    if (!webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    return webPush;
+  };
   const owner = (req: Request) => {
     const id = options.auth.account(req);
     if (!id) throw new TurnError(401, 'Connect your wallet before using background work.');
@@ -466,15 +471,14 @@ export function createBackgroundRouter(options: {
     res.json({ ok: true });
   });
   router.get('/push/config', (req, res) => {
-    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
-    res.json(options.webPush.getConfig(owner(req)));
+    res.json(requireWebPush().getConfig(owner(req)));
   });
   router.post('/push/subscribe', async (req, res) => {
-    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    const webPush = requireWebPush();
     exact(req.body, ['endpoint', 'keys', 'label']);
     if (!isRecord(req.body.keys)) throw new TurnError(400, 'Provide Web Push subscription keys.');
     try {
-      const subscription = await options.webPush.subscribe(owner(req), {
+      const subscription = await webPush.subscribe(owner(req), {
         endpoint: req.body.endpoint,
         keys: { p256dh: req.body.keys.p256dh, auth: req.body.keys.auth },
         label: req.body.label,
@@ -485,13 +489,12 @@ export function createBackgroundRouter(options: {
     }
   });
   router.delete('/push/subscriptions/:id', (req, res) => {
-    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
-    const deleted = options.webPush.unsubscribe(owner(req), string(req.params.id, 'subscription ID', 160));
+    const deleted = requireWebPush().unsubscribe(owner(req), string(req.params.id, 'subscription ID', 160));
     if (!deleted) throw new TurnError(404, 'Notification device not found.');
     res.json({ ok: true });
   });
   router.put('/push/preferences', (req, res) => {
-    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
+    const webPush = requireWebPush();
     exact(req.body, [
       'pushEnabled',
       'notifyRoutineBriefing',
@@ -502,12 +505,11 @@ export function createBackgroundRouter(options: {
     for (const key of Object.keys(req.body)) {
       if (typeof req.body[key] !== 'boolean') throw new TurnError(400, `${key} must be a boolean.`);
     }
-    const preferences = options.webPush.updatePreferences(owner(req), req.body);
+    const preferences = webPush.updatePreferences(owner(req), req.body);
     res.json({ preferences });
   });
   router.post('/push/test', async (req, res) => {
-    if (!options.webPush) throw new TurnError(503, 'Push notifications are unavailable.');
-    const result = await options.webPush.notifyOwner(owner(req), 'test', {
+    const result = await requireWebPush().notifyOwner(owner(req), 'test', {
       title: 'Briand notifications are on',
       body: 'You’ll get a nudge here when a routine finishes or a request needs you.',
       url: '/?view=activity&tab=briefings',

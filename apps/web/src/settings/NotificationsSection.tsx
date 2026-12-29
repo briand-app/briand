@@ -6,10 +6,12 @@ import {
   type PushSubscriptionPublic,
 } from '@briand/shared/routines';
 import { browserData } from '../enbox';
+import { isConfidentialMode } from '../confidential/config';
+import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import {
-  fetchPushConfig,
   getPushPermissionState,
   isWebPushSupported,
+  loadPushConfigWithFocusRetry,
   sendTestPush,
   subscribeToWebPush,
   unsubscribePushDevice,
@@ -31,11 +33,13 @@ export function NotificationsSection({
   ownerDid,
   needsRenewal,
   tenantInactive,
+  keyLockerReady,
 }: {
   connected: boolean;
   ownerDid?: string;
   needsRenewal: boolean;
   tenantInactive: boolean;
+  keyLockerReady?: boolean;
 }) {
   const [pushVapidKey, setPushVapidKey] = useState('');
   const [pushPrefs, setPushPrefs] = useState<NotificationPreferences>({ ...DEFAULT_NOTIFICATION_PREFERENCES });
@@ -44,24 +48,26 @@ export function NotificationsSection({
   const [pushNotice, setPushNotice] = useState('');
   const [pushError, setPushError] = useState('');
   const pwa = usePwaInstall();
+  const {
+    optOut: keyLockerOptedOut,
+    needsReenroll: keyLockerNeedsReenroll,
+    sessionReady: confidentialSessionOpen,
+  } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const confidentialSessionReady = !isConfidentialMode() || confidentialSessionOpen;
 
   const prefsGenRef = useRef(0);
 
   useEffect(() => {
-    if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
-    let active = true;
-    void fetchPushConfig()
-      .then(res => {
-        if (!active || browserData.getSnapshot().did !== ownerDid) return;
-        setPushVapidKey(res.vapidPublicKey);
-        setPushPrefs(res.preferences);
-        setPushSubs(res.subscriptions);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [connected, ownerDid, needsRenewal, tenantInactive]);
+    if (!connected || !ownerDid || needsRenewal || tenantInactive || !confidentialSessionReady) return;
+    return loadPushConfigWithFocusRetry({
+      isCurrentOwner: () => browserData.getSnapshot().did === ownerDid,
+      onLoaded: cfg => {
+        setPushVapidKey(cfg.vapidPublicKey);
+        setPushPrefs(cfg.preferences);
+        setPushSubs(cfg.subscriptions);
+      },
+    });
+  }, [connected, ownerDid, needsRenewal, tenantInactive, confidentialSessionReady]);
 
   async function runPushAction(work: () => Promise<void>, clearNotice = true) {
     if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
@@ -108,6 +114,17 @@ export function NotificationsSection({
           </>
         ) : (
           <>
+            {isConfidentialMode() && keyLockerOptedOut ? (
+              <p className="field-hint" data-testid="notifications-key-locker-paused">
+                Background wakes are paused (zero-storage opt-out is enabled). Overnight routine briefings and
+                background alerts will only fire while a Private Briand tab is open.
+              </p>
+            ) : isConfidentialMode() && keyLockerNeedsReenroll ? (
+              <p className="inline-warning" role="status" data-testid="notifications-key-locker-reset">
+                Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background
+                wakes below to resume overnight routine alerts.
+              </p>
+            ) : null}
             {pushError && <p className="inline-error">{pushError}</p>}
             {pushNotice && <p className="field-hint">{pushNotice}</p>}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>

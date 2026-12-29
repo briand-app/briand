@@ -117,6 +117,19 @@ export function useConfidentialVerification(): ConfidentialVerificationSnapshot 
   );
 }
 
+type AttestationVerificationResult =
+  | {
+      ok: true;
+      quoteHash: string;
+      binding: ConfidentialChannelBinding;
+      verifiedManifest: ReleaseManifestPayload;
+      clockSkewSeconds: number;
+      mrOwner: string;
+      mrTd: string;
+      tcbStatus: string;
+    }
+  | { ok: false; code: string; reason: string; userMessage: string };
+
 export async function verifyWorkerAttestation(params: {
   evidence: AttestationEvidenceBundle;
   challengeB: string;
@@ -133,19 +146,7 @@ export async function verifyWorkerAttestation(params: {
   requireCcel?: boolean;
   shouldPublish?: () => boolean;
   suppressFailureCodes?: readonly string[];
-}): Promise<
-  | {
-      ok: true;
-      quoteHash: string;
-      binding: ConfidentialChannelBinding;
-      verifiedManifest: ReleaseManifestPayload;
-      clockSkewSeconds: number;
-      mrOwner: string;
-      mrTd: string;
-      tcbStatus: string;
-    }
-  | { ok: false; code: string; reason: string; userMessage: string }
-> {
+}): Promise<AttestationVerificationResult> {
   const publish = (next: ConfidentialVerificationSnapshot) => {
     if (!params.shouldPublish || params.shouldPublish()) {
       verificationStore.publish(next);
@@ -254,4 +255,76 @@ export async function verifyWorkerAttestation(params: {
   });
 
   return { ...result, clockSkewSeconds };
+}
+
+/**
+ * Verifies a Key Locker VM's hardware Intel TDX attestation offline in WASM before the browser
+ * HPKE-seals any `StaticCredentialBundle` or Key Locker control action (`put_bundle` / `set_opt_out` / `purge`).
+ *
+ * Enforces:
+ * - `expectedRole: 'key-locker'` and `expectedManifestRole: 'key-locker'` (bound to `briand.role=key-locker`).
+ * - Independent 2-of-N release manifest cosigning + pinned trust roots + custom-uefi Secure Boot.
+ * - Mandatory 48-hour Sigstore Rekor cooling-off window (`requireRekorCoolingOff: true`).
+ * - Completely isolated from the worker's global `verificationStore` so attesting Key Locker never
+ *   disturbs the active workspace badge.
+ */
+export async function verifyKeyLockerAttestation(params: {
+  evidence: AttestationEvidenceBundle;
+  challengeB: string;
+  pkB: string;
+  sessionId: string;
+  pinnedManifestKeys?: readonly PinnedManifestPublicKey[];
+  pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+  pinnedRekorLoggingKeys?: readonly PinnedRekorLoggingKey[];
+  browserTimeSeconds?: number;
+  maxClockSkewSeconds?: number;
+  expectedChannel?: ReleaseManifestPayload['channel'];
+  expectedTrustRootsSha256?: string;
+  requireCcel?: boolean;
+}): Promise<AttestationVerificationResult> {
+  let backend: TdxVerifierBackend;
+  try {
+    backend = await loadTdxVerifierBackend();
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'WASM verifier could not be loaded.';
+    return {
+      ok: false,
+      code: 'VERIFIER_UNAVAILABLE',
+      reason,
+      userMessage: 'Key Locker verification failed — offline verifier unavailable.',
+    };
+  }
+
+  const expectedChannel = params.expectedChannel ?? getExpectedReleaseChannel();
+  const browserTimeSeconds = params.browserTimeSeconds ?? Math.floor(Date.now() / 1000);
+  const result = await verifyAttestationEvidence(
+    params.evidence,
+    {
+      challengeB: params.challengeB,
+      pkB: params.pkB,
+      sessionId: params.sessionId,
+      localRole: 'browser',
+      expectedRole: 'key-locker',
+      expectedManifestRole: 'key-locker',
+      pinnedManifestKeys: params.pinnedManifestKeys ?? getPinnedManifestKeys(),
+      minSignatures: expectedChannel === 'private-experimental' ? PRODUCTION_MIN_MANIFEST_SIGNATURES : undefined,
+      pinnedRekorLogs: params.pinnedRekorLogs ?? getPinnedRekorLogs(),
+      pinnedRekorLoggingKeys: params.pinnedRekorLoggingKeys ?? getPinnedRekorLoggingKeys(),
+      requireRekorCoolingOff: true,
+      browserTimeSeconds,
+      maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
+      expectedChannel,
+      expectedTrustRootsSha256: params.expectedTrustRootsSha256 ?? getExpectedTrustRootsSha256(),
+      requireCcel: params.requireCcel ?? true,
+    },
+    backend,
+  );
+
+  if (!result.ok) {
+    return result;
+  }
+  return {
+    ...result,
+    clockSkewSeconds: params.evidence.guestTimeSeconds - browserTimeSeconds,
+  };
 }

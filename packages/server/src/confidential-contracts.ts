@@ -210,6 +210,14 @@ export type WorkerToRelayMessage =
       evidence: AttestationEvidenceBundle;
     }
   | {
+      type: 'worker_wake_attestation';
+      v: 1;
+      sessionId: string;
+      pkW: string;
+      quoteHash: string;
+      evidence: AttestationEvidenceBundle;
+    }
+  | {
       type: 'ciphertext_frame';
       v: 1;
       sessionId: string;
@@ -260,6 +268,17 @@ export type RelayToWorkerMessage =
       maxSpendMicroUsd: number;
       leaseExpiresAtMs: number;
       braveApiKey?: string;
+      keyLockerUrl?: string;
+      vapidSecret?: string;
+    }
+  | {
+      type: 'wake_start';
+      v: 1;
+      sessionId: string;
+      workspaceId: string;
+      wakeReason: 'routine' | 'memory.dream' | 'push' | 'mcp' | 'interactive_recovery';
+      wakeChallenge: string;
+      relayPkB: string;
     }
   | {
       type: 'browser_hello' | 'browser_join';
@@ -319,6 +338,15 @@ export interface ConfidentialQueueClient {
   }): Promise<{ ok: boolean }>;
   putError(input: { jobId: string; envelope: EncryptedQueueEnvelope }): Promise<{ ok: boolean }>;
   postEvent(input: { jobId: string; envelope: EncryptedQueueEnvelope }): Promise<{ ok: boolean }>;
+  putWakeSchedule?(input: {
+    nextWakeAtMs: number | null;
+    wakeReason?: 'routine' | 'memory.dream';
+    clientSeq?: number;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    code?: string;
+  }>;
 }
 
 export type ShutdownReason =
@@ -353,7 +381,10 @@ export interface AuditEvent {
     | 'checkpoint_cleared'
     | 'checkpoint_reconciled'
     | 'lease_renewed'
+    | 'lease_renew_error'
     | 'lease_watchdog_fired'
+    | 'wake_started'
+    | 'wake_failed'
     | 'tab_presence'
     | 'shutdown_started'
     | 'shutdown_complete'

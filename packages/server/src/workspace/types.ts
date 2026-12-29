@@ -57,7 +57,7 @@ export interface BackgroundWorkspaceOptions {
   inference?: InferenceProvider;
   safety?: SafetyChecker;
   semanticIndex?: MemorySemanticIndex;
-  webPush?: WebPushService;
+  webPush?: WebPushService | (() => WebPushService | undefined);
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>;
   codeSandbox?: CodeSandboxRunner;

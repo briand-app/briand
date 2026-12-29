@@ -1,21 +1,119 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { LockKeyhole, ShieldCheck } from 'lucide-react';
+import { LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { browserBackground } from '../background-client';
 import { getBuildFingerprint, isConfidentialMode, isKeyLockerEnabled } from './config';
+import {
+  enrollKeyLocker,
+  getCachedKeyLockerStatus,
+  purgeKeyLockerBundle,
+  readKeyLockerWasEnrolled,
+  refreshKeyLockerStatus,
+  setKeyLockerOptOutSealed,
+  subscribeKeyLockerStatus,
+  type KeyLockerOwnerStatus,
+} from './key-locker-client';
 import { confidentialTransport, readStoredKeyLockerOptOut, subscribeKeyLockerOptOut } from './transport';
 import { errorText } from '../shared/ui';
 import './confidential.css';
 
-export function useKeyLockerOptOut(ownerDid?: string): boolean {
-  return useSyncExternalStore(
-    subscribeKeyLockerOptOut,
-    () => (isConfidentialMode() && isKeyLockerEnabled() ? readStoredKeyLockerOptOut(ownerDid) : false),
-    () => false,
-  );
+const FOCUS_RECHECK_MIN_INTERVAL_MS = 30_000;
+
+export function useKeyLockerOptOut(ownerDid?: string, keyLockerReady?: boolean): boolean {
+  const enabled = isConfidentialMode() && (Boolean(keyLockerReady) || isKeyLockerEnabled());
+  const readStored = () => (enabled ? readStoredKeyLockerOptOut(ownerDid) : false);
+  const readLive = () => {
+    if (!enabled) return false;
+    const cached = getCachedKeyLockerStatus(ownerDid);
+    return Boolean(cached?.available && cached.zeroStorageOptOut);
+  };
+  const storedOptOut = useSyncExternalStore(subscribeKeyLockerOptOut, readStored, readStored);
+  const liveOptOut = useSyncExternalStore(subscribeKeyLockerStatus, readLive, readLive);
+  return storedOptOut || liveOptOut;
 }
 
-export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
-  const keyLockerEnabled = isKeyLockerEnabled();
-  const optOut = useKeyLockerOptOut(ownerDid);
+/**
+ * Reads live session-scoped Key Locker status and re-checks when the session connects/reconnects
+ * or when the app regains focus (throttled to 30s) so long-open tabs notice Key Locker resets.
+ */
+export function useKeyLockerLiveStatus(
+  ownerDid?: string,
+  keyLockerReady?: boolean,
+): {
+  optOut: boolean;
+  needsReenroll: boolean;
+  sessionReady: boolean;
+  status: KeyLockerOwnerStatus | null;
+  wasEnrolled: boolean;
+} {
+  const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
+  const optOut = useKeyLockerOptOut(ownerDid, keyLockerReady);
+  const bgConnection = useSyncExternalStore(
+    browserBackground.subscribe,
+    browserBackground.getSnapshot,
+    browserBackground.getSnapshot,
+  );
+  const sessionReady = Boolean(
+    ownerDid &&
+      ((bgConnection.phase === 'ready' && bgConnection.owner === ownerDid) ||
+        confidentialTransport.isSessionOpen(ownerDid)),
+  );
+  const sessionId = sessionReady ? confidentialTransport.getActiveSessionId() : undefined;
+  const status = useSyncExternalStore(
+    subscribeKeyLockerStatus,
+    () => getCachedKeyLockerStatus(ownerDid),
+    () => getCachedKeyLockerStatus(ownerDid),
+  );
+  const wasEnrolled = useSyncExternalStore(
+    subscribeKeyLockerStatus,
+    () => readKeyLockerWasEnrolled(ownerDid),
+    () => readKeyLockerWasEnrolled(ownerDid),
+  );
+
+  useEffect(() => {
+    if (!isConfidentialMode() || !keyLockerEnabled || !ownerDid || !sessionReady) return;
+    if (!getCachedKeyLockerStatus(ownerDid)) {
+      void refreshKeyLockerStatus(ownerDid);
+    }
+    const recheckOnFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshKeyLockerStatus(ownerDid, { minIntervalMs: FOCUS_RECHECK_MIN_INTERVAL_MS });
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', recheckOnFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', recheckOnFocus);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', recheckOnFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', recheckOnFocus);
+      }
+    };
+  }, [keyLockerEnabled, ownerDid, sessionReady, sessionId]);
+
+  return {
+    optOut,
+    needsReenroll: Boolean(
+      isConfidentialMode() && keyLockerEnabled && !optOut && wasEnrolled && status?.available && !status.enrolled,
+    ),
+    sessionReady,
+    status,
+    wasEnrolled,
+  };
+}
+
+export function KeyLockerSettingsSection({
+  ownerDid,
+  keyLockerReady,
+}: {
+  ownerDid?: string;
+  keyLockerReady?: boolean;
+}) {
+  const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
+  const { optOut, status: klStatus, needsReenroll } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -28,18 +126,13 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
 
   if (!isConfidentialMode()) return null;
 
-  async function toggle(checked: boolean) {
+  async function runAction(work: () => Promise<string>) {
     if (!ownerDid || !keyLockerEnabled) return;
     setSaving(true);
     setNotice('');
     setError('');
     try {
-      await confidentialTransport.setKeyLockerOptOut(ownerDid, checked);
-      setNotice(
-        checked
-          ? 'Key Locker storage disabled. Overnight routines and offline MCP pause while all tabs are closed.'
-          : 'Key Locker enabled for authorized 24/7 routines, Memory Dream, and offline MCP wakes.',
-      );
+      setNotice(await work());
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -62,12 +155,73 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
       <div className="settings-body">
         {keyLockerEnabled && (
           <>
+            <div
+              className="settings-key-locker-status"
+              data-testid="key-locker-enrollment-status"
+              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}
+            >
+              <span className="pill">
+                {optOut
+                  ? 'Paused (zero-storage opt-out)'
+                  : klStatus?.enrolled
+                    ? `Active${klStatus.expiresAt ? ` · expires ${new Date(klStatus.expiresAt).toLocaleDateString()}` : ''}`
+                    : 'Not enrolled for background wakes'}
+              </span>
+              {ownerDid && !optOut && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  data-testid="key-locker-enroll-button"
+                  disabled={saving}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await enrollKeyLocker(ownerDid);
+                      return 'Verified Key Locker hardware and sealed your dedicated background permission. Scheduled routines, Memory Dream, and push alerts will now run while your browser is closed.';
+                    })
+                  }
+                >
+                  {saving ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                  {klStatus?.enrolled ? 'Refresh background permission' : 'Enable background wakes'}
+                </button>
+              )}
+              {ownerDid && klStatus?.enrolled && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  data-testid="key-locker-purge-button"
+                  disabled={saving}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await purgeKeyLockerBundle(ownerDid);
+                      return 'Purged and cryptographically shredded your stored Key Locker permission.';
+                    })
+                  }
+                >
+                  <Trash2 size={13} /> Purge stored key
+                </button>
+              )}
+            </div>
+            {needsReenroll && (
+              <p className="inline-warning" role="status" data-testid="key-locker-reset-warning">
+                Background wakes were turned off (Key Locker restarted or your permission expired). Click{' '}
+                <strong>Enable background wakes</strong> above to turn them back on.
+              </p>
+            )}
             <label className="settings-toggle-row" data-testid="key-locker-opt-out-toggle">
               <input
                 type="checkbox"
                 checked={optOut}
                 disabled={saving || !ownerDid}
-                onChange={event => void toggle(event.target.checked)}
+                onChange={event => {
+                  if (!ownerDid) return;
+                  const checked = event.target.checked;
+                  void runAction(async () => {
+                    await setKeyLockerOptOutSealed(ownerDid, checked);
+                    return checked
+                      ? 'Key Locker storage disabled. Overnight routines and offline MCP pause while all tabs are closed.'
+                      : 'Key Locker opt-out cleared. Enroll a dedicated background permission below to enable unattended wakes.';
+                  });
+                }}
               />
               <span>
                 Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed
@@ -107,7 +261,14 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
               Inference Router, which can decrypt requests inside its enclave boundary to forward to verified model
               servers.
             </li>
-            {!keyLockerEnabled && (
+            {keyLockerEnabled ? (
+              <li>
+                <strong>RAM-only Key Locker:</strong> Background wakes use a dedicated narrow delegate (read-only access
+                to your collections and limited writes to Briand’s private vault) sealed directly to a RAM-only Intel
+                TDX Key Locker enclave (verified with 2-of-3 cosigning and a 48-hour Sigstore Rekor delay). Nothing is
+                written to disk or cloud storage.
+              </li>
+            ) : (
               <li>
                 <strong>Unattended wakes disabled:</strong> Key Locker background wakes for overnight routines and
                 offline MCP are disabled in this experimental release.

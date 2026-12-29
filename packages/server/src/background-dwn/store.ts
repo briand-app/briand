@@ -77,6 +77,7 @@ export class BackgroundDwnStore {
         if (timing) timing.sessionMs = (timing.sessionMs ?? 0) + Date.now() - acquiring;
       });
       if (session.enbox.connectedDid !== this.options.ownerDid || !session.enbox.delegateDid) {
+        session.release?.();
         throw new BackgroundDwnError('Background session belongs to a different owner.', 'WRONG_BACKGROUND_OWNER', 403);
       }
       return session;
@@ -86,23 +87,30 @@ export class BackgroundDwnStore {
       err instanceof DwnResponseError ? remoteError(err.status.code) : err;
     const run = async (): Promise<BackgroundDataResult> => {
       try {
-        return await this.perform(op, assertActive, session.enbox, session.allowedModules);
-      } catch (rawError) {
-        const error = normalizeError(rawError);
-        if (asked || !(error instanceof BackgroundDwnError) || !(error as { refused?: boolean }).refused) throw error;
-        // Refused. Now ask, which finds a session that still stands (the worker remembers which one was refused and
-        // passes over it from here on). The operation is then made again on that session: a read always, a write
-        // when the refusal came before anything was sent. When no session stands, the DWN's refusal is the answer.
-        const standing = await acquire(true).catch(() => undefined);
-        const unsent = Boolean((error as { unsent?: boolean }).unsent);
-        if (!standing || !(getBackgroundDataOperationMeta(op).retryWithBackupSession || unsent)) {
-          throw error;
-        }
         try {
-          return await this.perform(op, assertActive, standing.enbox, standing.allowedModules);
-        } catch (retryError) {
-          throw normalizeError(retryError);
+          return await this.perform(op, assertActive, session.enbox, session.allowedModules);
+        } catch (rawError) {
+          const error = normalizeError(rawError);
+          if (asked || !(error instanceof BackgroundDwnError) || !(error as { refused?: boolean }).refused) throw error;
+          // Refused. Now ask, which finds a session that still stands (the worker remembers which one was refused and
+          // passes over it from here on). The operation is then made again on that session: a read always, a write
+          // when the refusal came before anything was sent. When no session stands, the DWN's refusal is the answer.
+          const standing = await acquire(true).catch(() => undefined);
+          const unsent = Boolean((error as { unsent?: boolean }).unsent);
+          if (!standing || !(getBackgroundDataOperationMeta(op).retryWithBackupSession || unsent)) {
+            standing?.release?.();
+            throw error;
+          }
+          try {
+            return await this.perform(op, assertActive, standing.enbox, standing.allowedModules);
+          } catch (retryError) {
+            throw normalizeError(retryError);
+          } finally {
+            standing.release?.();
+          }
         }
+      } finally {
+        session.release?.();
       }
     };
     return hooks?.onBeforeSend ? this.beforeSendAls.run(hooks.onBeforeSend, run) : run();

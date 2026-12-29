@@ -100,6 +100,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             memories={data.memoriesToReview}
             onConfirmMemory={memory => data.confirmMemory(memory, { rethrow: true })}
             onDismissMemory={memory => data.hideMemory(memory, { rethrow: true })}
+            keyLockerReady={session.status?.keyLockerReady}
           />
         </Suspense>
       )}
@@ -202,6 +203,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             ttsReady={session.status?.ttsReady}
             ttsVoices={session.status?.ttsVoices}
             ttsVoice={voice.activeTtsVoice}
+            keyLockerReady={session.status?.keyLockerReady}
             onSelectTtsVoice={voice.selectTtsVoice}
             onPreviewTtsVoice={session.status?.ttsReady ? voice.previewTtsVoice : undefined}
             onEditProfile={() => session.setProfileWizardMode('edit')}

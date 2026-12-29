@@ -1,5 +1,6 @@
 import type { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
+import { BriandPrivateProtocol } from '@briand/shared/briand-private-protocol';
 import { BriandProtocol, type BrowserMetadata } from '@briand/shared/briand-protocol';
 import { canonicalJson, isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
 import { compareRecordsByTemporalSort, type RecordSortOrder } from '@briand/shared/record-temporal';
@@ -10,16 +11,22 @@ export async function resolveCatalogBundleFromEnbox(
   enbox: Enbox,
   protocol: string,
   allowDataCatalog: boolean,
+  options?: { confidential?: boolean },
 ): Promise<ProtocolBundle | undefined> {
   const fromCatalog = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol);
   if (fromCatalog) return fromCatalog;
   if (!allowDataCatalog) return undefined;
 
   try {
-    const page = await enbox.using(BriandProtocol).records.query('catalog', {
-      from: enbox.connectedDid,
-      pagination: { limit: 50 },
-    });
+    const page = options?.confidential
+      ? await enbox.using(BriandPrivateProtocol).records.query('catalog', {
+          from: enbox.connectedDid,
+          pagination: { limit: 50 },
+        })
+      : await enbox.using(BriandProtocol).records.query('catalog', {
+          from: enbox.connectedDid,
+          pagination: { limit: 50 },
+        });
     let inspected = 0;
     for await (const rec of iterateRecordPage(page)) {
       if (++inspected > 1000) return undefined;
@@ -30,6 +37,28 @@ export async function resolveCatalogBundleFromEnbox(
     }
   } catch {
     // Ignore if catalog imports not present
+  }
+
+  // Fallback for custom (including `published: false`) modules installed on the owner's DWN
+  // that aren't mirrored in the catalog record (e.g. during unattended Key Locker wakes).
+  try {
+    const queried = await enbox.dwn.modules.query({
+      from: enbox.connectedDid,
+      filter: { module: protocol },
+    });
+    const matched = queried.modules?.find(m => m.definition?.module === protocol);
+    if (matched?.definition) {
+      return {
+        id: protocol,
+        label: protocol,
+        description: '',
+        definition: matched.definition,
+        schemas: {},
+        source: 'imported',
+      };
+    }
+  } catch {
+    // Ignore if module query is unavailable or unauthorized
   }
   return undefined;
 }
