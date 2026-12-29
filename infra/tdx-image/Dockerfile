@@ -143,7 +143,7 @@ ARG DEBUG_SERIAL
 RUN set -euo pipefail \
  && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends \
       curl jq nftables cryptsetup-bin dmsetup initramfs-tools klibc-utils busybox-initramfs \
-      libstdc++6 poppler-utils systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
+      libstdc++6 poppler-utils poppler-data fonts-liberation systemd systemd-sysv systemd-timesyncd udev kmod dbus iproute2 netbase tzdata \
       "linux-image-${KERNEL_VERSION}" >/dev/null \
  && test -f "/boot/vmlinuz-${KERNEL_VERSION}" \
  && test -x /usr/bin/pdftoppm \

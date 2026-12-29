@@ -875,3 +875,35 @@ sleep 5
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('briand-sandbox-daemon mounts /etc/fonts read-only for pdftoppm when present on host', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-pdftoppm-fonts-'));
+  const work = join(dir, 'work');
+  const rootfs = join(dir, 'rootfs');
+  await mkdir(work, { recursive: true });
+  await mkdir(rootfs, { recursive: true });
+  try {
+    const oci = daemon.buildOciConfig(
+      {
+        profile: 'pdftoppm',
+        workDir: work,
+        command: ['/usr/bin/pdftoppm', '-jpeg', 'input.pdf', 'page'],
+        timeoutMs: 10_000,
+        memoryLimitMb: 512,
+        maxPids: 64,
+        maxOpenFiles: 128,
+        maxFileSizeMb: 32,
+        roBinds: [],
+      },
+      rootfs,
+    );
+    const hasEtcFontsHost = existsSync('/etc/fonts');
+    const fontsMount = oci.mounts.find((m: { destination: string }) => m.destination === '/etc/fonts');
+    if (hasEtcFontsHost) {
+      assert.ok(fontsMount, 'pdftoppm OCI config must mount /etc/fonts when present');
+      assert.ok(fontsMount.options.includes('ro'));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

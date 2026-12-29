@@ -377,6 +377,15 @@ function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
     { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
     { destination: '/work', type: 'bind', source: workSource, options: ['rbind', 'nosuid', 'nodev', 'noexec'] },
   ];
+  if (req.profile === 'pdftoppm' && fs.existsSync('/etc/fonts')) {
+    fs.mkdirSync(path.join(rootfsDir, 'etc', 'fonts'), { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: '/etc/fonts',
+      type: 'bind',
+      source: '/etc/fonts',
+      options: ['rbind', 'ro', 'nosuid', 'nodev'],
+    });
+  }
   for (const hostDir of DEFAULT_HOST_RO_DIRS) {
     if (!fs.existsSync(hostDir)) continue;
     const dst = path.join(rootfsDir, hostDir.slice(1));

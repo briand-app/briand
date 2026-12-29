@@ -402,7 +402,7 @@ test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, 
     err => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
   );
 
-  // Non-zero pdftoppm exit -> unsupported-media; unavailable sandbox -> unavailable; abort -> cancelled.
+  // Non-zero pdftoppm exit -> unsupported-media with clear PDF message; sandbox infra failures -> 503 unavailable; abort -> cancelled.
   await assert.rejects(
     () =>
       renderPdfPagesInSandbox(media['application/pdf'], {
@@ -418,18 +418,28 @@ test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, 
           profile: opts.profile,
         }),
       }),
-    err => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /password-protected|encrypted|damaged/i.test(err.message),
   );
-  await assert.rejects(
-    () =>
-      renderPdfPagesInSandbox(media['application/pdf'], {
-        signal: signal(),
-        sandboxExecutor: async () => {
-          throw new WorkerSandboxSecurityError('unavailable', 'SANDBOX_ISOLATION_UNAVAILABLE', 503);
-        },
-      }),
-    err => err instanceof AttachmentAnalysisError && err.code === 'unavailable',
-  );
+  for (const infraCode of [
+    'SANDBOX_ISOLATION_UNAVAILABLE',
+    'SANDBOX_MOUNT_FAILED',
+    'SANDBOX_PREPARE_FAILED',
+    'SANDBOX_EXEC_ERROR',
+  ]) {
+    await assert.rejects(
+      () =>
+        renderPdfPagesInSandbox(media['application/pdf'], {
+          signal: signal(),
+          sandboxExecutor: async () => {
+            throw new WorkerSandboxSecurityError('infra failure', infraCode, 503);
+          },
+        }),
+      err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
+    );
+  }
   await assert.rejects(
     () =>
       renderPdfPagesInSandbox(media['application/pdf'], {
@@ -439,6 +449,32 @@ test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, 
         },
       }),
     err => err instanceof AttachmentAnalysisError && err.code === 'cancelled',
+  );
+
+  // Oversized single page reports clear page-size error message.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(media['application/pdf'], {
+        signal: signal(),
+        maxPageBytes: 1024,
+        sandboxExecutor: async (workDir, cmd, opts) => {
+          await writeFile(join(workDir, 'page-1.jpg'), Buffer.alloc(2048, 0xcc));
+          return {
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          };
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /exceeded the maximum preview size/i.test(err.message),
   );
 
   // Total byte cap truncates cleanly when subsequent pages exceed budget.

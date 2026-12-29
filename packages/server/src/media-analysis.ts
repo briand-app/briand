@@ -66,13 +66,15 @@ export class AttachmentAnalysisError extends Error {
     public code: 'invalid-input' | 'unsupported-media' | 'unavailable' | 'cancelled',
     public usage: Usage = zeroUsage(),
     public status = code === 'cancelled' ? 408 : code === 'unavailable' ? 503 : 400,
+    customMessage?: string,
   ) {
     super(
-      code === 'cancelled'
-        ? 'Attachment analysis was stopped.'
-        : code === 'unavailable'
-          ? 'Attachment analysis could not pass the hosted checks. Please try again.'
-          : 'Use a supported attachment of at most 8 MiB with valid file data.',
+      customMessage ??
+        (code === 'cancelled'
+          ? 'Attachment analysis was stopped.'
+          : code === 'unavailable'
+            ? 'Attachment analysis could not pass the hosted checks. Please try again.'
+            : 'Use a supported attachment of at most 8 MiB with valid file data.'),
     );
   }
 }
@@ -359,22 +361,25 @@ export async function renderPdfPagesInSandbox(
         },
       );
     } catch (err) {
-      if (err instanceof WorkerSandboxSecurityError) {
-        if (err.code === 'SANDBOX_ABORTED') throw new AttachmentAnalysisError('cancelled');
-        if (
-          err.code === 'SANDBOX_ISOLATION_UNAVAILABLE' ||
-          err.code === 'SANDBOX_TIMEOUT' ||
-          err.code === 'SANDBOX_BUSY' ||
-          err.code === 'SHUTTING_DOWN'
-        ) {
-          throw new AttachmentAnalysisError('unavailable');
-        }
-        throw new AttachmentAnalysisError('unsupported-media');
+      if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_ABORTED') {
+        throw new AttachmentAnalysisError('cancelled');
       }
-      throw new AttachmentAnalysisError('unavailable');
+      // All sandbox supervisor/mount/prepare/execution failures are infrastructure unavailability,
+      // never a user-side unsupported-media document error.
+      throw new AttachmentAnalysisError(
+        'unavailable',
+        zeroUsage(),
+        503,
+        'PDF inspection is temporarily unavailable. Please try again.',
+      );
     }
     if (execResult.exitCode !== 0) {
-      throw new AttachmentAnalysisError('unsupported-media');
+      throw new AttachmentAnalysisError(
+        'unsupported-media',
+        zeroUsage(),
+        400,
+        'Could not read this PDF — it may be password-protected, encrypted, or damaged.',
+      );
     }
 
     const entries = await readdirInsideDirNoFollow(workDir, []);
@@ -387,7 +392,12 @@ export async function renderPdfPagesInSandbox(
       .sort((a, b) => a.pageNum - b.pageNum);
 
     if (pageFiles.length === 0) {
-      throw new AttachmentAnalysisError('unsupported-media');
+      throw new AttachmentAnalysisError(
+        'unsupported-media',
+        zeroUsage(),
+        400,
+        'No readable pages were found in this PDF.',
+      );
     }
 
     let truncated = pageFiles.length > maxPages;
@@ -400,13 +410,24 @@ export async function renderPdfPagesInSandbox(
         bytes = await readRegularFileInsideDirNoFollow(workDir, [file.name], maxPageBytes);
       } catch (err) {
         if (err instanceof WorkerSandboxSecurityError) {
-          throw new AttachmentAnalysisError('unsupported-media');
+          const msg =
+            err.code === 'SANDBOX_OUTPUT_OVERFLOW'
+              ? 'A page in this PDF exceeded the maximum preview size.'
+              : 'Could not read rendered PDF page safely.';
+          throw new AttachmentAnalysisError('unsupported-media', zeroUsage(), 400, msg);
         }
         throw err;
       }
       if (!bytes.byteLength) continue;
       if (totalBytes + bytes.byteLength > maxTotalBytes) {
-        if (pages.length === 0) throw new AttachmentAnalysisError('unsupported-media');
+        if (pages.length === 0) {
+          throw new AttachmentAnalysisError(
+            'unsupported-media',
+            zeroUsage(),
+            400,
+            'A page in this PDF exceeded the maximum preview size.',
+          );
+        }
         truncated = true;
         break;
       }
@@ -414,7 +435,12 @@ export async function renderPdfPagesInSandbox(
       pages.push(bytes);
     }
     if (pages.length === 0) {
-      throw new AttachmentAnalysisError('unsupported-media');
+      throw new AttachmentAnalysisError(
+        'unsupported-media',
+        zeroUsage(),
+        400,
+        'No readable pages were found in this PDF.',
+      );
     }
     return { pages, truncated };
   } finally {

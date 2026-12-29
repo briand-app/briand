@@ -301,6 +301,7 @@ chown root:shadow /etc/shadow
 
 rm -rf \
   /var/cache/apt/archives/* \
+  /var/cache/fontconfig/* \
   /var/cache/ldconfig/aux-cache \
   /var/lib/apt/lists/* \
   /var/lib/dpkg/*-old \
