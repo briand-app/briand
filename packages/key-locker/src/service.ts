@@ -165,28 +165,32 @@ export class KeyLockerService {
         400,
       );
     }
-    assertStaticCredentialBundle(bundle, interactiveDelegateDid);
-    if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
-      this.records.delete(bundle.ownerDid);
+    const encoded = assertStaticCredentialBundle(bundle, interactiveDelegateDid);
+    try {
+      if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
+        this.records.delete(bundle.ownerDid);
+        await this.replicate();
+        return { stored: false, reason: 'zero_storage_opt_out' };
+      }
+      const purgedGen = this.purgedOwners.get(bundle.ownerDid);
+      if (purgedGen !== undefined && bundle.grantGeneration <= purgedGen) {
+        throw new KeyLockerError(
+          'Cannot re-store a grant generation that was already purged.',
+          'PURGED_GRANT_GENERATION',
+          403,
+        );
+      }
+      const now = this.nowMs();
+      if (bundle.expiresAt <= now) {
+        throw new KeyLockerError('Cannot store an already-expired credential bundle.', 'BUNDLE_EXPIRED', 400);
+      }
+      const wrapped = this.keyRing.wrap(bundle, now, encoded);
+      this.records.set(bundle.ownerDid, wrapped);
       await this.replicate();
-      return { stored: false, reason: 'zero_storage_opt_out' };
+      return { stored: true, keyVersion: wrapped.keyVersion };
+    } finally {
+      encoded.fill(0);
     }
-    const purgedGen = this.purgedOwners.get(bundle.ownerDid);
-    if (purgedGen !== undefined && bundle.grantGeneration <= purgedGen) {
-      throw new KeyLockerError(
-        'Cannot re-store a grant generation that was already purged.',
-        'PURGED_GRANT_GENERATION',
-        403,
-      );
-    }
-    const now = this.nowMs();
-    if (bundle.expiresAt <= now) {
-      throw new KeyLockerError('Cannot store an already-expired credential bundle.', 'BUNDLE_EXPIRED', 400);
-    }
-    const wrapped = this.keyRing.wrap(bundle, now);
-    this.records.set(bundle.ownerDid, wrapped);
-    await this.replicate();
-    return { stored: true, keyVersion: wrapped.keyVersion };
   }
 
   /** Settings toggle: "Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed". */

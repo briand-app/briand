@@ -73,8 +73,8 @@ export class WrappingKeyRing {
     }
   }
 
-  wrap(bundle: StaticCredentialBundle, nowMs: number): WrappedBundleRecord {
-    const plaintext = assertStaticCredentialBundle(bundle);
+  wrap(bundle: StaticCredentialBundle, nowMs: number, preValidatedPlaintext?: Uint8Array): WrappedBundleRecord {
+    const plaintext = preValidatedPlaintext ?? assertStaticCredentialBundle(bundle);
     const version = this.activeVersion;
     const key = this.keys.get(version);
     if (!key) {

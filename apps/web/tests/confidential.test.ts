@@ -4260,7 +4260,7 @@ describe('private static build headers & manifest', () => {
       await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
 
       process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
-        '0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6';
+        '1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6';
       await finalizePrivateStaticBuild(dir);
       const manifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8'));
       expect('share_target' in manifest).toBe(false);
