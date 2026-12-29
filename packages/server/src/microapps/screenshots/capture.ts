@@ -341,7 +341,7 @@ export async function captureAppPreviewsWithReport(
 ): Promise<AppPreviewCaptureReport> {
   const ownsBrowser = !options?.browser;
   const timeoutMs = Math.max(100, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const captureImages = options?.includeScreenshots !== false;
+  const captureImages = options?.includeScreenshots === true;
 
   let timedOut = false;
   let server: Server | undefined;
@@ -480,9 +480,11 @@ export async function captureAppPreviewsWithReport(
       await page.waitForTimeout(250);
     }
 
-    // 3. Interactive secondary tabs/views on BOTH desktop and mobile (up to 4 screens).
+    // 3. Interactive secondary tabs/views (up to 4 desktop + mobile screens when capturing
+    //    preview screenshots; 2 desktop views for fast standard-mode verification).
     const seenLabels = new Set<string>();
-    for (let step = 0; step < 4 && !timedOut; step++) {
+    const maxSecondaryViews = captureImages ? 4 : 2;
+    for (let step = 0; step < maxSecondaryViews && !timedOut; step++) {
       const next = (await findSafeViewCandidates(page, seenLabels).catch(() => []))[0];
       if (!next) break;
       seenLabels.add(next.label.toLowerCase());
@@ -498,7 +500,7 @@ export async function captureAppPreviewsWithReport(
       if (tabHealth && !tabHealth.blank) {
         await takeScreenshot(page, `desktop-view-${step + 1}`, next.label, 'desktop');
       }
-      if (!timedOut) {
+      if (captureImages && !timedOut) {
         await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
         await page.waitForTimeout(280);
         const tabMobileHealth = await collectWorkspaceSnapshot(page, { checkMobileOverflow: true }).catch(

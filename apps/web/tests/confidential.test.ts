@@ -3131,6 +3131,8 @@ describe('private static build headers & manifest', () => {
     );
     expect(draftHtml).not.toContain('<iframe');
     expect(draftHtml).toContain('data-testid="private-screenshot-gallery"');
+    expect(draftHtml).toContain('Loading desktop &amp; mobile screenshots');
+    expect(draftHtml).not.toContain('private-screenshots-empty');
     expect(draftHtml).toContain('Sample data screenshots');
     expect(draftHtml).toContain('aria-label="Desktop width"');
     expect(draftHtml).toContain('aria-label="Mobile width"');
@@ -3148,6 +3150,7 @@ describe('private static build headers & manifest', () => {
     expect(publishedHtml).not.toContain('<iframe');
     expect(publishedHtml).toContain('data-testid="private-screenshot-gallery"');
     expect(publishedHtml).toContain('data-testid="private-published-external-only"');
+    expect(publishedHtml).not.toContain('app-live-overlay');
     expect(publishedHtml).not.toContain('My data');
   });
 

@@ -128,9 +128,7 @@ test('MicroAppArtifactStore runs desktop, mobile, interactive view, and connect-
     assert.equal(plain.verification?.status, 'skipped');
     assert.equal(verified.digest, plain.digest);
     assert.equal(verified.versionId, plain.versionId);
-    assert.ok(Array.isArray(verified.previews) && verified.previews.length >= 4);
-    assert.ok(verified.previews.some(p => p.viewport === 'desktop'));
-    assert.ok(verified.previews.some(p => p.viewport === 'mobile'));
+    assert.equal('previews' in verified, false);
     assert.equal(verified.verification?.status, 'verified');
     assert.equal(verified.verification?.structuralPassed, true);
     assert.deepEqual(verified.verification?.requiredViews, [
@@ -142,7 +140,6 @@ test('MicroAppArtifactStore runs desktop, mobile, interactive view, and connect-
     const persisted = await verifiedStore.read(verified.appId, verified.versionId);
     assert.equal(persisted.digest, plain.digest);
     assert.deepEqual(persisted.verification, verified.verification);
-    assert.deepEqual(persisted.previews, verified.previews);
   });
 });
 
@@ -670,7 +667,11 @@ export default function App() {
 test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG screenshots across all views and preserves digest', async () => {
   await withTempDir('briand-full-shots-', async baseDir => {
     const plainStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'plain'), capturePreviews: false });
-    const shotStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), capturePreviews: true });
+    const shotStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'shots'),
+      capturePreviews: true,
+      capturePreviewImages: true,
+    });
     const pkg = createMapTabsBuildPackage({ appId: 'app-all-screens-shots', requireWalletUi: true });
 
     const plain = await plainStore.build(pkg);
@@ -750,7 +751,7 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
               width: 1280,
               height: 800,
               mimeType: 'image/jpeg' as const,
-              dataBase64: 'AAAA',
+              dataBase64: '/9j/4AAQSkZJRgABAQ==',
             },
           ],
         };
@@ -760,9 +761,11 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
 
   const service = new MicroAppService(fakeWorkspace, {});
 
-  // 1. Cold-restart rebuild passes stored fixtureDate ('2026-12-29'), NOT createdAt date ('2026-12-30').
+  // 1. Cold-restart rebuild passes stored fixtureDate ('2026-12-29'), NOT createdAt date ('2026-12-30'),
+  //    and normalizes versionId back to storedVersion.versionId on BOTH full and previewsOnly responses.
   const exact = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId);
   assert.equal(seenBuildFixtureDates[0], '2026-12-29');
+  assert.equal(exact.versionId, storedVersion.versionId);
   assert.equal(exact.files.length, 1);
 
   // 2. When a worker image upgrade changes the rebuilt digest, full artifact rejects mismatch,
@@ -777,4 +780,40 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
   assert.deepEqual(previewOnly.files, []);
   assert.equal(previewOnly.versionId, storedVersion.versionId);
   assert.equal(previewOnly.previews?.length, 1);
+
+  // 3. sanitizeAppPreviewScreenshots rejects non-JPEG headers and oversized dimensions.
+  const { sanitizeAppPreviewScreenshots } = await import('@briand/shared/app-artifacts');
+  const sanitized = sanitizeAppPreviewScreenshots([
+    {
+      id: 'bad-header',
+      label: 'Bad',
+      viewport: 'desktop',
+      width: 1280,
+      height: 800,
+      mimeType: 'image/jpeg',
+      dataBase64: 'AAAA',
+    },
+    {
+      id: 'bad-dims',
+      label: 'Huge',
+      viewport: 'desktop',
+      width: 9000,
+      height: 800,
+      mimeType: 'image/jpeg',
+      dataBase64: '/9j/4AAQ',
+    },
+    {
+      id: 'ok-jpeg',
+      label: 'Overview',
+      viewport: 'desktop',
+      width: 1280,
+      height: 800,
+      mimeType: 'image/jpeg',
+      dataBase64: '/9j/4AAQ',
+    },
+  ]);
+  assert.deepEqual(
+    sanitized?.map(s => s.id),
+    ['ok-jpeg'],
+  );
 });

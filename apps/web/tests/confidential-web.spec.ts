@@ -118,7 +118,7 @@ test.describe('private.briand.app browser allowlist & canary isolation', () => {
     expect(shareBlocked).toBe(true);
   });
 
-  test('verifies AppLiveFrame isolates private previews in opaque sandbox with connect-src none', async ({ page }) => {
+  test('verifies AppLiveFrame never mounts an *.on.briand.app iframe on the confidential origin', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByTestId('confidential-badge')).toBeVisible({ timeout: 15_000 });
 

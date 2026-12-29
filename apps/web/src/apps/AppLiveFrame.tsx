@@ -110,13 +110,12 @@ export default function AppLiveFrame({
     [publishedUrl, versionIsPublished],
   );
   const isPublishedLive = Boolean(safeUrl);
-  const isConfidentialDraft = confidentialMode && !isPublishedLive;
   const embedPublishedIframe = isPublishedLive && !confidentialMode;
   const artifactKey = `${appId}:${versionId}`;
 
   const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
-  const [selectedShotId, setSelectedShotId] = useState<string>('');
+  const [selectedShotKey, setSelectedShotKey] = useState<string>('');
   const [zoomedShot, setZoomedShot] = useState(false);
   const [servicesOpen, setServicesOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -133,21 +132,23 @@ export default function AppLiveFrame({
   const bootSentRef = useRef(false);
 
   const currentArtifact = artifact?.key === artifactKey ? artifact : undefined;
+  const confidentialLoading = confidentialMode && (artifactLoading || (!currentArtifact && !artifactError));
   const allPreviews = currentArtifact?.previews ?? [];
   const viewportPreviews = useMemo(() => {
     const matching = allPreviews.filter(item => item.viewport === viewport);
     return matching.length > 0 ? matching : allPreviews;
   }, [allPreviews, viewport]);
+  const shotKeyOf = (id: string) => id.replace(/^(?:desktop|mobile)-/, '');
   const activeShot = useMemo(
-    () => viewportPreviews.find(item => item.id === selectedShotId) ?? viewportPreviews[0],
-    [viewportPreviews, selectedShotId],
+    () => viewportPreviews.find(item => shotKeyOf(item.id) === selectedShotKey) ?? viewportPreviews[0],
+    [viewportPreviews, selectedShotKey],
   );
 
   // Reset modes cleanly when switching to a different app or version.
   useEffect(() => {
     setDataMode(isPublishedLive ? 'live' : 'sample');
     setViewport('desktop');
-    setSelectedShotId('');
+    setSelectedShotKey('');
     setZoomedShot(false);
     setServicesOpen(false);
     setArtifactLoading(false);
@@ -229,7 +230,7 @@ export default function AppLiveFrame({
   }, [sendThemeToSandbox]);
 
   // Perform the one-time MessageChannel boot handshake with preview.on.briand.app/sandbox (standard mode only).
-  // Confidential mode renders an inline notice instead of mounting a draft iframe under strict PRIVATE_WEB_CSP.
+  // Confidential mode displays static worker-captured desktop/mobile screenshots instead of mounting a live iframe.
   const draftIframeActive = !confidentialMode && !isPublishedLive && Boolean(currentArtifact?.appJs);
   useLayoutEffect(() => {
     if (!draftIframeActive || !currentArtifact?.appJs) {
@@ -448,7 +449,7 @@ export default function AppLiveFrame({
         </div>
       )}
 
-      {sandboxError && !missingBundleError && !isConfidentialDraft && (
+      {sandboxError && !missingBundleError && !confidentialMode && (
         <div className="app-live-notice" role="status">
           <AlertTriangle size={13} aria-hidden="true" />
           <span>{sandboxError}</span>
@@ -458,7 +459,7 @@ export default function AppLiveFrame({
         </div>
       )}
 
-      <div className={`app-live-stage is-${confidentialMode ? viewport : isSplit ? 'desktop' : viewport}`}>
+      <div className={`app-live-stage${confidentialMode ? ' is-gallery' : ` is-${isSplit ? 'desktop' : viewport}`}`}>
         {embedPublishedIframe && publishedFrameSrc ? (
           <iframe
             key={`${publishedFrameSrc}:${reloadNonce}`}
@@ -481,13 +482,13 @@ export default function AppLiveFrame({
                 </a>
               </div>
             )}
-            {artifactLoading && !artifactError ? (
-              <div className="app-live-overlay" role="status">
+            {confidentialLoading ? (
+              <div className="app-screenshot-status" role="status">
                 <LoaderCircle className="spin" size={18} aria-hidden="true" />
                 <span>Loading desktop &amp; mobile screenshots…</span>
               </div>
             ) : artifactError ? (
-              <div className="app-live-overlay is-error" role="alert">
+              <div className="app-screenshot-status is-error" role="alert">
                 <AlertTriangle size={18} aria-hidden="true" />
                 <span>{artifactError}</span>
                 <button type="button" className="text-button" onClick={handleReload}>
@@ -501,12 +502,14 @@ export default function AppLiveFrame({
                     {viewportPreviews.map(shot => (
                       <button
                         key={shot.id}
+                        id={`shot-tab-${shot.id}`}
                         type="button"
                         role="tab"
                         aria-selected={shot.id === activeShot.id}
+                        aria-controls={`shot-panel-${shot.id}`}
                         className={`chip${shot.id === activeShot.id ? ' active' : ''}`}
                         onClick={() => {
-                          setSelectedShotId(shot.id);
+                          setSelectedShotKey(shotKeyOf(shot.id));
                           setZoomedShot(false);
                         }}
                       >
@@ -515,10 +518,16 @@ export default function AppLiveFrame({
                     ))}
                   </div>
                 )}
-                <figure className={`app-screenshot-figure is-${activeShot.viewport}${zoomedShot ? ' is-zoomed' : ''}`}>
+                <figure
+                  id={`shot-panel-${activeShot.id}`}
+                  role={viewportPreviews.length > 1 ? 'tabpanel' : undefined}
+                  aria-labelledby={viewportPreviews.length > 1 ? `shot-tab-${activeShot.id}` : undefined}
+                  className={`app-screenshot-figure is-${activeShot.viewport}${zoomedShot ? ' is-zoomed' : ''}`}
+                >
                   <button
                     type="button"
                     className="app-screenshot-img-btn"
+                    aria-pressed={zoomedShot}
                     aria-label={zoomedShot ? 'Shrink screenshot' : `Expand ${activeShot.label} screenshot`}
                     onClick={() => setZoomedShot(z => !z)}
                   >
@@ -545,11 +554,11 @@ export default function AppLiveFrame({
               <div className="private-published-card" role="status" data-testid="private-screenshots-empty">
                 <LockKeyhole size={22} aria-hidden="true" />
                 <p>
-                  No desktop or mobile screenshots were stored for this version yet. Rebuild or refresh to capture
-                  sample-data previews of all screens.
+                  No desktop or mobile screenshots were stored for this version yet. Rebuild the app or refresh after a
+                  worker update to capture sample-data previews.
                 </p>
                 <button type="button" className="button small secondary" onClick={handleReload}>
-                  Retry
+                  Refresh
                 </button>
               </div>
             )}

@@ -257,6 +257,9 @@ export class ConfidentialWorkerCoordinator {
       | { operation: 'read'; appId: string; versionId: string },
     signal?: AbortSignal,
   ): Promise<AppArtifact> {
+    if (this.closed) {
+      throw new ConfidentialSecurityError('Worker coordinator is closed.', 'WORKER_CLOSING', 503);
+    }
     if (!this.options.artifactStore || !ownerDid || !request) {
       throw new ConfidentialSecurityError(
         'Personal app builds are not yet available in Private Briand.',
@@ -272,6 +275,9 @@ export class ConfidentialWorkerCoordinator {
   }
 
   async deleteAppArtifact(ownerDid?: string, appId?: string): Promise<void> {
+    if (this.closed) {
+      throw new ConfidentialSecurityError('Worker coordinator is closed.', 'WORKER_CLOSING', 503);
+    }
     if (!this.options.artifactStore || !ownerDid || !appId) {
       throw new ConfidentialSecurityError(
         'Personal app builds are not yet available in Private Briand.',

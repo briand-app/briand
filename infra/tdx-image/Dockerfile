@@ -168,6 +168,8 @@ COPY --from=tool-fetch /tools/node/bin/node /usr/bin/node
 COPY --from=tool-fetch /tools/gvisor/runsc /usr/bin/runsc
 COPY --from=tool-fetch /tools/gvisor/gvisor-bin /usr/bin/gvisor-bin
 COPY --from=tool-fetch /tools/chromium /usr/lib/briand-chromium
+RUN test -x /usr/lib/briand-chromium/chrome-headless-shell \
+ && ! ldd /usr/lib/briand-chromium/chrome-headless-shell | grep -q 'not found'
 COPY --from=payload-builder /opt/briand-worker /opt/briand-worker
 
 COPY infra/tdx-image/guest/briand-tdx-quote-daemon /usr/local/bin/briand-tdx-quote-daemon

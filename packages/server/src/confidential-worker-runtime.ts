@@ -1,5 +1,4 @@
 import { rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { isTerminalJob } from '@briand/shared/background-jobs';
@@ -621,7 +620,6 @@ export class ConfidentialWorkerRuntime {
 
   private relayClient?: ConfidentialRelayClient;
   private queueClient?: ConfidentialQueueClient;
-  private microappArtifactsDir?: string;
   private workerProxyToken?: string;
   private proxyBaseUrl?: string;
   private braveApiKey?: string;
@@ -1946,10 +1944,12 @@ export class ConfidentialWorkerRuntime {
     this.isUnattendedWake = unattended;
     this.dwnBackend = backend;
 
-    this.microappArtifactsDir = join(tmpdir(), 'briand-microapps', this.sessionId);
+    // Store built app artifacts inside workDir (/var/lib/briand 2 GiB 0700 tmpfs in prod),
+    // automatically zeroized on shutdown alongside workDir.
     const artifactStore = new MicroAppArtifactStore({
-      rootDir: this.microappArtifactsDir,
+      rootDir: join(this.options.workDir, 'microapps'),
       capturePreviews: true,
+      capturePreviewImages: true,
       now: this.nowMs,
     });
     this.coordinator = new ConfidentialWorkerCoordinator({
@@ -2665,10 +2665,6 @@ export class ConfidentialWorkerRuntime {
     this.relayClient?.close(reason);
 
     await rm(this.options.workDir, { recursive: true, force: true }).catch(() => {});
-    if (this.microappArtifactsDir) {
-      await rm(this.microappArtifactsDir, { recursive: true, force: true }).catch(() => {});
-      this.microappArtifactsDir = undefined;
-    }
     this.audit('shutdown_complete', { reason });
     await this.options.poweroff?.(reason);
   }

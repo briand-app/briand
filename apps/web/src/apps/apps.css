@@ -887,6 +887,21 @@
   padding: 12px;
   gap: 10px;
 }
+.app-screenshot-status {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 240px;
+  padding: 18px;
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+.app-screenshot-status.is-error {
+  color: var(--danger);
+}
 .app-screenshot-published-bar {
   display: flex;
   align-items: center;

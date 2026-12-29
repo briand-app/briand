@@ -5179,7 +5179,9 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         width: 1280,
         height: 800,
         mimeType: 'image/jpeg' as const,
-        dataBase64: Buffer.from('fake-desktop-jpeg').toString('base64'),
+        dataBase64: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake-desktop-jpeg')]).toString(
+          'base64',
+        ),
       },
       {
         id: 'mobile-overview',
@@ -5188,7 +5190,9 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         width: 390,
         height: 844,
         mimeType: 'image/jpeg' as const,
-        dataBase64: Buffer.from('fake-mobile-jpeg').toString('base64'),
+        dataBase64: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake-mobile-jpeg')]).toString(
+          'base64',
+        ),
       },
     ];
     const mockApp = express();

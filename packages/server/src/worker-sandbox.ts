@@ -724,11 +724,9 @@ export async function executeViaSandboxDaemon(
   command: readonly string[],
   options: HardenedSandboxOptions,
 ): Promise<SandboxExecutionResult> {
-  const maxTimeout = options.profile === 'screenshot' ? 120_000 : 60_000;
-  const timeoutMs = Math.max(
-    100,
-    Math.min(maxTimeout, options.timeoutMs ?? (options.profile === 'screenshot' ? 90_000 : 10_000)),
-  );
+  const isScreenshot = options.profile === 'screenshot';
+  const maxTimeout = isScreenshot ? 120_000 : 60_000;
+  const timeoutMs = Math.max(100, Math.min(maxTimeout, options.timeoutMs ?? (isScreenshot ? 90_000 : 10_000)));
   const payload = JSON.stringify({
     profile: options.profile,
     workDir,
@@ -737,9 +735,9 @@ export async function executeViaSandboxDaemon(
     timeoutMs,
     maxOutputBytes: options.maxOutputBytes ?? 32_768,
     strictMaxOutput: Boolean(options.strictMaxOutput),
-    memoryLimitMb: options.memoryLimitMb ?? 512,
-    maxPids: options.maxPids ?? 64,
-    maxOpenFiles: options.maxOpenFiles ?? 256,
+    memoryLimitMb: options.memoryLimitMb ?? (isScreenshot ? 1536 : 512),
+    maxPids: options.maxPids ?? (isScreenshot ? 256 : 64),
+    maxOpenFiles: options.maxOpenFiles ?? (isScreenshot ? 1024 : 256),
     maxFileSizeMb: options.maxFileSizeMb ?? 64,
   });
 

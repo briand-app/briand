@@ -388,6 +388,8 @@ export class MicroAppArtifactStore {
       /** Total outer deadline for remote builder attempts (defaults to 210s so retries stay under the 240s coordinator timeout). */
       remoteBuilderTimeoutMs?: number;
       capturePreviews?: boolean;
+      /** Capture static desktop/mobile JPEG screenshots alongside Playwright verification (confidential mode). */
+      capturePreviewImages?: boolean;
       /** Optional clock override for deterministic fixtureDate tests. */
       now?: () => number;
       /** When true (used by the stateless remote builder), do not retain completed artifact copies on disk. */
@@ -560,48 +562,74 @@ export class MicroAppArtifactStore {
         let report: AppPreviewCaptureReport;
         if (requireStrong) {
           const packagesDir = fileURLToPath(new URL('../../', import.meta.url));
-          const shotRes = await executeHardenedSandbox(
-            workDir,
-            [
-              process.execPath,
-              '--import',
-              '/deps/node_modules/tsx/dist/loader.mjs',
-              '/deps/packages/server/src/microapps/screenshots/sandbox-runner.mjs',
-              '/work/dist',
-              '/work/screenshot-report.json',
-              input.requireWalletUi ? '1' : '0',
-            ],
-            {
-              profile: 'screenshot',
-              requireStrongIsolation: true,
-              timeoutMs: 90_000,
-              maxOutputBytes: 32_000,
-              memoryLimitMb: 1536,
-              maxPids: 256,
-              maxOpenFiles: 2048,
-              roBinds: [
-                { source: dependencyDir, destination: '/deps/node_modules' },
-                { source: packagesDir, destination: '/deps/packages' },
+          try {
+            const shotRes = await executeHardenedSandbox(
+              workDir,
+              [
+                process.execPath,
+                '--import',
+                '/deps/node_modules/tsx/dist/loader.mjs',
+                '/deps/packages/server/src/microapps/screenshots/sandbox-runner.mjs',
+                '/work/dist',
+                '/work/screenshot-report.json',
+                input.requireWalletUi ? '1' : '0',
               ],
-              signal: buildOptions?.signal,
-            },
-          );
-          if (shotRes.exitCode !== 0) {
+              {
+                profile: 'screenshot',
+                requireStrongIsolation: true,
+                timeoutMs: 90_000,
+                maxOutputBytes: 32_000,
+                memoryLimitMb: 1536,
+                maxPids: 256,
+                maxOpenFiles: 2048,
+                roBinds: [
+                  { source: dependencyDir, destination: '/deps/node_modules' },
+                  { source: packagesDir, destination: '/deps/packages' },
+                ],
+                signal: buildOptions?.signal,
+              },
+            );
+            if (shotRes.exitCode !== 0) {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification failed to complete.',
+                'APP_VERIFIER_UNAVAILABLE',
+                503,
+              );
+            }
+            const reportBytes = await readRegularFileInsideDirNoFollow(
+              workDir,
+              ['screenshot-report.json'],
+              6 * 1024 * 1024,
+            );
+            const parsed = JSON.parse(reportBytes.toString('utf8')) as unknown;
+            if (!isRecord(parsed) || !Array.isArray(parsed.issues)) {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification returned an invalid report.',
+                'APP_VERIFIER_UNAVAILABLE',
+                503,
+              );
+            }
+            report = parsed as unknown as AppPreviewCaptureReport;
+          } catch (error) {
+            if (buildOptions?.signal?.aborted) throw error;
+            if (error instanceof MicroAppBuildError) throw error;
+            if (error instanceof WorkerSandboxSecurityError && error.code === 'SANDBOX_TIMEOUT') {
+              throw new MicroAppBuildError(
+                'Sandboxed app screenshot verification timed out.',
+                'APP_VERIFICATION_TIMEOUT',
+                504,
+              );
+            }
             throw new MicroAppBuildError(
               'Sandboxed app screenshot verification failed to complete.',
               'APP_VERIFIER_UNAVAILABLE',
               503,
             );
           }
-          const reportBytes = await readRegularFileInsideDirNoFollow(
-            workDir,
-            ['screenshot-report.json'],
-            6 * 1024 * 1024,
-          );
-          report = JSON.parse(reportBytes.toString('utf8')) as AppPreviewCaptureReport;
         } else {
           report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
             requireWalletUi: input.requireWalletUi,
+            includeScreenshots: Boolean(this.options.capturePreviewImages),
           });
         }
         const blocking = report.issues.filter(issue => issue.severity === 'error');

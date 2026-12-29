@@ -91,8 +91,19 @@ export function sanitizeAppPreviewScreenshots(raw: unknown): AppPreviewScreensho
     const height = typeof item.height === 'number' && Number.isFinite(item.height) ? Math.round(item.height) : 0;
     const mimeType = item.mimeType === 'image/jpeg' ? 'image/jpeg' : undefined;
     const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.trim() : '';
-    if (!id || !label || !viewport || !mimeType || width <= 0 || height <= 0 || !dataBase64) continue;
-    if (seenIds.has(id) || !/^[A-Za-z0-9+/=]+$/.test(dataBase64)) continue;
+    if (
+      !id ||
+      !label ||
+      !viewport ||
+      !mimeType ||
+      width <= 0 ||
+      height <= 0 ||
+      width > 4096 ||
+      height > 4096 ||
+      !dataBase64
+    )
+      continue;
+    if (seenIds.has(id) || !dataBase64.startsWith('/9j/') || !/^[A-Za-z0-9+/=]+$/.test(dataBase64)) continue;
     const estimatedBytes = Math.floor((dataBase64.length * 3) / 4);
     if (estimatedBytes > MAX_APP_PREVIEW_IMAGE_BYTES) continue;
     if (totalBase64 + dataBase64.length > MAX_APP_PREVIEW_TOTAL_BASE64_CHARS) break;

@@ -73,10 +73,10 @@ const CHROMIUM_IPC_SYSCALLS = [
   'socket', 'connect', 'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom',
   'sendmsg', 'recvmsg', 'setsockopt', 'shutdown', 'getpeername',
   'memfd_create', 'mremap', 'mincore', 'fallocate', 'msync',
-  'timerfd_create', 'timerfd_settime', 'inotify_init1', 'inotify_add_watch',
+  'timerfd_create', 'timerfd_settime', 'inotify_init1', 'inotify_add_watch', 'inotify_rm_watch',
   'capget', 'capset', 'umask', 'getpriority', 'setpriority', 'sched_get_priority_min', 'sched_get_priority_max',
-  'clone3', 'tkill', 'tgkill', 'fork', 'vfork', 'waitid', 'statfs', 'fstatfs',
-  'signalfd4', 'pread64', 'pwrite64', 'flock', 'fsync', 'fdatasync',
+  'clone3', 'kill', 'tkill', 'tgkill', 'setsid', 'setpgid', 'getpgid', 'getpgrp', 'fork', 'vfork', 'waitid',
+  'statfs', 'fstatfs', 'signalfd4', 'pread64', 'pwrite64', 'flock', 'fsync', 'fdatasync',
 ];
 
 const PROFILE_EXTRA_SYSCALLS = {
