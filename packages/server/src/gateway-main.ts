@@ -1,3 +1,4 @@
+import { recordJobIssue, runtimeMetrics } from './runtime-metrics.js';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
@@ -32,7 +33,19 @@ import { R2AppPublisher } from './r2-app-publisher.js';
 import { AppDataSources } from './app-data-sources.js';
 import { FeedbackStore } from './feedback-store.js';
 
+export interface GatewayOperations {
+  features: Record<string, boolean>;
+  backup: () => ReturnType<StateSyncScheduler['backupStatus']> | null;
+  runtime: typeof runtimeMetrics;
+  connectors: OAuthIssuer['connectorSummary'];
+  connectorOwners: OAuthIssuer['connectorOwners'];
+  pauseClient: OAuthIssuer['setClientPaused'];
+  revoke: (owner: string, entryId: string, generation: number) => boolean;
+  publications: Pick<R2AppPublisher, 'directory' | 'publicationHistory' | 'unpublish'> | null;
+}
+
 export interface GatewayAdminContext {
+  operations: GatewayOperations;
   cfg: GatewayConfig;
   env: NodeJS.ProcessEnv;
   version: string;
@@ -315,6 +328,7 @@ export async function startGateway(
   const coordinator = new CloudCoordinator({
     fleetLedger,
     provisioner: machineProvisioner,
+    onJobDiagnostic: recordJobIssue,
     beforeMachineWake: accountId => {
       entitlementLedger.assertVmSeatAllowed(accountId);
     },
@@ -377,6 +391,30 @@ export async function startGateway(
       : undefined);
   const dataSources = new AppDataSources({ secret: coordinator.deriveBackgroundSecret('app-data-sources') });
   const adminRouter = deps.createAdminRouter?.({
+    operations: {
+      features: {
+        Inference: !!inference,
+        'Attachment analysis': !!attachmentAnalyzer,
+        'Image generation': !!imageGenerator,
+        'Web search': !!searchTools,
+        Transcription: !!speechTranscriber,
+        'Text to speech': !!speechSynthesizer,
+        'App publishing': appPublisher?.configured === true,
+        'Remote code sandbox': !!cfg.codeSandboxUrl,
+        'Semantic index': !!semanticIndex,
+      },
+      backup: () => stateSync?.backupStatus() ?? null,
+      runtime: runtimeMetrics,
+      connectorOwners: () => oauthIssuer.connectorOwners(),
+      pauseClient: (id, paused) => oauthIssuer.setClientPaused(id, paused),
+      connectors: owner => oauthIssuer.connectorSummary(owner),
+      revoke(owner, id, generation) {
+        const entry = oauthIssuer.connectController.getConnectorById(id);
+        if (!entry || entry.ownerDid !== owner || entry.revokedAt || entry.grantGeneration !== generation) return false;
+        return !!oauthIssuer.revokeConnector(owner, id);
+      },
+      publications: appPublisher instanceof R2AppPublisher && appPublisher.configured ? appPublisher : null,
+    },
     cfg,
     env,
     version: env.ENBOX_BUILD_SHA || process.env.ENBOX_BUILD_SHA || 'dev',

@@ -48,6 +48,38 @@ const toPublicPushSub = (sub: StoredPushSubscription): PushSubscriptionPublic =>
  * schedules, owner activity / dream state, routines, briefings, push subscriptions, and
  * notification preferences in the same encrypted-at-rest SQLite store. */
 export class BackgroundJobLedger extends BackgroundJobDecisions {
+  /** Operational projection. Never open sealed payloads or include owner identifiers. */
+  operations(now = Date.now()) {
+    const since = now - 86_400_000;
+    const groups = this.db
+      .prepare(`SELECT kind,status,COUNT(*) AS count, MIN(updated_at) AS oldest,
+      SUM(CASE WHEN status='running' AND lease_until<=? THEN 1 ELSE 0 END) AS expired,
+      SUM(CASE WHEN status='queued' AND available_at<=? THEN 1 ELSE 0 END) AS overdue
+      FROM background_jobs WHERE status NOT IN ('succeeded','failed','cancelled') OR updated_at>=?
+      GROUP BY kind,status ORDER BY count DESC`)
+      .all(now, now - 300_000, since) as Array<{
+      kind: string;
+      status: string;
+      count: number;
+      oldest: number;
+      expired: number;
+      overdue: number;
+    }>;
+    const count = (sql: string, ...params: number[]) => Number(this.db.prepare(sql).get(...params)?.n);
+    return {
+      since,
+      groups,
+      schedules: count('SELECT COUNT(*) n FROM background_schedules WHERE enabled=1'),
+      overdueSchedules: count(
+        'SELECT COUNT(*) n FROM background_schedules WHERE enabled=1 AND next_run_at<?',
+        now - 300_000,
+      ),
+      routines: count('SELECT COUNT(*) n FROM background_routines WHERE enabled=1'),
+      briefings: count('SELECT COUNT(*) n FROM background_routine_briefings WHERE created_at>=?', since),
+      subscriptions: count('SELECT COUNT(*) n FROM background_push_subscriptions'),
+    };
+  }
+
   private unsealRows<T>(owner: string, field: string, sql: string, ...params: SQLInputValue[]): T[] {
     return (this.db.prepare(sql).all(...params) as JobRow[]).map(r => this.unseal(owner, r.id, field, r.payload) as T);
   }

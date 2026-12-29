@@ -480,6 +480,14 @@ test('Persistent sealed Ed25519 JWKS survives SQLite restart & RFC 7009 /oauth/r
       wallet.ownerDid,
     );
 
+    const summary = srv.issuer.connectorSummary(wallet.ownerDid);
+    assert.equal(summary.clients.find(c => c.id === clientId)?.active, 1);
+    assert.equal(summary.entries.length, 1);
+    assert.ok(!JSON.stringify(summary).includes(flow.access_token!));
+    assert.ok(srv.issuer.setClientPaused(clientId, true));
+    await assert.rejects(() => srv.issuer.verifyAccessToken(flow.access_token!), /paused/);
+    assert.ok(srv.issuer.setClientPaused(clientId, false));
+
     // Cold restart on the same SQLite file preserves sealed Ed25519 JWKS and verifies pre-restart tokens
     await srv.restart();
     const jwks2 = (await (await fetch(`${srv.baseUrl}/oauth/jwks`)).json()) as { keys: Array<{ kid: string }> };

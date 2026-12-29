@@ -309,6 +309,16 @@ export class StateSyncScheduler {
   private pending = false;
   private lastFingerprint: string;
   private currentEtag?: string;
+  private lastBackup?: { at: string; bytes: number };
+  private lastFailure?: string;
+  backupStatus() {
+    return {
+      lastBackup: this.lastBackup ?? null,
+      lastFailure: this.lastFailure ?? null,
+      superseded: this.superseded,
+      pending: this.pending,
+    };
+  }
   private stopped = false;
   private superseded = false;
   private supersededError?: StateSyncSupersededError;
@@ -373,10 +383,12 @@ export class StateSyncScheduler {
         ...this.options,
         expectedEtag: this.currentEtag,
       });
+      if (result.backedUp) this.lastBackup = { at: new Date().toISOString(), bytes: result.bytes };
       if (result.etag) this.currentEtag = result.etag;
       this.lastFingerprint = fpBefore;
       return dirFingerprint(this.options.dir) !== fpBefore;
     } catch (err) {
+      this.lastFailure = new Date().toISOString();
       if (err instanceof StateSyncSupersededError) {
         this.superseded = true;
         this.supersededError = err;

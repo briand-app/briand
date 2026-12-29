@@ -576,3 +576,17 @@ test('poison schedules are isolated/disabled and runner shutdown requeues interr
     await f.close();
   }
 });
+
+test('operations reports queue pressure without owner identifiers, job ids or payloads', async () => {
+  const f = await fixture();
+  try {
+    const job = f.ledger.enqueue(request('private-job'));
+    const report = f.ledger.operations(Date.now() + 360_000);
+    assert.equal(report.groups[0]?.overdue, 1);
+    assert.equal(report.groups[0]?.kind, 'capture.records');
+    for (const sensitive of [alice, job.id, 'PRIVATE-PAYLOAD', 'private-job', 'Private capture'])
+      assert.ok(!JSON.stringify(report).includes(sensitive));
+  } finally {
+    await f.close();
+  }
+});

@@ -112,6 +112,7 @@ export class OAuthIssuer {
       now: this.now,
     });
 
+    this.db.exec('CREATE TABLE IF NOT EXISTS paused_oauth_clients(client_id TEXT PRIMARY KEY)');
     this.storage = new OAuthIssuerStorage({ db: this.db, dbPath, ownsDb });
     this.keys = new OAuthKeyManager({
       storage: this.storage,
@@ -434,7 +435,50 @@ export class OAuthIssuer {
       throw new OAuthEnrollmentError('Connector access has been revoked or rotated.', 401, 'invalid_token');
     }
 
+    if (this.db.prepare('SELECT 1 FROM paused_oauth_clients WHERE client_id=?').get(entry.clientId)) {
+      throw new OAuthEnrollmentError('This integration is paused.', 403, 'access_denied');
+    }
     return { claims, connectorEntry: entry };
+  }
+
+  connectorOwners(): string[] {
+    return this.db
+      .prepare('SELECT DISTINCT owner_did FROM connector_entries')
+      .all()
+      .map(r => String(r.owner_did));
+  }
+
+  // Only blocks subsequent MCP requests. Owner grants and wallet transactions are untouched.
+  setClientPaused(id: string, paused: boolean) {
+    if (!this.db.prepare('SELECT 1 FROM connector_entries WHERE client_id=?').get(id)) return false;
+    if (paused) this.db.prepare('INSERT OR IGNORE INTO paused_oauth_clients(client_id) VALUES(?)').run(id);
+    else this.db.prepare('DELETE FROM paused_oauth_clients WHERE client_id=?').run(id);
+    return true;
+  }
+
+  /** Metadata-only view of standard gateway registrations. Never return wallet transaction payloads. */
+  connectorSummary(owner?: string) {
+    const clients = this.db
+      .prepare(`SELECT e.client_id AS id, COALESCE(c.display_name, json_extract(e.entry_json,'$.displayName'), 'MCP client') AS name,
+      p.client_id IS NOT NULL AS paused, COUNT(*) AS total,
+      SUM(json_extract(e.entry_json,'$.revokedAt') IS NULL) AS active, MAX(e.updated_at) AS updatedAt
+      FROM connector_entries e LEFT JOIN oauth_clients c ON c.client_id=e.client_id
+      LEFT JOIN paused_oauth_clients p ON p.client_id=e.client_id GROUP BY e.client_id ORDER BY active DESC`)
+      .all() as Array<{ id: string; paused: number; name: string; total: number; active: number; updatedAt: string }>;
+    const transactions = this.db
+      .prepare('SELECT status, COUNT(*) AS count FROM wallet_transactions GROUP BY status')
+      .all() as Array<{ status: string; count: number }>;
+    const entries = owner
+      ? this.connectController.listConnectorsForOwner(owner).map(e => ({
+          id: e.entryId,
+          name: e.displayName,
+          origin: e.verifiedOrigin ?? null,
+          generation: e.grantGeneration,
+          updatedAt: e.updatedAt,
+          revokedAt: e.revokedAt ?? null,
+        }))
+      : [];
+    return { clients, transactions, entries };
   }
 
   revokeConnector(ownerDid: string, entryId: string): ConnectorRegistrationEntry | undefined {

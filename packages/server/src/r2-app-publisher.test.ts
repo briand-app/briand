@@ -232,6 +232,12 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     assert.equal(pub2.url, pub1.url);
     assert.equal(flushCount, 2);
 
+    assert.equal(publisher.directory('did:dht:bob').length, 0);
+    assert.equal(publisher.directory()[0].slug, slug);
+    assert.equal(publisher.publicationHistory(slug).length, 2);
+    assert.doesNotMatch(JSON.stringify(publisher.publicationHistory(slug)), /req-1|artifact_digest|receipt_json/);
+    await assert.rejects(publisher.unpublish('did:dht:alice', 'app-alpha123456', undefined, 1), /Deployment changed/);
+    assert.ok(host.releases.has(slug));
     // Unpublish persists deleted_generation fence before DELETE and deletes local slug assignment (2 flushes).
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
     assert.equal(host.releases.has(slug), false);
@@ -326,6 +332,40 @@ test('R2AppPublisher preserves monotonic generations and slug across unpublish a
     assert.equal(host.deleteUrls.length, 2);
     assert.match(host.deleteUrls[1]!, /\?generation=3$/);
     assert.equal((await publisher.currentDeployment('did:dht:alice', 'app-genfence123'))?.deleted, true);
+  } finally {
+    publisher.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed operator unpublish remains discoverable across restart and retries cannot delete a new release', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'r2-removal-'));
+  const path = join(dir, 'pub.sqlite');
+  const host = createFakeR2Host({ tombstoneOnDelete: true });
+  let fail = true;
+  const fetchHost: typeof fetch = async (input, init) => {
+    if (fail && init?.method === 'DELETE') return new Response(null, { status: 503 });
+    return host.fetchMock(input, init);
+  };
+  let publisher = makePublisher(path, fetchHost);
+  const owner = 'did:dht:alice';
+  const id = 'app-alpha123456';
+  try {
+    await publisher.publish(owner, makeArtifact(id, 1), 'first');
+    await assert.rejects(publisher.unpublish(owner, id, undefined, 1), /take down/);
+    publisher.close();
+    publisher = makePublisher(path, fetchHost);
+    const pending = publisher.directory(owner)[0];
+    assert.equal(pending.pendingRemoval, true);
+    assert.equal(pending.generation, 2);
+    assert.equal(host.releases.get(pending.slug)?.state, 'active');
+    fail = false;
+    await publisher.unpublish(owner, id, undefined, pending.generation);
+    assert.equal(host.releases.get(pending.slug)?.state, 'deleted');
+    assert.equal(publisher.directory().length, 0);
+    await publisher.publish(owner, makeArtifact(id, 2), 'second');
+    await assert.rejects(publisher.unpublish(owner, id, undefined, pending.generation), /Deployment changed/);
+    assert.equal(host.releases.get(pending.slug)?.state, 'active');
   } finally {
     publisher.close();
     await rm(dir, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { recordTool } from '../../runtime-metrics.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
@@ -376,8 +377,12 @@ export class MemoryMcpServer {
     args: Record<string, unknown> = {},
     options: McpToolCallOptions = {},
   ): Promise<Record<string, unknown>> {
+    const start = performance.now();
+    let failed = true;
     try {
-      return await this.executeTool(name, args, options);
+      const output = await this.executeTool(name, args, options);
+      failed = false;
+      return output;
     } catch (error) {
       if (error instanceof EntitlementError) {
         throw new MemoryMcpError(
@@ -408,6 +413,8 @@ export class MemoryMcpServer {
         );
       }
       throw error;
+    } finally {
+      recordTool(Object.hasOwn(TOOL_REQUIRED_SCOPE, name) ? name : 'unknown', failed, performance.now() - start);
     }
   }
 

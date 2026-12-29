@@ -71,6 +71,7 @@ export class R2AppPublisher implements AppPublisher {
         version_id TEXT NOT NULL, artifact_digest TEXT NOT NULL, slug TEXT NOT NULL,
         state TEXT NOT NULL, receipt_json TEXT, generation INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS app_publications_by_app ON app_publications(owner_did,app_id);
       CREATE TABLE IF NOT EXISTS app_generations (
         owner_did TEXT NOT NULL, app_id TEXT NOT NULL, slug TEXT UNIQUE,
         generation INTEGER NOT NULL DEFAULT 0, deleted_generation INTEGER NOT NULL DEFAULT 0,
@@ -466,9 +467,58 @@ export class R2AppPublisher implements AppPublisher {
     return receipt;
   }
 
-  async unpublish(ownerDid: string, appId: string, signal?: AbortSignal): Promise<void> {
+  /** Publication metadata only. Excludes receipts, artifacts, upload keys and source files. */
+  directory(owner?: string) {
+    const filter = owner ? ' AND owner_did=?' : '';
+    const args = owner ? [owner] : [];
+    // A failed host DELETE leaves publication rows behind the durable deletion fence.
+    // Keep these visible until cleanup succeeds, even across a gateway restart.
+    const apps = this.db
+      .prepare(`SELECT owner_did AS accountId,app_id AS appId,slug,
+      MAX(active_generation, deleted_generation) AS generation, active_generation = 0 AS pending,
+      active_version_id AS version,updated_at AS updatedAt FROM app_generations g
+      WHERE slug IS NOT NULL AND (active_generation > deleted_generation OR
+        (active_generation = 0 AND deleted_generation > 0 AND deleted_generation = g.generation
+          AND EXISTS (SELECT 1 FROM app_publications p WHERE p.owner_did=g.owner_did AND p.app_id=g.app_id)))
+      ${filter} ORDER BY updated_at DESC`)
+      .all(...args) as Array<{
+      accountId: string;
+      appId: string;
+      slug: string;
+      generation: number;
+      version: string;
+      pending: number;
+      updatedAt: string;
+    }>;
+    return apps.map(({ pending, ...row }) => ({
+      ...row,
+      pendingRemoval: Boolean(pending),
+      url: 'https://' + row.slug + '.' + this.publicDomain,
+    }));
+  }
+
+  publicationHistory(slug: string) {
+    return this.db
+      .prepare(`SELECT version_id AS version, generation, state,created_at AS createdAt
+      FROM app_publications WHERE slug=? ORDER BY created_at DESC LIMIT 100`)
+      .all(slug) as Array<{
+      version: string;
+      generation: number;
+      state: string;
+      createdAt: string;
+    }>;
+  }
+
+  async unpublish(ownerDid: string, appId: string, signal?: AbortSignal, expectedGeneration?: number): Promise<void> {
     await this.withApp(ownerDid, appId, async () => {
       const genState = this.getGenerationState(ownerDid, appId);
+      if (
+        expectedGeneration !== undefined &&
+        (genState?.generation !== expectedGeneration ||
+          (genState.active_generation !== expectedGeneration && genState.deleted_generation !== expectedGeneration))
+      ) {
+        throw new Error('Deployment changed');
+      }
       const slug = genState?.slug && isValidAppSlug(genState.slug) ? genState.slug : undefined;
 
       // Advance generation and persist deletion fence BEFORE DELETE so in-flight PUTs stay fenced and retries stay resumable.

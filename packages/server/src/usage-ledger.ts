@@ -405,6 +405,29 @@ export class UsageLedger {
     return this.summarize(range);
   }
 
+  monthlyCosts(range: UsageRange) {
+    const { sql, args } = this.where(range);
+    return this.db
+      .prepare(`SELECT substr(started_at,1,7) AS month, SUM(cost_micros) AS inference,
+      COUNT(*)-COUNT(cost_micros) AS unknown FROM usage_attempts WHERE ${sql} AND duplicate_of IS NULL GROUP BY month`)
+      .all(...args) as Array<{ month: string; inference: number | null; unknown: number }>;
+  }
+
+  costBreakdown(range: UsageRange & { accountId?: string } = {}) {
+    const { sql, args } = this.where(range);
+    const grouped = this.db
+      .prepare(
+        `SELECT purpose, ${TOTALS_SQL} FROM usage_attempts WHERE ${sql} AND duplicate_of IS NULL GROUP BY purpose ORDER BY c_s DESC`,
+      )
+      .all(...args) as DbRow[];
+    const unpriced = this.db
+      .prepare(`SELECT COUNT(*) AS total, COUNT(generation_id) AS tracked,
+      COUNT(CASE WHEN generation_id IS NOT NULL AND reconcile_attempts>=10 THEN 1 END) AS exhausted
+      FROM usage_attempts WHERE ${sql} AND duplicate_of IS NULL AND cost_micros IS NULL AND status<>'pending'`)
+      .get(...args) as { total: number; tracked: number; exhausted: number };
+    return { byPurpose: grouped.map(r => ({ purpose: String(r.purpose), ...rowToTotals(r) })), unpriced };
+  }
+
   accountSpentMicros(accountId: string): number {
     const row = this.db
       .prepare(

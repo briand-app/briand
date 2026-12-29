@@ -1,3 +1,4 @@
+import { recordPush } from './runtime-metrics.js';
 import {
   createCipheriv,
   createECDH,
@@ -362,6 +363,7 @@ export class WebPushService {
         });
       }
     }
+    recordPush(subs.length, delivered, removed);
     return { attempted: subs.length, delivered, removed };
   }
 }

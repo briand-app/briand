@@ -58,6 +58,15 @@ test('SQL summary aggregates tokens, integer micro-USD cost, actual model, UTC d
     assert.equal(total.byModel.find(model => model.actualModel === null)?.attempts, 1);
     assert.equal(ledger.accountSpentMicros('owner-a'), 1_000);
 
+    const monthly = ledger.monthlyCosts({ from: '2026-11-01', to: '2026-12-01' });
+    assert.equal(monthly[0].inference, 1000);
+    assert.equal(monthly[0].unknown, 1);
+    const breakdown = ledger.costBreakdown({ accountId: 'owner-a' });
+    assert.equal(breakdown.byPurpose[0].purpose, 'answer');
+    assert.equal(breakdown.byPurpose[1].providerReportedCost.total, null);
+    assert.equal(breakdown.unpriced.total, 1);
+    assert.equal(breakdown.unpriced.tracked, 0);
+    assert.equal(ledger.costBreakdown({ from: '2026-12-01' }).byPurpose.length, 0);
     const byPurpose = ledger.accountPurposeSummary('owner-a');
     assert.equal(byPurpose.totalSpentMicros, 1_000);
     assert.equal(byPurpose.periodCalls, 2);
