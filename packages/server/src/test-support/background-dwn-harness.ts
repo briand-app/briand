@@ -74,9 +74,9 @@ export function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxR
         maxFileSize: 10 * 1024 * 1024,
         registrationRequirements: [],
         server: 'in-process',
-        sdkVersion: '0.5.2',
+        sdkVersion: '0.5.3',
         url: dwnUrl,
-        version: '0.5.2',
+        version: '0.5.3',
         webSocketSupport: false,
       };
     },
