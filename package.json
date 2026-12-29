@@ -44,9 +44,6 @@
     "modules:refresh": "node packages/modules/scripts/refresh-module-directory.mjs",
     "clean": "rm -rf apps/web/dist .turbo packages/*/.turbo apps/*/.turbo"
   },
-  "overrides": {
-    "@enbox/browser": "0.3.99"
-  },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
     "@briand/server": "workspace:*",
