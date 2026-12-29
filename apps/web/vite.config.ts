@@ -23,25 +23,30 @@ function validateConfidentialManifestPins(): Plugin {
       } catch {
         throw new Error('VITE_CONFIDENTIAL_MANIFEST_KEYS must be valid JSON.');
       }
-      const validCount = Array.isArray(parsed)
-        ? parsed.filter(item => {
-            if (!item || typeof item !== 'object') return false;
-            const entry = item as { keyId?: unknown; publicKeyJwk?: Record<string, unknown> };
-            const jwk = entry.publicKeyJwk;
-            return (
-              typeof entry.keyId === 'string' &&
-              entry.keyId.length > 0 &&
-              Boolean(jwk) &&
-              typeof jwk === 'object' &&
-              jwk.kty === 'OKP' &&
-              jwk.crv === 'Ed25519' &&
-              typeof jwk.x === 'string' &&
-              jwk.x.length > 0
-            );
-          }).length
-        : 0;
-      if (validCount === 0) {
-        throw new Error('VITE_CONFIDENTIAL_MANIFEST_KEYS must contain at least one valid Ed25519 JWK entry.');
+      const distinctKeys = new Set<string>();
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const entry = item as { keyId?: unknown; publicKeyJwk?: Record<string, unknown> };
+          const jwk = entry.publicKeyJwk;
+          if (
+            typeof entry.keyId === 'string' &&
+            entry.keyId.length > 0 &&
+            Boolean(jwk) &&
+            typeof jwk === 'object' &&
+            jwk.kty === 'OKP' &&
+            jwk.crv === 'Ed25519' &&
+            typeof jwk.x === 'string' &&
+            jwk.x.length > 0
+          ) {
+            distinctKeys.add(jwk.x);
+          }
+        }
+      }
+      if (distinctKeys.size < 2) {
+        throw new Error(
+          'VITE_CONFIDENTIAL_MANIFEST_KEYS must contain at least 2 distinct valid Ed25519 JWK entries for 2-of-3 cosigning.',
+        );
       }
     },
   };

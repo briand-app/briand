@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import {
   KeyLockerError,
+  assertReleaseGovernanceResult,
   type AttestationEvidence,
   type AttestationVerifier,
   type KeyLockerPeerState,
@@ -75,6 +76,7 @@ export async function sealPeerHandoffState(input: {
       403,
     );
   }
+  assertReleaseGovernanceResult(check, 'key-locker', input.referenceTimeSeconds);
 
   const eph = await generatePeerKeyPair();
   const recipRaw = Buffer.from(input.recipientEvidence.pkW, 'base64url');

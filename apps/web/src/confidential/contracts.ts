@@ -5,3 +5,4 @@
 export * from '@briand/shared/briand-private-protocol';
 export * from '@briand/shared/confidential-channel';
 export * from '@briand/shared/confidential-attestation';
+export * from '@briand/shared/rekor-proof';

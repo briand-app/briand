@@ -229,7 +229,7 @@ Environment=TMPDIR=/tmp
 Environment=BRIAND_RAM_ONLY=1
 Environment=BRIAND_DISABLE_SERIAL=1
 Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
-Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6
+Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6
 Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
 Environment=ENBOX_SCREENSHOT_CHROMIUM=/usr/lib/briand-chromium/chrome-headless-shell
 Environment=ENBOX_BUILD_SHA=${BRIAND_REF}

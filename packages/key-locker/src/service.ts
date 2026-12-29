@@ -2,12 +2,13 @@ import { randomBytes } from 'node:crypto';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
   type ConfidentialChannelBinding,
-  generateX25519RawKeyPair,
   sealWorkerCredentials,
 } from '../../shared/src/confidential-channel.js';
 import { sealPeerHandoffState, unsealPeerHandoffState, type EncryptedPeerHandoffPacket } from './peer-handoff.js';
 import {
   KeyLockerError,
+  assertReleaseGovernanceResult,
+  assertStaticCredentialBundle,
   type ActiveLease,
   type AttestationEvidence,
   type AttestationVerifier,
@@ -149,30 +150,47 @@ export class KeyLockerService {
     }
   }
 
-  /** Updates the static ~16 KB bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
-  async putBundle(bundle: StaticCredentialBundle): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
+  /** Updates the static bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
+  async putBundle(
+    bundle: StaticCredentialBundle,
+    options: { interactiveDelegateDid: string },
+  ): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
     this.assertActive();
-    if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
-      this.records.delete(bundle.ownerDid);
-      await this.replicate();
-      return { stored: false, reason: 'zero_storage_opt_out' };
-    }
-    const purgedGen = this.purgedOwners.get(bundle.ownerDid);
-    if (purgedGen !== undefined && bundle.grantGeneration <= purgedGen) {
+    const interactiveDelegateDid =
+      typeof options?.interactiveDelegateDid === 'string' ? options.interactiveDelegateDid.trim() : '';
+    if (!interactiveDelegateDid.startsWith('did:')) {
       throw new KeyLockerError(
-        'Cannot re-store a grant generation that was already purged.',
-        'PURGED_GRANT_GENERATION',
-        403,
+        'interactiveDelegateDid must be provided as a valid DID to enforce dedicated Key Locker delegate separation.',
+        'INVALID_REQUEST',
+        400,
       );
     }
-    const now = this.nowMs();
-    if (bundle.expiresAt <= now) {
-      throw new KeyLockerError('Cannot store an already-expired credential bundle.', 'BUNDLE_EXPIRED', 400);
+    const encoded = assertStaticCredentialBundle(bundle, interactiveDelegateDid);
+    try {
+      if (this.zeroStorageOptOuts.has(bundle.ownerDid)) {
+        this.records.delete(bundle.ownerDid);
+        await this.replicate();
+        return { stored: false, reason: 'zero_storage_opt_out' };
+      }
+      const purgedGen = this.purgedOwners.get(bundle.ownerDid);
+      if (purgedGen !== undefined && bundle.grantGeneration <= purgedGen) {
+        throw new KeyLockerError(
+          'Cannot re-store a grant generation that was already purged.',
+          'PURGED_GRANT_GENERATION',
+          403,
+        );
+      }
+      const now = this.nowMs();
+      if (bundle.expiresAt <= now) {
+        throw new KeyLockerError('Cannot store an already-expired credential bundle.', 'BUNDLE_EXPIRED', 400);
+      }
+      const wrapped = this.keyRing.wrap(bundle, now, encoded);
+      this.records.set(bundle.ownerDid, wrapped);
+      await this.replicate();
+      return { stored: true, keyVersion: wrapped.keyVersion };
+    } finally {
+      encoded.fill(0);
     }
-    const wrapped = this.keyRing.wrap(bundle, now);
-    this.records.set(bundle.ownerDid, wrapped);
-    await this.replicate();
-    return { stored: true, keyVersion: wrapped.keyVersion };
   }
 
   /** Settings toggle: "Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed". */
@@ -227,6 +245,7 @@ export class KeyLockerService {
         403,
       );
     }
+    assertReleaseGovernanceResult(verification, 'worker', Math.floor(now / 1000));
     if (this.zeroStorageOptOuts.has(input.ownerDid)) {
       throw new KeyLockerError('Owner opted out of Key Locker storage.', 'ZERO_STORAGE_OPT_OUT', 403);
     }
@@ -265,15 +284,22 @@ export class KeyLockerService {
     }
 
     const bundle = this.keyRing.unwrap(record);
+    if (!verification.verifiedPkB) {
+      throw new KeyLockerError(
+        'Attestation verifier did not return a verified Key Locker public key (verifiedPkB).',
+        'ATTESTATION_FAILED',
+        403,
+      );
+    }
     const leaseId = `lease-${randomBytes(12).toString('hex')}`;
     const leaseExpiresAtMs = now + this.leaseDurationMs;
-    const ephemKeyPair = await generateX25519RawKeyPair();
+    const pkB = verification.verifiedPkB;
     const binding: ConfidentialChannelBinding = {
       version: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: input.workerEvidence.sessionId,
       quoteHash: verification.quoteHash,
       challengeB: input.challengeB,
-      pkB: ephemKeyPair.publicKeyBase64Url,
+      pkB,
       pkW: input.workerEvidence.pkW,
       role: 'key-locker',
       peerRole: 'worker',

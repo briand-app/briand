@@ -44,9 +44,6 @@ export {
   type SealedWorkerCredentialsEnvelope,
 } from '@briand/shared/confidential-channel';
 
-/** Static `{ delegatedDwnSession, K_user }` bundle cap for Key Locker & worker sealing. */
-export const MAX_CREDENTIALS_BUNDLE_BYTES = 16_384;
-
 /** Tiered idle shutdown bounds from the confidential execution design. */
 export const OPEN_TAB_IDLE_MIN_MS = 5 * 60_000;
 export const OPEN_TAB_IDLE_DEFAULT_MS = 15 * 60_000;

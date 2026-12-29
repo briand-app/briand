@@ -285,21 +285,26 @@ jobs:
           packages/shared/src/briand-private-protocol.test.ts
           packages/shared/src/confidential-attestation.test.ts
           packages/shared/src/confidential-channel.test.ts
+          packages/shared/src/rekor-proof.test.ts
+          packages/shared/src/key-locker-scope.test.ts
 
       - name: Run TDX verifier WASM tests
         run: node --import tsx --test packages/tdx-verifier/src/wasm.test.ts
 
       - name: Run Key Locker tests
-        run: node --import tsx --test packages/key-locker/src/key-locker.test.ts
+        run: >-
+          node --import tsx --test
+          packages/key-locker/src/key-locker.test.ts
+          packages/server/src/key-locker-sdk.test.ts
 
       - name: Run confidential and PWA web tests
         run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts
 
-      - name: Build confidential web bundle with pinned manifest key
+      - name: Build confidential web bundle with pinned cosigning manifest keys
         env:
           VITE_CONFIDENTIAL_MODE: "1"
-          VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"ci-pin","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}}]'
-          VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "0f51cfa6bdeb3d0e738bad49133e4a34bbd9667cb6f6a1d9f7f389d64590cfa6"
+          VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"briand-release-2026-12","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}},{"keyId":"briand-release-cosign-2","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g"}}]'
+          VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6"
         run: bun run --filter @briand/web build:private
 
       - name: Verify standard web build emits zero WASM files

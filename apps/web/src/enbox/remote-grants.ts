@@ -3,6 +3,12 @@ import { type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import {
+  assertDedicatedKeyLockerDelegateSession,
+  buildKeyLockerPermissionScopes,
+  stripWalletSelfRevocationGrants,
+  type KeyLockerPermissionScope,
+} from '@briand/shared/key-locker-scope';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
@@ -346,6 +352,54 @@ export async function exportDelegatedSessionPayloadForClient(
     moduleRequests,
     createdAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Returns the exact narrow DWN permission scopes required to mint a dedicated Key Locker
+ * `delegateDid` in the user's wallet (separate from the browser's interactive `delegateDid`).
+ */
+export async function buildKeyLockerEnrollmentScopesForClient(
+  client: BrowserDataClient,
+  expectedOwner?: string,
+): Promise<KeyLockerPermissionScope[]> {
+  const api = await client.access(expectedOwner);
+  const bundles = await client.approvedBundles();
+  const readModules = bundles.map(bundle => bundle.definition.module);
+  if (api.connectedDid !== client.snapshot.did) {
+    throw new BrowserDataError('The connected wallet changed.', 409);
+  }
+  return buildKeyLockerPermissionScopes(readModules);
+}
+
+/**
+ * Validates and compacts a dedicated Key Locker delegate session for storage in Key Locker.
+ * Strips ONLY wallet-minted per-grant self-revocation grants paired in `sessionRevocations`
+ * together with `sessionRevocations` (preserving `moduleRequests` so custom collections work on wake),
+ * and fails closed (`403`) if `interactiveDelegateDid` is missing, reused, or any grant exceeds
+ * the strict Key Locker least-privilege allowlist.
+ */
+export function prepareDedicatedKeyLockerSessionPayload<
+  T extends {
+    ownerDid: string;
+    providerDid: string;
+    delegatePortableDid: unknown;
+    delegateGrants: unknown[];
+    dwnEndpoints: string[];
+    scopeProtocols: string[];
+    sessionRevocations?: unknown[];
+    moduleRequests?: Array<{ module: Record<string, unknown>; permissions: ModuleAccess[] }>;
+    createdAt: string;
+  },
+>(session: T, interactiveDelegateDid: string): Omit<T, 'sessionRevocations'> {
+  if (!interactiveDelegateDid?.trim()) {
+    throw new BrowserDataError('Interactive delegate DID is required to validate Key Locker separation.', 403);
+  }
+  const compact = stripWalletSelfRevocationGrants(session);
+  const check = assertDedicatedKeyLockerDelegateSession(compact, compact.scopeProtocols, interactiveDelegateDid);
+  if (!check.ok) {
+    throw new BrowserDataError(check.reason ?? 'Delegated session is not eligible for Key Locker storage.', 403);
+  }
+  return compact;
 }
 
 /** Reuse the wallet approval already given to Briand. Credentials exist only

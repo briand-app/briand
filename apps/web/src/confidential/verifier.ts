@@ -5,14 +5,19 @@ import {
   getExpectedTrustRootsSha256,
   getImageBuildTimeSeconds,
   getPinnedManifestKeys,
+  getPinnedRekorLoggingKeys,
+  getPinnedRekorLogs,
 } from './config';
 import {
   CLOCK_SKEW_DEFAULT_SECONDS,
+  PRODUCTION_MIN_MANIFEST_SIGNATURES,
   verifyAttestationEvidence,
   type AttestationEvidenceBundle,
   type ConfidentialChannelBinding,
   type ConfidentialChannelRole,
   type PinnedManifestPublicKey,
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
   type ReleaseManifestPayload,
   type TdxVerifierBackend,
 } from './contracts';
@@ -119,6 +124,8 @@ export async function verifyWorkerAttestation(params: {
   sessionId: string;
   expectedRole?: ConfidentialChannelRole;
   pinnedManifestKeys?: readonly PinnedManifestPublicKey[];
+  pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+  pinnedRekorLoggingKeys?: readonly PinnedRekorLoggingKey[];
   browserTimeSeconds?: number;
   maxClockSkewSeconds?: number;
   expectedChannel?: ReleaseManifestPayload['channel'];
@@ -196,17 +203,24 @@ export async function verifyWorkerAttestation(params: {
     };
   }
 
+  const expectedRole = params.expectedRole ?? 'worker';
+  const expectedChannel = params.expectedChannel ?? getExpectedReleaseChannel();
   const result = await verifyAttestationEvidence(
     params.evidence,
     {
       challengeB: params.challengeB,
       pkB: params.pkB,
       sessionId: params.sessionId,
-      expectedRole: params.expectedRole ?? 'worker',
+      expectedRole,
+      expectedManifestRole: expectedRole === 'worker' || expectedRole === 'key-locker' ? expectedRole : undefined,
       pinnedManifestKeys,
+      minSignatures: expectedChannel === 'private-experimental' ? PRODUCTION_MIN_MANIFEST_SIGNATURES : undefined,
+      pinnedRekorLogs: params.pinnedRekorLogs ?? getPinnedRekorLogs(),
+      pinnedRekorLoggingKeys: params.pinnedRekorLoggingKeys ?? getPinnedRekorLoggingKeys(),
+      requireRekorCoolingOff: false,
       browserTimeSeconds,
       maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
-      expectedChannel: params.expectedChannel ?? getExpectedReleaseChannel(),
+      expectedChannel,
       expectedTrustRootsSha256: params.expectedTrustRootsSha256 ?? getExpectedTrustRootsSha256(),
       requireCcel: params.requireCcel ?? true,
     },
