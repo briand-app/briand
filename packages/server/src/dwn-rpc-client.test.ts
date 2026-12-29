@@ -14,7 +14,7 @@ const publicAddress = { address: '93.184.216.34', family: 4 as const };
 const readRequest = {
   dwnUrl: 'https://personal-storage.example:8443/api/dwn',
   targetDid: 'did:example:owner',
-  message: { descriptor: { interface: 'Records', method: 'Read' } },
+  message: { descriptor: { interface: 'Records', method: 'Read', messageTimestamp: '2026-01-01T00:00:00.000000Z' } },
 };
 async function envelope(init: RequestInit) {
   return parseHttpDwnRpcRequestBody(new Response(init.body).body!);
@@ -391,7 +391,9 @@ test('PublicDwnRpcClient buffers replayable ReadableStream payloads <= 4 MiB acr
     const reply = await rpc.sendDwnRequest({
       dwnUrl: 'https://dwn-retry.example/dwn',
       targetDid: 'did:example:owner',
-      message: { descriptor: { interface: 'Records', method: 'Write' } },
+      message: {
+        descriptor: { interface: 'Records', method: 'Write', messageTimestamp: '2026-01-01T00:00:00.000000Z' },
+      },
       data: stream,
     });
     assert.equal(attempts, 3);
@@ -401,7 +403,9 @@ test('PublicDwnRpcClient buffers replayable ReadableStream payloads <= 4 MiB acr
       fullRpc.sendDwnRequest({
         dwnUrl: 'https://dwn-full.example/dwn',
         targetDid: 'did:example:owner',
-        message: { descriptor: { interface: 'Records', method: 'Write' } },
+        message: {
+          descriptor: { interface: 'Records', method: 'Write', messageTimestamp: '2026-01-01T00:00:00.000000Z' },
+        },
       }),
       (err: unknown) => typeof err === 'object' && err !== null && (err as { status?: number }).status === 507,
     );

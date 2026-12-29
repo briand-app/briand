@@ -7,8 +7,6 @@ import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { defineApplicationManifest, Enbox, getApplicationModuleRequests } from '@enbox/api';
 import { normalizeModuleRequests, type ModulePermissionRequest } from '@enbox/auth';
 import type {
-  DidRpcRequest,
-  DidRpcResponse,
   DwnReplicationApplyRequest,
   DwnRpcRequest,
   DwnRpcResponse,
@@ -71,17 +69,14 @@ export function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxR
         ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
       });
     },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
-    },
     async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
       return {
         maxFileSize: 10 * 1024 * 1024,
         registrationRequirements: [],
         server: 'in-process',
-        sdkVersion: '0.5.1',
+        sdkVersion: '0.5.2',
         url: dwnUrl,
-        version: '0.5.1',
+        version: '0.5.2',
         webSocketSupport: false,
       };
     },
@@ -132,9 +127,6 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
     },
     async applyReplicatedMessage(request) {
       return harness.dwn.applyReplicatedMessage(request.targetDid, structuredClone(request.message) as GenericMessage);
-    },
-    async sendDidRequest() {
-      return { ok: false, status: { code: 501, message: 'Not used' } };
     },
     async getServerInfo(url) {
       return {

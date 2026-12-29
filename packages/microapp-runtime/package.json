@@ -16,8 +16,8 @@
     "./demo-application": "./template/src/demo-application.ts"
   },
   "dependencies": {
-    "@enbox/api": "0.6.103",
-    "@enbox/browser": "0.3.98",
+    "@enbox/api": "0.6.104",
+    "@enbox/browser": "0.3.99",
     "@enbox/react": "0.0.14",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",

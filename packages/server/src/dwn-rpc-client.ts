@@ -11,8 +11,6 @@ import {
   type DwnRpcRequest,
   type DwnRpcResponse,
   type DwnReplicationApplyRequest,
-  type DidRpcRequest,
-  type DidRpcResponse,
   type ServerInfo,
 } from '@enbox/dwn-clients';
 import type { ReplicationApplyResult } from '@enbox/dwn-sdk-js';
@@ -138,9 +136,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
   }
   setDwnEndpointBearerToken(endpoint: string, token: string): void {
     this.tokens.set(normalizeDwnEndpoint(endpoint, this.options.allowLoopback), token);
-  }
-  async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-    return { ok: false, status: { code: 501, message: 'Use the DID resolver for identity operations.' } };
   }
   async close(): Promise<void> {
     for (const controller of [...this.controllers]) controller.abort();
