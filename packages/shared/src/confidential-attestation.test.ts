@@ -8,11 +8,20 @@ import {
   type TdxVerifierBackend,
   checkClockSanity,
   computeGcpMrOwner,
+  cosignReleaseManifest,
+  serializeReleaseManifestPayload,
   signReleaseManifest,
   verifyAttestationEvidence,
   verifySignedReleaseManifest,
 } from './confidential-attestation.js';
 import { encodeBase64Url, generateChallengeB, generateX25519RawKeyPair } from './confidential-channel.js';
+import {
+  REKOR_COOLING_OFF_SECONDS,
+  type PinnedRekorLogKey,
+  type RekorTransparencyProof,
+  computeC2spKeyHint,
+  serializeRekorSetPayload,
+} from './rekor-proof.js';
 
 const BUILD_TS = 1_766_700_000; // Dec 2026 epoch baseline
 const NOW_TS = BUILD_TS + 3600;
@@ -684,4 +693,152 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
   );
   assert.equal(expiredBothRes.ok, false);
   if (!expiredBothRes.ok) assert.equal(expiredBothRes.code, 'MANIFEST_EXPIRED');
+});
+
+test('cosigned release manifest enforces M-of-N distinct keys, role cmdline binding, and Rekor 48h cooling-off', async () => {
+  const s1 = await makeManifestSigner('signer-1');
+  const s2 = await makeManifestSigner('signer-2');
+  const s3 = await makeManifestSigner('signer-3');
+  const pinnedKeys = [s1.pinned, s2.pinned, s3.pinned];
+
+  // Create a test Ed25519 Rekor log key + offline proof
+  const rekorPair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+  const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
+  const rekorLogId = Buffer.from(await crypto.subtle.digest('SHA-256', rekorSpki as BufferSource)).toString('hex');
+  const origin = 'rekor.test.invalid - 999';
+  const pinnedRekor: PinnedRekorLogKey = {
+    logId: rekorLogId,
+    origin,
+    publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
+    algorithm: 'Ed25519',
+  };
+
+  async function makeRekorProof(
+    payload: ReleaseManifestPayload,
+    integratedTime: number,
+  ): Promise<RekorTransparencyProof> {
+    const manifestBytes = serializeReleaseManifestPayload(payload);
+    const manifestHash = Buffer.from(await crypto.subtle.digest('SHA-256', manifestBytes as BufferSource)).toString(
+      'hex',
+    );
+    const entryBytes = Buffer.from(
+      JSON.stringify({
+        apiVersion: '0.0.1',
+        kind: 'hashedrekord',
+        spec: { data: { hash: { algorithm: 'sha256', value: manifestHash } } },
+      }),
+      'utf8',
+    );
+    const entryBodyBase64 = entryBytes.toString('base64');
+    const leafHash = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from([0x00]), entryBytes])),
+    );
+    const rootHex = Buffer.from(leafHash).toString('hex');
+    const noteBody = `${origin}\n1\n${Buffer.from(leafHash).toString('base64')}`;
+    const noteSig = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', rekorPair.privateKey, Buffer.from(`${noteBody}\n`, 'utf8')),
+    );
+    const keyHint = await computeC2spKeyHint(rekorSpki, 'Ed25519', origin);
+    const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+    const setPayload = serializeRekorSetPayload({ entryBodyBase64, integratedTime, logId: rekorLogId, logIndex: 0 });
+    const setSig = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', rekorPair.privateKey, setPayload as BufferSource),
+    );
+    return {
+      entryBodyBase64,
+      logId: rekorLogId,
+      logIndex: 0,
+      treeSize: 1,
+      rootHash: rootHex,
+      hashes: [],
+      checkpoint,
+      integratedTime,
+      signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
+    };
+  }
+
+  const workerPayload = makePayload({
+    role: 'worker',
+    measurements: {
+      ...makePayload().measurements,
+      expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=worker`,
+    },
+  });
+  const integratedTime = NOW_TS - REKOR_COOLING_OFF_SECONDS - 10;
+  const proof = await makeRekorProof(workerPayload, integratedTime);
+  const cosigned = await cosignReleaseManifest(
+    workerPayload,
+    [
+      { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+      { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+    ],
+    { transparencyProof: proof },
+  );
+
+  // Valid 2-of-3 + 48h Rekor proof + worker role passes
+  const ok = await verifySignedReleaseManifest(cosigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'worker',
+    pinnedRekorLogs: [pinnedRekor],
+    requireRekorCoolingOff: true,
+  });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.deepEqual(ok.verifiedKeyIds, ['signer-1', 'signer-2']);
+    assert.equal(ok.rekorIntegratedTimeSeconds, integratedTime);
+  }
+
+  // 1-of-3 rejected with MANIFEST_QUORUM_NOT_MET
+  const singleSigned = await cosignReleaseManifest(
+    workerPayload,
+    [{ keyId: s1.pinned.keyId, privateKey: s1.privateKey }],
+    { transparencyProof: proof },
+  );
+  const singleRes = await verifySignedReleaseManifest(singleSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'worker',
+    pinnedRekorLogs: [pinnedRekor],
+    requireRekorCoolingOff: true,
+  });
+  assert.equal(singleRes.ok, false);
+  if (!singleRes.ok) assert.equal(singleRes.code, 'MANIFEST_QUORUM_NOT_MET');
+
+  // Same underlying Ed25519 public key registered under two aliases still counts as 1 signer
+  const aliasPinned: PinnedManifestPublicKey = { keyId: 'signer-1-alias', publicKeyJwk: s1.pinned.publicKeyJwk };
+  const duplicateKeySigned = await cosignReleaseManifest(
+    workerPayload,
+    [
+      { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+      { keyId: aliasPinned.keyId, privateKey: s1.privateKey },
+    ],
+    { transparencyProof: proof },
+  );
+  const dupRes = await verifySignedReleaseManifest(duplicateKeySigned, [s1.pinned, aliasPinned], {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+  });
+  assert.equal(dupRes.ok, false);
+  if (!dupRes.ok) assert.equal(dupRes.code, 'MANIFEST_QUORUM_NOT_MET');
+
+  // Role mismatch rejected
+  const wrongRole = await verifySignedReleaseManifest(cosigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'key-locker',
+  });
+  assert.equal(wrongRole.ok, false);
+  if (!wrongRole.ok) assert.equal(wrongRole.code, 'ROLE_MISMATCH');
+
+  // Rekor cooling-off boundary enforced (47h59m rejected)
+  const youngRes = await verifySignedReleaseManifest(cosigned, pinnedKeys, {
+    nowSeconds: integratedTime + REKOR_COOLING_OFF_SECONDS - 60,
+    minSignatures: 2,
+    expectedRole: 'worker',
+    pinnedRekorLogs: [pinnedRekor],
+    requireRekorCoolingOff: true,
+  });
+  assert.equal(youngRes.ok, false);
+  if (!youngRes.ok) assert.equal(youngRes.code, 'COOLING_OFF_PERIOD_NOT_ELAPSED');
 });

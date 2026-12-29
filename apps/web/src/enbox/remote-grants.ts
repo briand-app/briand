@@ -3,6 +3,7 @@ import { type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import { filterDelegatedSessionForKeyLocker } from '@briand/shared/key-locker-scope';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
@@ -346,6 +347,20 @@ export async function exportDelegatedSessionPayloadForClient(
     moduleRequests,
     createdAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Exports a strictly least-privilege delegated DWN session payload for 24/7 Key Locker storage:
+ * strips `workspace-secrets/v1`, removes all `delete` grants, restricts user collections to
+ * read-only, and keeps writes only on `briand-private/v1` (enforced alongside the worker's
+ * unattended-wake write guard).
+ */
+export async function exportKeyLockerDelegatedSessionPayloadForClient(
+  client: BrowserDataClient,
+  expectedOwner?: string,
+) {
+  const full = await exportDelegatedSessionPayloadForClient(client, expectedOwner);
+  return filterDelegatedSessionForKeyLocker(full);
 }
 
 /** Reuse the wallet approval already given to Briand. Credentials exist only

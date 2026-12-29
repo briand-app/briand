@@ -13,6 +13,7 @@ import {
   verifyDeviceJoinKUserProof,
   type DeviceJoinProofInput,
 } from '@briand/shared/confidential-channel';
+import { checkUnattendedWakeDwnOperation, validateKeyLockerDelegatedScope } from '@briand/shared/key-locker-scope';
 import type { Enbox } from '@enbox/api';
 import { AppDataSources } from './app-data-sources.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
@@ -1900,6 +1901,17 @@ export class ConfidentialWorkerRuntime {
     }
 
     const kUser = preverifiedKUserBytes ?? decodeBase64Url(credentials.kUser);
+    if (unattended) {
+      const scopeCheck = validateKeyLockerDelegatedScope(credentials.delegatedDwnSession, credentials.allowedProtocols);
+      if (!scopeCheck.ok) {
+        kUser.fill(0);
+        throw new ConfidentialSecurityError(
+          scopeCheck.reason ?? 'Unattended wake credentials exceed least-privilege scope.',
+          'UNATTENDED_SCOPE_FORBIDDEN',
+          403,
+        );
+      }
+    }
     const derivedKeyId = await deriveUserKeyId(kUser);
     if (credentials.keyId !== derivedKeyId) {
       kUser.fill(0);
@@ -1941,7 +1953,27 @@ export class ConfidentialWorkerRuntime {
     this.currentGrantGen = credentials.grantGeneration;
     this.currentModules = new Set(credentials.allowedProtocols);
     this.isUnattendedWake = unattended;
-    this.dwnBackend = backend;
+    const guardedBackend: ConfidentialDwnBackend = {
+      get supportsPreparedCheckpoint() {
+        return backend.supportsPreparedCheckpoint;
+      },
+      initializeSession: creds => backend.initializeSession(creds),
+      ...(backend.refreshSession ? { refreshSession: creds => backend.refreshSession!(creds) } : {}),
+      verifyDeviceDelegate: proof => backend.verifyDeviceDelegate(proof),
+      execute: async (op, assertActive, hooks) => {
+        if (this.isUnattendedWake) {
+          const check = checkUnattendedWakeDwnOperation(op);
+          if (!check.allowed) {
+            throw new ConfidentialSecurityError(check.reason, 'UNATTENDED_WRITE_FORBIDDEN', 403);
+          }
+        }
+        return backend.execute(op, assertActive, hooks);
+      },
+      probeRecordVersion: (mod, path, recordId) => backend.probeRecordVersion(mod, path, recordId),
+      ...(backend.forget ? { forget: (recordIds, jobIds) => backend.forget!(recordIds, jobIds) } : {}),
+      zeroize: () => backend.zeroize(),
+    };
+    this.dwnBackend = guardedBackend;
 
     this.coordinator = new ConfidentialWorkerCoordinator({
       ownerDid: this.ownerDid,

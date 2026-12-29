@@ -6,6 +6,7 @@ import {
   decodeBase64Url,
   encodeBase64Url,
 } from './confidential-channel.js';
+import { type PinnedRekorLogKey, type RekorTransparencyProof, verifyRekorTransparencyProof } from './rekor-proof.js';
 
 export const CLOCK_SKEW_MIN_SECONDS = 300;
 export const CLOCK_SKEW_DEFAULT_SECONDS = 450;
@@ -81,10 +82,14 @@ export interface ReleaseManifestTdAttributesPolicy {
   rejectMigratable?: boolean;
 }
 
+export type ReleaseManifestRole = 'worker' | 'key-locker';
+
 export interface ReleaseManifestPayload {
   schemaVersion: 1;
   releaseId: string;
   channel: 'private-experimental' | 'private-staging' | 'private-dev';
+  /** Optional enclave role bound to `expectedCmdline` (`briand.role=<role>`), mandatory for Key Locker governance. */
+  role?: ReleaseManifestRole;
   /** Build timestamp (epoch seconds); acts as the hard guest & browser clock floor. */
   imageBuildTimeSeconds: number;
   /** Manifest expiry (epoch seconds). */
@@ -100,11 +105,22 @@ export interface ReleaseManifestPayload {
   buildFingerprint: string;
 }
 
-export interface SignedReleaseManifest {
-  payload: ReleaseManifestPayload;
+export interface ReleaseManifestSignature {
   keyId: string;
   /** Base64url-encoded 64-byte Ed25519 signature over domain-separated canonical JSON payload. */
   signature: string;
+}
+
+export interface SignedReleaseManifest {
+  payload: ReleaseManifestPayload;
+  /** Primary signer keyId (mirrors `signatures[0].keyId` when cosigned). */
+  keyId: string;
+  /** Base64url-encoded 64-byte Ed25519 signature over domain-separated canonical JSON payload. */
+  signature: string;
+  /** Optional list of independent Ed25519 cosignatures for M-of-N release governance. */
+  signatures?: ReleaseManifestSignature[];
+  /** Optional offline-verifiable Sigstore Rekor v1 transparency proof (mandatory for Key Locker). */
+  transparencyProof?: RekorTransparencyProof;
 }
 
 /**
@@ -203,8 +219,13 @@ export type AttestationFailureCode =
   | 'INVALID_POLICY'
   | 'MANIFEST_KEY_UNTRUSTED'
   | 'MANIFEST_SIGNATURE_INVALID'
+  | 'MANIFEST_QUORUM_NOT_MET'
   | 'MANIFEST_EXPIRED'
   | 'MANIFEST_POLICY_WEAK'
+  | 'ROLE_MISMATCH'
+  | 'TRANSPARENCY_PROOF_MISSING'
+  | 'TRANSPARENCY_PROOF_INVALID'
+  | 'COOLING_OFF_PERIOD_NOT_ELAPSED'
   | 'CLOCK_INVALID'
   | 'CLOCK_BEFORE_IMAGE_BUILD'
   | 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD'
@@ -229,7 +250,13 @@ export type ClockSanityResult =
     };
 
 export type ManifestVerificationResult =
-  | { ok: true; payload: ReleaseManifestPayload; keyId: string }
+  | {
+      ok: true;
+      payload: ReleaseManifestPayload;
+      keyId: string;
+      verifiedKeyIds: string[];
+      rekorIntegratedTimeSeconds?: number;
+    }
   | { ok: false; code: AttestationFailureCode; reason: string };
 
 export type AttestationVerificationResult =
@@ -238,6 +265,8 @@ export type AttestationVerificationResult =
       quoteHash: string;
       binding: ConfidentialChannelBinding;
       verifiedManifest: ReleaseManifestPayload;
+      verifiedKeyIds: string[];
+      rekorIntegratedTimeSeconds?: number;
       tcbStatus: string;
       advisoryIds: string[];
       mrTd: string;
@@ -287,12 +316,46 @@ export async function signReleaseManifest(
   };
 }
 
+/**
+ * Cosigns a `ReleaseManifestPayload` with one or more independent Ed25519 signers.
+ * Populates `signatures[]` and mirrors `signatures[0]` into top-level `keyId`/`signature`
+ * for backwards compatibility with legacy single-signature verifiers.
+ */
+export async function cosignReleaseManifest(
+  payload: ReleaseManifestPayload,
+  signers: ReadonlyArray<{ keyId: string; privateKey: CryptoKey }>,
+  options?: { transparencyProof?: RekorTransparencyProof },
+): Promise<SignedReleaseManifest> {
+  if (!Array.isArray(signers) || signers.length === 0) {
+    throw new Error('At least one manifest signer is required.');
+  }
+  const message = serializeReleaseManifestPayload(payload);
+  const signatures: ReleaseManifestSignature[] = [];
+  for (const signer of signers) {
+    if (!signer.keyId || typeof signer.keyId !== 'string') {
+      throw new Error('Manifest signer keyId is required.');
+    }
+    const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer.privateKey, message as BufferSource));
+    signatures.push({ keyId: signer.keyId, signature: encodeBase64Url(sig) });
+  }
+  return {
+    payload,
+    keyId: signatures[0]!.keyId,
+    signature: signatures[0]!.signature,
+    signatures,
+    ...(options?.transparencyProof ? { transparencyProof: options.transparencyProof } : {}),
+  };
+}
+
 function validateManifestPayload(payload: ReleaseManifestPayload): string | undefined {
   if (!payload || typeof payload !== 'object') return 'Missing manifest payload.';
   if (payload.schemaVersion !== 1) return 'Unsupported manifest schemaVersion.';
   if (typeof payload.releaseId !== 'string' || !payload.releaseId) return 'Missing releaseId.';
   if (!['private-experimental', 'private-staging', 'private-dev'].includes(payload.channel)) {
     return 'Invalid manifest channel.';
+  }
+  if (payload.role !== undefined && payload.role !== 'worker' && payload.role !== 'key-locker') {
+    return 'Invalid manifest role; expected "worker" or "key-locker".';
   }
   if (!Number.isFinite(payload.imageBuildTimeSeconds) || payload.imageBuildTimeSeconds <= 0) {
     return 'Invalid imageBuildTimeSeconds.';
@@ -413,6 +476,14 @@ export async function verifySignedReleaseManifest(
     expectedChannel?: ReleaseManifestPayload['channel'];
     skipExpiryCheck?: boolean;
     expectedTrustRootsSha256?: string;
+    /** Minimum number of distinct pinned Ed25519 signers required (default 1; Key Locker enforces 2). */
+    minSignatures?: number;
+    /** When set, requires `payload.role === expectedRole` AND `briand.role=<expectedRole>` in `expectedCmdline`. */
+    expectedRole?: ReleaseManifestRole;
+    /** Pinned Sigstore Rekor log keys used when `requireRekorCoolingOff` is enabled. */
+    pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+    /** When true, requires a valid offline Rekor v1 proof at least 48h old (zero emergency bypass). */
+    requireRekorCoolingOff?: boolean;
   },
 ): Promise<ManifestVerificationResult> {
   if (!manifest || typeof manifest !== 'object') {
@@ -422,21 +493,83 @@ export async function verifySignedReleaseManifest(
   if (shapeErr) {
     return { ok: false, code: 'INVALID_MANIFEST', reason: shapeErr };
   }
-  const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
-  if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
+  const minSignatures = options?.minSignatures ?? 1;
+  if (!Number.isSafeInteger(minSignatures) || minSignatures < 1) {
+    return { ok: false, code: 'INVALID_POLICY', reason: 'minSignatures must be a positive integer.' };
+  }
+
+  const candidates: ReleaseManifestSignature[] = [];
+  if (manifest.signatures !== undefined) {
+    if (!Array.isArray(manifest.signatures) || manifest.signatures.length === 0) {
+      return { ok: false, code: 'INVALID_MANIFEST', reason: 'Manifest signatures array must be non-empty.' };
+    }
+    for (const entry of manifest.signatures) {
+      if (!entry || typeof entry.keyId !== 'string' || !entry.keyId || typeof entry.signature !== 'string') {
+        return { ok: false, code: 'INVALID_MANIFEST', reason: 'Malformed entry in manifest signatures.' };
+      }
+      candidates.push({ keyId: entry.keyId, signature: entry.signature });
+    }
+    if (
+      typeof manifest.keyId === 'string' &&
+      manifest.keyId &&
+      typeof manifest.signature === 'string' &&
+      manifest.signature &&
+      !candidates.some(c => c.keyId === manifest.keyId && c.signature === manifest.signature)
+    ) {
+      candidates.push({ keyId: manifest.keyId, signature: manifest.signature });
+    }
+  } else {
+    if (typeof manifest.keyId !== 'string' || !manifest.keyId || typeof manifest.signature !== 'string') {
+      return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing manifest keyId or signature.' };
+    }
+    candidates.push({ keyId: manifest.keyId, signature: manifest.signature });
+  }
+
+  const message = serializeReleaseManifestPayload(manifest.payload);
+  const verifiedKeyIds: string[] = [];
+  const verifiedKeyIdsSet = new Set<string>();
+  const verifiedPubKeysX = new Set<string>();
+  let matchedPinnedKey = false;
+
+  for (const candidate of candidates) {
+    const pinned = pinnedPublicKeys.find(entry => entry.keyId === candidate.keyId);
+    if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
+      continue;
+    }
+    matchedPinnedKey = true;
+    let sigBytes: Uint8Array;
+    try {
+      sigBytes = decodeBase64Url(candidate.signature, 64);
+    } catch {
+      return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
+    }
+    const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
+    const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
+    if (!valid) {
+      return {
+        ok: false,
+        code: 'MANIFEST_SIGNATURE_INVALID',
+        reason: `Release manifest signature verification failed for keyId "${candidate.keyId}".`,
+      };
+    }
+    // Deduplicate by BOTH keyId AND raw Ed25519 public key material (`x`) so a single key
+    // registered under multiple aliases cannot inflate the quorum count.
+    if (!verifiedKeyIdsSet.has(pinned.keyId) && !verifiedPubKeysX.has(pinned.publicKeyJwk.x)) {
+      verifiedKeyIdsSet.add(pinned.keyId);
+      verifiedPubKeysX.add(pinned.publicKeyJwk.x);
+      verifiedKeyIds.push(pinned.keyId);
+    }
+  }
+
+  if (!matchedPinnedKey) {
     return { ok: false, code: 'MANIFEST_KEY_UNTRUSTED', reason: `Untrusted manifest keyId: ${manifest.keyId}.` };
   }
-  let sigBytes: Uint8Array;
-  try {
-    sigBytes = decodeBase64Url(manifest.signature, 64);
-  } catch {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
-  }
-  const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
-  const message = serializeReleaseManifestPayload(manifest.payload);
-  const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
-  if (!valid) {
-    return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
+  if (verifiedKeyIds.length < minSignatures) {
+    return {
+      ok: false,
+      code: 'MANIFEST_QUORUM_NOT_MET',
+      reason: `Release manifest has ${verifiedKeyIds.length} valid distinct cosigner(s); ${minSignatures} required.`,
+    };
   }
   const policy = manifest.payload.tdAttributesPolicy;
   if (
@@ -466,6 +599,26 @@ export async function verifySignedReleaseManifest(
       reason: `Manifest channel mismatch: expected ${expectedChannel}, got ${manifest.payload.channel}.`,
     };
   }
+  if (options?.expectedRole !== undefined) {
+    if (manifest.payload.role !== options.expectedRole) {
+      return {
+        ok: false,
+        code: 'ROLE_MISMATCH',
+        reason: `Manifest role mismatch: expected "${options.expectedRole}", got "${manifest.payload.role ?? 'unset'}".`,
+      };
+    }
+    const expectedRoleToken = `briand.role=${options.expectedRole}`;
+    const hasRoleToken = manifest.payload.measurements.expectedCmdline
+      .split(/\s+/)
+      .some(token => token.replace(/^["']|["']$/g, '') === expectedRoleToken);
+    if (!hasRoleToken) {
+      return {
+        ok: false,
+        code: 'ROLE_MISMATCH',
+        reason: `Manifest expectedCmdline must contain exact token "${expectedRoleToken}".`,
+      };
+    }
+  }
   if (isProductionManifestPolicy(manifest.payload.channel, expectedChannel)) {
     const strictErr = validateStrictProductionPolicy(manifest.payload);
     if (strictErr) {
@@ -492,13 +645,40 @@ export async function verifySignedReleaseManifest(
       };
     }
   }
+  const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
   if (!options?.skipExpiryCheck) {
-    const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
     if (!Number.isFinite(nowSeconds) || nowSeconds > manifest.payload.expiresAtSeconds) {
       return { ok: false, code: 'MANIFEST_EXPIRED', reason: 'Release manifest has expired.' };
     }
   }
-  return { ok: true, payload: manifest.payload, keyId: manifest.keyId };
+  let rekorIntegratedTimeSeconds: number | undefined;
+  if (options?.requireRekorCoolingOff) {
+    if (!options.pinnedRekorLogs || options.pinnedRekorLogs.length === 0) {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY',
+        reason: 'pinnedRekorLogs must be non-empty when requireRekorCoolingOff is enabled.',
+      };
+    }
+    const rekor = await verifyRekorTransparencyProof({
+      manifestBytes: message,
+      proof: manifest.transparencyProof,
+      pinnedLogs: options.pinnedRekorLogs,
+      referenceTimeSeconds: nowSeconds,
+      enforceCoolingOff: true,
+    });
+    if (!rekor.ok) {
+      return { ok: false, code: rekor.code, reason: rekor.reason };
+    }
+    rekorIntegratedTimeSeconds = rekor.integratedTime;
+  }
+  return {
+    ok: true,
+    payload: manifest.payload,
+    keyId: verifiedKeyIds[0]!,
+    verifiedKeyIds,
+    ...(rekorIntegratedTimeSeconds !== undefined ? { rekorIntegratedTimeSeconds } : {}),
+  };
 }
 
 /**
@@ -596,6 +776,10 @@ export async function verifyAttestationEvidence(
     expectedChannel?: ReleaseManifestPayload['channel'];
     expectedTrustRootsSha256?: string;
     requireCcel?: boolean;
+    minSignatures?: number;
+    expectedManifestRole?: ReleaseManifestRole;
+    pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+    requireRekorCoolingOff?: boolean;
   },
   verifierBackend: TdxVerifierBackend,
 ): Promise<AttestationVerificationResult> {
@@ -618,9 +802,14 @@ export async function verifyAttestationEvidence(
 
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
+    nowSeconds: params.browserTimeSeconds,
     expectedChannel,
     expectedTrustRootsSha256: params.expectedTrustRootsSha256,
     skipExpiryCheck: true,
+    minSignatures: params.minSignatures,
+    expectedRole: params.expectedManifestRole,
+    pinnedRekorLogs: params.pinnedRekorLogs,
+    requireRekorCoolingOff: params.requireRekorCoolingOff,
   });
   if (!manifestResult.ok) {
     return {
@@ -820,6 +1009,10 @@ export async function verifyAttestationEvidence(
     quoteHash,
     binding,
     verifiedManifest: manifest,
+    verifiedKeyIds: manifestResult.verifiedKeyIds,
+    ...(manifestResult.rekorIntegratedTimeSeconds !== undefined
+      ? { rekorIntegratedTimeSeconds: manifestResult.rekorIntegratedTimeSeconds }
+      : {}),
     tcbStatus: verifyResult.tcbStatus,
     advisoryIds: verifyResult.advisoryIds,
     mrTd: verifyResult.mrTd,

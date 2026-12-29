@@ -8,6 +8,7 @@ import {
 import { sealPeerHandoffState, unsealPeerHandoffState, type EncryptedPeerHandoffPacket } from './peer-handoff.js';
 import {
   KeyLockerError,
+  assertReleaseGovernanceResult,
   type ActiveLease,
   type AttestationEvidence,
   type AttestationVerifier,
@@ -227,6 +228,7 @@ export class KeyLockerService {
         403,
       );
     }
+    assertReleaseGovernanceResult(verification, 'worker', Math.floor(now / 1000));
     if (this.zeroStorageOptOuts.has(input.ownerDid)) {
       throw new KeyLockerError('Owner opted out of Key Locker storage.', 'ZERO_STORAGE_OPT_OUT', 403);
     }

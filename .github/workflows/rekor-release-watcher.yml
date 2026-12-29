@@ -1,0 +1,132 @@
+name: Rekor Release Watcher
+
+on:
+  schedule:
+    # Audit the live confidential release manifest against Sigstore Rekor every hour.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      manifest_url:
+        description: 'Release manifest URL to audit'
+        required: false
+        default: 'https://private.briand.app/.well-known/briand-release-manifest.json'
+      require_rekor:
+        description: 'Fail if transparencyProof is not yet attached (set true once Rekor signing is live)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  audit-release-manifest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Audit live manifest against Sigstore Rekor and public git history
+        env:
+          MANIFEST_URL: ${{ inputs.manifest_url || 'https://private.briand.app/.well-known/briand-release-manifest.json' }}
+          REQUIRE_REKOR: ${{ inputs.require_rekor || 'false' }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { createHash } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
+
+          const manifestUrl =
+            process.env.MANIFEST_URL || 'https://private.briand.app/.well-known/briand-release-manifest.json';
+          const requireRekor = process.env.REQUIRE_REKOR === 'true';
+
+          function canonicalize(v) {
+            if (Array.isArray(v)) return v.map(canonicalize);
+            if (v && typeof v === 'object') {
+              const out = {};
+              for (const k of Object.keys(v).sort()) {
+                if (v[k] !== undefined) out[k] = canonicalize(v[k]);
+              }
+              return out;
+            }
+            return v;
+          }
+
+          const res = await fetch(manifestUrl, { headers: { accept: 'application/json' } });
+          if (!res.ok) {
+            throw new Error(`Failed to fetch release manifest (${res.status}) from ${manifestUrl}`);
+          }
+          const manifest = await res.json();
+          const payload = manifest?.payload;
+          if (!payload || typeof payload !== 'object') {
+            throw new Error('Release manifest missing payload object.');
+          }
+
+          const message = Buffer.from(`briand-release-manifest-v1\0${JSON.stringify(canonicalize(payload))}`, 'utf8');
+          const expectedSha256 = createHash('sha256').update(message).digest('hex');
+
+          console.log(`Auditing releaseId=${payload.releaseId} channel=${payload.channel} role=${payload.role ?? 'unset'}`);
+          console.log(`Manifest payload SHA-256: ${expectedSha256}`);
+
+          const sigs = Array.isArray(manifest.signatures) && manifest.signatures.length > 0
+            ? manifest.signatures
+            : [{ keyId: manifest.keyId, signature: manifest.signature }];
+          const distinctKeyIds = [...new Set(sigs.map(s => s?.keyId).filter(Boolean))];
+          console.log(`Signers (${distinctKeyIds.length}): ${distinctKeyIds.join(', ')}`);
+
+          // Check whether buildFingerprint / git commit is visible in this public repository.
+          const commitMatch = String(payload.releaseId || '').match(/\b([0-9a-f]{7,40})\b/i);
+          if (commitMatch) {
+            const sha = commitMatch[1];
+            try {
+              const fullSha = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], { encoding: 'utf8' }).trim();
+              console.log(`Matched public git commit: ${fullSha}`);
+            } catch {
+              console.warn(`WARNING: Commit token ${sha} from releaseId was not found in public git history.`);
+            }
+          }
+
+          const proof = manifest.transparencyProof;
+          if (!proof) {
+            if (requireRekor) {
+              throw new Error('Release manifest is missing transparencyProof (Rekor proof required).');
+            }
+            console.log('No transparencyProof attached yet (require_rekor=false); skipping Rekor log cross-check.');
+            process.exit(0);
+          }
+
+          if (distinctKeyIds.length < 2) {
+            throw new Error(`Cosigned release requires >= 2 distinct signers; found ${distinctKeyIds.length}.`);
+          }
+
+          const bodyJson = JSON.parse(Buffer.from(proof.entryBodyBase64, 'base64').toString('utf8'));
+          const entryHash = bodyJson?.spec?.data?.hash?.value?.toLowerCase();
+          if (entryHash !== expectedSha256) {
+            throw new Error(`Rekor entry hash mismatch: entry=${entryHash} expected=${expectedSha256}`);
+          }
+
+          const rekorUrl = `https://rekor.sigstore.dev/api/v1/log/entries?logIndex=${encodeURIComponent(String(proof.logIndex))}`;
+          const rekorRes = await fetch(rekorUrl, { headers: { accept: 'application/json' } });
+          if (!rekorRes.ok) {
+            throw new Error(`Failed to fetch public Rekor logIndex=${proof.logIndex} (${rekorRes.status})`);
+          }
+          const entries = await rekorRes.json();
+          const firstEntry = Object.values(entries)[0];
+          if (!firstEntry) {
+            throw new Error(`Rekor logIndex=${proof.logIndex} returned no entry.`);
+          }
+          if (firstEntry.body !== proof.entryBodyBase64) {
+            throw new Error(`Public Rekor entry body at logIndex=${proof.logIndex} does not match manifest transparencyProof.`);
+          }
+          if (firstEntry.integratedTime !== proof.integratedTime) {
+            throw new Error(`Public Rekor integratedTime mismatch at logIndex=${proof.logIndex}.`);
+          }
+          const ageHours = ((Math.floor(Date.now() / 1000) - proof.integratedTime) / 3600).toFixed(2);
+          console.log(`Verified public Rekor entry logIndex=${proof.logIndex} integratedTime=${proof.integratedTime} (age=${ageHours}h).`);
+          EOF

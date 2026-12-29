@@ -3,7 +3,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { KeyLockerService } from './service.js';
 import { KeyLockerError, type ChallengePurpose } from './types.js';
 
-const MAX_BODY_BYTES = 64 * 1024;
+const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
+/** Bundle endpoint stays tightly bounded (canonical bundle is further capped at 16 KiB). */
+const MAX_BUNDLE_BODY_BYTES = 32 * 1024;
+/** Wake and peer-handoff endpoints carry full TDX quotes, ~262 KiB CCEL logs, PCS collateral, and Rekor proofs. */
+const MAX_ATTESTATION_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_KEY_LOCKER_BIND_HOST = '127.0.0.1';
 
 export interface KeyLockerHttpServerOptions {
@@ -21,13 +25,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<T> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.byteLength;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       throw new KeyLockerError('Request body too large.', 'PAYLOAD_TOO_LARGE', 413);
     }
     chunks.push(buf);
@@ -101,7 +105,7 @@ export function createKeyLockerHttpServer(service: KeyLockerService, options: Ke
         return;
       }
       if (method === 'POST' && path === '/kl/v1/bundle') {
-        const body = await readJsonBody<Parameters<KeyLockerService['putBundle']>[0]>(req);
+        const body = await readJsonBody<Parameters<KeyLockerService['putBundle']>[0]>(req, MAX_BUNDLE_BODY_BYTES);
         sendJson(res, 200, await service.putBundle(body));
         return;
       }
@@ -111,7 +115,7 @@ export function createKeyLockerHttpServer(service: KeyLockerService, options: Ke
         return;
       }
       if (method === 'POST' && path === '/kl/v1/wake') {
-        const body = await readJsonBody<Parameters<KeyLockerService['wakeUnwrap']>[0]>(req);
+        const body = await readJsonBody<Parameters<KeyLockerService['wakeUnwrap']>[0]>(req, MAX_ATTESTATION_BODY_BYTES);
         sendJson(res, 200, await service.wakeUnwrap(body));
         return;
       }
@@ -138,7 +142,7 @@ export function createKeyLockerHttpServer(service: KeyLockerService, options: Ke
         const body = await readJsonBody<{
           challengeB: string;
           replacementEvidence: Parameters<KeyLockerService['preparePeerHandoff']>[0];
-        }>(req);
+        }>(req, MAX_ATTESTATION_BODY_BYTES);
         sendJson(res, 200, await service.preparePeerHandoff(body.replacementEvidence, body.challengeB));
         return;
       }

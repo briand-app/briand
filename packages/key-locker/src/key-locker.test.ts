@@ -2,21 +2,40 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
+  type AttestationEvidenceBundle,
+  type PinnedManifestPublicKey,
+  type ReleaseManifestPayload,
+  type TdxVerifierBackend,
+  computeGcpMrOwner,
+  cosignReleaseManifest,
+  serializeReleaseManifestPayload,
+} from '../../shared/src/confidential-attestation.js';
+import {
   CONFIDENTIAL_CHANNEL_VERSION,
   type ConfidentialChannelBinding,
+  encodeBase64Url,
   unsealWorkerCredentials,
 } from '../../shared/src/confidential-channel.js';
+import {
+  REKOR_COOLING_OFF_SECONDS,
+  type PinnedRekorLogKey,
+  type RekorTransparencyProof,
+  computeC2spKeyHint,
+  serializeRekorSetPayload,
+} from '../../shared/src/rekor-proof.js';
 import { generatePeerKeyPair } from './peer-handoff.js';
 import { assertPrivateBindHost, createKeyLockerHttpServer, listenKeyLockerServer } from './server.js';
 import { KeyLockerService } from './service.js';
-import type {
-  AttestationEvidence,
-  AttestationVerifier,
-  ConfidentialWakeCredentials,
-  KeyLockerPeerState,
-  SealedWorkerWakeBundle,
-  StaticCredentialBundle,
+import {
+  KEY_LOCKER_COOLING_OFF_SECONDS,
+  type AttestationEvidence,
+  type AttestationVerifier,
+  type ConfidentialWakeCredentials,
+  type KeyLockerPeerState,
+  type SealedWorkerWakeBundle,
+  type StaticCredentialBundle,
 } from './types.js';
+import { createKeyLockerAttestationVerifier } from './verifier.js';
 
 const NOW_MS = 1_766_800_000_000;
 const NOW_SEC = Math.floor(NOW_MS / 1000);
@@ -55,7 +74,13 @@ function makeVerifier(expectedMrOwner = 'aa'.repeat(48)): AttestationVerifier {
       }
       if (evidence.quote === 'tampered') return { ok: false, code: 'INVALID_QUOTE', reason: 'Quote tampered.' };
       const quoteHash = createHash('sha256').update(evidence.quote).digest('hex');
-      return { ok: true, quoteHash };
+      return {
+        ok: true,
+        quoteHash,
+        verifiedKeyIds: ['release-key-1', 'release-key-2'],
+        rekorIntegratedTimeSeconds: referenceTimeSeconds - KEY_LOCKER_COOLING_OFF_SECONDS - 60,
+        verifiedRole: expectedRole,
+      };
     },
   };
 }
@@ -576,8 +601,444 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal(okChal.status, 200);
       const chalJson = (await okChal.json()) as { challengeB: string };
       assert.ok(chalJson.challengeB.length >= 32);
+
+      // /kl/v1/wake accepts >64 KiB payloads (up to 1 MiB) for real GCP CCEL + PCS collateral + Rekor proof.
+      await kl.putBundle(makeBundle('did:dht:large-ccel'));
+      const largeWorker = await generatePeerKeyPair();
+      const wakeRes = await fetch(`${baseUrl}/kl/v1/wake`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ownerDid: 'did:dht:large-ccel',
+          wakeReason: 'routine',
+          challengeB: chalJson.challengeB,
+          workerEvidence: makeEvidence(largeWorker.publicKeyBase64Url, 'sess-big-ccel', 'worker', {
+            challengeB: chalJson.challengeB,
+            quote: 'A'.repeat(280_000),
+          }),
+        }),
+      });
+      assert.equal(wakeRes.status, 200);
     } finally {
       srv.close();
     }
+  });
+
+  it('rejects over-broad DWN grant bundles at storage time with SCOPE_EXCEEDS_LEAST_PRIVILEGE', async () => {
+    const kl = new KeyLockerService({
+      zone: 'us-central1-a',
+      role: 'active',
+      verifier: makeVerifier(),
+      revocationChecker: {
+        async check() {
+          return { revoked: false };
+        },
+      },
+      nowMs: () => NOW_MS,
+    });
+    const encodeGrant = (scope: Record<string, unknown>) => ({
+      recordId: 'g1',
+      encodedData: Buffer.from(JSON.stringify({ scope }), 'utf8').toString('base64url'),
+    });
+
+    await assert.rejects(
+      () =>
+        kl.putBundle(
+          makeBundle('did:dht:overbroad-1', {
+            allowedProtocols: ['https://briand.app/modules/workspace-secrets/v1'],
+          }),
+        ),
+      { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
+    );
+    await assert.rejects(
+      () =>
+        kl.putBundle(
+          makeBundle('did:dht:overbroad-2', {
+            delegatedDwnSession: {
+              delegateGrants: [
+                encodeGrant({ interface: 'Records', method: 'Write', module: 'https://schemas.enbox.org/tasks/v1' }),
+              ],
+            },
+          }),
+        ),
+      { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
+    );
+    await assert.rejects(
+      () =>
+        kl.putBundle(
+          makeBundle('did:dht:overbroad-3', {
+            delegatedDwnSession: {
+              delegateGrants: [
+                encodeGrant({
+                  interface: 'Records',
+                  method: 'Delete',
+                  module: 'https://briand.app/modules/briand-private/v1',
+                }),
+              ],
+            },
+          }),
+        ),
+      { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
+    );
+  });
+
+  it('enforces cryptographic 2-of-3 cosigning, 48h Rekor delay, and role binding on both wakeUnwrap and peer-handoff', async () => {
+    const ROOT_HASH = '33'.repeat(32);
+    const TRUST_ROOTS = '44'.repeat(32);
+    const MR_TD = '11'.repeat(48);
+    const RT_MR = '22'.repeat(48);
+    const GCP_PROJECT = '1018323314383';
+    const GCP_ZONE = 'us-central1-a';
+    const GCP_INSTANCE = '2388010074548373083';
+    const MR_OWNER = await computeGcpMrOwner({
+      projectNumber: GCP_PROJECT,
+      zone: GCP_ZONE,
+      instanceId: GCP_INSTANCE,
+    });
+
+    async function makeSigner(keyId: string) {
+      const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+      const pubJwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as {
+        kty: 'OKP';
+        crv: 'Ed25519';
+        x: string;
+      };
+      return {
+        privateKey: pair.privateKey,
+        pinned: { keyId, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: pubJwk.x } } satisfies PinnedManifestPublicKey,
+      };
+    }
+
+    const s1 = await makeSigner('cosign-1');
+    const s2 = await makeSigner('cosign-2');
+    const s3 = await makeSigner('cosign-3');
+
+    // Test P-256 (ES256) Rekor log key matching production rekor.sigstore.dev cryptography.
+    const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
+    const rekorLogId = createHash('sha256').update(rekorSpki).digest('hex');
+    const origin = 'rekor.sigstore.dev - 1193050959916656506';
+    const pinnedRekor: PinnedRekorLogKey = {
+      logId: rekorLogId,
+      origin,
+      publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
+      algorithm: 'ES256',
+    };
+
+    function p1363ToDer(raw: Uint8Array): Uint8Array {
+      const encInt = (b: Uint8Array) => {
+        let i = 0;
+        while (i < b.length - 1 && b[i] === 0) i += 1;
+        let sl = b.subarray(i);
+        if ((sl[0]! & 0x80) !== 0) sl = Buffer.concat([Buffer.from([0x00]), sl]);
+        return Buffer.concat([Buffer.from([0x02, sl.length]), sl]);
+      };
+      const body = Buffer.concat([encInt(raw.subarray(0, 32)), encInt(raw.subarray(32, 64))]);
+      return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+    }
+
+    async function signRekor(msg: Uint8Array): Promise<Uint8Array> {
+      const p1363 = new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rekorPair.privateKey, msg as BufferSource),
+      );
+      return p1363ToDer(p1363);
+    }
+
+    async function makeProof(payload: ReleaseManifestPayload, integratedTime: number): Promise<RekorTransparencyProof> {
+      const manifestBytes = serializeReleaseManifestPayload(payload);
+      const manifestHash = createHash('sha256').update(manifestBytes).digest('hex');
+      const entryBytes = Buffer.from(
+        JSON.stringify({
+          apiVersion: '0.0.1',
+          kind: 'hashedrekord',
+          spec: { data: { hash: { algorithm: 'sha256', value: manifestHash } } },
+        }),
+        'utf8',
+      );
+      const entryBodyBase64 = entryBytes.toString('base64');
+      const leafHash = createHash('sha256')
+        .update(Buffer.concat([Buffer.from([0x00]), entryBytes]))
+        .digest();
+      const noteBody = `${origin}\n1\n${leafHash.toString('base64')}`;
+      const noteSig = await signRekor(Buffer.from(`${noteBody}\n`, 'utf8'));
+      const keyHint = await computeC2spKeyHint(rekorSpki, 'ES256', origin);
+      const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+      const setPayload = serializeRekorSetPayload({
+        entryBodyBase64,
+        integratedTime,
+        logId: rekorLogId,
+        logIndex: 0,
+      });
+      const setSig = await signRekor(setPayload);
+      return {
+        entryBodyBase64,
+        logId: rekorLogId,
+        logIndex: 0,
+        treeSize: 1,
+        rootHash: leafHash.toString('hex'),
+        hashes: [],
+        checkpoint,
+        integratedTime,
+        signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
+      };
+    }
+
+    function makePayloadForRole(role: 'worker' | 'key-locker'): ReleaseManifestPayload {
+      return {
+        schemaVersion: 1,
+        releaseId: `2026.12.29-${role}`,
+        channel: 'private-experimental',
+        role,
+        imageBuildTimeSeconds: NOW_SEC - REKOR_COOLING_OFF_SECONDS - 3600,
+        expiresAtSeconds: NOW_SEC + 30 * 86_400,
+        measurements: {
+          mrTd: MR_TD,
+          rtMr0: RT_MR,
+          rtMr1: RT_MR,
+          rtMr2: RT_MR,
+          expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=${role}`,
+          expectedDmVerityRootHash: ROOT_HASH,
+          allowedMrOwners: [MR_OWNER],
+          allowedGcpProjects: [GCP_PROJECT],
+          allowedGcpZones: [GCP_ZONE],
+        },
+        tdAttributesPolicy: {
+          requireDebugOff: true,
+          requirePerfmonOff: true,
+          requireSeptVeDisable: true,
+          rejectMigratable: true,
+        },
+        trustRootsSha256: TRUST_ROOTS,
+        secureBootMode: 'custom-uefi',
+        buildFingerprint: `sha256:${role}-good`,
+      };
+    }
+
+    const stubTdxBackend: TdxVerifierBackend = {
+      verify() {
+        return {
+          ok: true,
+          tcbStatus: 'UpToDate',
+          advisoryIds: [],
+          mrTd: MR_TD,
+          mrOwner: MR_OWNER,
+          rtMrs: { rtMr0: RT_MR, rtMr1: RT_MR, rtMr2: RT_MR, rtMr3: '00'.repeat(48) },
+          quoteVersion: 4,
+          ccelVerified: true,
+        };
+      },
+    };
+
+    const klKeys = await generatePeerKeyPair();
+    const verifier = createKeyLockerAttestationVerifier({
+      localPkB: klKeys.publicKeyBase64Url,
+      pinnedManifestKeys: [s1.pinned, s2.pinned, s3.pinned],
+      pinnedRekorLogs: [pinnedRekor],
+      expectedTrustRootsSha256: TRUST_ROOTS,
+      verifierBackend: stubTdxBackend,
+    });
+
+    const kl = new KeyLockerService({
+      zone: GCP_ZONE,
+      role: 'active',
+      verifier,
+      revocationChecker: {
+        async check() {
+          return { revoked: false };
+        },
+      },
+      nowMs: () => NOW_MS,
+    });
+    const aliceBundle = makeBundle('did:dht:alice-gov');
+    await kl.putBundle(aliceBundle);
+
+    function wrapEvidence(
+      pkW: string,
+      sessionId: string,
+      role: 'worker' | 'key-locker',
+      challengeB: string,
+      manifest: Awaited<ReturnType<typeof cosignReleaseManifest>>,
+    ): AttestationEvidence {
+      const quote = encodeBase64Url(Buffer.from(`tdx-quote-${sessionId}-${role}`));
+      const bundle: AttestationEvidenceBundle = {
+        schemaVersion: 1,
+        quote,
+        ccel: encodeBase64Url(Buffer.from('ccel-bytes')),
+        collateral: {
+          pckCrlIssuerChain: 'PEM',
+          rootCaCrl: 'AAAA',
+          pckCrl: 'AAAA',
+          tcbInfoIssuerChain: 'PEM',
+          tcbInfo: '{}',
+          tcbInfoSignature: 'AAAA',
+          qeIdentityIssuerChain: 'PEM',
+          qeIdentity: '{}',
+          qeIdentitySignature: 'AAAA',
+        },
+        guestTimeSeconds: NOW_SEC,
+        gcpPzid: { projectNumber: GCP_PROJECT, zone: GCP_ZONE, instanceId: GCP_INSTANCE },
+        pkW,
+        sessionId,
+        role,
+        manifest,
+      };
+      return {
+        quote,
+        mrOwner: MR_OWNER,
+        mrTd: MR_TD,
+        pkW,
+        sessionId,
+        role,
+        challengeB,
+        guestTimeSeconds: NOW_SEC,
+        imageBuildTimeSeconds: manifest.payload.imageBuildTimeSeconds,
+        bundle,
+      };
+    }
+
+    const maturedTime = NOW_SEC - REKOR_COOLING_OFF_SECONDS - 10;
+    const youngTime = NOW_SEC - REKOR_COOLING_OFF_SECONDS + 60;
+    const workerPayload = makePayloadForRole('worker');
+    const klPayload = makePayloadForRole('key-locker');
+    const workerMaturedProof = await makeProof(workerPayload, maturedTime);
+    const workerYoungProof = await makeProof(workerPayload, youngTime);
+    const klMaturedProof = await makeProof(klPayload, maturedTime);
+    const klYoungProof = await makeProof(klPayload, youngTime);
+
+    const workerCosigned = await cosignReleaseManifest(
+      workerPayload,
+      [
+        { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+        { keyId: s3.pinned.keyId, privateKey: s3.privateKey },
+      ],
+      { transparencyProof: workerMaturedProof },
+    );
+    const workerOneSig = await cosignReleaseManifest(
+      workerPayload,
+      [{ keyId: s1.pinned.keyId, privateKey: s1.privateKey }],
+      { transparencyProof: workerMaturedProof },
+    );
+    const workerTooYoung = await cosignReleaseManifest(
+      workerPayload,
+      [
+        { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+        { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+      ],
+      { transparencyProof: workerYoungProof },
+    );
+    const klCosigned = await cosignReleaseManifest(
+      klPayload,
+      [
+        { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+        { keyId: s3.pinned.keyId, privateKey: s3.privateKey },
+      ],
+      { transparencyProof: klMaturedProof },
+    );
+    const klTooYoung = await cosignReleaseManifest(
+      klPayload,
+      [
+        { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+        { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+      ],
+      { transparencyProof: klYoungProof },
+    );
+
+    const workerKeys = await generatePeerKeyPair();
+    const replKlKeys = await generatePeerKeyPair();
+
+    // 1. 1-of-3 worker manifest fails MANIFEST_QUORUM_NOT_MET
+    const c1 = kl.issueChallenge('wake');
+    await assert.rejects(
+      () =>
+        kl.wakeUnwrap({
+          ownerDid: 'did:dht:alice-gov',
+          wakeReason: 'routine',
+          challengeB: c1.challengeB,
+          workerEvidence: wrapEvidence(workerKeys.publicKeyBase64Url, 'w-1sig', 'worker', c1.challengeB, workerOneSig),
+        }),
+      { code: 'MANIFEST_QUORUM_NOT_MET' },
+    );
+
+    // 2. 47h59m worker manifest fails COOLING_OFF_PERIOD_NOT_ELAPSED (zero bypass)
+    const c2 = kl.issueChallenge('wake');
+    await assert.rejects(
+      () =>
+        kl.wakeUnwrap({
+          ownerDid: 'did:dht:alice-gov',
+          wakeReason: 'routine',
+          challengeB: c2.challengeB,
+          workerEvidence: wrapEvidence(
+            workerKeys.publicKeyBase64Url,
+            'w-young',
+            'worker',
+            c2.challengeB,
+            workerTooYoung,
+          ),
+        }),
+      { code: 'COOLING_OFF_PERIOD_NOT_ELAPSED' },
+    );
+
+    // 3. Key-locker manifest presented for worker wake fails ROLE_MISMATCH
+    const c3 = kl.issueChallenge('wake');
+    await assert.rejects(
+      () =>
+        kl.wakeUnwrap({
+          ownerDid: 'did:dht:alice-gov',
+          wakeReason: 'routine',
+          challengeB: c3.challengeB,
+          workerEvidence: wrapEvidence(
+            workerKeys.publicKeyBase64Url,
+            'w-wrong-role',
+            'worker',
+            c3.challengeB,
+            klCosigned,
+          ),
+        }),
+      { code: 'ROLE_MISMATCH' },
+    );
+
+    // 4. Valid 2-of-3 + 48h Rekor proof succeeds for wakeUnwrap!
+    const c4 = kl.issueChallenge('wake');
+    const woke = await kl.wakeUnwrap({
+      ownerDid: 'did:dht:alice-gov',
+      wakeReason: 'routine',
+      challengeB: c4.challengeB,
+      workerEvidence: wrapEvidence(workerKeys.publicKeyBase64Url, 'w-good', 'worker', c4.challengeB, workerCosigned),
+    });
+    const opened = await unsealWakeBundleForWorker(
+      woke.sealedBundle,
+      workerKeys.privateKey,
+      workerKeys.publicKeyBase64Url,
+    );
+    assert.equal(opened.kUser, aliceBundle.kUser);
+
+    // 5. Peer-handoff ALSO enforces 48h cooling-off & role binding!
+    const h1 = kl.issueChallenge('peer_handoff');
+    await assert.rejects(
+      () =>
+        kl.preparePeerHandoff(
+          wrapEvidence(replKlKeys.publicKeyBase64Url, 'kl-young', 'key-locker', h1.challengeB, klTooYoung),
+          h1.challengeB,
+        ),
+      { code: 'COOLING_OFF_PERIOD_NOT_ELAPSED' },
+    );
+    const h2 = kl.issueChallenge('peer_handoff');
+    await assert.rejects(
+      () =>
+        kl.preparePeerHandoff(
+          wrapEvidence(replKlKeys.publicKeyBase64Url, 'kl-wrong-role', 'key-locker', h2.challengeB, workerCosigned),
+          h2.challengeB,
+        ),
+      { code: 'ROLE_MISMATCH' },
+    );
+    const h3 = kl.issueChallenge('peer_handoff');
+    const handoffPacket = await kl.preparePeerHandoff(
+      wrapEvidence(replKlKeys.publicKeyBase64Url, 'kl-good', 'key-locker', h3.challengeB, klCosigned),
+      h3.challengeB,
+    );
+    assert.equal(handoffPacket.version, 1);
   });
 });
