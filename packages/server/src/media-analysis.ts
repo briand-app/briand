@@ -543,7 +543,7 @@ export class TinfoilEhbpAttachmentAnalyzer {
       usage,
     });
     if (userSignal.aborted) throw new AttachmentAnalysisError('cancelled');
-    validateInput(input);
+    const bytes = validateInput(input);
     const { mimeType, data } = input;
     const question = input.question.trim() || 'Describe the attachment’s observable contents.';
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]);
@@ -573,7 +573,7 @@ export class TinfoilEhbpAttachmentAnalyzer {
       const promptMeta: Record<string, unknown> = { currentUserIntent: question };
 
       if (mimeType === 'application/pdf') {
-        const rendered = await this.pdfRenderer(Buffer.from(data, 'base64'), {
+        const rendered = await this.pdfRenderer(bytes, {
           signal,
           maxPages: this.maxPdfPages,
           dpi: DEFAULT_PDF_DPI,
