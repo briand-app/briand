@@ -2,7 +2,7 @@ name: Rekor Release Watcher
 
 on:
   schedule:
-    # Audit live confidential release manifests and pinned release signing keys against Sigstore Rekor hourly.
+    # Audit live confidential release manifests and pinned ECDSA P-256 Rekor logging keys hourly.
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
@@ -33,11 +33,13 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Audit live manifest and pinned release keys against Sigstore Rekor and public git history
+      - name: Audit live manifest and pinned Rekor logging keys against Sigstore Rekor and public git history
         env:
           MANIFEST_URL: ${{ inputs.manifest_url || 'https://private.briand.app/.well-known/briand-release-manifest.json' }}
           REQUIRE_REKOR: ${{ inputs.require_rekor || vars.BRIAND_REQUIRE_REKOR_AUDIT || 'false' }}
-          PINNED_RELEASE_KEYS_JSON: ${{ vars.BRIAND_PINNED_RELEASE_KEYS_JSON || '' }}
+          PINNED_MANIFEST_KEYS_JSON: ${{ vars.BRIAND_PINNED_RELEASE_KEYS_JSON || '' }}
+          PINNED_REKOR_LOGGING_KEYS_JSON: ${{ vars.BRIAND_PINNED_REKOR_LOGGING_KEYS_JSON || '' }}
+          STAGED_RELEASE_SHA256S: ${{ vars.BRIAND_STAGED_RELEASE_SHA256S || '' }}
         run: |
           node --input-type=module <<'EOF'
           import { createHash, createPublicKey, verify } from 'node:crypto';
@@ -46,8 +48,16 @@ jobs:
           const manifestUrl =
             process.env.MANIFEST_URL || 'https://private.briand.app/.well-known/briand-release-manifest.json';
           const requireRekor = process.env.REQUIRE_REKOR === 'true';
-          const pinnedKeysRaw = (process.env.PINNED_RELEASE_KEYS_JSON || '').trim();
-          const pinnedKeys = pinnedKeysRaw ? JSON.parse(pinnedKeysRaw) : [];
+          const pinnedManifestKeysRaw = (process.env.PINNED_MANIFEST_KEYS_JSON || '').trim();
+          const pinnedManifestKeys = pinnedManifestKeysRaw ? JSON.parse(pinnedManifestKeysRaw) : [];
+          const pinnedLoggingKeysRaw = (process.env.PINNED_REKOR_LOGGING_KEYS_JSON || '').trim();
+          const pinnedLoggingKeys = pinnedLoggingKeysRaw ? JSON.parse(pinnedLoggingKeysRaw) : [];
+          const stagedDigests = new Set(
+            (process.env.STAGED_RELEASE_SHA256S || '')
+              .split(',')
+              .map(s => s.trim().toLowerCase())
+              .filter(Boolean),
+          );
 
           function canonicalize(v) {
             if (Array.isArray(v)) return v.map(canonicalize);
@@ -61,9 +71,9 @@ jobs:
             return v;
           }
 
-          function ed25519XToPem(x) {
-            const pub = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x } });
-            return pub.export({ type: 'spki', format: 'pem' }).toString();
+          function spkiDerB64ToPem(spkiDerBase64) {
+            const lines = spkiDerBase64.trim().match(/.{1,64}/g)?.join('\n') ?? spkiDerBase64.trim();
+            return `-----BEGIN PUBLIC KEY-----\n${lines}\n-----END PUBLIC KEY-----\n`;
           }
 
           const res = await fetch(manifestUrl, { headers: { accept: 'application/json' } });
@@ -87,11 +97,11 @@ jobs:
               ? manifest.signatures
               : [{ keyId: manifest.keyId, signature: manifest.signature }];
 
-          // Cryptographically verify every signature matching a pinned key (when configured).
-          if (pinnedKeys.length > 0) {
+          // Cryptographically verify every Ed25519 manifest signature matching a pinned key.
+          if (pinnedManifestKeys.length > 0) {
             const verifiedX = new Set();
             for (const s of sigs) {
-              const pinned = pinnedKeys.find(k => k.keyId === s?.keyId);
+              const pinned = pinnedManifestKeys.find(k => k.keyId === s?.keyId);
               if (!pinned) continue;
               const pub = createPublicKey({ format: 'jwk', key: pinned.publicKeyJwk });
               const ok = verify(null, message, pub, Buffer.from(String(s.signature || ''), 'base64url'));
@@ -100,7 +110,7 @@ jobs:
               }
               verifiedX.add(pinned.publicKeyJwk.x);
             }
-            console.log(`Cryptographically verified ${verifiedX.size} distinct pinned signer(s).`);
+            console.log(`Cryptographically verified ${verifiedX.size} distinct pinned manifest signer(s).`);
             if (requireRekor && verifiedX.size < 2) {
               throw new Error(`Expected >= 2 cryptographically verified pinned signers; got ${verifiedX.size}.`);
             }
@@ -109,17 +119,22 @@ jobs:
           // Require the release commit token to exist in this public repository.
           const commitMatch = String(payload.buildFingerprint || payload.releaseId || '').match(/\b([0-9a-f]{7,40})\b/i);
           if (!commitMatch) {
-            throw new Error(`Release manifest buildFingerprint/releaseId has no verifiable git commit SHA.`);
+            throw new Error('Release manifest buildFingerprint/releaseId has no verifiable git commit SHA.');
           }
           const sha = commitMatch[1];
           const fullSha = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], { encoding: 'utf8' }).trim();
           console.log(`Verified public git commit: ${fullSha}`);
 
-          // Query Rekor's public index for EVERY pinned release signing key to detect unpublished
-          // entries logged during the 48-hour cooling-off window.
+          // Query Rekor's public index for EVERY pinned ECDSA P-256 Rekor logging key to detect
+          // any unannounced entry logged during the 48-hour cooling-off window.
+          // Authorized staged releases during their 48h window can be declared in BRIAND_STAGED_RELEASE_SHA256S.
+          if (requireRekor && pinnedLoggingKeys.length === 0) {
+            throw new Error('BRIAND_PINNED_REKOR_LOGGING_KEYS_JSON must be configured when require_rekor=true.');
+          }
           const liveProofLogIndex = manifest.transparencyProof?.logIndex;
-          for (const pinned of pinnedKeys) {
-            const pem = ed25519XToPem(pinned.publicKeyJwk.x);
+          const nowSec = Math.floor(Date.now() / 1000);
+          for (const loggingKey of pinnedLoggingKeys) {
+            const pem = spkiDerB64ToPem(loggingKey.publicKeySpkiDerBase64);
             const idxRes = await fetch('https://rekor.sigstore.dev/api/v1/index/retrieve', {
               method: 'POST',
               headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -128,30 +143,38 @@ jobs:
               }),
             });
             if (!idxRes.ok) {
-              throw new Error(`Rekor index query failed for ${pinned.keyId} (${idxRes.status})`);
+              throw new Error(`Rekor index query failed for ${loggingKey.keyId} (${idxRes.status})`);
             }
             const uuids = await idxRes.json();
-            console.log(`Rekor public index for ${pinned.keyId}: ${uuids.length} entry/entries.`);
-            for (const uuid of uuids.slice(0, 10)) {
-              const entryRes = await fetch(`https://rekor.sigstore.dev/api/v1/log/entries/${encodeURIComponent(uuid)}`);
-              if (!entryRes.ok) continue;
+            if (!Array.isArray(uuids)) {
+              throw new Error(`Rekor index returned non-array payload for ${loggingKey.keyId}.`);
+            }
+            console.log(`Rekor public index for ${loggingKey.keyId}: ${uuids.length} entry/entries.`);
+            for (const uuid of uuids) {
+              const entryRes = await fetch(`https://rekor.sigstore.dev/api/v1/log/entries/${encodeURIComponent(uuid)}`, {
+                headers: { accept: 'application/json' },
+              });
+              if (!entryRes.ok) {
+                throw new Error(`Failed to fetch Rekor entry ${uuid} for ${loggingKey.keyId} (${entryRes.status})`);
+              }
               const entryMap = await entryRes.json();
               const entry = Object.values(entryMap)[0];
-              if (!entry) continue;
+              if (!entry) {
+                throw new Error(`Rekor returned empty payload for entry ${uuid}.`);
+              }
               const entryBody = JSON.parse(Buffer.from(entry.body, 'base64').toString('utf8'));
-              const digest = entryBody?.spec?.data?.hash?.value?.toLowerCase();
-              const ageHours = ((Math.floor(Date.now() / 1000) - entry.integratedTime) / 3600).toFixed(2);
+              const digest = String(entryBody?.spec?.data?.hash?.value || '').toLowerCase();
+              const ageHours = ((nowSec - entry.integratedTime) / 3600).toFixed(2);
+              const isKnown =
+                digest === expectedSha256 ||
+                entry.logIndex === liveProofLogIndex ||
+                stagedDigests.has(digest);
               console.log(
-                `  -> Rekor entry logIndex=${entry.logIndex} digest=${digest} age=${ageHours}h (matches live=${digest === expectedSha256})`,
+                `  -> Rekor entry logIndex=${entry.logIndex} digest=${digest} age=${ageHours}h (known=${isKnown})`,
               );
-              if (
-                requireRekor &&
-                entry.integratedTime > Math.floor(Date.now() / 1000) - 72 * 3600 &&
-                digest !== expectedSha256 &&
-                entry.logIndex !== liveProofLogIndex
-              ) {
+              if (entry.integratedTime > nowSec - 72 * 3600 && !isKnown) {
                 throw new Error(
-                  `ALERT: Unexpected recent Rekor entry signed by ${pinned.keyId} (logIndex=${entry.logIndex}, digest=${digest}) does not match live release manifest.`,
+                  `ALERT: Unannounced recent Rekor entry signed by ${loggingKey.keyId} (logIndex=${entry.logIndex}, digest=${digest}) is neither live nor in BRIAND_STAGED_RELEASE_SHA256S.`,
                 );
               }
             }
@@ -192,7 +215,7 @@ jobs:
           if (shardIdx !== proof.inclusionLogIndex) {
             throw new Error(`Public Rekor shard inclusionLogIndex mismatch: got ${shardIdx}, expected ${proof.inclusionLogIndex}.`);
           }
-          const ageHours = ((Math.floor(Date.now() / 1000) - proof.integratedTime) / 3600).toFixed(2);
+          const ageHours = ((nowSec - proof.integratedTime) / 3600).toFixed(2);
           console.log(
             `Verified public Rekor entry globalLogIndex=${proof.logIndex} inclusionLogIndex=${proof.inclusionLogIndex} integratedTime=${proof.integratedTime} (age=${ageHours}h).`,
           );

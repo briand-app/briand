@@ -6,30 +6,38 @@ import {
   assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
   checkUnattendedWakeDwnOperation,
+  isWalletSelfRevocationGrant,
+  stripWalletSelfRevocationGrants,
   validateKeyLockerDelegatedScope,
 } from './key-locker-scope.js';
 
 const TASKS_URI = 'https://schemas.enbox.org/tasks/v1';
 
-function encodeGrant(scope: Record<string, unknown>) {
+function encodeGrant(scope: Record<string, unknown>, recordId?: string) {
   return {
-    recordId: `grant-${Math.random().toString(36).slice(2, 8)}`,
+    recordId: recordId ?? `grant-${Math.random().toString(36).slice(2, 8)}`,
     encodedData: Buffer.from(JSON.stringify({ scope }), 'utf8').toString('base64url'),
   };
 }
 
-test('buildKeyLockerPermissionScopes generates narrow scopes that pass strict allowlist and dedicated-delegate validation', () => {
+test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Query, no permissions-module scopes) and stripWalletSelfRevocationGrants pairs cleanly', () => {
   const scopes = buildKeyLockerPermissionScopes([
     WORKSPACE_SECRETS_PROTOCOL_URI,
     TASKS_URI,
     BRIAND_PRIVATE_PROTOCOL_URI,
   ]);
-  // Never emits workspace-secrets, delete, or module-wide write
   assert.equal(
     scopes.some(s => s.module === WORKSPACE_SECRETS_PROTOCOL_URI),
     false,
   );
-  assert.equal(scopes.filter(s => s.method === 'Write').length, 3);
+  assert.equal(
+    scopes.some(s => s.module === PERMISSIONS_PROTOCOL_URI),
+    false,
+  );
+  assert.equal(
+    scopes.some(s => s.interface === 'Modules' && s.method === 'Query' && s.module === BRIAND_PRIVATE_PROTOCOL_URI),
+    true,
+  );
   assert.deepEqual(
     scopes.filter(s => s.method === 'Write').map(s => [s.module, s.modulePath]),
     [
@@ -39,25 +47,46 @@ test('buildKeyLockerPermissionScopes generates narrow scopes that pass strict al
     ],
   );
 
-  const dedicatedSession = {
+  // Simulate wallet response including per-grant self-revocation grants + sessionRevocations.
+  const baseGrants = scopes.map((scope, idx) => encodeGrant(scope as unknown as Record<string, unknown>, `g-${idx}`));
+  const selfRevGrants = baseGrants.map((g, idx) =>
+    encodeGrant(
+      {
+        interface: 'Records',
+        method: 'Write',
+        module: PERMISSIONS_PROTOCOL_URI,
+        contextId: g.recordId,
+      },
+      `rev-${idx}`,
+    ),
+  );
+  assert.equal(isWalletSelfRevocationGrant(selfRevGrants[0]), true);
+  assert.equal(isWalletSelfRevocationGrant(baseGrants[0]), false);
+
+  const rawWalletSession = {
     ownerDid: 'did:dht:alice',
     delegatePortableDid: { uri: 'did:jwk:key-locker-dedicated' },
     scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI],
-    delegateGrants: scopes.map(scope => encodeGrant(scope as unknown as Record<string, unknown>)),
+    delegateGrants: [...baseGrants, ...selfRevGrants],
+    sessionRevocations: baseGrants.map((g, idx) => ({ grantId: g.recordId, revocationGrantId: `rev-${idx}` })),
   };
+
+  // Unstripped self-revocation grants are rejected by strict allowlist
+  assert.equal(validateKeyLockerDelegatedScope(rawWalletSession, rawWalletSession.scopeProtocols).ok, false);
+
+  // Stripping self-revocation grants + sessionRevocations together passes strict validation
+  const cleaned = stripWalletSelfRevocationGrants(rawWalletSession);
+  assert.equal('sessionRevocations' in cleaned, false);
+  assert.equal(cleaned.delegateGrants.length, baseGrants.length);
   assert.deepEqual(
-    assertDedicatedKeyLockerDelegateSession(
-      dedicatedSession,
-      dedicatedSession.scopeProtocols,
-      'did:jwk:browser-interactive',
-    ),
+    assertDedicatedKeyLockerDelegateSession(cleaned, cleaned.scopeProtocols, 'did:jwk:browser-interactive'),
     { ok: true },
   );
 
   // Reusing the interactive browser delegateDid is rejected with SHARED_DELEGATE_FORBIDDEN
   const sharedRes = assertDedicatedKeyLockerDelegateSession(
-    dedicatedSession,
-    dedicatedSession.scopeProtocols,
+    cleaned,
+    cleaned.scopeProtocols,
     'did:jwk:key-locker-dedicated',
   );
   assert.equal(sharedRes.ok, false);

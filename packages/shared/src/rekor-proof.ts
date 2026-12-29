@@ -4,10 +4,12 @@
  * Verifies five cryptographic invariants before a release manifest may be trusted by Key Locker:
  *   1. Entry payload binding: `entryBodyBase64` decodes to a `hashedrekord` v0.0.1 entry whose
  *      SHA-256 matches `SHA-256(manifestBytes)`.
- *   2. Entry signer binding (when `pinnedSigners` is supplied): `spec.signature.publicKey.content`
- *      matches a caller-pinned release Ed25519 public key and `spec.signature.content` is a valid
- *      Ed25519 signature over `manifestBytes` — preventing an attacker from hiding a Rekor log
- *      entry under a throwaway key to evade Rekor public-key watchers.
+ *   2. Entry logging-key binding (when `pinnedLoggingKeys` is supplied): `spec.signature.publicKey.content`
+ *      matches a caller-pinned ECDSA P-256 (`ES256`) Rekor logging key and `spec.signature.content` is a
+ *      valid ASN.1 DER ECDSA P-256 + SHA-256 signature over `manifestBytes`.
+ *      Note: Sigstore Rekor v1 `hashedrekord` v0.0.1 natively accepts ECDSA P-256 + SHA-256 (and rejects
+ *      plain Ed25519 + SHA-256), so release signers use dedicated P-256 logging keys for Rekor entries
+ *      while keeping Ed25519 keys for manifest cosigning.
  *   3. RFC 6962 Merkle inclusion proof: leaf hash (`0x00 || entryBodyBytes`) hashes through
  *      `hashes[]` at `(inclusionLogIndex, treeSize)` to `rootHash`.
  *   4. C2SP Signed Note checkpoint: signed by a caller-pinned Rekor log shard matching BOTH
@@ -28,8 +30,6 @@ export const REKOR_COOLING_OFF_SECONDS = 48 * 60 * 60;
 /** Maximum tolerated forward clock drift on a Rekor integratedTime (5 minutes). */
 const REKOR_MAX_FUTURE_SKEW_SECONDS = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
-/** Fixed 12-byte RFC 8410 SubjectPublicKeyInfo DER header for an Ed25519 public key. */
-const ED25519_SPKI_PREFIX = Uint8Array.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
 
 export interface PinnedRekorLogKey {
   /** 64-hex SHA-256 of the log public key's SubjectPublicKeyInfo (SPKI) DER bytes (Rekor `logID`). */
@@ -44,9 +44,15 @@ export interface PinnedRekorLogKey {
   keyName?: string;
 }
 
-export interface PinnedRekorReleaseSigner {
+/**
+ * Dedicated ECDSA P-256 (`ES256`) public key pinned for Rekor `hashedrekord` v0.0.1 entry signing.
+ * Compatible with `rekor-cli upload --pki-format x509` and `POST /api/v1/index/retrieve`.
+ */
+export interface PinnedRekorLoggingKey {
   keyId: string;
-  publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
+  /** Base64-encoded SubjectPublicKeyInfo (SPKI) DER bytes of an ECDSA P-256 public key. */
+  publicKeySpkiDerBase64: string;
+  algorithm: 'ES256';
 }
 
 /**
@@ -93,7 +99,7 @@ export type RekorVerificationResult =
       treeSize: number;
       integratedTime: number;
       ageSeconds: number;
-      signerKeyId?: string;
+      loggingKeyId?: string;
     }
   | {
       ok: false;
@@ -118,12 +124,6 @@ function fromHex(hex: string): Uint8Array | null {
   return out;
 }
 
-function encodeBase64UrlBytes(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i]!);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 function decodeBase64Strict(raw: string): Uint8Array | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   const trimmed = raw.trim();
@@ -136,6 +136,12 @@ function decodeBase64Strict(raw: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+function encodeBase64Bytes(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin);
 }
 
 function constantTimeEqualStr(a: string, b: string): boolean {
@@ -169,45 +175,30 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
 }
 
 /**
- * Extracts raw 32-byte Ed25519 public key (`x` base64url) from a Rekor `hashedrekord`
- * `spec.signature.publicKey.content` field (base64-encoded PEM SPKI or raw DER SPKI).
+ * Extracts raw SPKI DER bytes from a Rekor `hashedrekord` `spec.signature.publicKey.content`
+ * field (base64-encoded PEM `-----BEGIN PUBLIC KEY-----` or raw SPKI DER).
  */
-export function extractEd25519XFromRekorPublicKey(publicKeyContentBase64: string): string | null {
+export function extractSpkiDerFromRekorPublicKey(publicKeyContentBase64: string): Uint8Array | null {
   const outer = decodeBase64Strict(publicKeyContentBase64);
   if (!outer || outer.byteLength === 0) return null;
 
-  let spkiDer: Uint8Array | null = null;
   const maybeText = textDecoder.decode(outer).trim();
   if (maybeText.startsWith('-----BEGIN PUBLIC KEY-----') && maybeText.endsWith('-----END PUBLIC KEY-----')) {
     const pemBody = maybeText
       .replace(/^-----BEGIN PUBLIC KEY-----/, '')
       .replace(/-----END PUBLIC KEY-----$/, '')
       .replace(/\s+/g, '');
-    spkiDer = decodeBase64Strict(pemBody);
-  } else {
-    spkiDer = outer;
+    return decodeBase64Strict(pemBody);
   }
-  if (!spkiDer || spkiDer.byteLength !== 44) return null;
-  if (!constantTimeEqualBytes(spkiDer.subarray(0, 12), ED25519_SPKI_PREFIX)) return null;
-  return encodeBase64UrlBytes(spkiDer.subarray(12));
+  return outer;
 }
 
-/** Encodes a 32-byte Ed25519 public key (`x` base64url) as base64-encoded PEM SPKI for Rekor `hashedrekord`. */
-export function encodeEd25519XToRekorPemBase64(publicKeyX: string): string {
-  const padded = publicKeyX.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (publicKeyX.length % 4)) % 4);
-  const raw = decodeBase64Strict(padded);
-  if (!raw || raw.byteLength !== 32) {
-    throw new Error('Ed25519 public key x must decode to 32 bytes.');
-  }
-  const spkiDer = concatBytes(ED25519_SPKI_PREFIX, raw);
-  let bin = '';
-  for (let i = 0; i < spkiDer.byteLength; i += 1) bin += String.fromCharCode(spkiDer[i]!);
-  const spkiB64 = btoa(bin);
-  const pem = `-----BEGIN PUBLIC KEY-----\n${spkiB64}\n-----END PUBLIC KEY-----\n`;
-  let pemBin = '';
-  const pemBytes = textEncoder.encode(pem);
-  for (let i = 0; i < pemBytes.byteLength; i += 1) pemBin += String.fromCharCode(pemBytes[i]!);
-  return btoa(pemBin);
+/** Encodes SPKI DER public key bytes as base64-encoded PEM SPKI for Rekor `hashedrekord` (`--pki-format x509`). */
+export function encodeSpkiDerToRekorPemBase64(spkiDer: Uint8Array): string {
+  const spkiB64 = encodeBase64Bytes(spkiDer);
+  const lines = spkiB64.match(/.{1,64}/g)?.join('\n') ?? spkiB64;
+  const pem = `-----BEGIN PUBLIC KEY-----\n${lines}\n-----END PUBLIC KEY-----\n`;
+  return encodeBase64Bytes(textEncoder.encode(pem));
 }
 
 /**
@@ -436,8 +427,8 @@ export async function verifyRekorTransparencyProof(input: {
   manifestBytes: Uint8Array;
   proof: RekorTransparencyProof | undefined;
   pinnedLogs: readonly PinnedRekorLogKey[];
-  /** When provided, requires the Rekor entry's signer key & signature to match a pinned Ed25519 release key. */
-  pinnedSigners?: readonly PinnedRekorReleaseSigner[];
+  /** When provided, requires the Rekor entry's signer key & ECDSA P-256 signature to match a pinned logging key. */
+  pinnedLoggingKeys?: readonly PinnedRekorLoggingKey[];
   referenceTimeSeconds: number;
   enforceCoolingOff?: boolean;
 }): Promise<RekorVerificationResult> {
@@ -544,9 +535,10 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
 
-  // 2. When pinned release signers are provided, require the Rekor entry itself to be signed by one of them.
-  let signerKeyId: string | undefined;
-  if (input.pinnedSigners && input.pinnedSigners.length > 0) {
+  // 2. When pinned ECDSA P-256 Rekor logging keys are provided, require the Rekor entry itself
+  //    to be signed with one of them (accepted natively by Sigstore Rekor v1 hashedrekord + SHA-256).
+  let loggingKeyId: string | undefined;
+  if (input.pinnedLoggingKeys && input.pinnedLoggingKeys.length > 0) {
     const sigContent = parsedBody.spec?.signature?.content;
     const pubContent = parsedBody.spec?.signature?.publicKey?.content;
     if (typeof sigContent !== 'string' || typeof pubContent !== 'string') {
@@ -556,56 +548,62 @@ export async function verifyRekorTransparencyProof(input: {
         reason: 'Rekor hashedrekord entry is missing signature or publicKey.',
       };
     }
-    const entryPubX = extractEd25519XFromRekorPublicKey(pubContent);
-    if (!entryPubX) {
+    const entrySpkiDer = extractSpkiDerFromRekorPublicKey(pubContent);
+    if (!entrySpkiDer || entrySpkiDer.byteLength === 0) {
       return {
         ok: false,
         code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry publicKey must be an Ed25519 SPKI key.',
+        reason: 'Rekor entry publicKey must be a valid PEM or DER SPKI key.',
       };
     }
-    const matchedSigner = input.pinnedSigners.find(
-      s =>
-        s.publicKeyJwk.kty === 'OKP' &&
-        s.publicKeyJwk.crv === 'Ed25519' &&
-        constantTimeEqualStr(s.publicKeyJwk.x, entryPubX),
-    );
-    if (!matchedSigner) {
+    let matchedKey: { keyId: string; spkiDer: Uint8Array } | undefined;
+    for (const candidate of input.pinnedLoggingKeys) {
+      if (candidate.algorithm !== 'ES256') continue;
+      const candidateDer = decodeBase64Strict(candidate.publicKeySpkiDerBase64);
+      if (candidateDer && constantTimeEqualBytes(candidateDer, entrySpkiDer)) {
+        matchedKey = { keyId: candidate.keyId, spkiDer: candidateDer };
+        break;
+      }
+    }
+    if (!matchedKey) {
       return {
         ok: false,
         code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry signer key is not a pinned release signing key.',
+        reason: 'Rekor entry publicKey is not a pinned ECDSA P-256 release logging key.',
       };
     }
-    const entrySigBytes = decodeBase64Strict(sigContent);
-    if (!entrySigBytes || entrySigBytes.byteLength !== 64) {
+    const entrySigDer = decodeBase64Strict(sigContent);
+    if (!entrySigDer) {
       return {
         ok: false,
         code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry signature must be a 64-byte Ed25519 signature.',
+        reason: 'Rekor entry signature is not valid base64.',
       };
     }
-    const signerVerifyKey = await crypto.subtle.importKey(
-      'jwk',
-      matchedSigner.publicKeyJwk,
-      { name: 'Ed25519' },
-      false,
-      ['verify'],
-    );
-    const entrySigValid = await crypto.subtle.verify(
-      'Ed25519',
-      signerVerifyKey,
-      entrySigBytes as BufferSource,
-      input.manifestBytes as BufferSource,
+    let loggingVerifyKey: CryptoKey;
+    try {
+      loggingVerifyKey = await importRekorVerifyKey(matchedKey.spkiDer, 'ES256');
+    } catch {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Failed to import pinned ECDSA P-256 Rekor logging key.',
+      };
+    }
+    const entrySigValid = await verifySignatureWithPinnedKey(
+      loggingVerifyKey,
+      'ES256',
+      entrySigDer,
+      input.manifestBytes,
     );
     if (!entrySigValid) {
       return {
         ok: false,
         code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor hashedrekord Ed25519 signature verification failed.',
+        reason: 'Rekor hashedrekord ECDSA P-256 signature verification failed.',
       };
     }
-    signerKeyId = matchedSigner.keyId;
+    loggingKeyId = matchedKey.keyId;
   }
 
   // 3. Verify RFC 6962 Merkle tree inclusion proof using shard-local `inclusionLogIndex`.
@@ -685,6 +683,6 @@ export async function verifyRekorTransparencyProof(input: {
     treeSize: proof.treeSize,
     integratedTime: proof.integratedTime,
     ageSeconds,
-    ...(signerKeyId ? { signerKeyId } : {}),
+    ...(loggingKeyId ? { loggingKeyId } : {}),
   };
 }

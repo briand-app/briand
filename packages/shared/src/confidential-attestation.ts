@@ -6,7 +6,12 @@ import {
   decodeBase64Url,
   encodeBase64Url,
 } from './confidential-channel.js';
-import { type PinnedRekorLogKey, type RekorTransparencyProof, verifyRekorTransparencyProof } from './rekor-proof.js';
+import {
+  type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
+  type RekorTransparencyProof,
+  verifyRekorTransparencyProof,
+} from './rekor-proof.js';
 
 export const CLOCK_SKEW_MIN_SECONDS = 300;
 export const CLOCK_SKEW_DEFAULT_SECONDS = 450;
@@ -482,7 +487,9 @@ export async function verifySignedReleaseManifest(
     expectedRole?: ReleaseManifestRole;
     /** Pinned Sigstore Rekor log keys used when `requireRekorCoolingOff` is enabled. */
     pinnedRekorLogs?: readonly PinnedRekorLogKey[];
-    /** When true, requires a valid offline Rekor v1 proof at least 48h old (zero emergency bypass). */
+    /** Pinned ECDSA P-256 Rekor logging keys authorized to sign `hashedrekord` entries. */
+    pinnedRekorLoggingKeys?: readonly PinnedRekorLoggingKey[];
+    /** When true, requires a valid offline Rekor v1 proof at least 48h old (no config bypass). */
     requireRekorCoolingOff?: boolean;
   },
 ): Promise<ManifestVerificationResult> {
@@ -660,11 +667,18 @@ export async function verifySignedReleaseManifest(
         reason: 'pinnedRekorLogs must be non-empty when requireRekorCoolingOff is enabled.',
       };
     }
+    if (!options.pinnedRekorLoggingKeys || options.pinnedRekorLoggingKeys.length === 0) {
+      return {
+        ok: false,
+        code: 'INVALID_POLICY',
+        reason: 'pinnedRekorLoggingKeys must be non-empty when requireRekorCoolingOff is enabled.',
+      };
+    }
     const rekor = await verifyRekorTransparencyProof({
       manifestBytes: message,
       proof: manifest.transparencyProof,
       pinnedLogs: options.pinnedRekorLogs,
-      pinnedSigners: pinnedPublicKeys,
+      pinnedLoggingKeys: options.pinnedRekorLoggingKeys,
       referenceTimeSeconds: nowSeconds,
       enforceCoolingOff: true,
     });
@@ -780,6 +794,7 @@ export async function verifyAttestationEvidence(
     minSignatures?: number;
     expectedManifestRole?: ReleaseManifestRole;
     pinnedRekorLogs?: readonly PinnedRekorLogKey[];
+    pinnedRekorLoggingKeys?: readonly PinnedRekorLoggingKey[];
     requireRekorCoolingOff?: boolean;
   },
   verifierBackend: TdxVerifierBackend,
@@ -810,6 +825,7 @@ export async function verifyAttestationEvidence(
     minSignatures: params.minSignatures,
     expectedRole: params.expectedManifestRole,
     pinnedRekorLogs: params.pinnedRekorLogs,
+    pinnedRekorLoggingKeys: params.pinnedRekorLoggingKeys,
     requireRekorCoolingOff: params.requireRekorCoolingOff,
   });
   if (!manifestResult.ok) {

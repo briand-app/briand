@@ -4,11 +4,12 @@ import { validateKeyLockerDelegatedScope } from '../../shared/src/key-locker-sco
 import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
 
 /**
- * Maximum allowed size of a static `{ delegatedDwnSession, K_user }` bundle (64 KiB).
- * Sized from measured Enbox SDK signed JWS grant chains (~25–48 KiB) while strictly rejecting
- * mutable database/record snapshots.
+ * Maximum allowed size of a static `{ delegatedDwnSession, K_user }` bundle (256 KiB).
+ * Sized from measured Enbox SDK signed JWS grant chains across multi-collection workspaces
+ * (~20–90 KiB for 2–20 collections after stripping self-revocation grants, scaling up to
+ * 50+ collections) while strictly rejecting mutable database/record snapshots.
  */
-export const MAX_LOCKER_BUNDLE_BYTES = 65_536;
+export const MAX_LOCKER_BUNDLE_BYTES = 262_144;
 /** Minimum distinct pinned Ed25519 cosigners required on every worker or Key Locker release manifest. */
 export const KEY_LOCKER_MIN_RELEASE_SIGNATURES = 2;
 /** Mandatory Rekor transparency-log cooling-off window enforced against enclave clock (48 hours, no config bypass). */

@@ -10,11 +10,12 @@ import { BRIAND_PROTOCOL_URI } from './briand-protocol.js';
  * - Uses a strict allowlist (not a denylist):
  *   - `workspace-secrets/v1` is strictly forbidden (Key Locker already holds `kUser` directly).
  *   - `https://identity.foundation/dwn/permissions` allows ONLY `Records.Read` and `Records.Query`
- *     (for live revocation verification; never Write/Delete).
- *   - User collections (Tasks, Notes, Profile, custom modules) allow ONLY `Records.{Read,Query,Subscribe}`
- *     and `Messages.{Read,Query,Subscribe}`.
- *   - `briand-private/v1` allows read/subscribe PLUS `Records.Write` ONLY when explicitly path-scoped
- *     to `catalog` (routines/briefings/dream state), `review` (staged review cards), or `memory`
+ *     (never Write/Delete; wallet-minted per-grant self-revocation grants are stripped together with
+ *     `sessionRevocations` before enrollment by `stripWalletSelfRevocationGrants`).
+ *   - User collections (Tasks, Notes, Profile, custom modules) allow ONLY `Records.{Read,Query,Subscribe}`,
+ *     `Messages.{Read,Query,Subscribe}`, and read-only `Modules.Query` / `Protocols.Query`.
+ *   - `briand-private/v1` allows read/subscribe + `Modules.Query` PLUS `Records.Write` ONLY when explicitly
+ *     path-scoped to `catalog` (routines/briefings/dream state), `review` (staged review cards), or `memory`
  *     (Memory Dream consolidation). Module-wide `Records.Write` (absent `modulePath`) is forbidden.
  *   - `Records.Delete`, `Protocols.Configure`, `Modules.Configure`, and all unrecognized interfaces or
  *     methods are forbidden everywhere.
@@ -33,7 +34,7 @@ export interface KeyLockerScopeValidationResult {
 }
 
 export interface KeyLockerPermissionScope {
-  interface: 'Records' | 'Messages';
+  interface: 'Records' | 'Messages' | 'Modules';
   method: 'Read' | 'Query' | 'Write';
   module: string;
   modulePath?: string;
@@ -46,6 +47,7 @@ interface DecodedGrantScope {
   modulePath?: unknown;
   protocol?: unknown;
   protocolPath?: unknown;
+  contextId?: unknown;
 }
 
 function decodeBase64UrlJson(raw: unknown): Record<string, unknown> | undefined {
@@ -75,6 +77,41 @@ function extractGrantScope(entry: unknown): DecodedGrantScope | undefined {
     return decoded.scope as DecodedGrantScope;
   }
   return undefined;
+}
+
+/**
+ * Returns true ONLY for wallet-issued per-grant self-revocation grants:
+ * `Records.Write` on `https://identity.foundation/dwn/permissions` scoped to a single `contextId`
+ * (allowing the delegate to revoke one of its own grants).
+ */
+export function isWalletSelfRevocationGrant(entry: unknown): boolean {
+  const scope = extractGrantScope(entry);
+  if (!scope) return false;
+  const mod =
+    typeof scope.module === 'string' ? scope.module : typeof scope.protocol === 'string' ? scope.protocol : '';
+  return (
+    scope.interface === 'Records' &&
+    scope.method === 'Write' &&
+    mod === PERMISSIONS_PROTOCOL_URI &&
+    typeof scope.contextId === 'string' &&
+    scope.contextId.length > 0
+  );
+}
+
+/**
+ * Strips wallet-minted per-grant self-revocation grants together with `sessionRevocations`
+ * from a dedicated Key Locker delegate session. Both MUST be removed together (removing only
+ * `sessionRevocations` causes `@enbox/auth` `validateConnectResultGrants` to reject the session).
+ * Never strips any non-revocation grant — any over-broad grant still fails closed in validation.
+ */
+export function stripWalletSelfRevocationGrants<
+  T extends { delegateGrants: unknown[]; sessionRevocations?: unknown[] },
+>(session: T): Omit<T, 'sessionRevocations'> {
+  const { sessionRevocations: _rev, ...rest } = session;
+  return {
+    ...rest,
+    delegateGrants: session.delegateGrants.filter(grant => !isWalletSelfRevocationGrant(grant)),
+  };
 }
 
 /**
@@ -117,6 +154,10 @@ export function isGrantScopeAllowedForKeyLocker(
   if ((iface === 'Records' || iface === 'Messages') && ALLOWED_READ_METHODS.has(method)) {
     return { allowed: true };
   }
+  // Read-only module/protocol definition lookup required by worker `importOwnerDefinitions` before writes.
+  if ((iface === 'Modules' || iface === 'Protocols') && method === 'Query') {
+    return { allowed: true };
+  }
   if (iface === 'Records' && method === 'Write') {
     if (mod !== BRIAND_PRIVATE_PROTOCOL_URI) {
       return {
@@ -141,6 +182,9 @@ export function isGrantScopeAllowedForKeyLocker(
 /**
  * Builds the exact narrow DWN permission scopes required to mint a dedicated Key Locker `delegateDid`
  * via the owner's wallet (separate from the browser's interactive `delegateDid`).
+ * Omits `permissions`-protocol scopes (rejected by Enbox wallet SDK connect requests and not needed
+ * for revocation checks) and includes `Modules.Query` on `briand-private/v1` so private writes verify
+ * the owner's installed module definition cleanly.
  */
 export function buildKeyLockerPermissionScopes(readModules: readonly string[]): KeyLockerPermissionScope[] {
   const uniqueModules = new Set<string>([BRIAND_PRIVATE_PROTOCOL_URI]);
@@ -155,8 +199,7 @@ export function buildKeyLockerPermissionScopes(readModules: readonly string[]): 
     }
   }
   const scopes: KeyLockerPermissionScope[] = [
-    { interface: 'Records', method: 'Read', module: PERMISSIONS_PROTOCOL_URI },
-    { interface: 'Records', method: 'Query', module: PERMISSIONS_PROTOCOL_URI },
+    { interface: 'Modules', method: 'Query', module: BRIAND_PRIVATE_PROTOCOL_URI },
   ];
   for (const mod of uniqueModules) {
     scopes.push({ interface: 'Records', method: 'Read', module: mod });

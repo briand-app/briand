@@ -19,9 +19,10 @@ import {
 import {
   REKOR_COOLING_OFF_SECONDS,
   type PinnedRekorLogKey,
+  type PinnedRekorLoggingKey,
   type RekorTransparencyProof,
   computeC2spKeyHint,
-  encodeEd25519XToRekorPemBase64,
+  encodeSpkiDerToRekorPemBase64,
   serializeRekorSetPayload,
 } from '../../shared/src/rekor-proof.js';
 import { buildKeyLockerPermissionScopes } from '../../shared/src/key-locker-scope.js';
@@ -177,7 +178,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     );
     assert.equal(sdkSized.stored, true);
 
-    // Reject oversized bundle (>64 KB).
+    // Reject oversized bundle (>256 KB).
     await assert.rejects(
       () =>
         kl.putBundle(
@@ -185,7 +186,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
             delegatedDwnSession: {
               delegatePortableDid: { uri: 'did:jwk:oversize' },
               delegateGrants: makeNarrowGrants(),
-              blob: 'x'.repeat(66_000),
+              blob: 'x'.repeat(270_000),
             },
           }),
         ),
@@ -796,16 +797,29 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       return p1363ToDer(p1363);
     }
 
-    async function makeProof(
-      payload: ReleaseManifestPayload,
-      integratedTime: number,
-      entrySigner: { privateKey: CryptoKey; pinned: PinnedManifestPublicKey } = s1,
-    ): Promise<RekorTransparencyProof> {
+    // Dedicated ECDSA P-256 Rekor logging key (accepted natively by Sigstore Rekor hashedrekord + SHA-256).
+    const loggingPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const loggingSpki = new Uint8Array(await crypto.subtle.exportKey('spki', loggingPair.publicKey));
+    const pinnedLoggingKey: PinnedRekorLoggingKey = {
+      keyId: 'rekor-p256-logger-1',
+      publicKeySpkiDerBase64: Buffer.from(loggingSpki).toString('base64'),
+      algorithm: 'ES256',
+    };
+
+    async function makeProof(payload: ReleaseManifestPayload, integratedTime: number): Promise<RekorTransparencyProof> {
       const manifestBytes = serializeReleaseManifestPayload(payload);
       const manifestHash = createHash('sha256').update(manifestBytes).digest('hex');
-      const entrySig = new Uint8Array(
-        await crypto.subtle.sign('Ed25519', entrySigner.privateKey, manifestBytes as BufferSource),
+      const entrySigP1363 = new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          loggingPair.privateKey,
+          manifestBytes as BufferSource,
+        ),
       );
+      const entrySigDer = p1363ToDer(entrySigP1363);
       const entryBytes = Buffer.from(
         JSON.stringify({
           apiVersion: '0.0.1',
@@ -813,8 +827,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
           spec: {
             data: { hash: { algorithm: 'sha256', value: manifestHash } },
             signature: {
-              content: Buffer.from(entrySig).toString('base64'),
-              publicKey: { content: encodeEd25519XToRekorPemBase64(entrySigner.pinned.publicKeyJwk.x) },
+              content: Buffer.from(entrySigDer).toString('base64'),
+              publicKey: { content: encodeSpkiDerToRekorPemBase64(loggingSpki) },
             },
           },
         }),
@@ -901,6 +915,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       localPkB: klKeys.publicKeyBase64Url,
       pinnedManifestKeys: [s1.pinned, s2.pinned, s3.pinned],
       pinnedRekorLogs: [pinnedRekor],
+      pinnedRekorLoggingKeys: [pinnedLoggingKey],
       expectedTrustRootsSha256: TRUST_ROOTS,
       verifierBackend: stubTdxBackend,
     });

@@ -285,12 +285,17 @@ jobs:
           packages/shared/src/briand-private-protocol.test.ts
           packages/shared/src/confidential-attestation.test.ts
           packages/shared/src/confidential-channel.test.ts
+          packages/shared/src/rekor-proof.test.ts
+          packages/shared/src/key-locker-scope.test.ts
 
       - name: Run TDX verifier WASM tests
         run: node --import tsx --test packages/tdx-verifier/src/wasm.test.ts
 
       - name: Run Key Locker tests
-        run: node --import tsx --test packages/key-locker/src/key-locker.test.ts
+        run: >-
+          node --import tsx --test
+          packages/key-locker/src/key-locker.test.ts
+          packages/server/src/key-locker-sdk.test.ts
 
       - name: Run confidential and PWA web tests
         run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts

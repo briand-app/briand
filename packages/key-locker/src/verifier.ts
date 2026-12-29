@@ -4,7 +4,7 @@ import {
   type TdxVerifierBackend,
   verifyAttestationEvidence,
 } from '../../shared/src/confidential-attestation.js';
-import type { PinnedRekorLogKey } from '../../shared/src/rekor-proof.js';
+import type { PinnedRekorLogKey, PinnedRekorLoggingKey } from '../../shared/src/rekor-proof.js';
 import { KEY_LOCKER_MIN_RELEASE_SIGNATURES, KeyLockerError, type AttestationVerifier } from './types.js';
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;
@@ -16,6 +16,8 @@ export interface KeyLockerAttestationVerifierConfig {
   pinnedManifestKeys: readonly PinnedManifestPublicKey[];
   /** Pinned Sigstore Rekor transparency-log verification keys (non-empty, mandatory). */
   pinnedRekorLogs: readonly PinnedRekorLogKey[];
+  /** Pinned ECDSA P-256 Rekor logging keys authorized to sign `hashedrekord` entries (non-empty, mandatory). */
+  pinnedRekorLoggingKeys: readonly PinnedRekorLoggingKey[];
   /** Pinned 64-hex SHA-256 trust roots digest baked into the UKI. */
   expectedTrustRootsSha256: string;
   /** Offline Intel DCAP TDX quote + PCS collateral + CCEL verifier backend. */
@@ -59,6 +61,13 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
   if (!Array.isArray(config.pinnedRekorLogs) || config.pinnedRekorLogs.length === 0) {
     throw new KeyLockerError(
       'Key Locker verifier requires at least one pinned Rekor log key.',
+      'INVALID_VERIFIER_CONFIG',
+      500,
+    );
+  }
+  if (!Array.isArray(config.pinnedRekorLoggingKeys) || config.pinnedRekorLoggingKeys.length === 0) {
+    throw new KeyLockerError(
+      'Key Locker verifier requires at least one pinned ECDSA P-256 Rekor logging key.',
       'INVALID_VERIFIER_CONFIG',
       500,
     );
@@ -114,6 +123,7 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
           requireCcel: config.requireCcel ?? true,
           minSignatures: KEY_LOCKER_MIN_RELEASE_SIGNATURES,
           pinnedRekorLogs: config.pinnedRekorLogs,
+          pinnedRekorLoggingKeys: config.pinnedRekorLoggingKeys,
           requireRekorCoolingOff: true,
         },
         config.verifierBackend,
