@@ -15,6 +15,7 @@ import {
 } from './safety-classifier.js';
 import {
   executeHardenedSandbox,
+  executeSandboxedCommand,
   readdirInsideDirNoFollow,
   readRegularFileInsideDirNoFollow,
   WorkerSandboxSecurityError,
@@ -325,41 +326,44 @@ export async function renderPdfPagesInSandbox(
   const dpi = Math.max(72, Math.min(300, Math.floor(options.dpi ?? DEFAULT_PDF_DPI)));
   const maxPageBytes = Math.max(1024, options.maxPageBytes ?? MAX_PDF_PAGE_IMAGE_BYTES);
   const maxTotalBytes = Math.max(maxPageBytes, options.maxTotalBytes ?? MAX_PDF_TOTAL_IMAGE_BYTES);
-  const runSandbox = options.sandboxExecutor ?? executeHardenedSandbox;
   const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
   const workDir = await mkdtemp(join(tmpdir(), 'briand-pdf-'));
   try {
     await writeFile(join(workDir, 'input.pdf'), pdfBytes, { mode: 0o600 });
     const pdftoppmBin = requireStrong ? '/usr/bin/pdftoppm' : 'pdftoppm';
+    const cmd = [
+      pdftoppmBin,
+      '-jpeg',
+      '-jpegopt',
+      'quality=82',
+      '-r',
+      String(dpi),
+      '-f',
+      '1',
+      '-l',
+      String(maxPages + 1),
+      'input.pdf',
+      'page',
+    ];
     let execResult;
     try {
-      execResult = await runSandbox(
-        workDir,
-        [
-          pdftoppmBin,
-          '-jpeg',
-          '-jpegopt',
-          'quality=82',
-          '-r',
-          String(dpi),
-          '-f',
-          '1',
-          '-l',
-          String(maxPages + 1),
-          'input.pdf',
-          'page',
-        ],
-        {
-          profile: 'pdftoppm',
-          requireStrongIsolation: requireStrong,
-          timeoutMs: 30_000,
-          memoryLimitMb: 512,
-          maxPids: 64,
-          maxOpenFiles: 128,
-          maxFileSizeMb: 32,
-          signal: options.signal,
-        },
-      );
+      execResult =
+        requireStrong || options.sandboxExecutor
+          ? await (options.sandboxExecutor ?? executeHardenedSandbox)(workDir, cmd, {
+              profile: 'pdftoppm',
+              requireStrongIsolation: requireStrong,
+              timeoutMs: 30_000,
+              memoryLimitMb: 512,
+              maxPids: 64,
+              maxOpenFiles: 128,
+              maxFileSizeMb: 4,
+              signal: options.signal,
+            })
+          : await executeSandboxedCommand(workDir, cmd, {
+              timeoutMs: 30_000,
+              maxOutputBytes: 32_768,
+              signal: options.signal,
+            });
     } catch (err) {
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_ABORTED') {
         throw new AttachmentAnalysisError('cancelled');
@@ -390,7 +394,20 @@ export async function renderPdfPagesInSandbox(
       );
     }
 
-    const entries = await readdirInsideDirNoFollow(workDir, []);
+    let entries: string[];
+    try {
+      entries = await readdirInsideDirNoFollow(workDir, []);
+    } catch (err) {
+      if (err instanceof WorkerSandboxSecurityError) {
+        throw new AttachmentAnalysisError(
+          'unsupported-media',
+          zeroUsage(),
+          400,
+          'Could not read rendered PDF pages safely.',
+        );
+      }
+      throw err;
+    }
     const pageFiles = entries
       .map(name => {
         const match = /^page-(\d+)\.jpg$/.exec(name);
@@ -428,14 +445,6 @@ export async function renderPdfPagesInSandbox(
       }
       if (!bytes.byteLength) continue;
       if (totalBytes + bytes.byteLength > maxTotalBytes) {
-        if (pages.length === 0) {
-          throw new AttachmentAnalysisError(
-            'unsupported-media',
-            zeroUsage(),
-            400,
-            'A page in this PDF exceeded the maximum preview size.',
-          );
-        }
         truncated = true;
         break;
       }
@@ -452,7 +461,9 @@ export async function renderPdfPagesInSandbox(
     }
     return { pages, truncated };
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await rm(workDir, { recursive: true, force: true }).catch(() => {
+      console.warn(JSON.stringify({ event: 'pdf_workdir_cleanup_failed' }));
+    });
   }
 }
 
