@@ -700,6 +700,53 @@ test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG
     // Persisted artifact round-trips previews cleanly via read().
     const loaded = await shotStore.read(built.appId, built.versionId);
     assert.equal(loaded.previews?.length, built.previews.length);
+
+    // Cold-restart rebuild via cacheVersionId stores under the requested DWN versionId even when
+    // input differs (e.g. missing requiredWrites), so the second read hits cache without rebuilding.
+    const coldStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'cold'), capturePreviews: false });
+    const origVersionId = `v-${'a'.repeat(40)}`;
+    let buildCalls = 0;
+    const origBuild = coldStore.build.bind(coldStore);
+    const { MicroAppService } = await import('./microapps/service.js');
+    const coldVersion = {
+      schemaVersion: 1 as const,
+      appId: pkg.manifest.appId,
+      versionId: origVersionId,
+      manifest: pkg.manifest,
+      createdAt: '2026-12-29T12:00:00.000Z',
+      fixtureDate: '2026-12-29',
+      artifactDigest: plain.digest,
+      source: pkg.source,
+    };
+    const coldService = new MicroAppService(
+      {
+        capture: {
+          records: async () => [{ data: coldVersion }],
+          directory: async () => pkg.modules.map(m => ({ bundle: m })),
+        },
+        coordinator: {
+          appArtifact: async (_owner: string, req: any) => {
+            if (req.operation === 'read') return coldStore.read(req.appId, req.versionId);
+            buildCalls += 1;
+            return origBuild(
+              { ...pkg, fixtureDate: req.package.fixtureDate },
+              req.versionId ? { cacheVersionId: req.versionId } : undefined,
+            );
+          },
+        },
+      } as any,
+      {},
+    );
+    const firstCold = await coldService.artifact('did:dht:owner', pkg.manifest.appId, origVersionId, {
+      previewsOnly: true,
+    });
+    assert.equal(firstCold.versionId, origVersionId);
+    assert.equal(buildCalls, 1);
+    const secondCold = await coldService.artifact('did:dht:owner', pkg.manifest.appId, origVersionId, {
+      previewsOnly: true,
+    });
+    assert.equal(secondCold.versionId, origVersionId);
+    assert.equal(buildCalls, 1, 'second read after cold-restart rebuild must hit cache under origVersionId');
   });
 });
 

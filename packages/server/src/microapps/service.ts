@@ -153,6 +153,7 @@ export class MicroAppService {
         owner,
         {
           operation: 'build',
+          versionId: version.versionId,
           package: {
             manifest: version.manifest,
             modules,

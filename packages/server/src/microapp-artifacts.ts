@@ -399,7 +399,7 @@ export class MicroAppArtifactStore {
 
   async build(
     input: AppBuildPackage,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; cacheVersionId?: string },
   ): Promise<AppArtifact> {
     buildOptions?.signal?.throwIfAborted();
     if (
@@ -437,7 +437,13 @@ export class MicroAppArtifactStore {
       );
     })();
     const fixtureJson = JSON.stringify(generateAppFixtures(input, anchorMs), null, 2);
-    const versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
+    let versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
+    if (buildOptions?.cacheVersionId) {
+      if (!versionIdPattern.test(buildOptions.cacheVersionId)) {
+        throw new MicroAppBuildError('Invalid app version id.', 'INVALID_APP_VERSION', 400);
+      }
+      versionId = buildOptions.cacheVersionId;
+    }
     return coalesceAbortable(
       this.active,
       `${input.manifest.appId}/${versionId}`,
@@ -465,7 +471,9 @@ export class MicroAppArtifactStore {
             hasCompleteAppVerification(cached.verification, {
               requireWalletUi: input.requireWalletUi,
             })) &&
-          (!this.options.capturePreviewImages || Boolean(cached.previews?.length))
+          (!this.options.capturePreviewImages ||
+            (Boolean(cached.previews?.some(p => p.viewport === 'desktop')) &&
+              Boolean(cached.previews?.some(p => p.viewport === 'mobile'))))
         ) {
           return cached;
         }

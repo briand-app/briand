@@ -277,7 +277,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   async appArtifact(
     accountId: string,
-    request: { operation: 'build'; package: AppBuildPackage } | { operation: 'read'; appId: string; versionId: string },
+    request:
+      | { operation: 'build'; package: AppBuildPackage; versionId?: string }
+      | { operation: 'read'; appId: string; versionId: string },
     signal?: AbortSignal,
   ): Promise<AppArtifact> {
     signal?.throwIfAborted();
