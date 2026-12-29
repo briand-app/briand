@@ -1,28 +1,35 @@
 /**
  * Zero-dependency offline Sigstore Rekor v1 (`hashedrekord` v0.0.1) transparency-log verifier.
  *
- * Verifies four cryptographic invariants before a release manifest may be trusted by Key Locker:
+ * Verifies five cryptographic invariants before a release manifest may be trusted by Key Locker:
  *   1. Entry payload binding: `entryBodyBase64` decodes to a `hashedrekord` v0.0.1 entry whose
  *      SHA-256 matches `SHA-256(manifestBytes)`.
- *   2. RFC 6962 Merkle inclusion proof: leaf hash (`0x00 || entryBodyBytes`) hashes through
- *      `hashes[]` at `(logIndex, treeSize)` to `rootHash`.
- *   3. C2SP Signed Note checkpoint: signed by a caller-pinned Rekor log key (`ES256` or `Ed25519`)
- *      with matching origin, key hint, `treeSize`, and `rootHash`.
- *   4. Signed Entry Timestamp (SET): signed by the same pinned Rekor log key over the canonical
- *      Rekor v1 SET payload, authenticating `integratedTime` against backdating.
+ *   2. Entry signer binding (when `pinnedSigners` is supplied): `spec.signature.publicKey.content`
+ *      matches a caller-pinned release Ed25519 public key and `spec.signature.content` is a valid
+ *      Ed25519 signature over `manifestBytes` — preventing an attacker from hiding a Rekor log
+ *      entry under a throwaway key to evade Rekor public-key watchers.
+ *   3. RFC 6962 Merkle inclusion proof: leaf hash (`0x00 || entryBodyBytes`) hashes through
+ *      `hashes[]` at `(inclusionLogIndex, treeSize)` to `rootHash`.
+ *   4. C2SP Signed Note checkpoint: signed by a caller-pinned Rekor log shard matching BOTH
+ *      `logId` and checkpoint `origin`, committing to `(treeSize, rootHash)`.
+ *   5. Signed Entry Timestamp (SET): signed by the same pinned Rekor log key over the canonical
+ *      Rekor v1 SET payload using the global `logIndex`, authenticating `integratedTime`.
  *
  * When `enforceCoolingOff` is enabled (the default and mandatory mode for Key Locker), enforces
- * a strict non-bypassable 48-hour (`172_800`s) cooling-off window after `integratedTime`.
+ * a 48-hour (`172_800`s) cooling-off window after `integratedTime` against the enclave reference
+ * clock with no configuration bypass.
  */
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/** Mandatory non-bypassable 48-hour public transparency-log cooling-off window. */
+/** Mandatory 48-hour public transparency-log cooling-off window (no configuration bypass). */
 export const REKOR_COOLING_OFF_SECONDS = 48 * 60 * 60;
 /** Maximum tolerated forward clock drift on a Rekor integratedTime (5 minutes). */
 const REKOR_MAX_FUTURE_SKEW_SECONDS = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
+/** Fixed 12-byte RFC 8410 SubjectPublicKeyInfo DER header for an Ed25519 public key. */
+const ED25519_SPKI_PREFIX = Uint8Array.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
 
 export interface PinnedRekorLogKey {
   /** 64-hex SHA-256 of the log public key's SubjectPublicKeyInfo (SPKI) DER bytes (Rekor `logID`). */
@@ -37,8 +44,17 @@ export interface PinnedRekorLogKey {
   keyName?: string;
 }
 
+export interface PinnedRekorReleaseSigner {
+  keyId: string;
+  publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
+}
+
 /**
  * Offline-verifiable Rekor v1 transparency proof embedded on a `SignedReleaseManifest`.
+ * Preserves BOTH Rekor indices:
+ * - `logIndex`: global log index (authenticated inside `signedEntryTimestamp` / SET).
+ * - `inclusionLogIndex`: shard-local leaf index inside the checkpoint's tree (`< treeSize`),
+ *   used for RFC 6962 Merkle inclusion verification.
  * Note: uses `entryBodyBase64` (never `body`) so relay plaintext-key filters do not match it.
  */
 export interface RekorTransparencyProof {
@@ -46,9 +62,11 @@ export interface RekorTransparencyProof {
   entryBodyBase64: string;
   /** 64-hex Rekor log ID (`SHA-256(spkiDer)`). */
   logId: string;
-  /** Zero-based leaf index in the Rekor Merkle tree. */
+  /** Global zero-based Rekor log index authenticated by `signedEntryTimestamp`. */
   logIndex: number;
-  /** Tree size committed by `checkpoint` (`treeSize > logIndex`). */
+  /** Shard-local zero-based leaf index inside `checkpoint`'s Merkle tree (`inclusionLogIndex < treeSize`). */
+  inclusionLogIndex: number;
+  /** Shard tree size committed by `checkpoint` (`treeSize > inclusionLogIndex`). */
   treeSize: number;
   /** 64-hex Merkle tree root hash. */
   rootHash: string;
@@ -69,10 +87,13 @@ export type RekorVerificationResult =
   | {
       ok: true;
       logId: string;
+      origin: string;
       logIndex: number;
+      inclusionLogIndex: number;
       treeSize: number;
       integratedTime: number;
       ageSeconds: number;
+      signerKeyId?: string;
     }
   | {
       ok: false;
@@ -97,6 +118,12 @@ function fromHex(hex: string): Uint8Array | null {
   return out;
 }
 
+function encodeBase64UrlBytes(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 function decodeBase64Strict(raw: string): Uint8Array | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   const trimmed = raw.trim();
@@ -111,7 +138,7 @@ function decodeBase64Strict(raw: string): Uint8Array | null {
   }
 }
 
-function constantTimeEqualHex(a: string, b: string): boolean {
+function constantTimeEqualStr(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -142,6 +169,48 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
 }
 
 /**
+ * Extracts raw 32-byte Ed25519 public key (`x` base64url) from a Rekor `hashedrekord`
+ * `spec.signature.publicKey.content` field (base64-encoded PEM SPKI or raw DER SPKI).
+ */
+export function extractEd25519XFromRekorPublicKey(publicKeyContentBase64: string): string | null {
+  const outer = decodeBase64Strict(publicKeyContentBase64);
+  if (!outer || outer.byteLength === 0) return null;
+
+  let spkiDer: Uint8Array | null = null;
+  const maybeText = textDecoder.decode(outer).trim();
+  if (maybeText.startsWith('-----BEGIN PUBLIC KEY-----') && maybeText.endsWith('-----END PUBLIC KEY-----')) {
+    const pemBody = maybeText
+      .replace(/^-----BEGIN PUBLIC KEY-----/, '')
+      .replace(/-----END PUBLIC KEY-----$/, '')
+      .replace(/\s+/g, '');
+    spkiDer = decodeBase64Strict(pemBody);
+  } else {
+    spkiDer = outer;
+  }
+  if (!spkiDer || spkiDer.byteLength !== 44) return null;
+  if (!constantTimeEqualBytes(spkiDer.subarray(0, 12), ED25519_SPKI_PREFIX)) return null;
+  return encodeBase64UrlBytes(spkiDer.subarray(12));
+}
+
+/** Encodes a 32-byte Ed25519 public key (`x` base64url) as base64-encoded PEM SPKI for Rekor `hashedrekord`. */
+export function encodeEd25519XToRekorPemBase64(publicKeyX: string): string {
+  const padded = publicKeyX.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (publicKeyX.length % 4)) % 4);
+  const raw = decodeBase64Strict(padded);
+  if (!raw || raw.byteLength !== 32) {
+    throw new Error('Ed25519 public key x must decode to 32 bytes.');
+  }
+  const spkiDer = concatBytes(ED25519_SPKI_PREFIX, raw);
+  let bin = '';
+  for (let i = 0; i < spkiDer.byteLength; i += 1) bin += String.fromCharCode(spkiDer[i]!);
+  const spkiB64 = btoa(bin);
+  const pem = `-----BEGIN PUBLIC KEY-----\n${spkiB64}\n-----END PUBLIC KEY-----\n`;
+  let pemBin = '';
+  const pemBytes = textEncoder.encode(pem);
+  for (let i = 0; i < pemBytes.byteLength; i += 1) pemBin += String.fromCharCode(pemBytes[i]!);
+  return btoa(pemBin);
+}
+
+/**
  * Strictly converts an ASN.1 DER ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`)
  * to raw IEEE P1363 `r || s` bytes required by WebCrypto `crypto.subtle.verify`.
  */
@@ -163,8 +232,8 @@ export function derEcdsaSigToP1363(der: Uint8Array, coordBytes = 32): Uint8Array
     if (len === 0 || offset + len > der.byteLength) return null;
     let slice = der.subarray(offset, offset + len);
     offset += len;
-    if ((slice[0]! & 0x80) !== 0) return null; // Negative integer forbidden
-    if (slice.byteLength > 1 && slice[0] === 0x00 && (slice[1]! & 0x80) === 0) return null; // Non-minimal DER
+    if ((slice[0]! & 0x80) !== 0) return null;
+    if (slice.byteLength > 1 && slice[0] === 0x00 && (slice[1]! & 0x80) === 0) return null;
     if (slice[0] === 0x00) slice = slice.subarray(1);
     if (slice.byteLength === 0 || slice.byteLength > coordBytes) return null;
     const padded = new Uint8Array(coordBytes);
@@ -184,22 +253,22 @@ export function derEcdsaSigToP1363(der: Uint8Array, coordBytes = 32): Uint8Array
  */
 export async function verifyRfc6962InclusionProof(
   leafBytes: Uint8Array,
-  logIndex: number,
+  inclusionLogIndex: number,
   treeSize: number,
   hashes: readonly string[],
   expectedRootHex: string,
 ): Promise<boolean> {
   if (
-    !Number.isSafeInteger(logIndex) ||
+    !Number.isSafeInteger(inclusionLogIndex) ||
     !Number.isSafeInteger(treeSize) ||
-    logIndex < 0 ||
+    inclusionLogIndex < 0 ||
     treeSize <= 0 ||
-    logIndex >= treeSize ||
+    inclusionLogIndex >= treeSize ||
     !HEX_64_RE.test(expectedRootHex)
   ) {
     return false;
   }
-  let fn = logIndex;
+  let fn = inclusionLogIndex;
   let sn = treeSize - 1;
   let cur = await sha256(concatBytes(new Uint8Array([0x00]), leafBytes));
   let hashIdx = 0;
@@ -224,7 +293,7 @@ export async function verifyRfc6962InclusionProof(
     sn = Math.floor(sn / 2);
   }
   if (hashIdx !== hashes.length) return false;
-  return constantTimeEqualHex(toHex(cur), expectedRootHex.toLowerCase());
+  return constantTimeEqualStr(toHex(cur), expectedRootHex.toLowerCase());
 }
 
 /** Computes a C2SP checkpoint 4-byte key hint from SPKI DER bytes. */
@@ -236,7 +305,6 @@ export async function computeC2spKeyHint(
   if (algorithm === 'ES256') {
     return (await sha256(spkiDer)).subarray(0, 4);
   }
-  // Ed25519 SPKI DER is a 12-byte header followed by 32-byte raw public key.
   const rawPub = spkiDer.byteLength === 44 ? spkiDer.subarray(12) : spkiDer;
   return (await sha256(concatBytes(textEncoder.encode(`${keyName}\n`), new Uint8Array([0x01]), rawPub))).subarray(0, 4);
 }
@@ -268,6 +336,14 @@ async function verifySignatureWithPinnedKey(
   }
   if (signatureBytes.byteLength !== 64) return false;
   return crypto.subtle.verify('Ed25519', verifyKey, signatureBytes as BufferSource, messageBytes as BufferSource);
+}
+
+/** Parses the first origin line from a C2SP Signed Note checkpoint. */
+function extractCheckpointOrigin(checkpoint: string): string | null {
+  if (typeof checkpoint !== 'string' || checkpoint.length < 32 || checkpoint.length > 8192) return null;
+  const nl = checkpoint.indexOf('\n');
+  if (nl <= 0) return null;
+  return checkpoint.slice(0, nl);
 }
 
 /**
@@ -303,7 +379,7 @@ async function verifyC2spCheckpoint(
     return { ok: false, reason: 'Checkpoint treeSize mismatch.' };
   }
   const rootBytes = decodeBase64Strict(rootB64!);
-  if (!rootBytes || rootBytes.byteLength !== 32 || !constantTimeEqualHex(toHex(rootBytes), expectedRootHex)) {
+  if (!rootBytes || rootBytes.byteLength !== 32 || !constantTimeEqualStr(toHex(rootBytes), expectedRootHex)) {
     return { ok: false, reason: 'Checkpoint rootHash mismatch.' };
   }
 
@@ -313,7 +389,6 @@ async function verifyC2spCheckpoint(
 
   const sigLines = sigSection.split('\n').filter(line => line.length > 0);
   for (const line of sigLines) {
-    // C2SP note signature line: "— <keyName> <base64(4B keyHint || sig)>" (U+2014 em dash).
     if (!line.startsWith('\u2014 ')) continue;
     const rest = line.slice(2);
     const lastSpace = rest.lastIndexOf(' ');
@@ -334,7 +409,7 @@ async function verifyC2spCheckpoint(
 
 /**
  * Constructs the exact canonical Rekor v1 SET signing payload authenticating `integratedTime`.
- * Keys are strictly sorted lexicographically with zero whitespace.
+ * Uses the global `logIndex` (never the shard-local `inclusionLogIndex`).
  */
 export function serializeRekorSetPayload(input: {
   entryBodyBase64: string;
@@ -354,13 +429,15 @@ export function serializeRekorSetPayload(input: {
 
 /**
  * Offline verifier for a Rekor v1 transparency-log proof bound to `manifestBytes`.
- * Enforces the non-bypassable 48-hour (`REKOR_COOLING_OFF_SECONDS`) delay when
- * `enforceCoolingOff` is true (default).
+ * Enforces the 48-hour (`REKOR_COOLING_OFF_SECONDS`) delay against `referenceTimeSeconds`
+ * when `enforceCoolingOff` is true (default), with no configuration bypass.
  */
 export async function verifyRekorTransparencyProof(input: {
   manifestBytes: Uint8Array;
   proof: RekorTransparencyProof | undefined;
   pinnedLogs: readonly PinnedRekorLogKey[];
+  /** When provided, requires the Rekor entry's signer key & signature to match a pinned Ed25519 release key. */
+  pinnedSigners?: readonly PinnedRekorReleaseSigner[];
   referenceTimeSeconds: number;
   enforceCoolingOff?: boolean;
 }): Promise<RekorVerificationResult> {
@@ -381,8 +458,10 @@ export async function verifyRekorTransparencyProof(input: {
     !HEX_64_RE.test(proof.logId.toLowerCase()) ||
     !Number.isSafeInteger(proof.logIndex) ||
     proof.logIndex < 0 ||
+    !Number.isSafeInteger(proof.inclusionLogIndex) ||
+    proof.inclusionLogIndex < 0 ||
     !Number.isSafeInteger(proof.treeSize) ||
-    proof.treeSize <= proof.logIndex ||
+    proof.treeSize <= proof.inclusionLogIndex ||
     typeof proof.rootHash !== 'string' ||
     !HEX_64_RE.test(proof.rootHash.toLowerCase()) ||
     !Array.isArray(proof.hashes) ||
@@ -396,12 +475,19 @@ export async function verifyRekorTransparencyProof(input: {
 
   const normalizedLogId = proof.logId.toLowerCase();
   const normalizedRoot = proof.rootHash.toLowerCase();
-  const pinnedLog = input.pinnedLogs.find(entry => entry.logId.toLowerCase() === normalizedLogId);
+  const checkpointOrigin = extractCheckpointOrigin(proof.checkpoint);
+  if (!checkpointOrigin) {
+    return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: 'Malformed C2SP checkpoint origin.' };
+  }
+  // Match pinned Rekor shard by BOTH logId and checkpoint origin because Rekor shards share one logId.
+  const pinnedLog = input.pinnedLogs.find(
+    entry => entry.logId.toLowerCase() === normalizedLogId && entry.origin === checkpointOrigin,
+  );
   if (!pinnedLog) {
     return {
       ok: false,
       code: 'TRANSPARENCY_PROOF_INVALID',
-      reason: `Untrusted Rekor logId: ${normalizedLogId}.`,
+      reason: `Untrusted Rekor shard (${normalizedLogId} / ${checkpointOrigin}).`,
     };
   }
 
@@ -410,7 +496,7 @@ export async function verifyRekorTransparencyProof(input: {
     return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: 'Malformed pinned Rekor public key.' };
   }
   const computedLogId = toHex(await sha256(spkiDer));
-  if (!constantTimeEqualHex(computedLogId, normalizedLogId)) {
+  if (!constantTimeEqualStr(computedLogId, normalizedLogId)) {
     return {
       ok: false,
       code: 'TRANSPARENCY_PROOF_INVALID',
@@ -426,7 +512,10 @@ export async function verifyRekorTransparencyProof(input: {
   let parsedBody: {
     kind?: unknown;
     apiVersion?: unknown;
-    spec?: { data?: { hash?: { algorithm?: unknown; value?: unknown } } };
+    spec?: {
+      data?: { hash?: { algorithm?: unknown; value?: unknown } };
+      signature?: { content?: unknown; publicKey?: { content?: unknown } };
+    };
   };
   try {
     parsedBody = JSON.parse(textDecoder.decode(entryBodyBytes)) as typeof parsedBody;
@@ -447,7 +536,7 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
   const expectedManifestHash = toHex(await sha256(input.manifestBytes));
-  if (!constantTimeEqualHex(parsedBody.spec.data.hash.value.toLowerCase(), expectedManifestHash)) {
+  if (!constantTimeEqualStr(parsedBody.spec.data.hash.value.toLowerCase(), expectedManifestHash)) {
     return {
       ok: false,
       code: 'TRANSPARENCY_PROOF_INVALID',
@@ -455,10 +544,74 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
 
-  // 2. Verify RFC 6962 Merkle tree inclusion proof.
+  // 2. When pinned release signers are provided, require the Rekor entry itself to be signed by one of them.
+  let signerKeyId: string | undefined;
+  if (input.pinnedSigners && input.pinnedSigners.length > 0) {
+    const sigContent = parsedBody.spec?.signature?.content;
+    const pubContent = parsedBody.spec?.signature?.publicKey?.content;
+    if (typeof sigContent !== 'string' || typeof pubContent !== 'string') {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Rekor hashedrekord entry is missing signature or publicKey.',
+      };
+    }
+    const entryPubX = extractEd25519XFromRekorPublicKey(pubContent);
+    if (!entryPubX) {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Rekor entry publicKey must be an Ed25519 SPKI key.',
+      };
+    }
+    const matchedSigner = input.pinnedSigners.find(
+      s =>
+        s.publicKeyJwk.kty === 'OKP' &&
+        s.publicKeyJwk.crv === 'Ed25519' &&
+        constantTimeEqualStr(s.publicKeyJwk.x, entryPubX),
+    );
+    if (!matchedSigner) {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Rekor entry signer key is not a pinned release signing key.',
+      };
+    }
+    const entrySigBytes = decodeBase64Strict(sigContent);
+    if (!entrySigBytes || entrySigBytes.byteLength !== 64) {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Rekor entry signature must be a 64-byte Ed25519 signature.',
+      };
+    }
+    const signerVerifyKey = await crypto.subtle.importKey(
+      'jwk',
+      matchedSigner.publicKeyJwk,
+      { name: 'Ed25519' },
+      false,
+      ['verify'],
+    );
+    const entrySigValid = await crypto.subtle.verify(
+      'Ed25519',
+      signerVerifyKey,
+      entrySigBytes as BufferSource,
+      input.manifestBytes as BufferSource,
+    );
+    if (!entrySigValid) {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'Rekor hashedrekord Ed25519 signature verification failed.',
+      };
+    }
+    signerKeyId = matchedSigner.keyId;
+  }
+
+  // 3. Verify RFC 6962 Merkle tree inclusion proof using shard-local `inclusionLogIndex`.
   const merkleOk = await verifyRfc6962InclusionProof(
     entryBodyBytes,
-    proof.logIndex,
+    proof.inclusionLogIndex,
     proof.treeSize,
     proof.hashes,
     normalizedRoot,
@@ -467,7 +620,7 @@ export async function verifyRekorTransparencyProof(input: {
     return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: 'RFC 6962 Merkle inclusion proof failed.' };
   }
 
-  // 3. Import pinned Rekor key and verify C2SP signed checkpoint.
+  // 4. Import pinned Rekor key and verify C2SP signed checkpoint.
   let verifyKey: CryptoKey;
   try {
     verifyKey = await importRekorVerifyKey(spkiDer, pinnedLog.algorithm);
@@ -486,7 +639,7 @@ export async function verifyRekorTransparencyProof(input: {
     return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: checkpointRes.reason };
   }
 
-  // 4. Verify Rekor Signed Entry Timestamp (SET) to cryptographically bind `integratedTime`.
+  // 5. Verify Rekor Signed Entry Timestamp (SET) using global `logIndex` to authenticate `integratedTime`.
   const setSigBytes = decodeBase64Strict(proof.signedEntryTimestamp);
   if (!setSigBytes) {
     return { ok: false, code: 'TRANSPARENCY_PROOF_INVALID', reason: 'Malformed signedEntryTimestamp.' };
@@ -506,7 +659,7 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
 
-  // 5. Enforce timestamp sanity & mandatory 48-hour cooling-off delay (zero emergency bypass).
+  // 6. Enforce timestamp sanity & 48-hour cooling-off delay against the enclave reference clock.
   if (proof.integratedTime > input.referenceTimeSeconds + REKOR_MAX_FUTURE_SKEW_SECONDS) {
     return {
       ok: false,
@@ -526,9 +679,12 @@ export async function verifyRekorTransparencyProof(input: {
   return {
     ok: true,
     logId: normalizedLogId,
+    origin: checkpointOrigin,
     logIndex: proof.logIndex,
+    inclusionLogIndex: proof.inclusionLogIndex,
     treeSize: proof.treeSize,
     integratedTime: proof.integratedTime,
     ageSeconds,
+    ...(signerKeyId ? { signerKeyId } : {}),
   };
 }

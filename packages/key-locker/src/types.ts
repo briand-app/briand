@@ -3,11 +3,15 @@ import type { SealedWorkerCredentialsEnvelope } from '../../shared/src/confident
 import { validateKeyLockerDelegatedScope } from '../../shared/src/key-locker-scope.js';
 import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
 
-/** Maximum allowed size of a static `{ delegatedDwnSession, K_user }` bundle. */
-export const MAX_LOCKER_BUNDLE_BYTES = 16_384;
+/**
+ * Maximum allowed size of a static `{ delegatedDwnSession, K_user }` bundle (64 KiB).
+ * Sized from measured Enbox SDK signed JWS grant chains (~25–48 KiB) while strictly rejecting
+ * mutable database/record snapshots.
+ */
+export const MAX_LOCKER_BUNDLE_BYTES = 65_536;
 /** Minimum distinct pinned Ed25519 cosigners required on every worker or Key Locker release manifest. */
 export const KEY_LOCKER_MIN_RELEASE_SIGNATURES = 2;
-/** Mandatory non-bypassable Rekor transparency-log cooling-off window (48 hours). */
+/** Mandatory Rekor transparency-log cooling-off window enforced against enclave clock (48 hours, no config bypass). */
 export const KEY_LOCKER_COOLING_OFF_SECONDS = REKOR_COOLING_OFF_SECONDS;
 
 export type WakeReason = 'routine' | 'memory.dream' | 'push' | 'mcp' | 'interactive_recovery';

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI } from './briand-private-protocol.js';
 import {
+  PERMISSIONS_PROTOCOL_URI,
+  assertDedicatedKeyLockerDelegateSession,
+  buildKeyLockerPermissionScopes,
   checkUnattendedWakeDwnOperation,
-  filterDelegatedSessionForKeyLocker,
   validateKeyLockerDelegatedScope,
 } from './key-locker-scope.js';
 
@@ -16,70 +18,96 @@ function encodeGrant(scope: Record<string, unknown>) {
   };
 }
 
-test('filterDelegatedSessionForKeyLocker strips workspace-secrets, delete grants, and user-collection writes', () => {
-  const fullSession = {
-    ownerDid: 'did:dht:alice',
-    scopeProtocols: [WORKSPACE_SECRETS_PROTOCOL_URI, BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI],
-    moduleRequests: [
-      { module: { module: WORKSPACE_SECRETS_PROTOCOL_URI }, permissions: ['read', 'write', 'delete'] },
-      { module: { module: BRIAND_PRIVATE_PROTOCOL_URI }, permissions: ['read', 'write', 'delete'] },
-      { module: { module: TASKS_URI }, permissions: ['read', 'write', 'delete'] },
-    ],
-    delegateGrants: [
-      encodeGrant({ interface: 'Records', method: 'Read', module: WORKSPACE_SECRETS_PROTOCOL_URI }),
-      encodeGrant({ interface: 'Records', method: 'Write', module: WORKSPACE_SECRETS_PROTOCOL_URI }),
-      encodeGrant({ interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI }),
-      encodeGrant({
-        interface: 'Records',
-        method: 'Write',
-        module: BRIAND_PRIVATE_PROTOCOL_URI,
-        modulePath: 'catalog',
-      }),
-      encodeGrant({ interface: 'Records', method: 'Write', module: BRIAND_PRIVATE_PROTOCOL_URI, modulePath: 'review' }),
-      encodeGrant({ interface: 'Records', method: 'Write', module: BRIAND_PRIVATE_PROTOCOL_URI, modulePath: 'memory' }),
-      encodeGrant({
-        interface: 'Records',
-        method: 'Write',
-        module: BRIAND_PRIVATE_PROTOCOL_URI,
-        modulePath: 'message',
-      }),
-      encodeGrant({ interface: 'Records', method: 'Delete', module: BRIAND_PRIVATE_PROTOCOL_URI }),
-      encodeGrant({ interface: 'Records', method: 'Read', module: TASKS_URI }),
-      encodeGrant({ interface: 'Records', method: 'Write', module: TASKS_URI }),
-      encodeGrant({ interface: 'Records', method: 'Delete', module: TASKS_URI }),
-    ],
-  };
-
-  // Unfiltered session is rejected by Key Locker scope validator
-  const rawCheck = validateKeyLockerDelegatedScope(fullSession, fullSession.scopeProtocols);
-  assert.equal(rawCheck.ok, false);
-  assert.equal(rawCheck.code, 'SCOPE_EXCEEDS_LEAST_PRIVILEGE');
-
-  // Filtered session passes Key Locker scope validation
-  const filtered = filterDelegatedSessionForKeyLocker(fullSession);
-  assert.deepEqual(filtered.scopeProtocols, [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI]);
+test('buildKeyLockerPermissionScopes generates narrow scopes that pass strict allowlist and dedicated-delegate validation', () => {
+  const scopes = buildKeyLockerPermissionScopes([
+    WORKSPACE_SECRETS_PROTOCOL_URI,
+    TASKS_URI,
+    BRIAND_PRIVATE_PROTOCOL_URI,
+  ]);
+  // Never emits workspace-secrets, delete, or module-wide write
+  assert.equal(
+    scopes.some(s => s.module === WORKSPACE_SECRETS_PROTOCOL_URI),
+    false,
+  );
+  assert.equal(scopes.filter(s => s.method === 'Write').length, 3);
   assert.deepEqual(
-    filtered.moduleRequests.map(r => [r.module.module, r.permissions]),
+    scopes.filter(s => s.method === 'Write').map(s => [s.module, s.modulePath]),
     [
-      [BRIAND_PRIVATE_PROTOCOL_URI, ['read', 'write']],
-      [TASKS_URI, ['read']],
+      [BRIAND_PRIVATE_PROTOCOL_URI, 'catalog'],
+      [BRIAND_PRIVATE_PROTOCOL_URI, 'review'],
+      [BRIAND_PRIVATE_PROTOCOL_URI, 'memory'],
     ],
   );
-  assert.equal(filtered.delegateGrants.length, 5);
-  assert.deepEqual(validateKeyLockerDelegatedScope(filtered, filtered.scopeProtocols), { ok: true });
+
+  const dedicatedSession = {
+    ownerDid: 'did:dht:alice',
+    delegatePortableDid: { uri: 'did:jwk:key-locker-dedicated' },
+    scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI],
+    delegateGrants: scopes.map(scope => encodeGrant(scope as unknown as Record<string, unknown>)),
+  };
+  assert.deepEqual(
+    assertDedicatedKeyLockerDelegateSession(
+      dedicatedSession,
+      dedicatedSession.scopeProtocols,
+      'did:jwk:browser-interactive',
+    ),
+    { ok: true },
+  );
+
+  // Reusing the interactive browser delegateDid is rejected with SHARED_DELEGATE_FORBIDDEN
+  const sharedRes = assertDedicatedKeyLockerDelegateSession(
+    dedicatedSession,
+    dedicatedSession.scopeProtocols,
+    'did:jwk:key-locker-dedicated',
+  );
+  assert.equal(sharedRes.ok, false);
+  assert.equal(sharedRes.code, 'SHARED_DELEGATE_FORBIDDEN');
 });
 
-test('validateKeyLockerDelegatedScope rejects every over-privileged grant class', () => {
+test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every over-privileged or malformed grant class', () => {
   const cases: Array<{ name: string; session: Record<string, unknown>; protocols: string[] }> = [
     {
-      name: 'workspace-secrets in allowedProtocols',
+      name: 'missing delegateGrants fails closed',
+      session: { delegatePortableDid: { uri: 'did:jwk:kl' } },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'empty delegateGrants fails closed',
       session: { delegateGrants: [] },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'workspace-secrets in allowedProtocols',
+      session: {
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI })],
+      },
       protocols: [WORKSPACE_SECRETS_PROTOCOL_URI],
     },
     {
       name: 'workspace-secrets grant',
       session: {
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: WORKSPACE_SECRETS_PROTOCOL_URI })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'module-wide Records.Write on briand-private (no modulePath)',
+      session: {
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: BRIAND_PRIVATE_PROTOCOL_URI })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'Records.Write on disallowed briand-private/message path',
+      session: {
+        delegateGrants: [
+          encodeGrant({
+            interface: 'Records',
+            method: 'Write',
+            module: BRIAND_PRIVATE_PROTOCOL_URI,
+            modulePath: 'message',
+          }),
+        ],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
@@ -96,18 +124,33 @@ test('validateKeyLockerDelegatedScope rejects every over-privileged grant class'
       protocols: [TASKS_URI],
     },
     {
-      name: 'Records.Write on briand-private/message',
+      name: 'Records.Delete on permissions module',
       session: {
-        delegateGrants: [
-          encodeGrant({
-            interface: 'Records',
-            method: 'Write',
-            module: BRIAND_PRIVATE_PROTOCOL_URI,
-            modulePath: 'message',
-          }),
-        ],
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Delete', module: PERMISSIONS_PROTOCOL_URI })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'Records.Write on permissions module',
+      session: {
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: PERMISSIONS_PROTOCOL_URI })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'Protocols.Configure grant',
+      session: { delegateGrants: [encodeGrant({ interface: 'Protocols', method: 'Configure', module: TASKS_URI })] },
+      protocols: [TASKS_URI],
+    },
+    {
+      name: 'Modules.Configure grant',
+      session: { delegateGrants: [encodeGrant({ interface: 'Modules', method: 'Configure', module: TASKS_URI })] },
+      protocols: [TASKS_URI],
+    },
+    {
+      name: 'unrecognized lowercase interface name',
+      session: { delegateGrants: [encodeGrant({ interface: 'records', method: 'Delete', module: TASKS_URI })] },
+      protocols: [TASKS_URI],
     },
     {
       name: 'unreadable grant scope fails closed',
@@ -123,9 +166,7 @@ test('validateKeyLockerDelegatedScope rejects every over-privileged grant class'
 });
 
 test('checkUnattendedWakeDwnOperation permits reads and briand-private catalog/review/memory commits only', () => {
-  // Reads always permitted
   assert.equal(checkUnattendedWakeDwnOperation({ operation: 'query', module: TASKS_URI, path: 'task' }).allowed, true);
-  // Allowed briand-private commits
   for (const path of ['catalog', 'review', 'memory']) {
     assert.equal(
       checkUnattendedWakeDwnOperation({
@@ -139,7 +180,6 @@ test('checkUnattendedWakeDwnOperation permits reads and briand-private catalog/r
       `commit to briand-private/${path} must be allowed`,
     );
   }
-  // Disallowed briand-private paths
   for (const path of ['message', 'conversation', 'app']) {
     assert.equal(
       checkUnattendedWakeDwnOperation({
@@ -153,7 +193,6 @@ test('checkUnattendedWakeDwnOperation permits reads and briand-private catalog/r
       `commit to briand-private/${path} must be forbidden`,
     );
   }
-  // User collection write & delete forbidden
   assert.equal(
     checkUnattendedWakeDwnOperation({
       operation: 'commit',

@@ -20,6 +20,7 @@ import {
   type PinnedRekorLogKey,
   type RekorTransparencyProof,
   computeC2spKeyHint,
+  encodeEd25519XToRekorPemBase64,
   serializeRekorSetPayload,
 } from './rekor-proof.js';
 
@@ -716,16 +717,26 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
   async function makeRekorProof(
     payload: ReleaseManifestPayload,
     integratedTime: number,
+    entrySigner: { privateKey: CryptoKey; pinned: PinnedManifestPublicKey } = s1,
   ): Promise<RekorTransparencyProof> {
     const manifestBytes = serializeReleaseManifestPayload(payload);
     const manifestHash = Buffer.from(await crypto.subtle.digest('SHA-256', manifestBytes as BufferSource)).toString(
       'hex',
     );
+    const entrySig = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', entrySigner.privateKey, manifestBytes as BufferSource),
+    );
     const entryBytes = Buffer.from(
       JSON.stringify({
         apiVersion: '0.0.1',
         kind: 'hashedrekord',
-        spec: { data: { hash: { algorithm: 'sha256', value: manifestHash } } },
+        spec: {
+          data: { hash: { algorithm: 'sha256', value: manifestHash } },
+          signature: {
+            content: Buffer.from(entrySig).toString('base64'),
+            publicKey: { content: encodeEd25519XToRekorPemBase64(entrySigner.pinned.publicKeyJwk.x) },
+          },
+        },
       }),
       'utf8',
     );
@@ -740,14 +751,21 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
     );
     const keyHint = await computeC2spKeyHint(rekorSpki, 'Ed25519', origin);
     const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
-    const setPayload = serializeRekorSetPayload({ entryBodyBase64, integratedTime, logId: rekorLogId, logIndex: 0 });
+    const globalLogIndex = 4_616_970_053;
+    const setPayload = serializeRekorSetPayload({
+      entryBodyBase64,
+      integratedTime,
+      logId: rekorLogId,
+      logIndex: globalLogIndex,
+    });
     const setSig = new Uint8Array(
       await crypto.subtle.sign('Ed25519', rekorPair.privateKey, setPayload as BufferSource),
     );
     return {
       entryBodyBase64,
       logId: rekorLogId,
-      logIndex: 0,
+      logIndex: globalLogIndex,
+      inclusionLogIndex: 0,
       treeSize: 1,
       rootHash: rootHex,
       hashes: [],

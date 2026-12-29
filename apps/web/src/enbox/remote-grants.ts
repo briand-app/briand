@@ -3,7 +3,11 @@ import { type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
-import { filterDelegatedSessionForKeyLocker } from '@briand/shared/key-locker-scope';
+import {
+  assertDedicatedKeyLockerDelegateSession,
+  buildKeyLockerPermissionScopes,
+  type KeyLockerPermissionScope,
+} from '@briand/shared/key-locker-scope';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
@@ -350,17 +354,48 @@ export async function exportDelegatedSessionPayloadForClient(
 }
 
 /**
- * Exports a strictly least-privilege delegated DWN session payload for 24/7 Key Locker storage:
- * strips `workspace-secrets/v1`, removes all `delete` grants, restricts user collections to
- * read-only, and keeps writes only on `briand-private/v1` (enforced alongside the worker's
- * unattended-wake write guard).
+ * Returns the exact narrow DWN permission scopes required to mint a dedicated Key Locker
+ * `delegateDid` in the user's wallet (separate from the browser's interactive `delegateDid`).
  */
-export async function exportKeyLockerDelegatedSessionPayloadForClient(
+export async function buildKeyLockerEnrollmentScopesForClient(
   client: BrowserDataClient,
   expectedOwner?: string,
-) {
-  const full = await exportDelegatedSessionPayloadForClient(client, expectedOwner);
-  return filterDelegatedSessionForKeyLocker(full);
+): Promise<KeyLockerPermissionScope[]> {
+  const api = await client.access(expectedOwner);
+  const bundles = await client.approvedBundles();
+  const readModules = bundles.map(bundle => bundle.definition.module);
+  if (api.connectedDid !== client.snapshot.did) {
+    throw new BrowserDataError('The connected wallet changed.', 409);
+  }
+  return buildKeyLockerPermissionScopes(readModules);
+}
+
+/**
+ * Validates and compacts a dedicated Key Locker delegate session for storage in Key Locker.
+ * Fails closed (`403`) if the session reuses the interactive browser `delegateDid` or holds any
+ * grant outside the strict Key Locker least-privilege allowlist (never silently strips grants off
+ * a broad delegate). Omits `sessionRevocations` and redundant built-in `moduleRequests` to keep
+ * the static bundle compact within Key Locker's 64 KiB cap.
+ */
+export function prepareDedicatedKeyLockerSessionPayload<
+  T extends {
+    ownerDid: string;
+    providerDid: string;
+    delegatePortableDid: unknown;
+    delegateGrants: unknown[];
+    dwnEndpoints: string[];
+    scopeProtocols: string[];
+    sessionRevocations?: unknown[];
+    moduleRequests?: Array<{ module: Record<string, unknown>; permissions: ModuleAccess[] }>;
+    createdAt: string;
+  },
+>(session: T, interactiveDelegateDid: string): Omit<T, 'sessionRevocations' | 'moduleRequests'> {
+  const check = assertDedicatedKeyLockerDelegateSession(session, session.scopeProtocols, interactiveDelegateDid);
+  if (!check.ok) {
+    throw new BrowserDataError(check.reason ?? 'Delegated session is not eligible for Key Locker storage.', 403);
+  }
+  const { sessionRevocations: _rev, moduleRequests: _reqs, ...compact } = session;
+  return compact;
 }
 
 /** Reuse the wallet approval already given to Briand. Credentials exist only

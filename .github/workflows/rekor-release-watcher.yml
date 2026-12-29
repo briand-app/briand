@@ -2,7 +2,7 @@ name: Rekor Release Watcher
 
 on:
   schedule:
-    # Audit the live confidential release manifest against Sigstore Rekor every hour.
+    # Audit live confidential release manifests and pinned release signing keys against Sigstore Rekor hourly.
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ on:
         required: false
         default: 'https://private.briand.app/.well-known/briand-release-manifest.json'
       require_rekor:
-        description: 'Fail if transparencyProof is not yet attached (set true once Rekor signing is live)'
+        description: 'Fail if transparencyProof is missing (set true once Rekor signing is live)'
         required: false
         default: 'false'
 
@@ -33,18 +33,21 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Audit live manifest against Sigstore Rekor and public git history
+      - name: Audit live manifest and pinned release keys against Sigstore Rekor and public git history
         env:
           MANIFEST_URL: ${{ inputs.manifest_url || 'https://private.briand.app/.well-known/briand-release-manifest.json' }}
-          REQUIRE_REKOR: ${{ inputs.require_rekor || 'false' }}
+          REQUIRE_REKOR: ${{ inputs.require_rekor || vars.BRIAND_REQUIRE_REKOR_AUDIT || 'false' }}
+          PINNED_RELEASE_KEYS_JSON: ${{ vars.BRIAND_PINNED_RELEASE_KEYS_JSON || '' }}
         run: |
           node --input-type=module <<'EOF'
-          import { createHash } from 'node:crypto';
+          import { createHash, createPublicKey, verify } from 'node:crypto';
           import { execFileSync } from 'node:child_process';
 
           const manifestUrl =
             process.env.MANIFEST_URL || 'https://private.briand.app/.well-known/briand-release-manifest.json';
           const requireRekor = process.env.REQUIRE_REKOR === 'true';
+          const pinnedKeysRaw = (process.env.PINNED_RELEASE_KEYS_JSON || '').trim();
+          const pinnedKeys = pinnedKeysRaw ? JSON.parse(pinnedKeysRaw) : [];
 
           function canonicalize(v) {
             if (Array.isArray(v)) return v.map(canonicalize);
@@ -56,6 +59,11 @@ jobs:
               return out;
             }
             return v;
+          }
+
+          function ed25519XToPem(x) {
+            const pub = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x } });
+            return pub.export({ type: 'spki', format: 'pem' }).toString();
           }
 
           const res = await fetch(manifestUrl, { headers: { accept: 'application/json' } });
@@ -74,35 +82,88 @@ jobs:
           console.log(`Auditing releaseId=${payload.releaseId} channel=${payload.channel} role=${payload.role ?? 'unset'}`);
           console.log(`Manifest payload SHA-256: ${expectedSha256}`);
 
-          const sigs = Array.isArray(manifest.signatures) && manifest.signatures.length > 0
-            ? manifest.signatures
-            : [{ keyId: manifest.keyId, signature: manifest.signature }];
-          const distinctKeyIds = [...new Set(sigs.map(s => s?.keyId).filter(Boolean))];
-          console.log(`Signers (${distinctKeyIds.length}): ${distinctKeyIds.join(', ')}`);
+          const sigs =
+            Array.isArray(manifest.signatures) && manifest.signatures.length > 0
+              ? manifest.signatures
+              : [{ keyId: manifest.keyId, signature: manifest.signature }];
 
-          // Check whether buildFingerprint / git commit is visible in this public repository.
-          const commitMatch = String(payload.releaseId || '').match(/\b([0-9a-f]{7,40})\b/i);
-          if (commitMatch) {
-            const sha = commitMatch[1];
-            try {
-              const fullSha = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], { encoding: 'utf8' }).trim();
-              console.log(`Matched public git commit: ${fullSha}`);
-            } catch {
-              console.warn(`WARNING: Commit token ${sha} from releaseId was not found in public git history.`);
+          // Cryptographically verify every signature matching a pinned key (when configured).
+          if (pinnedKeys.length > 0) {
+            const verifiedX = new Set();
+            for (const s of sigs) {
+              const pinned = pinnedKeys.find(k => k.keyId === s?.keyId);
+              if (!pinned) continue;
+              const pub = createPublicKey({ format: 'jwk', key: pinned.publicKeyJwk });
+              const ok = verify(null, message, pub, Buffer.from(String(s.signature || ''), 'base64url'));
+              if (!ok) {
+                throw new Error(`Invalid Ed25519 signature on live manifest for keyId=${s.keyId}`);
+              }
+              verifiedX.add(pinned.publicKeyJwk.x);
+            }
+            console.log(`Cryptographically verified ${verifiedX.size} distinct pinned signer(s).`);
+            if (requireRekor && verifiedX.size < 2) {
+              throw new Error(`Expected >= 2 cryptographically verified pinned signers; got ${verifiedX.size}.`);
+            }
+          }
+
+          // Require the release commit token to exist in this public repository.
+          const commitMatch = String(payload.buildFingerprint || payload.releaseId || '').match(/\b([0-9a-f]{7,40})\b/i);
+          if (!commitMatch) {
+            throw new Error(`Release manifest buildFingerprint/releaseId has no verifiable git commit SHA.`);
+          }
+          const sha = commitMatch[1];
+          const fullSha = execFileSync('git', ['rev-parse', '--verify', `${sha}^{commit}`], { encoding: 'utf8' }).trim();
+          console.log(`Verified public git commit: ${fullSha}`);
+
+          // Query Rekor's public index for EVERY pinned release signing key to detect unpublished
+          // entries logged during the 48-hour cooling-off window.
+          const liveProofLogIndex = manifest.transparencyProof?.logIndex;
+          for (const pinned of pinnedKeys) {
+            const pem = ed25519XToPem(pinned.publicKeyJwk.x);
+            const idxRes = await fetch('https://rekor.sigstore.dev/api/v1/index/retrieve', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify({
+                publicKey: { format: 'x509', content: Buffer.from(pem, 'utf8').toString('base64') },
+              }),
+            });
+            if (!idxRes.ok) {
+              throw new Error(`Rekor index query failed for ${pinned.keyId} (${idxRes.status})`);
+            }
+            const uuids = await idxRes.json();
+            console.log(`Rekor public index for ${pinned.keyId}: ${uuids.length} entry/entries.`);
+            for (const uuid of uuids.slice(0, 10)) {
+              const entryRes = await fetch(`https://rekor.sigstore.dev/api/v1/log/entries/${encodeURIComponent(uuid)}`);
+              if (!entryRes.ok) continue;
+              const entryMap = await entryRes.json();
+              const entry = Object.values(entryMap)[0];
+              if (!entry) continue;
+              const entryBody = JSON.parse(Buffer.from(entry.body, 'base64').toString('utf8'));
+              const digest = entryBody?.spec?.data?.hash?.value?.toLowerCase();
+              const ageHours = ((Math.floor(Date.now() / 1000) - entry.integratedTime) / 3600).toFixed(2);
+              console.log(
+                `  -> Rekor entry logIndex=${entry.logIndex} digest=${digest} age=${ageHours}h (matches live=${digest === expectedSha256})`,
+              );
+              if (
+                requireRekor &&
+                entry.integratedTime > Math.floor(Date.now() / 1000) - 72 * 3600 &&
+                digest !== expectedSha256 &&
+                entry.logIndex !== liveProofLogIndex
+              ) {
+                throw new Error(
+                  `ALERT: Unexpected recent Rekor entry signed by ${pinned.keyId} (logIndex=${entry.logIndex}, digest=${digest}) does not match live release manifest.`,
+                );
+              }
             }
           }
 
           const proof = manifest.transparencyProof;
           if (!proof) {
             if (requireRekor) {
-              throw new Error('Release manifest is missing transparencyProof (Rekor proof required).');
+              throw new Error('Release manifest is missing transparencyProof (require_rekor=true).');
             }
-            console.log('No transparencyProof attached yet (require_rekor=false); skipping Rekor log cross-check.');
+            console.log('No transparencyProof attached yet (require_rekor=false); skipping live proof cross-check.');
             process.exit(0);
-          }
-
-          if (distinctKeyIds.length < 2) {
-            throw new Error(`Cosigned release requires >= 2 distinct signers; found ${distinctKeyIds.length}.`);
           }
 
           const bodyJson = JSON.parse(Buffer.from(proof.entryBodyBase64, 'base64').toString('utf8'));
@@ -127,6 +188,12 @@ jobs:
           if (firstEntry.integratedTime !== proof.integratedTime) {
             throw new Error(`Public Rekor integratedTime mismatch at logIndex=${proof.logIndex}.`);
           }
+          const shardIdx = firstEntry.verification?.inclusionProof?.logIndex;
+          if (shardIdx !== proof.inclusionLogIndex) {
+            throw new Error(`Public Rekor shard inclusionLogIndex mismatch: got ${shardIdx}, expected ${proof.inclusionLogIndex}.`);
+          }
           const ageHours = ((Math.floor(Date.now() / 1000) - proof.integratedTime) / 3600).toFixed(2);
-          console.log(`Verified public Rekor entry logIndex=${proof.logIndex} integratedTime=${proof.integratedTime} (age=${ageHours}h).`);
+          console.log(
+            `Verified public Rekor entry globalLogIndex=${proof.logIndex} inclusionLogIndex=${proof.inclusionLogIndex} integratedTime=${proof.integratedTime} (age=${ageHours}h).`,
+          );
           EOF

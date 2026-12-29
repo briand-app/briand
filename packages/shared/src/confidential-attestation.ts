@@ -664,6 +664,7 @@ export async function verifySignedReleaseManifest(
       manifestBytes: message,
       proof: manifest.transparencyProof,
       pinnedLogs: options.pinnedRekorLogs,
+      pinnedSigners: pinnedPublicKeys,
       referenceTimeSeconds: nowSeconds,
       enforceCoolingOff: true,
     });

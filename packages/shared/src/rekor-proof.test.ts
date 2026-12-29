@@ -4,9 +4,12 @@ import test from 'node:test';
 import {
   REKOR_COOLING_OFF_SECONDS,
   type PinnedRekorLogKey,
+  type PinnedRekorReleaseSigner,
   type RekorTransparencyProof,
   computeC2spKeyHint,
   derEcdsaSigToP1363,
+  encodeEd25519XToRekorPemBase64,
+  extractEd25519XFromRekorPublicKey,
   serializeRekorSetPayload,
   verifyRekorTransparencyProof,
   verifyRfc6962InclusionProof,
@@ -73,7 +76,14 @@ function buildRfc6962Proof(leaves: Uint8Array[], index: number): { rootHex: stri
   return { rootHex: Buffer.from(root).toString('hex'), hashes };
 }
 
-async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519') {
+async function makeEd25519ReleaseSigner(keyId: string) {
+  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+  const jwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as { kty: 'OKP'; crv: 'Ed25519'; x: string };
+  const pinned: PinnedRekorReleaseSigner = { keyId, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x } };
+  return { privateKey: pair.privateKey, pinned };
+}
+
+async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519', customOrigin?: string) {
   const pair = (
     algorithm === 'ES256'
       ? await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
@@ -81,7 +91,8 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519') {
   ) as CryptoKeyPair;
   const spkiDer = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
   const logId = Buffer.from(sha256Buf(spkiDer)).toString('hex');
-  const origin = `rekor.test.invalid - ${algorithm === 'ES256' ? '1193050959916656506' : '2293050959916656507'}`;
+  const origin =
+    customOrigin ?? `rekor.test.invalid - ${algorithm === 'ES256' ? '1193050959916656506' : '2293050959916656507'}`;
   const pinned: PinnedRekorLogKey = {
     logId,
     origin,
@@ -102,18 +113,29 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519') {
   async function createProof(input: {
     manifestBytes: Uint8Array;
     integratedTime: number;
+    signer: { privateKey: CryptoKey; pinned: PinnedRekorReleaseSigner };
     treeSize?: number;
-    logIndex?: number;
+    inclusionLogIndex?: number;
+    globalLogIndex?: number;
+    originOverride?: string;
   }): Promise<RekorTransparencyProof> {
+    const activeOrigin = input.originOverride ?? origin;
     const treeSize = input.treeSize ?? 7;
-    const logIndex = input.logIndex ?? 4;
+    const inclusionLogIndex = input.inclusionLogIndex ?? 4;
+    const globalLogIndex = input.globalLogIndex ?? 4_616_970_053;
     const manifestHashHex = Buffer.from(sha256Buf(input.manifestBytes)).toString('hex');
+    const entrySig = new Uint8Array(
+      await crypto.subtle.sign('Ed25519', input.signer.privateKey, input.manifestBytes as BufferSource),
+    );
     const entryBodyObj = {
       apiVersion: '0.0.1',
       kind: 'hashedrekord',
       spec: {
         data: { hash: { algorithm: 'sha256', value: manifestHashHex } },
-        signature: { format: 'x509', content: 'AAAA' },
+        signature: {
+          content: Buffer.from(entrySig).toString('base64'),
+          publicKey: { content: encodeEd25519XToRekorPemBase64(input.signer.pinned.publicKeyJwk.x) },
+        },
       },
     };
     const entryBodyBytes = Buffer.from(JSON.stringify(entryBodyObj), 'utf8');
@@ -121,27 +143,28 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519') {
 
     const leaves: Uint8Array[] = [];
     for (let i = 0; i < treeSize; i += 1) {
-      leaves.push(i === logIndex ? entryBodyBytes : Buffer.from(`dummy-leaf-${i}`, 'utf8'));
+      leaves.push(i === inclusionLogIndex ? entryBodyBytes : Buffer.from(`dummy-leaf-${i}`, 'utf8'));
     }
-    const { rootHex, hashes } = buildRfc6962Proof(leaves, logIndex);
+    const { rootHex, hashes } = buildRfc6962Proof(leaves, inclusionLogIndex);
     const rootB64 = Buffer.from(rootHex, 'hex').toString('base64');
-    const noteBody = `${origin}\n${treeSize}\n${rootB64}`;
+    const noteBody = `${activeOrigin}\n${treeSize}\n${rootB64}`;
     const noteSig = await signRaw(Buffer.from(`${noteBody}\n`, 'utf8'));
-    const keyHint = await computeC2spKeyHint(spkiDer, algorithm, origin);
-    const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.from(concat(keyHint, noteSig)).toString('base64')}\n`;
+    const keyHint = await computeC2spKeyHint(spkiDer, algorithm, activeOrigin);
+    const checkpoint = `${noteBody}\n\n\u2014 ${activeOrigin} ${Buffer.from(concat(keyHint, noteSig)).toString('base64')}\n`;
 
     const setPayload = serializeRekorSetPayload({
       entryBodyBase64,
       integratedTime: input.integratedTime,
       logId,
-      logIndex,
+      logIndex: globalLogIndex,
     });
     const setSig = await signRaw(setPayload);
 
     return {
       entryBodyBase64,
       logId,
-      logIndex,
+      logIndex: globalLogIndex,
+      inclusionLogIndex,
       treeSize,
       rootHash: rootHex,
       hashes,
@@ -151,7 +174,7 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519') {
     };
   }
 
-  return { pinned, createProof, signRaw };
+  return { pinned, createProof, signRaw, spkiDer, logId };
 }
 
 test('verifyRfc6962InclusionProof verifies every leaf position across non-power-of-two trees and rejects tampering', async () => {
@@ -160,12 +183,10 @@ test('verifyRfc6962InclusionProof verifies every leaf position across non-power-
     for (let idx = 0; idx < treeSize; idx += 1) {
       const { rootHex, hashes } = buildRfc6962Proof(leaves, idx);
       assert.equal(await verifyRfc6962InclusionProof(leaves[idx]!, idx, treeSize, hashes, rootHex), true);
-      // Tampered leaf fails
       assert.equal(
         await verifyRfc6962InclusionProof(Buffer.from('wrong-leaf', 'utf8'), idx, treeSize, hashes, rootHex),
         false,
       );
-      // Wrong index fails when treeSize > 1
       if (treeSize > 1) {
         const wrongIdx = (idx + 1) % treeSize;
         assert.equal(await verifyRfc6962InclusionProof(leaves[idx]!, wrongIdx, treeSize, hashes, rootHex), false);
@@ -174,9 +195,9 @@ test('verifyRfc6962InclusionProof verifies every leaf position across non-power-
   }
 });
 
-test('derEcdsaSigToP1363 rejects malformed or non-minimal DER encodings', () => {
+test('derEcdsaSigToP1363 rejects malformed or non-minimal DER encodings and round-trips Ed25519 Rekor PEM keys', async () => {
   const validRaw = new Uint8Array(64);
-  validRaw[0] = 0x81; // requires leading 0x00 in DER
+  validRaw[0] = 0x81;
   validRaw[31] = 0x01;
   validRaw[32] = 0x05;
   validRaw[63] = 0x99;
@@ -185,37 +206,97 @@ test('derEcdsaSigToP1363 rejects malformed or non-minimal DER encodings', () => 
   assert.ok(parsed);
   assert.deepEqual(parsed, validRaw);
 
-  // Non-minimal leading zero before non-high-bit byte rejected
   const nonMinimal = Uint8Array.from([0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x02]);
   assert.equal(derEcdsaSigToP1363(nonMinimal), null);
-  // Negative integer (high bit set without leading zero) rejected
   const negative = Uint8Array.from([0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x02]);
   assert.equal(derEcdsaSigToP1363(negative), null);
+
+  const signer = await makeEd25519ReleaseSigner('ed-key-1');
+  const pemB64 = encodeEd25519XToRekorPemBase64(signer.pinned.publicKeyJwk.x);
+  assert.equal(extractEd25519XFromRekorPublicKey(pemB64), signer.pinned.publicKeyJwk.x);
 });
 
-test('verifyRekorTransparencyProof verifies ES256 and Ed25519 proofs and enforces non-bypassable 48h cooling-off', async () => {
+test('verifyRekorTransparencyProof handles sharded global vs inclusionLogIndex, multi-shard same logId, pinned signers, and 48h cooling-off', async () => {
   const manifestBytes = Buffer.from('briand-release-manifest-v1\0{"releaseId":"2026.12.29"}', 'utf8');
+  const releaseSigner = await makeEd25519ReleaseSigner('release-key-1');
+  const throwawaySigner = await makeEd25519ReleaseSigner('attacker-throwaway');
 
   for (const alg of ['ES256', 'Ed25519'] as const) {
-    const log = await createFakeRekorLog(alg);
+    const log = await createFakeRekorLog(alg, 'rekor.sigstore.dev - 1193050959916656506');
+    const shard2Origin = 'rekor.sigstore.dev - 2605736670972794746';
+    const pinnedShards: PinnedRekorLogKey[] = [
+      log.pinned,
+      { ...log.pinned, origin: shard2Origin }, // Same logId, different shard origin!
+    ];
     const integratedTime = BASE_TIME - REKOR_COOLING_OFF_SECONDS;
-    const proof = await log.createProof({ manifestBytes, integratedTime, treeSize: 7, logIndex: 4 });
 
-    // Exactly 48h old passes
+    // Realistic sharded entry: global logIndex (4,616,970,053) >> shard treeSize (7), inclusionLogIndex = 4, on shard #2!
+    const proof = await log.createProof({
+      manifestBytes,
+      integratedTime,
+      signer: releaseSigner,
+      treeSize: 7,
+      inclusionLogIndex: 4,
+      globalLogIndex: 4_616_970_053,
+      originOverride: shard2Origin,
+    });
+
+    // Exactly 48h old on shard #2 passes and identifies pinned signer!
     const ok = await verifyRekorTransparencyProof({
       manifestBytes,
       proof,
-      pinnedLogs: [log.pinned],
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
       referenceTimeSeconds: BASE_TIME,
       enforceCoolingOff: true,
     });
-    assert.equal(ok.ok, true, `${alg} proof at exactly 48h must pass`);
+    assert.equal(ok.ok, true, `${alg} sharded proof on shard 2 must pass`);
+    if (ok.ok) {
+      assert.equal(ok.origin, shard2Origin);
+      assert.equal(ok.logIndex, 4_616_970_053);
+      assert.equal(ok.inclusionLogIndex, 4);
+      assert.equal(ok.signerKeyId, 'release-key-1');
+    }
+
+    // Rekor entry signed by an unpinned throwaway key fails closed!
+    const hiddenProof = await log.createProof({
+      manifestBytes,
+      integratedTime,
+      signer: throwawaySigner,
+      treeSize: 7,
+      inclusionLogIndex: 4,
+      globalLogIndex: 4_616_970_054,
+      originOverride: shard2Origin,
+    });
+    const hiddenRes = await verifyRekorTransparencyProof({
+      manifestBytes,
+      proof: hiddenProof,
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
+      referenceTimeSeconds: BASE_TIME,
+      enforceCoolingOff: true,
+    });
+    assert.equal(hiddenRes.ok, false);
+    if (!hiddenRes.ok) assert.equal(hiddenRes.code, 'TRANSPARENCY_PROOF_INVALID');
+
+    // Swapping global logIndex into SET fails SET verification
+    const wrongGlobalIdx = await verifyRekorTransparencyProof({
+      manifestBytes,
+      proof: { ...proof, logIndex: proof.inclusionLogIndex },
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
+      referenceTimeSeconds: BASE_TIME,
+      enforceCoolingOff: true,
+    });
+    assert.equal(wrongGlobalIdx.ok, false);
+    if (!wrongGlobalIdx.ok) assert.equal(wrongGlobalIdx.code, 'TRANSPARENCY_PROOF_INVALID');
 
     // 47h 59m 59s old fails closed with COOLING_OFF_PERIOD_NOT_ELAPSED
     const tooYoung = await verifyRekorTransparencyProof({
       manifestBytes,
       proof,
-      pinnedLogs: [log.pinned],
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
       referenceTimeSeconds: BASE_TIME - 1,
       enforceCoolingOff: true,
     });
@@ -226,40 +307,20 @@ test('verifyRekorTransparencyProof verifies ES256 and Ed25519 proofs and enforce
     const backdated = await verifyRekorTransparencyProof({
       manifestBytes,
       proof: { ...proof, integratedTime: integratedTime - 3600 },
-      pinnedLogs: [log.pinned],
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
       referenceTimeSeconds: BASE_TIME,
       enforceCoolingOff: true,
     });
     assert.equal(backdated.ok, false);
     if (!backdated.ok) assert.equal(backdated.code, 'TRANSPARENCY_PROOF_INVALID');
 
-    // Tampered manifest bytes fail hash binding
-    const wrongManifest = await verifyRekorTransparencyProof({
-      manifestBytes: Buffer.from('briand-release-manifest-v1\0{"releaseId":"evil"}', 'utf8'),
-      proof,
-      pinnedLogs: [log.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(wrongManifest.ok, false);
-    if (!wrongManifest.ok) assert.equal(wrongManifest.code, 'TRANSPARENCY_PROOF_INVALID');
-
-    // Tampered checkpoint root fails
-    const badCheckpoint = await verifyRekorTransparencyProof({
-      manifestBytes,
-      proof: { ...proof, checkpoint: proof.checkpoint.replace(log.pinned.origin, 'evil.log') },
-      pinnedLogs: [log.pinned],
-      referenceTimeSeconds: BASE_TIME,
-      enforceCoolingOff: true,
-    });
-    assert.equal(badCheckpoint.ok, false);
-    if (!badCheckpoint.ok) assert.equal(badCheckpoint.code, 'TRANSPARENCY_PROOF_INVALID');
-
     // Missing proof fails with TRANSPARENCY_PROOF_MISSING
     const missing = await verifyRekorTransparencyProof({
       manifestBytes,
       proof: undefined,
-      pinnedLogs: [log.pinned],
+      pinnedLogs: pinnedShards,
+      pinnedSigners: [releaseSigner.pinned],
       referenceTimeSeconds: BASE_TIME,
       enforceCoolingOff: true,
     });

@@ -21,8 +21,10 @@ import {
   type PinnedRekorLogKey,
   type RekorTransparencyProof,
   computeC2spKeyHint,
+  encodeEd25519XToRekorPemBase64,
   serializeRekorSetPayload,
 } from '../../shared/src/rekor-proof.js';
+import { buildKeyLockerPermissionScopes } from '../../shared/src/key-locker-scope.js';
 import { generatePeerKeyPair } from './peer-handoff.js';
 import { assertPrivateBindHost, createKeyLockerHttpServer, listenKeyLockerServer } from './server.js';
 import { KeyLockerService } from './service.js';
@@ -41,12 +43,23 @@ const NOW_MS = 1_766_800_000_000;
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 const BUILD_SEC = NOW_SEC - 3_600;
 
+function makeNarrowGrants() {
+  return buildKeyLockerPermissionScopes(['https://briand.app/modules/briand-private/v1']).map((scope, idx) => ({
+    recordId: `grant-${idx}`,
+    encodedData: Buffer.from(JSON.stringify({ scope }), 'utf8').toString('base64url'),
+  }));
+}
+
 function makeBundle(ownerDid: string, overrides: Partial<StaticCredentialBundle> = {}): StaticCredentialBundle {
   return {
     ownerDid,
     keyId: 'kid-0001',
     kUser: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url'),
-    delegatedDwnSession: { delegatePortableDid: { uri: `did:jwk:${ownerDid.slice(-4)}` }, scope: ['briand-private'] },
+    delegatedDwnSession: {
+      delegatePortableDid: { uri: `did:jwk:${ownerDid.slice(-4)}` },
+      delegateGrants: makeNarrowGrants(),
+      scopeProtocols: ['https://briand.app/modules/briand-private/v1'],
+    },
     allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
     grantGeneration: 1,
     issuedAt: NOW_MS - 1_000,
@@ -137,9 +150,45 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       nowMs: () => clock,
     });
 
-    // Reject oversized bundle (>16 KB).
+    // Accepts realistic multi-grant SDK-sized static bundle (~35 KiB) within 64 KiB cap.
+    const realisticGrants = Array.from({ length: 24 }, (_, idx) => ({
+      recordId: `grant-real-${idx}`,
+      authorization: {
+        signature: {
+          payload: 'A'.repeat(400),
+          signatures: [{ protected: 'B'.repeat(200), signature: 'C'.repeat(400) }],
+        },
+      },
+      encodedData: Buffer.from(
+        JSON.stringify({
+          scope: { interface: 'Records', method: 'Read', module: 'https://schemas.enbox.org/tasks/v1' },
+        }),
+        'utf8',
+      ).toString('base64url'),
+    }));
+    const sdkSized = await kl.putBundle(
+      makeBundle('did:dht:sdk-sized', {
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:kl-sdk-sized' },
+          delegateGrants: realisticGrants,
+          scopeProtocols: ['https://briand.app/modules/briand-private/v1', 'https://schemas.enbox.org/tasks/v1'],
+        },
+      }),
+    );
+    assert.equal(sdkSized.stored, true);
+
+    // Reject oversized bundle (>64 KB).
     await assert.rejects(
-      () => kl.putBundle(makeBundle('did:dht:alice', { delegatedDwnSession: { blob: 'x'.repeat(17_000) } })),
+      () =>
+        kl.putBundle(
+          makeBundle('did:dht:alice', {
+            delegatedDwnSession: {
+              delegatePortableDid: { uri: 'did:jwk:oversize' },
+              delegateGrants: makeNarrowGrants(),
+              blob: 'x'.repeat(66_000),
+            },
+          }),
+        ),
       { code: 'BUNDLE_TOO_LARGE' },
     );
     // Reject mutable SQLite snapshot fields.
@@ -747,14 +796,27 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       return p1363ToDer(p1363);
     }
 
-    async function makeProof(payload: ReleaseManifestPayload, integratedTime: number): Promise<RekorTransparencyProof> {
+    async function makeProof(
+      payload: ReleaseManifestPayload,
+      integratedTime: number,
+      entrySigner: { privateKey: CryptoKey; pinned: PinnedManifestPublicKey } = s1,
+    ): Promise<RekorTransparencyProof> {
       const manifestBytes = serializeReleaseManifestPayload(payload);
       const manifestHash = createHash('sha256').update(manifestBytes).digest('hex');
+      const entrySig = new Uint8Array(
+        await crypto.subtle.sign('Ed25519', entrySigner.privateKey, manifestBytes as BufferSource),
+      );
       const entryBytes = Buffer.from(
         JSON.stringify({
           apiVersion: '0.0.1',
           kind: 'hashedrekord',
-          spec: { data: { hash: { algorithm: 'sha256', value: manifestHash } } },
+          spec: {
+            data: { hash: { algorithm: 'sha256', value: manifestHash } },
+            signature: {
+              content: Buffer.from(entrySig).toString('base64'),
+              publicKey: { content: encodeEd25519XToRekorPemBase64(entrySigner.pinned.publicKeyJwk.x) },
+            },
+          },
         }),
         'utf8',
       );
@@ -766,17 +828,19 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       const noteSig = await signRekor(Buffer.from(`${noteBody}\n`, 'utf8'));
       const keyHint = await computeC2spKeyHint(rekorSpki, 'ES256', origin);
       const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+      const globalLogIndex = 4_616_970_053;
       const setPayload = serializeRekorSetPayload({
         entryBodyBase64,
         integratedTime,
         logId: rekorLogId,
-        logIndex: 0,
+        logIndex: globalLogIndex,
       });
       const setSig = await signRekor(setPayload);
       return {
         entryBodyBase64,
         logId: rekorLogId,
-        logIndex: 0,
+        logIndex: globalLogIndex,
+        inclusionLogIndex: 0,
         treeSize: 1,
         rootHash: leafHash.toString('hex'),
         hashes: [],

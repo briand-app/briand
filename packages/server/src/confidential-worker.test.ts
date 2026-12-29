@@ -5241,7 +5241,34 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         ownerDid,
         grantGeneration: 1,
         allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:wake' }, delegateGrants: [] },
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:wake' },
+          delegateGrants: [
+            {
+              recordId: 'g-priv-read',
+              encodedData: Buffer.from(
+                JSON.stringify({
+                  scope: { interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI },
+                }),
+                'utf8',
+              ).toString('base64url'),
+            },
+            {
+              recordId: 'g-priv-cat',
+              encodedData: Buffer.from(
+                JSON.stringify({
+                  scope: {
+                    interface: 'Records',
+                    method: 'Write',
+                    module: BRIAND_PRIVATE_PROTOCOL_URI,
+                    modulePath: 'catalog',
+                  },
+                }),
+                'utf8',
+              ).toString('base64url'),
+            },
+          ],
+        },
         kUser: encodeBase64Url(kUser),
         keyId,
         peerTimeSeconds: NOW_SEC,
