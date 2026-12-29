@@ -167,9 +167,36 @@ export class SpeechPlayer {
     return this.state;
   }
 
+  private syncMediaSession(next: SpeechPlayerState): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    try {
+      if (next === 'buffering' || next === 'speaking') {
+        if (typeof MediaMetadata !== 'undefined') {
+          ms.metadata = new MediaMetadata({
+            title: 'Briand',
+            artist: 'Voice reply',
+            artwork: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }],
+          });
+        }
+        ms.playbackState = 'playing';
+        ms.setActionHandler('stop', () => this.stop());
+        ms.setActionHandler('pause', () => this.stop());
+      } else {
+        ms.metadata = null;
+        ms.playbackState = 'none';
+        ms.setActionHandler('stop', null);
+        ms.setActionHandler('pause', null);
+      }
+    } catch {
+      // Ignore Media Session limitations on partial browser implementations.
+    }
+  }
+
   private setState(next: SpeechPlayerState): void {
     if (this.state === next) return;
     this.state = next;
+    this.syncMediaSession(next);
     this.options.onStateChange?.(next);
   }
 

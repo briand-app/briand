@@ -1,6 +1,13 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { type ChatAttachmentsBridge, useChatAttachments } from '../chat/useChatAttachments';
 import { type ChatTurnBridge, useChatTurn } from '../chat/useChatTurn';
+import {
+  consumeLaunchShortcut,
+  normalizeLaunchUrl,
+  resolveExternalLaunchAction,
+  subscribeLaunchQueue,
+  syncAppBadge,
+} from '../pwa';
 import { useChatVoice } from '../voice/useChatVoice';
 import { useOnboardingInvite } from './useOnboardingInvite';
 import { useWorkspaceData, type WorkspaceDataBridge } from './useWorkspaceData';
@@ -74,6 +81,116 @@ export function useWorkspaceApp() {
   chatBridgeRef.current = {
     onStopReadAloud: voice.stopReadAloud,
   };
+
+  useEffect(() => {
+    const updateBadge = () => syncAppBadge(session.status?.connected ? data.totalPendingInbox : 0);
+    updateBadge();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') updateBadge();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', updateBadge);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', updateBadge);
+    };
+  }, [session.status?.connected, data.totalPendingInbox]);
+
+  const [pendingVoiceShortcutAt, setPendingVoiceShortcutAt] = useState(0);
+  const navRef = useRef(nav);
+  navRef.current = nav;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+
+  useEffect(() => {
+    const initialNormalizedUrl = normalizeLaunchUrl(new URL(window.location.href));
+    let skippedInitialLaunch = false;
+
+    const triggerChatShortcut = (startNewChat: boolean, startVoice: boolean) => {
+      if (startNewChat) void chatRef.current.selectConversation(null, false, { historyMode: 'replace' });
+      else if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
+      if (startVoice) {
+        setPendingVoiceShortcutAt(Date.now());
+      } else {
+        requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      }
+    };
+
+    const applyUrlShortcuts = () => {
+      const { startNewChat, startVoice } = consumeLaunchShortcut();
+      if (!startNewChat && !startVoice) return;
+      triggerChatShortcut(startNewChat, startVoice);
+    };
+
+    const applyExternalTargetUrl = (target: URL, fromLaunchQueue: boolean) => {
+      const currentRelative = window.location.pathname + window.location.search + window.location.hash;
+      const resolved = resolveExternalLaunchAction(target, {
+        fromLaunchQueue,
+        skippedInitialLaunch,
+        initialNormalizedUrl,
+        currentRelative,
+      });
+      skippedInitialLaunch = resolved.skippedInitialLaunch;
+      if (resolved.action.kind === 'ignore') return;
+      if (resolved.action.kind === 'shortcut') {
+        triggerChatShortcut(resolved.action.startNewChat, resolved.action.startVoice);
+        return;
+      }
+      window.history.pushState(null, '', resolved.action.relativeUrl);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    };
+
+    applyUrlShortcuts();
+    window.addEventListener('popstate', applyUrlShortcuts);
+    const unsubscribeLaunch = subscribeLaunchQueue(url => applyExternalTargetUrl(url, true));
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type !== 'briand:navigate' || typeof event.data.url !== 'string') return;
+      try {
+        const parsed = new URL(event.data.url, window.location.origin);
+        if (parsed.origin === window.location.origin) applyExternalTargetUrl(parsed, false);
+      } catch {
+        // Ignore malformed service worker navigation messages.
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+    return () => {
+      window.removeEventListener('popstate', applyUrlShortcuts);
+      unsubscribeLaunch();
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingVoiceShortcutAt) return;
+    const remaining = 15_000 - (Date.now() - pendingVoiceShortcutAt);
+    if (remaining <= 0) {
+      setPendingVoiceShortcutAt(0);
+      return;
+    }
+    if (session.serverStatus !== null && session.status?.speechReady !== true) {
+      setPendingVoiceShortcutAt(0);
+      return;
+    }
+    if (!session.dataConnected || session.status?.speechReady !== true || chat.loadingChat) {
+      const timer = window.setTimeout(() => setPendingVoiceShortcutAt(0), remaining);
+      return () => window.clearTimeout(timer);
+    }
+    if (!voice.voice.available || voice.voice.phase !== 'idle') {
+      const timer = window.setTimeout(() => setPendingVoiceShortcutAt(0), remaining);
+      return () => window.clearTimeout(timer);
+    }
+    setPendingVoiceShortcutAt(0);
+    void voice.voice.start();
+  }, [
+    pendingVoiceShortcutAt,
+    session.dataConnected,
+    session.serverStatus,
+    session.status?.speechReady,
+    chat.loadingChat,
+    voice.voice.available,
+    voice.voice.phase,
+    voice.voice.start,
+  ]);
 
   const updateBlocked =
     chat.busy ||

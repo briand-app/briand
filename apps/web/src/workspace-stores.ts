@@ -3,7 +3,13 @@ import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-job
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
-import { backgroundApi, browserBackground } from './background-client';
+import {
+  backgroundApi,
+  browserBackground,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from './background-client';
 import { watchChanges } from './change-stream';
 import { browserData } from './enbox';
 import { errorCodeOf, errorText } from './error-text';
@@ -73,6 +79,22 @@ function createOwnerResourceStore<T>(config: {
     options?: { markDirtyIfInFlight?: boolean },
   ): Promise<OwnerResourceState<T> | undefined> => {
     if (!ownerDid) return undefined;
+    if (isConfidentialWorkspaceStopped(ownerDid)) {
+      if (cache?.ownerDid === ownerDid && cache.loaded) {
+        return cache;
+      }
+      if (cache?.ownerDid !== ownerDid) reset(ownerDid);
+      cache = {
+        ownerDid,
+        data: cache?.data ?? config.initialData(),
+        loaded: true,
+        completedSeq: cache?.completedSeq ?? 0,
+        error: WORKSPACE_STOPPED_MESSAGE,
+        errorCode: 'WORKSPACE_STOPPED',
+      };
+      emit();
+      return cache;
+    }
     if (cache?.ownerDid !== ownerDid) reset(ownerDid);
     if (inFlight && inFlight.ownerDid === ownerDid) {
       // Queue one trailing refresh for SSE invalidations / explicit refreshes arriving mid-flight,
@@ -160,11 +182,16 @@ function createOwnerResourceStore<T>(config: {
       const listener = () => bump(n => n + 1);
       listeners.add(listener);
       if (!stopWatch) {
-        stopWatch = config.subscribe(
+        const stopConfigWatch = config.subscribe(
           ownerDid,
           () => void refresh(ownerDid),
           next => applyPush(ownerDid, next),
         );
+        const stopBg = subscribeWorkspaceReady(ownerDid, () => void refresh(ownerDid));
+        stopWatch = () => {
+          stopConfigWatch();
+          stopBg();
+        };
       }
       if (!cache?.loaded || needsRevalidate) {
         void refresh(ownerDid, { markDirtyIfInFlight: needsRevalidate });
@@ -222,24 +249,10 @@ const reviewsStore = createOwnerResourceStore<SharedPendingReview[]>({
     return Array.isArray(data.reviews) ? activeReviews(data.reviews) : [];
   },
   formatError: err => ({ message: errorText(err) }),
-  subscribe: (ownerDid, triggerRefresh, applyPush) => {
-    const stopReviews = watchChanges(ownerDid, 'reviews', detail =>
+  subscribe: (ownerDid, triggerRefresh, applyPush) =>
+    watchChanges(ownerDid, 'reviews', detail =>
       detail?.reviews ? applyPush(activeReviews(detail.reviews as SharedPendingReview[])) : triggerRefresh(),
-    );
-    let prevPhase = browserBackground.getSnapshot().phase;
-    const stopBg = browserBackground.subscribe(() => {
-      const snap = browserBackground.getSnapshot();
-      const nextPhase = snap.owner === ownerDid ? snap.phase : 'idle';
-      if (nextPhase !== prevPhase) {
-        prevPhase = nextPhase;
-        if (nextPhase === 'ready') triggerRefresh();
-      }
-    });
-    return () => {
-      stopReviews();
-      stopBg();
-    };
-  },
+    ),
 });
 
 export function useSharedReviews(ownerDid: string | undefined, enabled = true) {

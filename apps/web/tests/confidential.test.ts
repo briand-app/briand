@@ -11,6 +11,8 @@ import { ChangeStream } from '../src/change-stream';
 import * as apiModule from '../src/api';
 import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
 import { browserBackground, describeBackgroundStage } from '../src/background-client';
+import { settleStoppedBackgroundJobs } from '../src/use-background-jobs';
+import { clearOwnerWorkspaceStores, refreshSharedApps } from '../src/workspace-stores';
 import { browserData } from '../src/enbox';
 import { errorText } from '../src/error-text';
 import * as inferenceAuth from '../src/inference-auth';
@@ -4116,6 +4118,177 @@ describe('private static build headers & manifest', () => {
     expect(errorText(new apiModule.ApiError('too big', 413, [], 'RPC_TOO_LARGE'))).toMatch(/private channel/i);
     expect(errorText(new apiModule.ApiError('quota', 402, [], 'QUOTA_EXCEEDED'))).toMatch(/Briand AI limit/i);
     expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
+  });
+
+  it('tracks explicit workspace stop in browserBackground and blocks background GET auto-connect while POST still wakes it', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:explicitstop1';
+    let wakeCalls = 0;
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
+    const origStop = spyOn(confidentialTransport, 'stopWorker').mockResolvedValue(undefined);
+    const origOpen = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+    const origEnsureInf = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue(undefined as any);
+    const origEncFetch = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(Response.json({ jobs: [] }));
+    const origLocal = spyOn(browserData, 'localAccess').mockResolvedValue({} as any);
+    const origAccess = spyOn(browserData, 'access').mockRejectedValue(new Error('stop-before-connect'));
+    const origEnsureReady = spyOn(browserBackground, 'ensureReady').mockImplementation(async () => {
+      wakeCalls += 1;
+      // Clear explicit stop just like real connect() does when invoked.
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
+    });
+    try {
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+      await browserBackground.disable();
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      await expect(gatewayApi('/background/jobs')).rejects.toMatchObject({
+        status: 503,
+        code: 'WORKSPACE_STOPPED',
+      });
+      expect(wakeCalls).toBe(0);
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      await gatewayApi('/background/jobs', { method: 'POST', body: '{}' });
+      expect(wakeCalls).toBe(1);
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+
+      // In-flight GET read rejected mid-disable() must NOT auto-reconnect and re-wake the workspace.
+      let rejectInFlight!: (err: Error) => void;
+      let markInFlightStarted!: () => void;
+      const inFlightStarted = new Promise<void>(resolve => {
+        markInFlightStarted = resolve;
+      });
+      origOpen.mockReturnValue(true);
+      origEncFetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((_, reject) => {
+            rejectInFlight = reject;
+            markInFlightStarted();
+          }),
+      );
+      origStop.mockImplementationOnce(async () => {
+        expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+        rejectInFlight(new Error('Private workspace channel closed.'));
+      });
+      const inFlightRead = gatewayApi('/background/jobs');
+      await inFlightStarted;
+      await browserBackground.disable();
+      await expect(inFlightRead).rejects.toThrow(/channel closed/i);
+      expect(wakeCalls).toBe(1);
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+    } finally {
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
+      origGetSnap.mockRestore();
+      origStop.mockRestore();
+      origOpen.mockRestore();
+      origEnsureInf.mockRestore();
+      origEncFetch.mockRestore();
+      origLocal.mockRestore();
+      origAccess.mockRestore();
+      origEnsureReady.mockRestore();
+    }
+  });
+
+  it('prevents disable() from clobbering a concurrent connect() and keeps explicitlyStoppedOwner until ready', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:explicitstop-race';
+    let resolveStop!: () => void;
+    const stopDeferred = new Promise<void>(resolve => {
+      resolveStop = resolve;
+    });
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
+    const origStop = spyOn(confidentialTransport, 'stopWorker').mockImplementationOnce(() => stopDeferred);
+    const origOpen = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+    const origAccess = spyOn(browserData, 'access').mockResolvedValue({ delegateDid: 'did:key:del' } as any);
+    const origLocal = spyOn(browserData, 'localAccess').mockResolvedValue({} as any);
+    const origEnsureInf = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue(undefined as any);
+    let rejectFirstConnect!: (err: Error) => void;
+    let markConnectStarted!: () => void;
+    const connectStarted = new Promise<void>(resolve => {
+      markConnectStarted = resolve;
+    });
+    const origEnsureSession = spyOn(confidentialTransport, 'ensureSession').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectFirstConnect = reject;
+          markConnectStarted();
+        }),
+    );
+    try {
+      // 1. Start disable() (paused on stopWorker), then start a failing connect() while stopped.
+      const disablePromise = browserBackground.disable();
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      const failingConnect = browserBackground.ensureReady();
+      await connectStarted;
+      // While a connect is pending, pages must NOT report the workspace as stopped.
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+
+      rejectFirstConnect(new Error('connect failed'));
+      await expect(failingConnect).rejects.toThrow(/connect failed/i);
+      // Failed connect() must NOT clear explicitlyStoppedOwner before reaching ready.
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      // 2. Now start a succeeding connect() while the earlier disable() is still awaiting stopWorker.
+      origEnsureSession.mockResolvedValueOnce({ ready: true, modules: ['mod-a'] } as any);
+      await browserBackground.ensureReady();
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+      expect(browserBackground.getSnapshot()).toMatchObject({ owner, phase: 'ready', modules: ['mod-a'] });
+
+      // 3. The older disable() resolves after connect() succeeded — must NOT clobber ready state or re-set stopped.
+      resolveStop();
+      await disablePromise;
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(false);
+      expect(browserBackground.getSnapshot()).toMatchObject({ owner, phase: 'ready', modules: ['mod-a'] });
+    } finally {
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
+      origGetSnap.mockRestore();
+      origStop.mockRestore();
+      origOpen.mockRestore();
+      origAccess.mockRestore();
+      origLocal.mockRestore();
+      origEnsureInf.mockRestore();
+      origEnsureSession.mockRestore();
+    }
+  });
+
+  it('settles unloaded workspace stores and background jobs to WORKSPACE_STOPPED when explicitly stopped', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:explicitstop-stores';
+    const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
+    const origStop = spyOn(confidentialTransport, 'stopWorker').mockResolvedValue(undefined);
+    const origOpen = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+    try {
+      clearOwnerWorkspaceStores(owner);
+      await browserBackground.disable();
+      expect(browserBackground.isExplicitlyStopped(owner)).toBe(true);
+
+      const appsState = await refreshSharedApps(owner);
+      expect(appsState).toMatchObject({
+        ownerDid: owner,
+        loaded: true,
+        errorCode: 'WORKSPACE_STOPPED',
+      });
+      expect(appsState?.error).toContain('Workspace is stopped');
+
+      const settledJob = settleStoppedBackgroundJobs({ jobs: [], loaded: false }, owner, 'job-42');
+      expect(settledJob).toMatchObject({
+        owner,
+        jobId: 'job-42',
+        loaded: true,
+        jobs: [],
+      });
+      expect(settledJob.error).toContain('Workspace is stopped');
+
+      const existingLoaded = { owner, jobId: undefined, jobs: [{ id: 'j1' } as any], loaded: true };
+      expect(settleStoppedBackgroundJobs(existingLoaded, owner)).toBe(existingLoaded);
+    } finally {
+      clearOwnerWorkspaceStores(owner);
+      (browserBackground as any).explicitlyStoppedOwner = undefined;
+      origGetSnap.mockRestore();
+      origStop.mockRestore();
+      origOpen.mockRestore();
+    }
   });
 
   afterAll(() => {

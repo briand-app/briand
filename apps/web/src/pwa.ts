@@ -1,0 +1,231 @@
+import { useCallback, useState, useSyncExternalStore } from 'react';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  readonly userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+type NavigatorWithPwa = Navigator & {
+  standalone?: boolean;
+  setAppBadge?: (count?: number) => Promise<void>;
+  clearAppBadge?: () => Promise<void>;
+};
+
+export function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  if ((navigator as NavigatorWithPwa).standalone === true) return true;
+  return Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
+}
+
+export function isIosSafari(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  const ios = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return ios && !isStandalonePwa();
+}
+
+/**
+ * Requests persistent browser storage so the local Enbox DWN cache and vault state
+ * are not silently evicted under storage pressure. Runs silently in installed PWAs
+ * (or when notifications are already granted) to avoid surprise prompts on desktop.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || typeof navigator.storage?.persist !== 'function') return false;
+  try {
+    if (typeof navigator.storage.persisted === 'function' && (await navigator.storage.persisted())) {
+      return true;
+    }
+    const pushGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    if (!isStandalonePwa() && !pushGranted) return false;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+/** Updates the OS home-screen / dock unread badge count when supported. */
+export function syncAppBadge(count: number): void {
+  if (typeof navigator === 'undefined') return;
+  const nav = navigator as NavigatorWithPwa;
+  const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  try {
+    if (safeCount > 0 && typeof nav.setAppBadge === 'function') {
+      void nav.setAppBadge(safeCount).catch(() => {});
+    } else if (safeCount === 0 && typeof nav.clearAppBadge === 'function') {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  } catch {
+    // Ignore unsupported badge states.
+  }
+}
+
+interface LaunchParamsLike {
+  readonly targetURL?: string;
+}
+
+interface LaunchQueueLike {
+  setConsumer(consumer: (params: LaunchParamsLike) => void): void;
+}
+
+type WindowWithLaunchQueue = Window & {
+  launchQueue?: LaunchQueueLike;
+};
+
+/** Normalizes origin + pathname + search + hash so trailing slashes and bare `#` compare equal. */
+export function normalizeLaunchUrl(url: URL): string {
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const hash = url.hash === '#' ? '' : url.hash;
+  return `${url.origin}${path}${url.search}${hash}`;
+}
+
+export type ExternalLaunchAction =
+  | { kind: 'ignore' }
+  | { kind: 'shortcut'; startNewChat: boolean; startVoice: boolean }
+  | { kind: 'navigate'; relativeUrl: string };
+
+/** Resolves an external launchQueue or service-worker target URL into a deterministic navigation action. */
+export function resolveExternalLaunchAction(
+  target: URL,
+  options: {
+    fromLaunchQueue: boolean;
+    skippedInitialLaunch: boolean;
+    initialNormalizedUrl: string;
+    currentRelative: string;
+  },
+): { skippedInitialLaunch: boolean; action: ExternalLaunchAction } {
+  if (
+    options.fromLaunchQueue &&
+    !options.skippedInitialLaunch &&
+    normalizeLaunchUrl(target) === options.initialNormalizedUrl
+  ) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  const startNewChat = target.searchParams.get('new') === '1';
+  const startVoice = target.searchParams.get('voice') === '1';
+  if (startNewChat || startVoice) {
+    return { skippedInitialLaunch: true, action: { kind: 'shortcut', startNewChat, startVoice } };
+  }
+  // Bare "/" from tapping the home-screen icon in focus-existing mode should
+  // preserve the user's current chat or view rather than resetting navigation.
+  const normalizedPath = target.pathname.replace(/\/+$/, '') || '/';
+  if (normalizedPath === '/' && !target.search && !target.hash) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  const nextRelative = target.pathname + target.search + target.hash;
+  if (nextRelative === options.currentRelative) {
+    return { skippedInitialLaunch: true, action: { kind: 'ignore' } };
+  }
+  return { skippedInitialLaunch: true, action: { kind: 'navigate', relativeUrl: nextRelative } };
+}
+
+/** Reads and removes one-shot PWA shortcut query flags (?new=1, ?voice=1) from the URL. */
+export function consumeLaunchShortcut(): { startNewChat: boolean; startVoice: boolean } {
+  if (typeof window === 'undefined') return { startNewChat: false, startVoice: false };
+  const url = new URL(window.location.href);
+  const startNewChat = url.searchParams.get('new') === '1';
+  const startVoice = url.searchParams.get('voice') === '1';
+  if (startNewChat || startVoice) {
+    url.searchParams.delete('new');
+    url.searchParams.delete('voice');
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+  return { startNewChat, startVoice };
+}
+
+/**
+ * Listens for Launch Handler (focus-existing) target URLs when the user triggers
+ * a PWA Home Screen shortcut while the app window is already open.
+ */
+export function subscribeLaunchQueue(onLaunchUrl: (url: URL) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const queue = (window as WindowWithLaunchQueue).launchQueue;
+  if (!queue || typeof queue.setConsumer !== 'function') return () => {};
+  let active = true;
+  queue.setConsumer(params => {
+    if (!active || typeof params?.targetURL !== 'string' || !params.targetURL) return;
+    try {
+      const parsed = new URL(params.targetURL, window.location.origin);
+      if (parsed.origin === window.location.origin) onLaunchUrl(parsed);
+    } catch {
+      // Ignore malformed launch URLs.
+    }
+  });
+  return () => {
+    active = false;
+  };
+}
+
+let deferredPrompt: BeforeInstallPromptEvent | null = null;
+let installSnapshot = { canPrompt: false, isStandalone: isStandalonePwa() };
+const installListeners = new Set<() => void>();
+let installEventsBound = false;
+
+function publishInstallState() {
+  const next = { canPrompt: Boolean(deferredPrompt), isStandalone: isStandalonePwa() };
+  if (next.canPrompt === installSnapshot.canPrompt && next.isStandalone === installSnapshot.isStandalone) return;
+  installSnapshot = next;
+  for (const listener of installListeners) listener();
+}
+
+function bindInstallEvents() {
+  if (installEventsBound || typeof window === 'undefined') return;
+  installEventsBound = true;
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    deferredPrompt = event as BeforeInstallPromptEvent;
+    publishInstallState();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    publishInstallState();
+    void requestPersistentStorage();
+  });
+  window.matchMedia?.('(display-mode: standalone)').addEventListener?.('change', publishInstallState);
+}
+
+bindInstallEvents();
+
+const subscribeInstall = (listener: () => void) => {
+  bindInstallEvents();
+  installListeners.add(listener);
+  return () => {
+    installListeners.delete(listener);
+  };
+};
+
+export function usePwaInstall() {
+  const state = useSyncExternalStore(
+    subscribeInstall,
+    () => installSnapshot,
+    () => installSnapshot,
+  );
+  const [installing, setInstalling] = useState(false);
+
+  const promptInstall = useCallback(async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
+    const promptEvent = deferredPrompt;
+    if (!promptEvent) return 'unavailable';
+    setInstalling(true);
+    try {
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice;
+      deferredPrompt = null;
+      publishInstallState();
+      if (choice.outcome === 'accepted') void requestPersistentStorage();
+      return choice.outcome;
+    } catch {
+      deferredPrompt = null;
+      publishInstallState();
+      return 'dismissed';
+    } finally {
+      setInstalling(false);
+    }
+  }, []);
+
+  return {
+    canPrompt: state.canPrompt && !state.isStandalone,
+    isStandalone: state.isStandalone,
+    isIosSafari: isIosSafari(),
+    installing,
+    promptInstall,
+  };
+}

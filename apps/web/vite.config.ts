@@ -68,7 +68,8 @@ export default defineConfig({
       filename: 'sw.ts',
       injectRegister: false,
       registerType: 'prompt',
-      // Single source of truth: public/manifest.webmanifest is copied to dist/ and precached via globPatterns.
+      // public/manifest.webmanifest is copied to dist/ (and rewritten in dist-private/ by build-private.mjs)
+      // with Cache-Control: no-cache, so omit it from Workbox precaching to avoid stale revision hashes.
       manifest: false,
       injectManifest: {
         // The browser Enbox SDK intentionally makes the application chunk larger
@@ -79,7 +80,11 @@ export default defineConfig({
           'theme.js',
           isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
           'favicon.svg',
-          'manifest.webmanifest',
+          'icon-192.png',
+          'icon-512.png',
+          'icon-maskable-512.png',
+          'apple-touch-icon.png',
+          'badge-96.png',
         ],
         globIgnores: [
           '**/_worker.js',

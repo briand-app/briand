@@ -1,5 +1,6 @@
 import { prepareBrowser } from '@enbox/browser';
 import { Workbox } from 'workbox-window';
+import { requestPersistentStorage } from './pwa';
 
 export interface ServiceWorkerUpdateState {
   available: boolean;
@@ -89,6 +90,7 @@ export function prepareBrowserStartup(onStage?: (status: string) => void): Promi
     } finally {
       window.removeEventListener('pagehide', pageHidden);
     }
+    void requestPersistentStorage();
     if (result.waiting) publish({ available: true, updating: false });
     // This only discovers updates; activation still requires explicit approval.
     const interval = setInterval(

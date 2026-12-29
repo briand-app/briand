@@ -1,7 +1,14 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
 import { clearInferenceSessionToken } from './api';
-import { gatewayApi, gatewayFetch, setConfidentialEnsureReady, type GatewayApiOptions } from './approval-service';
+import {
+  gatewayApi,
+  gatewayFetch,
+  setConfidentialAutoConnectGuard,
+  setConfidentialEnsureReady,
+  WORKSPACE_STOPPED_MESSAGE,
+  type GatewayApiOptions,
+} from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
@@ -124,8 +131,11 @@ class BrowserBackgroundClient {
   private snapshot: BackgroundConnection = { phase: 'idle', modules: [] };
   private checkedAt = 0;
   private connectGeneration = 0;
+  private explicitlyStoppedOwner?: string;
   private readonly listeners = new Set<() => void>();
   getSnapshot = () => this.snapshot;
+  isExplicitlyStopped = (owner?: string): boolean =>
+    Boolean(owner && this.explicitlyStoppedOwner === owner && this.pending?.owner !== owner);
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
@@ -151,6 +161,7 @@ class BrowserBackgroundClient {
         this.connectGeneration++;
         this.pending = undefined;
         this.checkedAt = 0;
+        this.explicitlyStoppedOwner = undefined;
         this.publish({ owner, phase: 'idle', modules: [] });
       }
     });
@@ -209,11 +220,16 @@ class BrowserBackgroundClient {
       return this.connect(requested, forceSync, access);
     }
     const previous = this.snapshot;
-    const gen = this.connectGeneration;
+    const gen = ++this.connectGeneration;
     const isCancelled = () => this.connectGeneration !== gen;
     const assertActive = () => {
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       if (isCancelled()) throw new Error('Background workspace connection was cancelled.');
+    };
+    const markReady = (modules: string[]) => {
+      if (this.explicitlyStoppedOwner === owner) this.explicitlyStoppedOwner = undefined;
+      this.checkedAt = Date.now();
+      this.publish({ owner, phase: 'ready', modules });
     };
     const promise = (async () => {
       const existingModules = this.snapshot.owner === owner ? this.snapshot.modules : [];
@@ -230,8 +246,7 @@ class BrowserBackgroundClient {
           if (isConfidentialMode()) {
             // In confidential mode, never hit plaintext /background/session, /machine/*, or /access.
             if (!forceSync && !requested.length && confidentialTransport.isSessionOpen(owner)) {
-              this.checkedAt = Date.now();
-              this.publish({ owner, phase: 'ready', modules: existingModules });
+              markReady(existingModules);
               return;
             }
             // First ensure local wallet grants for any requested collections.
@@ -310,8 +325,7 @@ class BrowserBackgroundClient {
             if (requested.some(module => !activeModules.includes(module))) {
               throw new Error('Some requested permissions weren’t approved in your wallet.');
             }
-            this.checkedAt = Date.now();
-            this.publish({ owner, phase: 'ready', modules: activeModules });
+            markReady(activeModules);
             return;
           }
           const ready = await backgroundApi<SessionStatus>('/session');
@@ -328,8 +342,7 @@ class BrowserBackgroundClient {
           ).filter((module): module is string => module !== undefined);
           assertActive();
           if (ready.ready && !missing.length && (!forceSync || requested.length > 0)) {
-            this.checkedAt = Date.now();
-            this.publish({ owner, phase: 'ready', modules: ready.modules });
+            markReady(ready.modules);
             return;
           }
           if (missing.length && !authorizedMissing) {
@@ -364,8 +377,7 @@ class BrowserBackgroundClient {
           assertActive();
           if (missing.some(module => !connected.modules?.includes(module)))
             throw new Error('Some requested permissions weren’t approved in your wallet.');
-          this.checkedAt = Date.now();
-          this.publish({ owner, phase: 'ready', modules: connected.modules ?? [] });
+          markReady(connected.modules ?? []);
           return;
         } catch (error) {
           if (
@@ -405,15 +417,18 @@ class BrowserBackgroundClient {
   async disable(): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) return;
-    this.connectGeneration++;
+    this.explicitlyStoppedOwner = owner;
+    const gen = ++this.connectGeneration;
     if (this.pending?.owner === owner) this.pending = undefined;
     if (isConfidentialMode()) {
       await confidentialTransport.stopWorker(owner);
+      if (this.connectGeneration !== gen || browserData.getSnapshot().did !== owner) return;
       clearCachedWorkspaceUserKey(owner);
     } else {
       await backgroundApi('/session', { method: 'DELETE' });
+      if (this.connectGeneration !== gen || browserData.getSnapshot().did !== owner) return;
     }
-    if (browserData.getSnapshot().did !== owner) return;
+    this.explicitlyStoppedOwner = owner;
     this.checkedAt = 0;
     this.publish({ owner, phase: 'idle', modules: [] });
   }
@@ -436,8 +451,34 @@ class BrowserBackgroundClient {
     return (await backgroundApi<{ jobs: BackgroundJob[] }>('/jobs')).jobs;
   }
 }
+export { WORKSPACE_STOPPED_MESSAGE };
 export const browserBackground = new BrowserBackgroundClient();
 setConfidentialEnsureReady(() => browserBackground.ensureReady());
+setConfidentialAutoConnectGuard(owner => !browserBackground.isExplicitlyStopped(owner));
+
+/** Returns true when confidential mode is explicitly stopped for `owner` with no open session. */
+export function isConfidentialWorkspaceStopped(owner?: string): boolean {
+  return Boolean(
+    owner &&
+      isConfidentialMode() &&
+      browserBackground.isExplicitlyStopped(owner) &&
+      !confidentialTransport.isSessionOpen(owner),
+  );
+}
+
+/** Invokes `onReady` whenever the workspace for `owner` transitions into the `ready` phase. */
+export function subscribeWorkspaceReady(owner: string, onReady: () => void): () => void {
+  const initialSnap = browserBackground.getSnapshot();
+  let prevPhase = initialSnap.owner === owner ? initialSnap.phase : 'idle';
+  return browserBackground.subscribe(() => {
+    const snap = browserBackground.getSnapshot();
+    const nextPhase = snap.owner === owner ? snap.phase : 'idle';
+    if (nextPhase !== prevPhase) {
+      prevPhase = nextPhase;
+      if (nextPhase === 'ready') onReady();
+    }
+  });
+}
 export async function steerJob(
   jobId: string,
   text: string,

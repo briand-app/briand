@@ -1,23 +1,47 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError } from './api';
-import { browserBackground } from './background-client';
+import {
+  browserBackground,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
 import { errorText } from './error-text';
 
+export { WORKSPACE_STOPPED_MESSAGE };
 export type BackgroundWorkState = ReturnType<typeof useBackgroundJobs>;
+
+export interface BackgroundJobsSnapshot {
+  owner?: string;
+  jobId?: string;
+  jobs: BackgroundJob[];
+  error?: string;
+  loaded: boolean;
+}
+
+/** Settles an unloaded job query to a clear stopped state without clobbering already-loaded jobs. */
+export function settleStoppedBackgroundJobs(
+  previous: BackgroundJobsSnapshot,
+  ownerDid: string,
+  jobId?: string,
+): BackgroundJobsSnapshot {
+  if (previous.owner === ownerDid && previous.jobId === jobId && previous.loaded) return previous;
+  return {
+    owner: ownerDid,
+    jobId,
+    jobs: [],
+    error: WORKSPACE_STOPPED_MESSAGE,
+    loaded: true,
+  };
+}
 
 /** Recent background jobs (or one job when `jobId` is given). Read once, then kept current
  * by the jobs the change stream pushes (see `change-stream.ts`); read again only when the
  * stream could not say what changed. */
 export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: string) {
-  const [state, setState] = useState<{
-    owner?: string;
-    jobId?: string;
-    jobs: BackgroundJob[];
-    error?: string;
-    loaded: boolean;
-  }>({ jobs: [], loaded: false });
+  const [state, setState] = useState<BackgroundJobsSnapshot>({ jobs: [], loaded: false });
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision(value => value + 1), []);
   useEffect(() => {
@@ -32,6 +56,10 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
         return;
       }
       if (!active) return;
+      if (isConfidentialWorkspaceStopped(ownerDid)) {
+        setState(previous => settleStoppedBackgroundJobs(previous, ownerDid, jobId));
+        return;
+      }
       running = true;
       try {
         const jobs = jobId ? [await browserBackground.job(jobId)] : await browserBackground.jobs();
@@ -86,9 +114,11 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
         return job ? { ...previous, jobs: mergeJobs(previous.jobs, [job], 1), loaded: true } : previous;
       });
     });
+    const unwatchBg = subscribeWorkspaceReady(ownerDid, () => void refresh());
     return () => {
       active = false;
       unwatch();
+      unwatchBg();
     };
   }, [ownerDid, enabled, jobId, revision]);
   const matches = state.owner === ownerDid && state.jobId === jobId && enabled;

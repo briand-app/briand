@@ -3,6 +3,7 @@ import { activatePolyfills, clearDrlCache } from '@enbox/browser';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
 import { savePendingShare } from './share-target';
+import { resolveNotificationClickMode, resolveNotificationClickUrl } from './sw-navigation';
 
 declare let self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Array<{ url: string; revision: string | null }> };
 
@@ -78,75 +79,92 @@ const isConfidentialSw =
   import.meta.env.VITE_CONFIDENTIAL_MODE === 'true' ||
   CONFIDENTIAL_SW_HOST_RE.test(self.location.hostname);
 
+function setSwAppBadge(): Promise<void> {
+  const nav = self.navigator as Navigator & { setAppBadge?: (count?: number) => Promise<void> };
+  if (typeof nav.setAppBadge !== 'function') return Promise.resolve();
+  return nav.setAppBadge().catch(() => {});
+}
+
 self.addEventListener('push', event => {
   // In confidential mode, never render raw server-pushed payload content:
   // only display a generic wake ping so notifications carry zero private metadata.
-  if (isConfidentialSw) {
-    event.waitUntil(
-      self.registration.showNotification('Private Briand', {
-        body: 'Open Private Briand to check your update.',
-        tag: 'briand-private-wake',
-        icon: '/apple-touch-icon.png',
-        badge: '/favicon.svg',
-        data: { url: '/?view=activity' },
-      }),
-    );
-    return;
-  }
-  let title = 'Briand';
-  let body = 'Open Briand to view this update.';
+  let title = isConfidentialSw ? 'Private Briand' : 'Briand';
+  let body = isConfidentialSw ? 'Open Private Briand to check your update.' : 'Open Briand to view this update.';
   let url = '/?view=activity';
-  let tag = 'briand-update';
-  try {
-    const data = event.data?.json() as { title?: unknown; body?: unknown; url?: unknown; tag?: unknown } | undefined;
-    if (typeof data?.title === 'string' && data.title.trim()) title = data.title.trim().slice(0, 80);
-    if (typeof data?.body === 'string' && data.body.trim()) body = data.body.trim().slice(0, 180);
-    if (typeof data?.url === 'string' && data.url.trim()) {
-      const parsed = new URL(data.url, self.location.origin);
-      if (parsed.origin === self.location.origin) url = parsed.toString();
+  let tag = isConfidentialSw ? 'briand-private-wake' : 'briand-update';
+  if (!isConfidentialSw) {
+    try {
+      const data = event.data?.json() as { title?: unknown; body?: unknown; url?: unknown; tag?: unknown } | undefined;
+      if (typeof data?.title === 'string' && data.title.trim()) title = data.title.trim().slice(0, 80);
+      if (typeof data?.body === 'string' && data.body.trim()) body = data.body.trim().slice(0, 180);
+      if (typeof data?.url === 'string' && data.url.trim()) {
+        const parsed = new URL(data.url, self.location.origin);
+        if (parsed.origin === self.location.origin) url = parsed.toString();
+      }
+      if (typeof data?.tag === 'string' && data.tag.trim()) tag = data.tag.trim().slice(0, 80);
+    } catch {
+      const rawText = event.data?.text();
+      if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
     }
-    if (typeof data?.tag === 'string' && data.tag.trim()) tag = data.tag.trim().slice(0, 80);
-  } catch {
-    const rawText = event.data?.text();
-    if (rawText && rawText.trim()) body = rawText.trim().slice(0, 180);
   }
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      tag,
-      icon: '/apple-touch-icon.png',
-      badge: '/favicon.svg',
-      data: { url },
-    }),
+    Promise.all([
+      setSwAppBadge(),
+      self.registration.showNotification(title, {
+        body,
+        tag,
+        icon: '/icon-192.png',
+        badge: '/badge-96.png',
+        data: { url },
+      }),
+    ]),
   );
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const rawUrl = typeof event.notification.data?.url === 'string' ? event.notification.data.url : '/?view=activity';
-  let targetUrl = `${self.location.origin}/?view=activity`;
-  try {
-    const parsed = new URL(rawUrl, self.location.origin);
-    if (parsed.origin === self.location.origin) targetUrl = parsed.toString();
-  } catch {
-    // Fall back to Inbox.
-  }
+  const targetUrl = resolveNotificationClickUrl(event.notification.data?.url, self.location.origin);
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
-      for (const client of clientList) {
-        if (new URL(client.url).origin === self.location.origin) {
+    (async () => {
+      const focusClient = async (client: WindowClient, allowPostMessage: boolean): Promise<boolean> => {
+        if (new URL(client.url).origin !== self.location.origin) return false;
+        const mode = resolveNotificationClickMode({
+          isConfidential: isConfidentialSw,
+          clientSupportsNavigate: 'navigate' in client,
+        });
+        if (mode === 'postMessage' && !allowPostMessage) return false;
+        try {
           await client.focus();
-          if ('navigate' in client) {
-            try {
-              await client.navigate(targetUrl);
-            } catch {
-              /* Ignore cross-state navigation errors. */
-            }
+        } catch {
+          return false;
+        }
+        if (mode === 'postMessage') {
+          // Navigate in-place so tapping a wake notification keeps the live attested enclave session open.
+          client.postMessage({ type: 'briand:navigate', url: targetUrl });
+        } else if (mode === 'navigate') {
+          try {
+            await client.navigate(targetUrl);
+          } catch {
+            /* Ignore cross-state navigation errors. */
           }
-          return;
+        }
+        return true;
+      };
+
+      const controlled = await self.clients.matchAll({ type: 'window', includeUncontrolled: false });
+      const triedIds = new Set<string>();
+      for (const client of controlled) {
+        triedIds.add(client.id);
+        if (await focusClient(client, true)) return;
+      }
+      if (!isConfidentialSw) {
+        const allClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of allClients) {
+          if (triedIds.has(client.id)) continue;
+          if (await focusClient(client, false)) return;
         }
       }
       return self.clients.openWindow(targetUrl);
-    }),
+    })(),
   );
 });
