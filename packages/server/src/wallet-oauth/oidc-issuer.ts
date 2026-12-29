@@ -468,9 +468,11 @@ export class OAuthIssuer {
     const transactions = this.db
       .prepare('SELECT status, COUNT(*) AS count FROM wallet_transactions GROUP BY status')
       .all() as Array<{ status: string; count: number }>;
+    const paused = new Set(clients.filter(client => client.paused).map(client => client.id));
     const entries = owner
       ? this.connectController.listConnectorsForOwner(owner).map(e => ({
           id: e.entryId,
+          paused: paused.has(e.clientId),
           name: e.displayName,
           origin: e.verifiedOrigin ?? null,
           generation: e.grantGeneration,

@@ -484,7 +484,9 @@ test('Persistent sealed Ed25519 JWKS survives SQLite restart & RFC 7009 /oauth/r
     assert.equal(summary.clients.find(c => c.id === clientId)?.active, 1);
     assert.equal(summary.entries.length, 1);
     assert.ok(!JSON.stringify(summary).includes(flow.access_token!));
+    assert.equal(summary.entries[0].paused, false);
     assert.ok(srv.issuer.setClientPaused(clientId, true));
+    assert.equal(srv.issuer.connectorSummary(wallet.ownerDid).entries[0].paused, true);
     await assert.rejects(() => srv.issuer.verifyAccessToken(flow.access_token!), /paused/);
     assert.ok(srv.issuer.setClientPaused(clientId, false));
 

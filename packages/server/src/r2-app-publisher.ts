@@ -390,6 +390,9 @@ export class R2AppPublisher implements AppPublisher {
       )
       .run(key, ownerDid, artifact.appId, artifact.versionId, artifact.digest, slug, generation, nowIso);
 
+    // Persist the reservation before an upload can become public. A lost host reply
+    // must leave a recoverable entry even if the gateway subsequently restarts.
+    await this.options.onStateFlush?.();
     const publishedAt = new Date().toISOString();
     const res = await this.fetchImpl(`${this.hostApiUrl}/releases/${encodeURIComponent(slug)}`, {
       method: 'PUT',
@@ -471,15 +474,14 @@ export class R2AppPublisher implements AppPublisher {
   directory(owner?: string) {
     const filter = owner ? ' AND owner_did=?' : '';
     const args = owner ? [owner] : [];
-    // A failed host DELETE leaves publication rows behind the durable deletion fence.
-    // Keep these visible until cleanup succeeds, even across a gateway restart.
+    // The latest reservation fences operator actions, including unconfirmed uploads.
+    // Publication rows stay until the host confirms removal.
     const apps = this.db
-      .prepare(`SELECT owner_did AS accountId,app_id AS appId,slug,
-      MAX(active_generation, deleted_generation) AS generation, active_generation = 0 AS pending,
+      .prepare(`SELECT owner_did AS accountId,app_id AS appId,slug,generation,
+      active_generation AS activeGeneration, deleted_generation AS deletedGeneration,
       active_version_id AS version,updated_at AS updatedAt FROM app_generations g
       WHERE slug IS NOT NULL AND (active_generation > deleted_generation OR
-        (active_generation = 0 AND deleted_generation > 0 AND deleted_generation = g.generation
-          AND EXISTS (SELECT 1 FROM app_publications p WHERE p.owner_did=g.owner_did AND p.app_id=g.app_id)))
+        EXISTS (SELECT 1 FROM app_publications p WHERE p.owner_did=g.owner_did AND p.app_id=g.app_id))
       ${filter} ORDER BY updated_at DESC`)
       .all(...args) as Array<{
       accountId: string;
@@ -487,12 +489,14 @@ export class R2AppPublisher implements AppPublisher {
       slug: string;
       generation: number;
       version: string;
-      pending: number;
+      activeGeneration: number;
+      deletedGeneration: number;
       updatedAt: string;
     }>;
-    return apps.map(({ pending, ...row }) => ({
+    return apps.map(({ deletedGeneration, ...row }) => ({
       ...row,
-      pendingRemoval: Boolean(pending),
+      pendingRemoval: deletedGeneration > 0 && row.generation === deletedGeneration,
+      pendingUpload: row.generation > Math.max(row.activeGeneration, deletedGeneration),
       url: 'https://' + row.slug + '.' + this.publicDomain,
     }));
   }
@@ -512,11 +516,7 @@ export class R2AppPublisher implements AppPublisher {
   async unpublish(ownerDid: string, appId: string, signal?: AbortSignal, expectedGeneration?: number): Promise<void> {
     await this.withApp(ownerDid, appId, async () => {
       const genState = this.getGenerationState(ownerDid, appId);
-      if (
-        expectedGeneration !== undefined &&
-        (genState?.generation !== expectedGeneration ||
-          (genState.active_generation !== expectedGeneration && genState.deleted_generation !== expectedGeneration))
-      ) {
+      if (expectedGeneration !== undefined && genState?.generation !== expectedGeneration) {
         throw new Error('Deployment changed');
       }
       const slug = genState?.slug && isValidAppSlug(genState.slug) ? genState.slug : undefined;

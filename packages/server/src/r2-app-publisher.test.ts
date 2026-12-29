@@ -215,11 +215,11 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     assert.equal(uploaded.files.find((f: { path: string }) => f.path === 'icon.svg')?.contentType, 'image/svg+xml');
     assert.match(uploaded.headersText, /Referrer-Policy:\s*strict-origin/);
     assert.ok(dirtyCount >= 1);
-    assert.equal(flushCount, 1);
+    assert.equal(flushCount, 2);
 
     // Idempotent replay returns exact receipt without extra upload; different artifact with same requestId rejects.
     assert.deepEqual(await publisher.publish('did:dht:alice', v1, 'req-1'), pub1);
-    assert.equal(flushCount, 1);
+    assert.equal(flushCount, 2);
 
     const v2 = makeArtifact('app-alpha123456', 2);
     await assert.rejects(
@@ -230,7 +230,7 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     // Republishing v2 with a new requestId reuses the exact same two-word slug.
     const pub2 = await publisher.publish('did:dht:alice', v2, 'req-2');
     assert.equal(pub2.url, pub1.url);
-    assert.equal(flushCount, 2);
+    assert.equal(flushCount, 4);
 
     assert.equal(publisher.directory('did:dht:bob').length, 0);
     assert.equal(publisher.directory()[0].slug, slug);
@@ -241,7 +241,7 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
     // Unpublish persists deleted_generation fence before DELETE and deletes local slug assignment (2 flushes).
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
     assert.equal(host.releases.has(slug), false);
-    assert.equal(flushCount, 4);
+    assert.equal(flushCount, 6);
 
     // Unpublishing again is a clean no-op.
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
@@ -369,5 +369,58 @@ test('a failed operator unpublish remains discoverable across restart and retrie
   } finally {
     publisher.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unconfirmed releases survive restart and can be removed after a failed upgrade or lost PUT response', async () => {
+  for (const lostReply of [false, true]) {
+    const dir = await mkdtemp(join(tmpdir(), 'pub-uncertain-'));
+    const path = join(dir, 'apps.sqlite');
+    const host = createFakeR2Host();
+    const owner = 'did:dht:alice';
+    const id = 'app-alpha123456';
+    let interrupt = false;
+    const request: typeof fetch = async (url, init) => {
+      if (interrupt && init?.method === 'PUT') {
+        if (lostReply) await host.fetchMock(url, init);
+        throw new Error('Interrupted');
+      }
+      return host.fetchMock(url, init);
+    };
+    let publisher = makePublisher(path, request);
+    try {
+      if (!lostReply) await publisher.publish(owner, makeArtifact(id, 1), 'initial');
+      interrupt = true;
+      await assert.rejects(publisher.publish(owner, makeArtifact(id, 2), 'lost'), /Interrupted/);
+      publisher.close();
+      publisher = makePublisher(path, request);
+      const entry = publisher.directory(owner)[0];
+      assert.equal(entry.pendingUpload, true);
+      assert.equal(entry.pendingRemoval, false);
+      assert.equal(entry.activeGeneration, lostReply ? 0 : 1);
+      assert.equal(entry.generation, lostReply ? 1 : 2);
+      assert.equal(host.releases.get(entry.slug).state, 'active');
+      if (!lostReply) await assert.rejects(publisher.unpublish(owner, id, undefined, 1), /Deployment changed/);
+      await publisher.unpublish(owner, id, undefined, entry.generation);
+      assert.equal(host.releases.size, 0);
+      assert.equal(publisher.directory().length, 0);
+    } finally {
+      publisher.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+test('a publication cannot reach the host before its reservation is durable', async () => {
+  const host = createFakeR2Host();
+  const publisher = makePublisher(':memory:', host.fetchMock, {
+    onStateFlush: async () => {
+      throw new Error('offline');
+    },
+  });
+  try {
+    await assert.rejects(publisher.publish('did:dht:alice', makeArtifact(), 'k'), /offline/);
+    assert.equal(host.putCalls, 0);
+  } finally {
+    publisher.close();
   }
 });
