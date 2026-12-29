@@ -903,6 +903,12 @@ test('briand-sandbox-daemon mounts /etc/fonts read-only for pdftoppm when presen
       assert.ok(fontsMount, 'pdftoppm OCI config must mount /etc/fonts when present');
       assert.ok(fontsMount.options.includes('ro'));
     }
+    if (existsSync('/var/cache/fontconfig')) {
+      const cacheMount = oci.mounts.find((m: { destination: string }) => m.destination === '/var/cache/fontconfig');
+      assert.ok(cacheMount, 'pdftoppm OCI config must mount /var/cache/fontconfig RO when present');
+      assert.ok(cacheMount.options.includes('ro'));
+    }
+    assert.ok((oci.process as { env?: string[] }).env?.includes('XDG_CACHE_HOME=/tmp'));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

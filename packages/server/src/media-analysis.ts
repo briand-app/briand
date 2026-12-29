@@ -364,7 +364,15 @@ export async function renderPdfPagesInSandbox(
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_ABORTED') {
         throw new AttachmentAnalysisError('cancelled');
       }
-      // All sandbox supervisor/mount/prepare/execution failures are infrastructure unavailability,
+      if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
+        throw new AttachmentAnalysisError(
+          'unsupported-media',
+          zeroUsage(),
+          400,
+          'This PDF took too long to render — try a smaller or simpler document.',
+        );
+      }
+      // All other sandbox supervisor/mount/prepare/execution failures are infrastructure unavailability,
       // never a user-side unsupported-media document error.
       throw new AttachmentAnalysisError(
         'unavailable',
@@ -526,7 +534,12 @@ export class TinfoilEhbpAttachmentAnalyzer {
         });
         signal.throwIfAborted();
         if (!rendered.pages.length) {
-          throw new AttachmentAnalysisError('unsupported-media', usage, 400);
+          throw new AttachmentAnalysisError(
+            'unsupported-media',
+            usage,
+            400,
+            'No readable pages were found in this PDF.',
+          );
         }
         mediaParts = rendered.pages.map(page => ({
           type: 'image_url',
@@ -610,7 +623,10 @@ export class TinfoilEhbpAttachmentAnalyzer {
     } catch (error) {
       if (error instanceof EntitlementError) throw error;
       if (error instanceof AttachmentAnalysisError) {
-        throw new AttachmentAnalysisError(error.code, usage, error.status);
+        if (error.code === 'cancelled' && !userSignal.aborted) {
+          throw new AttachmentAnalysisError('unavailable', usage, 503, 'PDF inspection timed out. Please try again.');
+        }
+        throw new AttachmentAnalysisError(error.code, usage, error.status, error.message);
       }
       throw new AttachmentAnalysisError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
     }

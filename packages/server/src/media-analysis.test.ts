@@ -551,7 +551,69 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   });
   await assert.rejects(
     () => emptyAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
-    err => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /No readable pages were found in this PDF/.test(err.message),
   );
   assert.equal(visionCalled, false);
+
+  // Custom PDF error messages from pdfRenderer are preserved through analyze(), and internal
+  // timeouts map to unavailable (503) instead of user cancellation.
+  const customErrAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport,
+    safety: check(),
+    pdfRenderer: async () => {
+      throw new AttachmentAnalysisError(
+        'unsupported-media',
+        { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        400,
+        'Could not read this PDF — it may be password-protected, encrypted, or damaged.',
+      );
+    },
+  });
+  await assert.rejects(
+    () => customErrAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /password-protected/.test(err.message),
+  );
+
+  const timeoutAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport,
+    safety: check(),
+    timeoutMs: 20,
+    pdfRenderer: async (_pdf, opts) => {
+      await new Promise<void>((_, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new AttachmentAnalysisError('cancelled')), { once: true });
+      });
+      return { pages: [], truncated: false };
+    },
+  });
+  await assert.rejects(
+    () => timeoutAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unavailable' &&
+      err.status === 503 &&
+      /timed out/i.test(err.message),
+  );
+
+  // pdftoppm SANDBOX_TIMEOUT maps to 400 unsupported-media so pathological PDFs don't fail the whole turn.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async () => {
+          throw new WorkerSandboxSecurityError('timed out', 'SANDBOX_TIMEOUT', 408);
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /took too long/i.test(err.message),
+  );
 });

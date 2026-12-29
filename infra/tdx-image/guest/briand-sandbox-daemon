@@ -377,14 +377,17 @@ function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
     { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
     { destination: '/work', type: 'bind', source: workSource, options: ['rbind', 'nosuid', 'nodev', 'noexec'] },
   ];
-  if (req.profile === 'pdftoppm' && fs.existsSync('/etc/fonts')) {
-    fs.mkdirSync(path.join(rootfsDir, 'etc', 'fonts'), { recursive: true, mode: 0o755 });
-    mounts.push({
-      destination: '/etc/fonts',
-      type: 'bind',
-      source: '/etc/fonts',
-      options: ['rbind', 'ro', 'nosuid', 'nodev'],
-    });
+  if (req.profile === 'pdftoppm') {
+    for (const fontDir of ['/etc/fonts', '/var/cache/fontconfig']) {
+      if (!fs.existsSync(fontDir)) continue;
+      fs.mkdirSync(path.join(rootfsDir, fontDir.slice(1)), { recursive: true, mode: 0o755 });
+      mounts.push({
+        destination: fontDir,
+        type: 'bind',
+        source: fontDir,
+        options: ['rbind', 'ro', 'nosuid', 'nodev'],
+      });
+    }
   }
   for (const hostDir of DEFAULT_HOST_RO_DIRS) {
     if (!fs.existsSync(hostDir)) continue;
@@ -427,7 +430,7 @@ function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
       terminal: false,
       user: { uid: SANDBOX_UID, gid: SANDBOX_GID },
       args: req.command,
-      env: ['HOME=/work', 'TMPDIR=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
+      env: ['HOME=/work', 'TMPDIR=/tmp', 'XDG_CACHE_HOME=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
       cwd: '/work',
       noNewPrivileges: true,
       capabilities: { bounding: [], effective: [], inheritable: [], permitted: [], ambient: [] },

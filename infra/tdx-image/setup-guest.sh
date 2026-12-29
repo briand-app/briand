@@ -188,6 +188,7 @@ OnFailure=poweroff.target
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/fontconfig && chmod 0755 /var/cache/fontconfig && /usr/bin/fc-cache -s'
 ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && exit 0; sleep 0.1; done; exit 1'
 Restart=no
@@ -196,7 +197,7 @@ Delegate=yes
 PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/run /var/lib/briand /tmp /sys/fs/cgroup
+ReadWritePaths=/run /var/lib/briand /tmp /var/cache /sys/fs/cgroup
 LimitCORE=0
 Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
 Environment=BRIAND_RUNSC_PATH=/usr/bin/runsc
