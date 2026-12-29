@@ -1,15 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   AttachmentAnalyzer,
   AttachmentAnalysisError,
   DEFAULT_MEDIA_MODEL,
   MAX_MEDIA_BYTES,
+  renderPdfPagesInSandbox,
+  TinfoilEhbpAttachmentAnalyzer,
   type AttachmentAnalysisInput,
 } from './media-analysis.js';
 import { SafetyClassifierError, type SafetyCheck, type SafetyChecker } from './safety-classifier.js';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter, withUsageScope } from './usage-meter.js';
+import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const guardUsage = { promptTokens: 1, completionTokens: 1, totalTokens: 2, cost: 0.001 };
 const check = (): SafetyChecker => ({
@@ -333,4 +339,348 @@ test('media inference accounting records token details while omitting filenames,
     await meter.close();
     ledger.close();
   }
+});
+
+test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, detects truncation, blocks symlinks, and cleans up', async () => {
+  const capturedDirs: string[] = [];
+  let capturedCmd: readonly string[] = [];
+  let capturedProfile = '';
+
+  const rendered = await renderPdfPagesInSandbox(media['application/pdf'], {
+    signal: signal(),
+    maxPages: 10,
+    sandboxExecutor: async (workDir, cmd, opts) => {
+      capturedDirs.push(workDir);
+      capturedCmd = cmd;
+      capturedProfile = opts.profile;
+      for (let i = 1; i <= 11; i++) {
+        await writeFile(join(workDir, `page-${i}.jpg`), Buffer.from(`JPEG_PAGE_${i}`));
+      }
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+  });
+
+  assert.equal(capturedProfile, 'pdftoppm');
+  assert.ok(capturedCmd.includes('-jpeg'));
+  assert.ok(capturedCmd.includes('-l'));
+  assert.equal(capturedCmd[capturedCmd.indexOf('-l') + 1], '11');
+  assert.equal(rendered.truncated, true);
+  assert.equal(rendered.pages.length, 10);
+  assert.equal(rendered.pages[0]!.toString('utf8'), 'JPEG_PAGE_1');
+  assert.equal(rendered.pages[9]!.toString('utf8'), 'JPEG_PAGE_10');
+  assert.equal(existsSync(capturedDirs[0]!), false);
+
+  // Symlinked output page is rejected fail-closed as unsupported-media.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(media['application/pdf'], {
+        signal: signal(),
+        maxPages: 2,
+        sandboxExecutor: async (workDir, cmd, opts) => {
+          await symlink('/etc/passwd', join(workDir, 'page-1.jpg'));
+          return {
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          };
+        },
+      }),
+    err => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
+  );
+
+  // Non-zero pdftoppm exit -> unsupported-media with clear PDF message; sandbox infra failures -> 503 unavailable; abort -> cancelled.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(media['application/pdf'], {
+        signal: signal(),
+        sandboxExecutor: async (workDir, cmd, opts) => ({
+          command: [...cmd],
+          cwd: workDir,
+          exitCode: 1,
+          stdout: '',
+          stderr: 'encrypted PDF',
+          durationMs: 1,
+          isolationMode: 'gvisor-runsc',
+          profile: opts.profile,
+        }),
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /password-protected|encrypted|damaged/i.test(err.message),
+  );
+  for (const infraCode of [
+    'SANDBOX_ISOLATION_UNAVAILABLE',
+    'SANDBOX_MOUNT_FAILED',
+    'SANDBOX_PREPARE_FAILED',
+    'SANDBOX_EXEC_ERROR',
+  ]) {
+    await assert.rejects(
+      () =>
+        renderPdfPagesInSandbox(media['application/pdf'], {
+          signal: signal(),
+          sandboxExecutor: async () => {
+            throw new WorkerSandboxSecurityError('infra failure', infraCode, 503);
+          },
+        }),
+      err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
+    );
+  }
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(media['application/pdf'], {
+        signal: signal(),
+        sandboxExecutor: async () => {
+          throw new WorkerSandboxSecurityError('aborted', 'SANDBOX_ABORTED', 499);
+        },
+      }),
+    err => err instanceof AttachmentAnalysisError && err.code === 'cancelled',
+  );
+
+  // Oversized single page reports clear page-size error message.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(media['application/pdf'], {
+        signal: signal(),
+        maxPageBytes: 1024,
+        sandboxExecutor: async (workDir, cmd, opts) => {
+          await writeFile(join(workDir, 'page-1.jpg'), Buffer.alloc(2048, 0xcc));
+          return {
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          };
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /exceeded the maximum preview size/i.test(err.message),
+  );
+
+  // Total byte cap truncates cleanly when subsequent pages exceed budget.
+  const capped = await renderPdfPagesInSandbox(media['application/pdf'], {
+    signal: signal(),
+    maxPages: 4,
+    maxPageBytes: 2048,
+    maxTotalBytes: 2500,
+    sandboxExecutor: async (workDir, cmd, opts) => {
+      await writeFile(join(workDir, 'page-1.jpg'), Buffer.alloc(1500, 0xaa));
+      await writeFile(join(workDir, 'page-2.jpg'), Buffer.alloc(1500, 0xbb));
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+  });
+  assert.equal(capped.pages.length, 1);
+  assert.equal(capped.truncated, true);
+});
+
+test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs without file-parser plugin and blocks zero-page PDFs', async () => {
+  let sentBody: any;
+  const mockTransport = {
+    models: { vision: 'gemma4-31b' },
+    postJson: async (_path: string, body: unknown) => {
+      sentBody = body;
+      return response({
+        allowed: true,
+        categories: [],
+        text: 'Invoice #42 total $19.00',
+        coverage: 'Pages 1-2 visible.',
+      });
+    },
+  } as any;
+
+  const analyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport,
+    safety: check(),
+    maxPdfPages: 4,
+    pdfRenderer: async () => ({
+      pages: [Buffer.from([0xff, 0xd8, 0x01]), Buffer.from([0xff, 0xd8, 0x02])],
+      truncated: false,
+    }),
+  });
+  const res = await analyzer.analyze(input('application/pdf'), { signal: signal() });
+  assert.equal(res.status, 'ready');
+  assert.equal(res.text, 'Invoice #42 total $19.00');
+  assert.match(res.coverage, /Rendered 2 PDF pages locally inside the sandbox\./);
+  assert.equal(sentBody.plugins, undefined);
+  assert.equal(sentBody.messages[1].content.length, 3);
+  assert.equal(sentBody.messages[1].content[1].type, 'image_url');
+  assert.match(sentBody.messages[1].content[1].image_url.url, /^data:image\/jpeg;base64,/);
+  assert.equal(sentBody.messages[1].content[2].type, 'image_url');
+
+  // Zero rendered pages fails closed before hitting Tinfoil.
+  let visionCalled = false;
+  const emptyAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: {
+      models: { vision: 'gemma4-31b' },
+      postJson: async () => {
+        visionCalled = true;
+        return response();
+      },
+    } as any,
+    safety: check(),
+    pdfRenderer: async () => ({ pages: [], truncated: false }),
+  });
+  await assert.rejects(
+    () => emptyAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      /No readable pages were found in this PDF/.test(err.message),
+  );
+  assert.equal(visionCalled, false);
+
+  // Custom PDF error messages from pdfRenderer are preserved through analyze(), and internal
+  // timeouts map to unavailable (503) instead of user cancellation.
+  const customErrAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport,
+    safety: check(),
+    pdfRenderer: async () => {
+      throw new AttachmentAnalysisError(
+        'unsupported-media',
+        { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        400,
+        'Could not read this PDF — it may be password-protected, encrypted, or damaged.',
+      );
+    },
+  });
+  await assert.rejects(
+    () => customErrAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /password-protected/.test(err.message),
+  );
+
+  const timeoutAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport,
+    safety: check(),
+    timeoutMs: 20,
+    pdfRenderer: async (_pdf, opts) => {
+      await new Promise<void>((_, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new AttachmentAnalysisError('cancelled')), { once: true });
+      });
+      return { pages: [], truncated: false };
+    },
+  });
+  await assert.rejects(
+    () => timeoutAnalyzer.analyze(input('application/pdf'), { signal: signal() }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unavailable' &&
+      err.status === 503 &&
+      /timed out/i.test(err.message),
+  );
+
+  // pdftoppm SANDBOX_TIMEOUT maps to 400 unsupported-media so pathological PDFs don't fail the whole turn.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async () => {
+          throw new WorkerSandboxSecurityError('timed out', 'SANDBOX_TIMEOUT', 408);
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /took too long/i.test(err.message),
+  );
+
+  // RLIMIT_FSIZE (SIGXFSZ, exit code 153) keeps complete earlier pages and drops the truncated final page.
+  const partial153 = await renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+    signal: signal(),
+    maxPages: 4,
+    sandboxExecutor: async (workDir, cmd, opts) => {
+      await writeFile(join(workDir, 'page-1.jpg'), Buffer.from([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]));
+      await writeFile(join(workDir, 'page-2.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04])); // truncated without EOI
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 153,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+  });
+  assert.equal(partial153.pages.length, 1);
+  assert.equal(partial153.truncated, true);
+
+  // Exit 153 on page 1 reports "page exceeded maximum preview size", never "password-protected/damaged".
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async (workDir, cmd, opts) => {
+          await writeFile(join(workDir, 'page-1.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04]));
+          return {
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 153,
+            stdout: '',
+            stderr: '',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          };
+        },
+      }),
+    err =>
+      err instanceof AttachmentAnalysisError &&
+      err.code === 'unsupported-media' &&
+      err.status === 400 &&
+      /exceeded the maximum preview size/i.test(err.message),
+  );
+
+  // Launcher/missing-binary exit 127 maps to 503 unavailable instead of corrupt PDF.
+  await assert.rejects(
+    () =>
+      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+        signal: signal(),
+        sandboxExecutor: async (workDir, cmd, opts) => ({
+          command: [...cmd],
+          cwd: workDir,
+          exitCode: 127,
+          stdout: '',
+          stderr: 'not found',
+          durationMs: 1,
+          isolationMode: 'gvisor-runsc',
+          profile: opts.profile,
+        }),
+      }),
+    err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
+  );
 });

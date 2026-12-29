@@ -32,7 +32,7 @@ import {
   type SafetyStage,
 } from './safety-classifier.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
-import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
+import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer, renderPdfPagesInSandbox } from './media-analysis.js';
 import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
 import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
@@ -548,14 +548,71 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
       assert.equal(imgRes.status, 'ready');
       assert.equal(imgRes.text, `Observed ${CANARY_SECRET}`);
 
-      // PDF rejected without hosted file-parser plugin
+      // Corrupt/unrenderable PDF fails with unsupported-media without invoking hosted file-parser plugin
+      const corruptPdfAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+        transport,
+        safety: {
+          check: async () => ({
+            allowed: true,
+            categories: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'guard',
+            version: SAFETY_POLICY_VERSION,
+            durationMs: 1,
+          }),
+        },
+        pdfRenderer: (pdfBytes, opts) =>
+          renderPdfPagesInSandbox(pdfBytes, {
+            ...opts,
+            sandboxExecutor: async (workDir, cmd, execOpts) => ({
+              command: [...cmd],
+              cwd: workDir,
+              exitCode: 1,
+              stdout: '',
+              stderr: "Syntax Error: Couldn't read xref table",
+              durationMs: 1,
+              isolationMode: 'gvisor-runsc',
+              profile: execOpts.profile,
+            }),
+          }),
+      });
       await assert.rejects(
         () =>
-          analyzer.analyze(
+          corruptPdfAnalyzer.analyze(
             { filename: 'doc.pdf', mimeType: 'application/pdf', data: makePdfBase64(), question: 'Read it.' },
             { signal: new AbortController().signal },
           ),
         (err: unknown) => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
+      );
+
+      // Valid PDF rendered locally via sandboxed pdftoppm sends page JPEGs over EHBP with zero file-parser plugins
+      const pdfAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+        transport,
+        maxPdfPages: 2,
+        safety: {
+          check: async () => ({
+            allowed: true,
+            categories: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'guard',
+            version: SAFETY_POLICY_VERSION,
+            durationMs: 1,
+          }),
+        },
+        pdfRenderer: async () => ({
+          pages: [Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from([0xff, 0xd8, 0xff, 0xd9])],
+          truncated: true,
+        }),
+      });
+      const pdfRes = await pdfAnalyzer.analyze(
+        { filename: 'statement.pdf', mimeType: 'application/pdf', data: makePdfBase64(), question: 'Summarize it.' },
+        { signal: new AbortController().signal },
+      );
+      assert.equal(pdfRes.status, 'ready');
+      assert.equal(pdfRes.text, `Observed ${CANARY_SECRET}`);
+      assert.match(
+        pdfRes.coverage,
+        /Rendered 2 PDF pages locally inside the sandbox \(truncated after first 2 pages\)/,
       );
 
       // Speech transcription (STT)
