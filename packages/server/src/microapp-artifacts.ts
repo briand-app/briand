@@ -464,7 +464,8 @@ export class MicroAppArtifactStore {
           (!needsVerification ||
             hasCompleteAppVerification(cached.verification, {
               requireWalletUi: input.requireWalletUi,
-            }))
+            })) &&
+          (!this.options.capturePreviewImages || Boolean(cached.previews?.length))
         ) {
           return cached;
         }

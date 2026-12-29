@@ -164,7 +164,7 @@ export class MicroAppService {
         options?.signal,
       );
     }
-    if (!options?.previewsOnly && artifact.digest !== version.artifactDigest)
+    if (!(options?.previewsOnly && rebuilt) && artifact.digest !== version.artifactDigest)
       throw new JobExecutionError('APP_ARTIFACT_MISMATCH', 'The app artifact does not match its DWN version.', false);
     const normalized: AppArtifact = rebuilt ? { ...artifact, versionId: version.versionId } : artifact;
     if (options?.previewsOnly) {

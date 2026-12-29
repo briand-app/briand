@@ -103,7 +103,12 @@ export function sanitizeAppPreviewScreenshots(raw: unknown): AppPreviewScreensho
       !dataBase64
     )
       continue;
-    if (seenIds.has(id) || !dataBase64.startsWith('/9j/') || !/^[A-Za-z0-9+/=]+$/.test(dataBase64)) continue;
+    if (
+      seenIds.has(id) ||
+      !dataBase64.startsWith('/9j/') ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(dataBase64)
+    )
+      continue;
     const estimatedBytes = Math.floor((dataBase64.length * 3) / 4);
     if (estimatedBytes > MAX_APP_PREVIEW_IMAGE_BYTES) continue;
     if (totalBase64 + dataBase64.length > MAX_APP_PREVIEW_TOTAL_BASE64_CHARS) break;
