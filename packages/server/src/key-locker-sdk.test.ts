@@ -224,6 +224,7 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
             verifiedKeyIds: ['cosign-1', 'cosign-2'],
             rekorIntegratedTimeSeconds: referenceTimeSeconds - KEY_LOCKER_COOLING_OFF_SECONDS - 60,
             verifiedRole: expectedRole,
+            verifiedPkB: encodeBase64Url(Buffer.alloc(32, 0x33)),
           };
         },
       };

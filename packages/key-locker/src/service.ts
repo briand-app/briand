@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
   type ConfidentialChannelBinding,
-  generateX25519RawKeyPair,
   sealWorkerCredentials,
 } from '../../shared/src/confidential-channel.js';
 import { sealPeerHandoffState, unsealPeerHandoffState, type EncryptedPeerHandoffPacket } from './peer-handoff.js';
@@ -269,9 +268,16 @@ export class KeyLockerService {
     }
 
     const bundle = this.keyRing.unwrap(record);
+    if (!verification.verifiedPkB) {
+      throw new KeyLockerError(
+        'Attestation verifier did not return a verified Key Locker public key (verifiedPkB).',
+        'ATTESTATION_FAILED',
+        403,
+      );
+    }
     const leaseId = `lease-${randomBytes(12).toString('hex')}`;
     const leaseExpiresAtMs = now + this.leaseDurationMs;
-    const pkB = verification.verifiedPkB ?? (await generateX25519RawKeyPair()).publicKeyBase64Url;
+    const pkB = verification.verifiedPkB;
     const binding: ConfidentialChannelBinding = {
       version: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: input.workerEvidence.sessionId,

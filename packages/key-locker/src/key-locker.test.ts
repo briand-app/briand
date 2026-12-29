@@ -94,6 +94,7 @@ function makeVerifier(expectedMrOwner = 'aa'.repeat(48)): AttestationVerifier {
         verifiedKeyIds: ['release-key-1', 'release-key-2'],
         rekorIntegratedTimeSeconds: referenceTimeSeconds - KEY_LOCKER_COOLING_OFF_SECONDS - 60,
         verifiedRole: expectedRole,
+        verifiedPkB: encodeBase64Url(Buffer.alloc(32, 0x22)),
       };
     },
   };
@@ -151,34 +152,39 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       nowMs: () => clock,
     });
 
-    // Accepts realistic multi-grant SDK-sized static bundle (~35 KiB) within 64 KiB cap.
-    const realisticGrants = Array.from({ length: 24 }, (_, idx) => ({
-      recordId: `grant-real-${idx}`,
+    // Accepts full 63-collection catalog-sized static bundle (~500 KiB) within the 768 KiB cap.
+    const fullCatalogGrants = Array.from({ length: 63 }, (_, idx) => ({
+      recordId: `grant-catalog-${idx}`,
       authorization: {
         signature: {
-          payload: 'A'.repeat(400),
-          signatures: [{ protected: 'B'.repeat(200), signature: 'C'.repeat(400) }],
+          payload: 'A'.repeat(2400),
+          signatures: [{ protected: 'B'.repeat(1200), signature: 'C'.repeat(2400) }],
         },
       },
       encodedData: Buffer.from(
         JSON.stringify({
-          scope: { interface: 'Records', method: 'Read', module: 'https://schemas.enbox.org/tasks/v1' },
+          scope: { interface: 'Records', method: 'Read', module: `https://schemas.enbox.org/col-${idx}/v1` },
         }),
         'utf8',
       ).toString('base64url'),
     }));
+    const fullCatalogProtocols = [
+      'https://briand.app/modules/briand-private/v1',
+      ...Array.from({ length: 63 }, (_, idx) => `https://schemas.enbox.org/col-${idx}/v1`),
+    ];
     const sdkSized = await kl.putBundle(
       makeBundle('did:dht:sdk-sized', {
+        allowedProtocols: fullCatalogProtocols,
         delegatedDwnSession: {
           delegatePortableDid: { uri: 'did:jwk:kl-sdk-sized' },
-          delegateGrants: realisticGrants,
-          scopeProtocols: ['https://briand.app/modules/briand-private/v1', 'https://schemas.enbox.org/tasks/v1'],
+          delegateGrants: fullCatalogGrants,
+          scopeProtocols: fullCatalogProtocols,
         },
       }),
     );
     assert.equal(sdkSized.stored, true);
 
-    // Reject oversized bundle (>256 KB).
+    // Reject oversized bundle (>768 KiB).
     await assert.rejects(
       () =>
         kl.putBundle(
@@ -186,7 +192,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
             delegatedDwnSession: {
               delegatePortableDid: { uri: 'did:jwk:oversize' },
               delegateGrants: makeNarrowGrants(),
-              blob: 'x'.repeat(270_000),
+              blob: 'x'.repeat(800_000),
             },
           }),
         ),

@@ -4,8 +4,8 @@ import type { KeyLockerService } from './service.js';
 import { KeyLockerError, type ChallengePurpose } from './types.js';
 
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
-/** Bundle endpoint stays tightly bounded (canonical bundle is further capped at 256 KiB). */
-const MAX_BUNDLE_BODY_BYTES = 320 * 1024;
+/** Bundle endpoint stays tightly bounded (canonical bundle is further capped at 768 KiB). */
+const MAX_BUNDLE_BODY_BYTES = 1024 * 1024;
 /** Wake and peer-handoff endpoints carry full TDX quotes, ~262 KiB CCEL logs, PCS collateral, and Rekor proofs. */
 const MAX_ATTESTATION_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_KEY_LOCKER_BIND_HOST = '127.0.0.1';

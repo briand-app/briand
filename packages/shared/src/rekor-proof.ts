@@ -418,8 +418,8 @@ export async function verifyRekorTransparencyProof(input: {
   manifestBytes: Uint8Array;
   proof: RekorTransparencyProof | undefined;
   pinnedLogs: readonly PinnedRekorLogKey[];
-  /** When provided, requires the Rekor entry's signer key & ECDSA P-256 signature to match a pinned logging key. */
-  pinnedLoggingKeys?: readonly PinnedRekorLoggingKey[];
+  /** Required pinned ECDSA P-256 Rekor logging keys authorized to sign `hashedrekord` entries. */
+  pinnedLoggingKeys: readonly PinnedRekorLoggingKey[];
   referenceTimeSeconds: number;
   enforceCoolingOff?: boolean;
 }): Promise<RekorVerificationResult> {
@@ -526,79 +526,75 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
 
-  // 2. When pinned ECDSA P-256 Rekor logging keys are provided, require the Rekor entry itself
-  //    to be signed with one of them (accepted natively by Sigstore Rekor v1 hashedrekord + SHA-256).
-  //    Fail closed if `pinnedLoggingKeys` was explicitly passed as an empty array.
-  let loggingKeyId: string | undefined;
-  if (input.pinnedLoggingKeys !== undefined) {
-    if (input.pinnedLoggingKeys.length === 0) {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'pinnedLoggingKeys must be non-empty when specified.',
-      };
-    }
-    const sigContent = parsedBody.spec?.signature?.content;
-    const pubContent = parsedBody.spec?.signature?.publicKey?.content;
-    if (typeof sigContent !== 'string' || typeof pubContent !== 'string') {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor hashedrekord entry is missing signature or publicKey.',
-      };
-    }
-    const entrySpkiDer = extractSpkiDerFromRekorPublicKey(pubContent);
-    if (!entrySpkiDer || entrySpkiDer.byteLength === 0) {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry publicKey must be a valid PEM or DER SPKI key.',
-      };
-    }
-    let matchedKey: { keyId: string; spkiDer: Uint8Array } | undefined;
-    for (const candidate of input.pinnedLoggingKeys) {
-      if (candidate.algorithm !== 'ES256') continue;
-      const candidateDer = decodeBase64Strict(candidate.publicKeySpkiDerBase64);
-      if (candidateDer && constantTimeEqualBytes(candidateDer, entrySpkiDer)) {
-        matchedKey = { keyId: candidate.keyId, spkiDer: candidateDer };
-        break;
-      }
-    }
-    if (!matchedKey) {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry publicKey is not a pinned ECDSA P-256 release logging key.',
-      };
-    }
-    const entrySigDer = decodeBase64Strict(sigContent);
-    if (!entrySigDer) {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor entry signature is not valid base64.',
-      };
-    }
-    let loggingVerifyKey: CryptoKey;
-    try {
-      loggingVerifyKey = await importRekorVerifyKey(matchedKey.spkiDer);
-    } catch {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Failed to import pinned ECDSA P-256 Rekor logging key.',
-      };
-    }
-    const entrySigValid = await verifyEs256DerSignature(loggingVerifyKey, entrySigDer, input.manifestBytes);
-    if (!entrySigValid) {
-      return {
-        ok: false,
-        code: 'TRANSPARENCY_PROOF_INVALID',
-        reason: 'Rekor hashedrekord ECDSA P-256 signature verification failed.',
-      };
-    }
-    loggingKeyId = matchedKey.keyId;
+  // 2. Require the Rekor entry itself to be signed by one of the pinned ECDSA P-256 Rekor logging keys
+  //    (accepted natively by Sigstore Rekor v1 hashedrekord + SHA-256). Always fail closed if missing/empty.
+  if (!Array.isArray(input.pinnedLoggingKeys) || input.pinnedLoggingKeys.length === 0) {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'pinnedLoggingKeys must be a non-empty array of pinned ECDSA P-256 Rekor logging keys.',
+    };
   }
+  const sigContent = parsedBody.spec?.signature?.content;
+  const pubContent = parsedBody.spec?.signature?.publicKey?.content;
+  if (typeof sigContent !== 'string' || typeof pubContent !== 'string') {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Rekor hashedrekord entry is missing signature or publicKey.',
+    };
+  }
+  const entrySpkiDer = extractSpkiDerFromRekorPublicKey(pubContent);
+  if (!entrySpkiDer || entrySpkiDer.byteLength === 0) {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Rekor entry publicKey must be a valid PEM or DER SPKI key.',
+    };
+  }
+  let matchedKey: { keyId: string; spkiDer: Uint8Array } | undefined;
+  for (const candidate of input.pinnedLoggingKeys) {
+    if (candidate.algorithm !== 'ES256') continue;
+    const candidateDer = decodeBase64Strict(candidate.publicKeySpkiDerBase64);
+    if (candidateDer && constantTimeEqualBytes(candidateDer, entrySpkiDer)) {
+      matchedKey = { keyId: candidate.keyId, spkiDer: candidateDer };
+      break;
+    }
+  }
+  if (!matchedKey) {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Rekor entry publicKey is not a pinned ECDSA P-256 release logging key.',
+    };
+  }
+  const entrySigDer = decodeBase64Strict(sigContent);
+  if (!entrySigDer) {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Rekor entry signature is not valid base64.',
+    };
+  }
+  let loggingVerifyKey: CryptoKey;
+  try {
+    loggingVerifyKey = await importRekorVerifyKey(matchedKey.spkiDer);
+  } catch {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Failed to import pinned ECDSA P-256 Rekor logging key.',
+    };
+  }
+  const entrySigValid = await verifyEs256DerSignature(loggingVerifyKey, entrySigDer, input.manifestBytes);
+  if (!entrySigValid) {
+    return {
+      ok: false,
+      code: 'TRANSPARENCY_PROOF_INVALID',
+      reason: 'Rekor hashedrekord ECDSA P-256 signature verification failed.',
+    };
+  }
+  const loggingKeyId = matchedKey.keyId;
 
   // 3. Verify RFC 6962 Merkle tree inclusion proof using shard-local `inclusionLogIndex`.
   const merkleOk = await verifyRfc6962InclusionProof(
