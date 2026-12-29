@@ -4,10 +4,16 @@ import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } 
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
+import { isConfidentialMode } from '../confidential/config';
+import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { copyTextToClipboard } from '../format';
-import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
+import {
+  getPushPermissionState,
+  isWebPushSupported,
+  loadPushConfigWithFocusRetry,
+  subscribeToWebPush,
+} from '../push-client';
 import { canNativeShare, nativeShare } from '../pwa';
 import { browserTimeZone } from '../shared/browser-utils';
 import { MarkdownContent } from '../shared/markdown';
@@ -41,10 +47,12 @@ const localTimeZone = () => browserTimeZone() ?? 'UTC';
 export function RoutinesPanel({
   ownerDid,
   connected,
+  keyLockerReady,
   onUnreadChange,
 }: {
   ownerDid?: string;
   connected: boolean;
+  keyLockerReady?: boolean;
   onUnreadChange?: (count: number) => void;
 }) {
   const [routines, setRoutines] = useState<RoutineDefinition[]>([]);
@@ -69,7 +77,12 @@ export function RoutinesPanel({
   const [pushCount, setPushCount] = useState(0);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
-  const keyLockerOptOut = useKeyLockerOptOut(ownerDid);
+  const {
+    optOut: keyLockerOptOut,
+    needsReenroll: keyLockerNeedsReenroll,
+    sessionReady: confidentialSessionOpen,
+  } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const confidentialSessionReady = !isConfidentialMode() || confidentialSessionOpen;
 
   const isCurrentOwner = () => Boolean(ownerDid && browserData.getSnapshot().did === ownerDid);
 
@@ -101,13 +114,6 @@ export function RoutinesPanel({
     let active = true;
     setLoading(true);
     void load();
-    void fetchPushConfig()
-      .then(cfg => {
-        if (!active || browserData.getSnapshot().did !== ownerDid) return;
-        setPushVapidKey(cfg.vapidPublicKey);
-        setPushCount(cfg.subscriptions.length);
-      })
-      .catch(() => {});
     const unwatch = watchChanges(ownerDid, 'routines', () => {
       if (active) void load();
     });
@@ -116,6 +122,17 @@ export function RoutinesPanel({
       unwatch();
     };
   }, [connected, ownerDid, load]);
+
+  useEffect(() => {
+    if (!connected || !ownerDid || !confidentialSessionReady) return;
+    return loadPushConfigWithFocusRetry({
+      isCurrentOwner: () => browserData.getSnapshot().did === ownerDid,
+      onLoaded: cfg => {
+        setPushVapidKey(cfg.vapidPublicKey);
+        setPushCount(cfg.subscriptions.length);
+      },
+    });
+  }, [connected, ownerDid, confidentialSessionReady]);
 
   const showPushBanner =
     isWebPushSupported() && getPushPermissionState() !== 'denied' && Boolean(pushVapidKey) && pushCount === 0;
@@ -189,12 +206,17 @@ export function RoutinesPanel({
           {pushNotice}
         </p>
       )}
-      {keyLockerOptOut && (
+      {keyLockerOptOut ? (
         <p className="inline-warning" role="status" data-testid="routines-key-locker-paused">
           Key Locker storage is turned off in Settings. Overnight routines stay paused while all browser tabs are
           closed.
         </p>
-      )}
+      ) : keyLockerNeedsReenroll ? (
+        <p className="inline-warning" role="status" data-testid="routines-key-locker-reset">
+          Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background wakes
+          in Settings so routines keep running while Briand is closed.
+        </p>
+      ) : null}
 
       {showPushBanner && (
         <div className="routines-push-banner">

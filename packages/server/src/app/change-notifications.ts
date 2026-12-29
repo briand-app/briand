@@ -2,7 +2,7 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import { ChangeFeed } from '../change-feed.js';
 import type { CloudCoordinator } from '../cloud-coordinator.js';
 import type { OAuthIssuer } from '../wallet-oauth/oidc-issuer.js';
-import type { WebPushService } from '../web-push.js';
+import { notifyJobPushTransition, type WebPushService } from '../web-push.js';
 
 export function createChangeNotifications(options: {
   coordinator: CloudCoordinator;
@@ -50,27 +50,7 @@ export function createChangeNotifications(options: {
       if (!id) return;
       try {
         const job = coordinator.jobs.get(owner, id);
-        if (job.kind === 'routine.run') return;
-        const dedupeKey = `${job.id}:${job.status}:${job.stage}`;
-        if ((job.status === 'waiting_permission' || job.status === 'waiting_review') && shouldNotifyJob(dedupeKey)) {
-          void webPush.notifyOwner(owner, 'job_needs_you', {
-            title: job.status === 'waiting_permission' ? 'Wallet access needed' : 'Needs your review',
-            body: `${job.title || 'A request'} is waiting in Briand Inbox.`,
-            url: `/?view=activity&job=${encodeURIComponent(job.id)}`,
-            tag: `job-${job.id}`,
-          });
-        } else if (
-          (job.kind === 'apps.build' || job.kind === 'apps.publish') &&
-          job.status === 'succeeded' &&
-          shouldNotifyJob(dedupeKey)
-        ) {
-          void webPush.notifyOwner(owner, 'app_ready', {
-            title: job.kind === 'apps.publish' ? 'Your app is live' : 'Your app is ready',
-            body: `${job.title || 'Personal app'} finished in Briand.`,
-            url: `/?view=apps`,
-            tag: `app-${job.id}`,
-          });
-        }
+        notifyJobPushTransition(webPush, owner, job, shouldNotifyJob);
       } catch {
         /* Best-effort push notification; never disrupt job events. */
       }

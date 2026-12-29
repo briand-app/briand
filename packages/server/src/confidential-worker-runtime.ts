@@ -1,7 +1,9 @@
+import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { isTerminalJob } from '@briand/shared/background-jobs';
+import { computeGcpMrOwner } from '@briand/shared/confidential-attestation';
 import { BRIAND_PRIVATE_PROTOCOL_URI, privateInternalWorkspaceBundle } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -15,6 +17,8 @@ import {
 } from '@briand/shared/confidential-channel';
 import { checkUnattendedWakeDwnOperation, validateKeyLockerDelegatedScope } from '@briand/shared/key-locker-scope';
 import type { Enbox } from '@enbox/api';
+import { KeyLockerClient } from '../../key-locker/src/client.js';
+import type { AttestationEvidence, WakeReason } from '../../key-locker/src/types.js';
 import { AppDataSources } from './app-data-sources.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import type { BackgroundDwnExecuteHooks } from './background-dwn/types.js';
@@ -25,6 +29,7 @@ import {
   enforceGuestHardeningChecks,
   type TdxQuoteProvider,
 } from './confidential-attestation-provider.js';
+import { WebPushService, notifyJobPushTransition } from './web-push.js';
 import {
   assertCredentialFreeCheckpoint,
   createConfidentialChannel,
@@ -99,6 +104,14 @@ const MAX_RPC_TOTAL_CHUNKS = 256;
 const MAX_IN_FLIGHT_RPCS = 32;
 const MAX_ACTIVE_DEVICES = 16;
 const RPC_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,160}$/;
+// Key Locker wake errors that cannot resolve until the user re-enrolls in a browser session.
+// Clear the Cloudflare wake schedule immediately so fallback retries don't boot wasted VMs.
+const TERMINAL_WAKE_ERROR_CODES = new Set([
+  'BUNDLE_NOT_FOUND',
+  'ZERO_STORAGE_OPT_OUT',
+  'DELEGATION_REVOKED',
+  'BUNDLE_EXPIRED',
+]);
 
 function isValidRpcRequestId(value: unknown): value is string {
   return typeof value === 'string' && RPC_REQUEST_ID_RE.test(value);
@@ -188,7 +201,7 @@ export interface LeaseRenewalClient {
     leaseExpiresAtMs?: number;
     reason?: string;
   }>;
-  releaseLease(input: { sessionId: string; leaseId: string; ownerDid: string }): Promise<void>;
+  releaseLease(input: { sessionId: string; leaseId: string; ownerDid?: string; workspaceId?: string }): Promise<void>;
 }
 
 function boundedSummary(value: unknown, maxBytes = 24_000): unknown {
@@ -233,13 +246,15 @@ export interface ConfidentialWorkerRuntimeOptions {
   safety?: SafetyChecker;
   /** Optional in-RAM semantic memory index backed by Tinfoil embeddings. */
   semanticIndex?: MemorySemanticIndex;
-  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs, braveApiKey? }`. */
+  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs, braveApiKey?, keyLockerUrl?, vapidSecret? }`. */
   onRelayReady?: (ready: {
     workerProxyToken: string;
     proxyBaseUrl: string;
     maxSpendMicroUsd: number;
     leaseExpiresAtMs: number;
     braveApiKey?: string;
+    keyLockerUrl?: string;
+    vapidSecret?: string;
   }) => void;
   /** Optional encrypted `rpc.request` dispatcher (mounts real `createBackgroundRouter` on loopback in guest main). */
   onEncryptedRpc?: (req: EncryptedRpcRequest, signal?: AbortSignal) => Promise<EncryptedRpcResponse>;
@@ -264,6 +279,14 @@ export interface ConfidentialWorkerRuntimeOptions {
   ) => Promise<{ enbox: Enbox; allowedModules: readonly string[] }>;
   /** Optional Key Locker lease renewal client for unattended 24/7 wakes. */
   leaseClient?: LeaseRenewalClient;
+  /** Optional pre-configured Key Locker HTTP client (tests); otherwise created dynamically from `relay_ready.keyLockerUrl`. */
+  keyLockerClient?: KeyLockerClient;
+  /** Optional Key Locker client factory (injectable for loopback tests). */
+  createKeyLockerClient?: (baseUrl: string) => KeyLockerClient;
+  /** Optional OS lease-watchdog deadline file path (e.g. `/run/briand-worker/lease-deadline`). */
+  leaseDeadlineFilePath?: string;
+  /** Public site origin used for Web Push click links (defaults to `https://private.briand.app`). */
+  siteOrigin?: string;
   /** Keep Node's event loop alive across relay reconnect/disconnect timers (set `true` in guest daemon). */
   keepAlive?: boolean;
   /** Optional worker-initiated relay heartbeat ping interval (ms). Defaults to 25 s when `keepAlive` is true. */
@@ -284,6 +307,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   maxGuestLifetimeMs?: number;
   /** Continuous relay disconnect watchdog before self-poweroff. */
   maxRelayDisconnectMs?: number;
+  /** Unified clean-shutdown flush budget for pending wake-schedule updates (default 12 s). */
+  wakeFlushTimeoutMs?: number;
   /** Safety margin before `leaseExpiresAtMs` to trigger anti-split-brain self-poweroff. */
   leaseSafetyMarginMs?: number;
   /** Lease renewal interval (ms). */
@@ -307,7 +332,7 @@ export interface ConfidentialWorkerRuntimeOptions {
 }
 
 const STATE_SYNC_RPC_PATH_RE =
-  /^\/(?:api\/)?background\/(routines|briefings|memory\/dream|push\/preferences|push\/config)(?:\/|\?|$)/i;
+  /^\/(?:api\/)?background\/(routines|briefings|memory\/dream|push\/(?:preferences|config|subscribe|subscriptions|test))(?:\/|\?|$)/i;
 
 function stateSyncDomainForRpcPath(path: string): LedgerStateDomain | undefined {
   const match = STATE_SYNC_RPC_PATH_RE.exec(path);
@@ -316,7 +341,7 @@ function stateSyncDomainForRpcPath(path: string): LedgerStateDomain | undefined 
   if (segment === 'routines') return 'routines';
   if (segment === 'briefings') return 'briefings';
   if (segment === 'memory/dream') return 'dream';
-  if (segment === 'push/preferences' || segment === 'push/config') return 'notification-prefs';
+  if (segment.startsWith('push/')) return 'notification-prefs';
   return undefined;
 }
 
@@ -409,6 +434,7 @@ function createHttpQueueClient(input: {
     method: string,
     path: string,
     body: unknown,
+    timeoutMs = 15_000,
   ): Promise<{ ok: boolean; status?: number; code?: string; currentCheckpointSeq?: number }> => {
     const token = input.getToken();
     if (!token) return { ok: false, code: 'NO_WORKER_TOKEN' };
@@ -421,7 +447,7 @@ function createHttpQueueClient(input: {
       },
       body: JSON.stringify(body),
       redirect: 'manual',
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.ok) {
       await res.body?.cancel();
@@ -443,6 +469,17 @@ function createHttpQueueClient(input: {
     putError: ({ jobId, envelope }) => call('PUT', `/v1/queue/jobs/${encodeURIComponent(jobId)}/error`, { envelope }),
     postEvent: ({ jobId, envelope }) =>
       call('POST', `/v1/queue/jobs/${encodeURIComponent(jobId)}/events`, { envelope }),
+    putWakeSchedule: ({ nextWakeAtMs, wakeReason, clientSeq }) =>
+      call(
+        'PUT',
+        '/v1/account/wake-schedule',
+        {
+          nextWakeAtMs,
+          ...(wakeReason ? { wakeReason } : {}),
+          ...(clientSeq !== undefined ? { clientSeq } : {}),
+        },
+        4_000,
+      ),
   };
 }
 
@@ -560,7 +597,7 @@ export function createRamBackgroundDwnBackend(input: {
   acquire: (
     operation?: BackgroundDataOperation,
     verify?: boolean,
-  ) => Promise<{ enbox: Enbox; allowedModules: readonly string[] }>;
+  ) => Promise<{ enbox: Enbox; allowedModules: readonly string[]; release?: () => void }>;
   verifyDeviceDelegate: (proof: DeviceJoinProof) => Promise<DwnRevocationCheckResult>;
   probeRecordVersion: (module: string, path: string, recordId: string) => Promise<DwnStateProbeResult>;
 }): ConfidentialDwnBackend {
@@ -571,7 +608,7 @@ export function createRamBackgroundDwnBackend(input: {
     resolveBundle: async (module, enbox) => {
       const internal = privateInternalWorkspaceBundle(module) ?? internalWorkspaceBundle(module);
       if (internal) return internal;
-      return resolveCatalogBundleFromEnbox(enbox, module, true);
+      return resolveCatalogBundleFromEnbox(enbox, module, true, { confidential: true });
     },
   });
   return {
@@ -620,12 +657,29 @@ export class ConfidentialWorkerRuntime {
   private readonly leaseSafetyMarginMs: number;
   private readonly leaseRenewIntervalMs: number;
   private readonly maxClockSkewSeconds: number;
+  private readonly wakeFlushTimeoutMs: number;
 
   private relayClient?: ConfidentialRelayClient;
   private queueClient?: ConfidentialQueueClient;
   private workerProxyToken?: string;
   private proxyBaseUrl?: string;
   private braveApiKey?: string;
+  private vapidSecret?: string;
+  private keyLockerClient?: KeyLockerClient;
+  private webPush?: WebPushService;
+  private pendingWake?: { workspaceId: string; wakeReason: WakeReason };
+  private wakeInFlight = false;
+  private lastPublishedWakeKey?: string;
+  private wakeScheduleClientSeq = 0;
+  private wakeSyncInFlight?: Promise<boolean>;
+  private wakeSyncDirty = false;
+  private wakeSyncFinalFlush = false;
+  private wakeScheduleMutated = false;
+  private wakeScheduleSuperseded = false;
+  private keyLockerEnrolled?: boolean;
+  private keyLockerEnrollmentEpoch = 0;
+  private forceClearUnenrolledWake = false;
+  private readonly notifiedPushJobTransitions = new Map<string, number>();
   private workerKeys?: EphemeralX25519KeyPair;
   private ownerDid?: string;
   private opaqueWorkspaceId?: string;
@@ -697,10 +751,106 @@ export class ConfidentialWorkerRuntime {
     this.leaseSafetyMarginMs = Math.max(100, options.leaseSafetyMarginMs ?? DEFAULT_LEASE_SAFETY_MARGIN_MS);
     this.leaseRenewIntervalMs = Math.max(100, options.leaseRenewIntervalMs ?? 15_000);
     this.maxClockSkewSeconds = options.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS;
+    this.wakeFlushTimeoutMs = Math.max(50, options.wakeFlushTimeoutMs ?? 12_000);
     this.queueClient = options.queueClient;
+    this.keyLockerClient = options.keyLockerClient;
     this.appDataSources = new AppDataSources({
       secret: options.appDataSecret ?? crypto.getRandomValues(new Uint8Array(32)),
     });
+  }
+
+  getKeyLockerClient(): KeyLockerClient | undefined {
+    return this.keyLockerClient;
+  }
+
+  private getLeaseClient(): LeaseRenewalClient | undefined {
+    return this.options.leaseClient ?? this.keyLockerClient;
+  }
+
+  private buildWorkerEvidence(challengeB: string, pkB: string, guestTimeSeconds = Math.floor(this.nowMs() / 1000)) {
+    if (!this.workerKeys) {
+      throw new ConfidentialSecurityError('Worker keys not initialized.', 'NOT_READY', 503);
+    }
+    return buildAttestationEvidenceBundle({
+      quoteProvider: this.options.quoteProvider,
+      manifest: this.options.manifest,
+      sessionId: this.sessionId,
+      role: 'worker',
+      challengeB,
+      pkB,
+      pkW: this.workerKeys.publicKeyBase64Url,
+      guestTimeSeconds,
+      gcpPzid: this.options.gcpPzid,
+    });
+  }
+
+  getWebPush(): WebPushService | undefined {
+    if (!this.webPush && this.vapidSecret && this.coordinator) {
+      this.webPush = new WebPushService({
+        jobs: this.coordinator.jobs,
+        vapidSecret: Buffer.from(this.vapidSecret, 'utf8'),
+        siteOrigin: this.options.siteOrigin ?? 'https://private.briand.app',
+        now: this.nowMs,
+      });
+    }
+    return this.webPush;
+  }
+
+  getKeyLockerEnrollmentEpoch(): number {
+    return this.keyLockerEnrollmentEpoch;
+  }
+
+  /** Updates cached Key Locker enrollment state and re-syncs (or clears) the relay wake schedule. */
+  setKeyLockerEnrolled(enrolled: boolean, options?: { clearIfUnenrolled?: boolean; expectedEpoch?: number }): void {
+    if (options?.expectedEpoch !== undefined) {
+      if (options.expectedEpoch !== this.keyLockerEnrollmentEpoch) return;
+    } else {
+      this.keyLockerEnrollmentEpoch += 1;
+    }
+    const prev = this.keyLockerEnrolled;
+    this.keyLockerEnrolled = enrolled;
+    if (!enrolled && (prev === true || options?.clearIfUnenrolled)) {
+      this.forceClearUnenrolledWake = true;
+    }
+    if (prev !== enrolled || this.forceClearUnenrolledWake) {
+      this.lastPublishedWakeKey = undefined;
+      void this.syncWakeScheduleToRelay();
+    }
+  }
+
+  /** Forces re-checking Key Locker enrollment and re-publishing the opaque wake schedule. */
+  notifyKeyLockerActionCompleted(): void {
+    this.keyLockerEnrollmentEpoch += 1;
+    this.keyLockerEnrolled = undefined;
+    this.wakeScheduleMutated = true;
+    this.forceClearUnenrolledWake = true;
+    this.lastPublishedWakeKey = undefined;
+    void this.syncWakeScheduleToRelay();
+  }
+
+  /** Builds hardware TDX attestation evidence committing Key Locker's `(challengeB, keyLockerPkB)` for wake or worker-auth. */
+  async buildKeyLockerWorkerEvidence(challengeB: string, keyLockerPkB: string): Promise<AttestationEvidence> {
+    const { evidence } = await this.buildWorkerEvidence(challengeB, keyLockerPkB);
+    const mrOwner =
+      this.options.gcpPzid?.projectNumber && this.options.gcpPzid.zone && this.options.gcpPzid.instanceId
+        ? await computeGcpMrOwner({
+            projectNumber: this.options.gcpPzid.projectNumber,
+            zone: this.options.gcpPzid.zone,
+            instanceId: this.options.gcpPzid.instanceId,
+          })
+        : '';
+    return {
+      quote: evidence.quote,
+      mrOwner,
+      mrTd: this.options.manifest.payload.measurements.mrTd,
+      pkW: evidence.pkW,
+      sessionId: this.sessionId,
+      role: 'worker',
+      challengeB,
+      guestTimeSeconds: evidence.guestTimeSeconds,
+      imageBuildTimeSeconds: this.options.manifest.payload.imageBuildTimeSeconds,
+      bundle: evidence,
+    };
   }
 
   private audit(event: AuditEvent['event'], extra: Partial<Omit<AuditEvent, 'event' | 'sessionId' | 'ts'>> = {}): void {
@@ -824,15 +974,16 @@ export class ConfidentialWorkerRuntime {
   /** Allows Key Locker unattended wake startup with sealed credentials + optional pending checkpoints. */
   async activateFromWakeGrant(input: {
     sealedBundle: Parameters<typeof unsealWorkerCredentials>[0];
+    expectedBinding?: { challengeB: string; pkB: string; quoteHash: string };
     pendingCheckpoints?: EncryptedQueueEnvelope[];
   }): Promise<void> {
     if (!this.workerKeys || this.ownerDid) return;
     const initiatorBinding: ConfidentialChannelBinding = {
       version: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: this.sessionId,
-      quoteHash: input.sealedBundle.quoteHash,
-      challengeB: input.sealedBundle.challengeB,
-      pkB: input.sealedBundle.pkB,
+      quoteHash: input.expectedBinding?.quoteHash ?? input.sealedBundle.quoteHash,
+      challengeB: input.expectedBinding?.challengeB ?? input.sealedBundle.challengeB,
+      pkB: input.expectedBinding?.pkB ?? input.sealedBundle.pkB,
       pkW: this.workerKeys.publicKeyBase64Url,
       role: 'key-locker',
       peerRole: 'worker',
@@ -861,6 +1012,17 @@ export class ConfidentialWorkerRuntime {
         if (typeof msg.braveApiKey === 'string' && msg.braveApiKey.trim()) {
           this.braveApiKey = msg.braveApiKey.trim();
         }
+        if (typeof msg.vapidSecret === 'string' && msg.vapidSecret.trim()) {
+          this.vapidSecret = msg.vapidSecret.trim();
+        }
+        if (typeof msg.keyLockerUrl === 'string' && msg.keyLockerUrl.trim() && !this.keyLockerClient) {
+          try {
+            const factory = this.options.createKeyLockerClient ?? (baseUrl => new KeyLockerClient({ baseUrl }));
+            this.keyLockerClient = factory(msg.keyLockerUrl.trim());
+          } catch {
+            this.audit('wake_failed', { code: 'INVALID_KEY_LOCKER_URL' });
+          }
+        }
         if (!this.queueClient && msg.proxyBaseUrl) {
           this.queueClient = createHttpQueueClient({
             baseUrl: msg.proxyBaseUrl,
@@ -875,9 +1037,24 @@ export class ConfidentialWorkerRuntime {
           maxSpendMicroUsd: msg.maxSpendMicroUsd,
           leaseExpiresAtMs: msg.leaseExpiresAtMs,
           ...(this.braveApiKey ? { braveApiKey: this.braveApiKey } : {}),
+          ...(msg.keyLockerUrl ? { keyLockerUrl: msg.keyLockerUrl } : {}),
+          ...(this.vapidSecret ? { vapidSecret: this.vapidSecret } : {}),
         });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
+        // Handle interactive `session.seal` arriving before `relay_ready`: initialize WebPush & sync wake schedule now.
+        if (this.ownerDid && this.coordinator) {
+          this.getWebPush();
+          if (this.stateSync?.isHydrated()) {
+            void this.syncWakeScheduleToRelay();
+          }
+        }
+        if (this.pendingWake && !this.ownerDid && !this.wakeInFlight) {
+          void this.completeUnattendedWake(this.pendingWake);
+        }
+        return;
+      case 'wake_start':
+        await this.handleWakeStart(msg);
         return;
       case 'browser_hello':
       case 'browser_join':
@@ -914,10 +1091,293 @@ export class ConfidentialWorkerRuntime {
     }
   }
 
+  private async handleWakeStart(msg: Extract<RelayToWorkerMessage, { type: 'wake_start' }>): Promise<void> {
+    if (!this.workerKeys || this.ownerDid || this.shuttingDown) return;
+    this.pendingWake = { workspaceId: msg.workspaceId, wakeReason: msg.wakeReason };
+    this.audit('wake_started', { reason: msg.wakeReason });
+    try {
+      const { evidence, quoteHash } = await this.buildWorkerEvidence(msg.wakeChallenge, msg.relayPkB);
+      this.relayClient?.send({
+        type: 'worker_wake_attestation',
+        v: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: this.sessionId,
+        pkW: this.workerKeys.publicKeyBase64Url,
+        quoteHash,
+        evidence,
+      });
+    } catch (err) {
+      const code = err instanceof ConfidentialSecurityError ? err.code : 'WAKE_ATTESTATION_FAILED';
+      this.audit('wake_failed', { code });
+      void this.initiateShutdown('fatal_security_error');
+    }
+  }
+
+  private async completeUnattendedWake(wake: { workspaceId: string; wakeReason: WakeReason }): Promise<void> {
+    if (this.wakeInFlight || this.ownerDid || this.shuttingDown) return;
+    this.wakeInFlight = true;
+    try {
+      const client = this.keyLockerClient;
+      if (!client) {
+        this.audit('wake_failed', { code: 'KEY_LOCKER_UNAVAILABLE' });
+        if (!this.ownerDid && this.devices.size === 0 && !this.bindingInFlight) {
+          await this.initiateShutdown('fatal_security_error');
+        }
+        return;
+      }
+      const unwrapped = await client.requestWakeUnwrap({
+        workspaceId: wake.workspaceId,
+        wakeReason: wake.wakeReason,
+        buildWorkerEvidence: (challengeB, keyLockerPkB) => this.buildKeyLockerWorkerEvidence(challengeB, keyLockerPkB),
+      });
+      // Coordinate with any concurrent interactive `session.seal` via the shared binding mutex.
+      if (!this.ownerDid && this.bindingInFlight) {
+        await this.bindingPromise?.catch(() => {});
+      }
+      if (this.ownerDid || this.shuttingDown) {
+        // An interactive browser bound this VM or shutdown began while wake unwrap was in flight:
+        // release the unneeded wake lease (falling back to opaque workspaceId when ownerDid is unset).
+        await client
+          .releaseLease({
+            sessionId: this.sessionId,
+            leaseId: unwrapped.leaseId,
+            ...(this.ownerDid ? { ownerDid: this.ownerDid } : { workspaceId: wake.workspaceId }),
+          })
+          .catch(() => {});
+        return;
+      }
+      let releaseBinding!: () => void;
+      this.bindingInFlight = true;
+      this.bindingPromise = new Promise<void>(resolve => {
+        releaseBinding = resolve;
+      });
+      try {
+        const expectedQuoteHash = sha256Hex(decodeBase64Url(unwrapped.workerQuoteBase64Url));
+        await this.activateFromWakeGrant({
+          sealedBundle: unwrapped.sealedBundle,
+          expectedBinding: {
+            challengeB: unwrapped.challengeB,
+            pkB: unwrapped.keyLockerPkB,
+            quoteHash: expectedQuoteHash,
+          },
+        });
+        this.emitStatus('active');
+      } finally {
+        this.bindingInFlight = false;
+        this.bindingPromise = undefined;
+        releaseBinding();
+        if (this.ownerDid && !this.shuttingDown) {
+          this.rescheduleIdleTimer();
+        }
+      }
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'WAKE_UNWRAP_FAILED';
+      this.audit('wake_failed', { code });
+      if (
+        code === 'LEASE_WATCHDOG_ARM_FAILED' ||
+        err instanceof ConfidentialSecurityError ||
+        err instanceof QueueKeyMismatchError
+      ) {
+        await this.initiateShutdown('fatal_security_error');
+        return;
+      }
+      if (TERMINAL_WAKE_ERROR_CODES.has(code) && !this.ownerDid) {
+        await this.queueClient
+          ?.putWakeSchedule?.({ nextWakeAtMs: null, clientSeq: ++this.wakeScheduleClientSeq })
+          .catch(() => {});
+      }
+      if (!this.ownerDid && this.devices.size === 0 && !this.bindingInFlight) {
+        await this.initiateShutdown('unattended_wake_drained');
+      }
+    } finally {
+      this.wakeInFlight = false;
+    }
+  }
+
+  private computeNextWakeSchedule(): { nextWakeAtMs: number | null; wakeReason?: 'routine' | 'memory.dream' } {
+    if (!this.coordinator || !this.ownerDid) return { nextWakeAtMs: null };
+    const schedules = this.coordinator.jobs.listSchedules(this.ownerDid);
+    let earliestMs: number | null = null;
+    let earliestReason: 'routine' | 'memory.dream' | undefined;
+    for (const sched of schedules) {
+      if (!sched.enabled) continue;
+      if (sched.kind !== 'routine.run' && sched.kind !== 'memory.dream') continue;
+      const ts = Date.parse(sched.nextRunAt);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (earliestMs === null || ts < earliestMs) {
+        earliestMs = Math.floor(ts);
+        earliestReason = sched.kind === 'memory.dream' ? 'memory.dream' : 'routine';
+      }
+    }
+    return earliestMs !== null ? { nextWakeAtMs: earliestMs, wakeReason: earliestReason } : { nextWakeAtMs: null };
+  }
+
+  private async resolveKeyLockerEnrolledForWakeSync(): Promise<boolean | undefined> {
+    if (this.keyLockerEnrolled !== undefined) return this.keyLockerEnrolled;
+    if (!this.keyLockerClient || !this.ownerDid) return undefined;
+    const ownerDid = this.ownerDid;
+    const client = this.keyLockerClient;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.shuttingDown && !this.wakeSyncFinalFlush) return undefined;
+      try {
+        const workerToken = await client.ensureWorkerToken(ownerDid, (challengeB, keyLockerPkB) =>
+          this.buildKeyLockerWorkerEvidence(challengeB, keyLockerPkB),
+        );
+        if (this.keyLockerEnrolled !== undefined) return this.keyLockerEnrolled;
+        const startEpoch = this.keyLockerEnrollmentEpoch;
+        const status = await client.getOwnerStatus({
+          ownerDid,
+          workerToken,
+        });
+        if (this.keyLockerEnrollmentEpoch !== startEpoch) {
+          return this.keyLockerEnrolled;
+        }
+        const enrolled = Boolean(status.enrolled && !status.zeroStorageOptOut);
+        if (this.keyLockerEnrolled === undefined) {
+          this.keyLockerEnrolled = enrolled;
+        }
+        return this.keyLockerEnrolled;
+      } catch (err) {
+        // Retry once on 401 (e.g. cached workerToken evicted after Key Locker HA failover).
+        const status = (err as { status?: unknown } | undefined)?.status;
+        if (attempt === 0 && status === 401) continue;
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Sends a sequenced wake-schedule PUT. Invalidates `lastPublishedWakeKey` BEFORE sending so an
+   * uncertain/lost response after server commit forces the next sync or clean-shutdown flush to
+   * send a fresh correcting `clientSeq` rather than assuming the prior state still holds.
+   */
+  private async publishWakeSchedule(payload: {
+    nextWakeAtMs: number | null;
+    wakeReason?: 'routine' | 'memory.dream';
+  }): Promise<boolean> {
+    if (this.wakeScheduleSuperseded) return true;
+    if (!this.queueClient?.putWakeSchedule) return false;
+    const key = `${payload.nextWakeAtMs ?? 'none'}:${payload.wakeReason ?? ''}`;
+    this.lastPublishedWakeKey = undefined;
+    try {
+      const res = await this.queueClient.putWakeSchedule({
+        ...payload,
+        clientSeq: ++this.wakeScheduleClientSeq,
+      });
+      if (res.ok) {
+        this.lastPublishedWakeKey = key;
+        return true;
+      }
+      if (res.status === 409 && res.code === 'STALE_SESSION') {
+        this.wakeScheduleSuperseded = true;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async syncWakeScheduleToRelay(options?: { finalFlush?: boolean }): Promise<boolean> {
+    const finalFlush = options?.finalFlush === true;
+    if (
+      this.wakeScheduleSuperseded ||
+      !this.queueClient?.putWakeSchedule ||
+      !this.ownerDid ||
+      (!finalFlush && this.shuttingDown && !this.wakeSyncFinalFlush) ||
+      !this.stateSync?.isHydrated()
+    ) {
+      return true;
+    }
+    // When Key Locker is disabled on this deployment (`relay_ready` omitted `keyLockerUrl`) and
+    // enrollment was never explicitly set, skip wake-schedule syncing without spurious flush warnings.
+    if (!this.keyLockerClient && this.keyLockerEnrolled === undefined) {
+      return true;
+    }
+    this.wakeSyncDirty = true;
+    if (finalFlush) this.wakeSyncFinalFlush = true;
+    if (this.wakeSyncInFlight) {
+      return this.wakeSyncInFlight;
+    }
+    this.wakeSyncInFlight = (async () => {
+      let lastAttemptOk = true;
+      while (this.wakeSyncDirty && !this.wakeScheduleSuperseded && (!this.shuttingDown || this.wakeSyncFinalFlush)) {
+        const isFinal = this.wakeSyncFinalFlush;
+        this.wakeSyncDirty = false;
+        if (!this.queueClient?.putWakeSchedule || !this.ownerDid || !this.stateSync?.isHydrated()) {
+          return lastAttemptOk;
+        }
+        if (!this.keyLockerClient && this.keyLockerEnrolled === undefined) {
+          lastAttemptOk = true;
+          continue;
+        }
+        // Only skip a final-flush Key Locker round-trip when nothing was mutated, no clear is forced, and no wakes exist.
+        if (
+          this.keyLockerEnrolled === undefined &&
+          isFinal &&
+          !this.forceClearUnenrolledWake &&
+          !this.wakeScheduleMutated &&
+          this.computeNextWakeSchedule().nextWakeAtMs === null
+        ) {
+          lastAttemptOk = true;
+          continue;
+        }
+        const enrolled = await this.resolveKeyLockerEnrolledForWakeSync();
+        if (
+          this.wakeScheduleSuperseded ||
+          (this.shuttingDown && !this.wakeSyncFinalFlush) ||
+          !this.coordinator ||
+          !this.stateSync?.isHydrated()
+        ) {
+          return lastAttemptOk;
+        }
+        if (enrolled === undefined) {
+          lastAttemptOk = false;
+          continue;
+        }
+        if (!enrolled) {
+          const shouldClear =
+            this.forceClearUnenrolledWake ||
+            (this.lastPublishedWakeKey !== undefined && this.lastPublishedWakeKey !== 'none:');
+          if (!shouldClear) {
+            this.lastPublishedWakeKey = 'none:';
+            lastAttemptOk = true;
+            continue;
+          }
+          lastAttemptOk = await this.publishWakeSchedule({ nextWakeAtMs: null });
+          if (lastAttemptOk) {
+            this.forceClearUnenrolledWake = false;
+          }
+          continue;
+        }
+        this.forceClearUnenrolledWake = false;
+        const next = this.computeNextWakeSchedule();
+        const key = `${next.nextWakeAtMs ?? 'none'}:${next.wakeReason ?? ''}`;
+        if (key === this.lastPublishedWakeKey) {
+          lastAttemptOk = true;
+          continue;
+        }
+        lastAttemptOk = await this.publishWakeSchedule(next);
+      }
+      return lastAttemptOk && !this.wakeSyncDirty;
+    })();
+    try {
+      return await this.wakeSyncInFlight;
+    } finally {
+      this.wakeSyncInFlight = undefined;
+      this.wakeSyncFinalFlush = false;
+    }
+  }
+
   private async handleBrowserHandshake(
     msg: Extract<RelayToWorkerMessage, { type: 'browser_hello' | 'browser_join' }>,
   ): Promise<void> {
     if (!this.workerKeys) return;
+    // Pause any short unattended-wake drain timer while a browser handshake / takeover is in progress.
+    this.clearIdleTimer();
     const guestTimeSeconds = Math.floor(this.nowMs() / 1000);
     const browserTimeSeconds = Math.floor(msg.clientTimeMs / 1000);
     const clock = checkClockSanity({
@@ -931,6 +1391,8 @@ export class ConfidentialWorkerRuntime {
       if (clock.code === 'CLOCK_BEFORE_IMAGE_BUILD') {
         this.emitStatus('shutting_down');
         await this.initiateShutdown('fatal_security_error');
+      } else {
+        this.rescheduleIdleTimer();
       }
       return;
     }
@@ -948,22 +1410,13 @@ export class ConfidentialWorkerRuntime {
       }
       if (!evicted) {
         this.audit('handshake_failed', { code: 'TOO_MANY_DEVICES' });
+        this.rescheduleIdleTimer();
         return;
       }
     }
 
     try {
-      const { evidence, quoteHash } = await buildAttestationEvidenceBundle({
-        quoteProvider: this.options.quoteProvider,
-        manifest: this.options.manifest,
-        challengeB: msg.challengeB,
-        pkB: msg.pkB,
-        pkW: this.workerKeys.publicKeyBase64Url,
-        sessionId: this.sessionId,
-        role: 'worker',
-        guestTimeSeconds,
-        gcpPzid: this.options.gcpPzid,
-      });
+      const { evidence, quoteHash } = await this.buildWorkerEvidence(msg.challengeB, msg.pkB, guestTimeSeconds);
 
       const binding: ConfidentialChannelBinding = {
         version: CONFIDENTIAL_CHANNEL_VERSION,
@@ -987,6 +1440,7 @@ export class ConfidentialWorkerRuntime {
       } else if (this.devices.size >= MAX_ACTIVE_DEVICES) {
         channel.zeroize();
         this.audit('handshake_failed', { code: 'TOO_MANY_DEVICES' });
+        this.rescheduleIdleTimer();
         return;
       }
       this.devices.set(msg.deviceId, {
@@ -1014,6 +1468,7 @@ export class ConfidentialWorkerRuntime {
       const rawCode = (err as { code?: unknown } | undefined)?.code;
       const code = typeof rawCode === 'string' && /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : 'HANDSHAKE_FAILED';
       this.audit('handshake_failed', { code });
+      this.rescheduleIdleTimer();
     }
   }
 
@@ -1046,6 +1501,7 @@ export class ConfidentialWorkerRuntime {
         dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
+        this.rescheduleIdleTimer();
         return;
       }
       const ownTag = await dev.channel.confirmTag();
@@ -1067,7 +1523,7 @@ export class ConfidentialWorkerRuntime {
       const envelope = (isBrowserSeal ? sealPayload.envelope : opened.payload) as Parameters<
         typeof unsealWorkerCredentials
       >[0];
-      if (!this.ownerDid && this.bindingInFlight) {
+      if (this.bindingInFlight) {
         await this.bindingPromise?.catch(() => {});
         if (this.shuttingDown) return;
       }
@@ -1134,6 +1590,8 @@ export class ConfidentialWorkerRuntime {
           this.devices.delete(deviceId);
           if (!isReseal && !isTransient) {
             await this.initiateShutdown('fatal_security_error');
+          } else if (!this.shuttingDown) {
+            this.rescheduleIdleTimer();
           }
           return;
         }
@@ -1156,6 +1614,9 @@ export class ConfidentialWorkerRuntime {
           }
           if (upgradingFromUnattended) {
             this.isUnattendedWake = false;
+            // Interactive browser delegate now owns this VM: release the Key Locker wake lease cleanly
+            // so purging/opting-out Key Locker in Settings never kills this active interactive session.
+            await this.releaseKeyLockerLeaseOnInteractiveTakeover();
           }
           dev.verifiedOwner = true;
           dev.delegateDid = auth.delegateDid;
@@ -1255,12 +1716,17 @@ export class ConfidentialWorkerRuntime {
         this.devices.delete(deviceId);
         if (!isReseal && isSecurityError) {
           await this.initiateShutdown('fatal_security_error');
+        } else if (!this.shuttingDown) {
+          this.rescheduleIdleTimer();
         }
       } finally {
         if (releaseBinding) {
           this.bindingInFlight = false;
           this.bindingPromise = undefined;
           releaseBinding();
+          if (this.ownerDid && !this.shuttingDown) {
+            this.rescheduleIdleTimer();
+          }
         }
       }
       return;
@@ -1269,8 +1735,13 @@ export class ConfidentialWorkerRuntime {
     if (opened.type === 'device_join') {
       const proof = (opened.payload ?? {}) as DeviceJoinProof;
       const reqIdField = typeof proof.requestId === 'string' && proof.requestId ? { requestId: proof.requestId } : {};
+      if (this.bindingInFlight) {
+        await this.bindingPromise?.catch(() => {});
+        if (this.shuttingDown) return;
+      }
       if (!this.ownerDid || !this.dwnBackend) {
         await this.sendToDevice(dev, 'join_rejected', { code: 'WORKER_NOT_READY', ...reqIdField });
+        this.rescheduleIdleTimer();
         return;
       }
       const requestedModules = resolveRequestedModules(proof.allowedProtocols, proof.delegatedDwnSession);
@@ -1296,6 +1767,7 @@ export class ConfidentialWorkerRuntime {
         dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
+        this.rescheduleIdleTimer();
         return;
       }
       let modules = [...(this.currentModules.size ? this.currentModules : auth.verifiedModules)];
@@ -1309,21 +1781,33 @@ export class ConfidentialWorkerRuntime {
         this.kUserBytes &&
         this.keyId
       ) {
-        const refreshed = await this.dwnBackend.refreshSession({
-          ownerDid: this.ownerDid,
-          workspaceId: this.opaqueWorkspaceId,
-          grantGeneration: this.currentGrantGen + 1,
-          allowedProtocols: auth.verifiedModules,
-          delegatedDwnSession: proof.delegatedDwnSession ?? {},
-          kUser: encodeBase64Url(this.kUserBytes),
-          keyId: this.keyId,
-          peerTimeSeconds: proof.peerTimeSeconds,
-        });
-        this.currentGrantGen += 1;
-        this.currentModules = new Set(refreshed.modules);
-        modules = [...refreshed.modules];
-        if (upgradingFromUnattended) {
-          this.isUnattendedWake = false;
+        try {
+          const refreshed = await this.dwnBackend.refreshSession({
+            ownerDid: this.ownerDid,
+            workspaceId: this.opaqueWorkspaceId,
+            grantGeneration: this.currentGrantGen + 1,
+            allowedProtocols: auth.verifiedModules,
+            delegatedDwnSession: proof.delegatedDwnSession ?? {},
+            kUser: encodeBase64Url(this.kUserBytes),
+            keyId: this.keyId,
+            peerTimeSeconds: proof.peerTimeSeconds,
+          });
+          this.currentGrantGen += 1;
+          this.currentModules = new Set(refreshed.modules);
+          modules = [...refreshed.modules];
+          if (upgradingFromUnattended) {
+            this.isUnattendedWake = false;
+            await this.releaseKeyLockerLeaseOnInteractiveTakeover();
+          }
+        } catch (err) {
+          const code = err instanceof ConfidentialSecurityError ? err.code : 'REFRESH_FAILED';
+          this.audit('join_revoked', { code });
+          await this.sendToDevice(dev, 'join_rejected', { ok: false, code, ...reqIdField });
+          dev.zeroized = true;
+          dev.channel.zeroize();
+          this.devices.delete(deviceId);
+          this.rescheduleIdleTimer();
+          return;
         }
       } else if (this.options.getAuthorizedModules) {
         modules = [...(await this.options.getAuthorizedModules())];
@@ -1404,9 +1888,13 @@ export class ConfidentialWorkerRuntime {
         const refreshed = this.dwnBackend?.refreshSession
           ? await this.dwnBackend.refreshSession({ ...credentials, allowedProtocols: auth.verifiedModules })
           : { modules: auth.verifiedModules };
+        const wasUnattended = this.isUnattendedWake;
         this.currentGrantGen = Math.max(this.currentGrantGen + 1, credentials.grantGeneration);
         this.currentModules = new Set(refreshed.modules);
         this.isUnattendedWake = false;
+        if (wasUnattended) {
+          await this.releaseKeyLockerLeaseOnInteractiveTakeover();
+        }
         dev.delegateDid = auth.delegateDid;
         this.audit('join_accepted');
         await this.sendToDevice(dev, 'session.ready', {
@@ -1972,6 +2460,10 @@ export class ConfidentialWorkerRuntime {
     this.currentGrantGen = credentials.grantGeneration;
     this.currentModules = new Set(credentials.allowedProtocols);
     this.isUnattendedWake = unattended;
+    if (unattended) {
+      this.keyLockerEnrolled = true;
+      this.keyLockerEnrollmentEpoch += 1;
+    }
     const guardedBackend: ConfidentialDwnBackend = {
       get supportsPreparedCheckpoint() {
         return backend.supportsPreparedCheckpoint;
@@ -2026,6 +2518,10 @@ export class ConfidentialWorkerRuntime {
       },
       onStateChange: (_owner, domain, meta) => {
         this.stateSync?.markDirty(domain, meta);
+        if (domain === 'routines' || domain === 'dream') {
+          this.wakeScheduleMutated = true;
+          void this.syncWakeScheduleToRelay();
+        }
       },
       onJobDiagnostic: diag => {
         this.audit('job_failed', { code: diag.code });
@@ -2051,19 +2547,33 @@ export class ConfidentialWorkerRuntime {
         ? new GuardedInferenceProvider(baseProvider, this.options.safety, () => [
             this.workerProxyToken,
             this.braveApiKey,
+            this.vapidSecret,
           ])
         : baseProvider;
+    this.getWebPush();
     const webFetchTool = this.options.webFetchTool ?? (() => createWebFetchTool());
     this.workspace = new BackgroundWorkspace(this.coordinator as unknown as CloudCoordinator, {
       inference,
       ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
       ...(this.options.safety ? { safety: this.options.safety } : {}),
       ...(this.options.semanticIndex ? { semanticIndex: this.options.semanticIndex } : {}),
+      webPush: () => this.getWebPush(),
       webFetchTool,
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,
       now: this.nowMs,
     });
+    const shouldNotifyPushTransition = (key: string): boolean => {
+      const now = this.nowMs();
+      if (this.notifiedPushJobTransitions.size > 512) {
+        for (const [k, exp] of this.notifiedPushJobTransitions) {
+          if (exp < now) this.notifiedPushJobTransitions.delete(k);
+        }
+      }
+      if ((this.notifiedPushJobTransitions.get(key) ?? 0) > now) return false;
+      this.notifiedPushJobTransitions.set(key, now + 6 * 60 * 60_000);
+      return true;
+    };
     this.unsubscribeJobChanges?.();
     this.unsubscribeJobChanges = this.coordinator.jobs.changes.add((owner, id) => {
       if (this.shuttingDown || owner !== this.ownerDid) return;
@@ -2071,6 +2581,7 @@ export class ConfidentialWorkerRuntime {
       if (id && this.coordinator) {
         try {
           const job = this.coordinator.jobs.get(owner, id);
+          notifyJobPushTransition(this.getWebPush(), owner, job, shouldNotifyPushTransition);
           if (
             (job.status === 'succeeded' || job.status === 'failed') &&
             !this.forgottenJobIds.has(job.id) &&
@@ -2139,17 +2650,91 @@ export class ConfidentialWorkerRuntime {
     this.unsubscribeListingChanges = this.workspace.listingChanges.add((_owner, topic) => {
       if (topic) void this.emitEncryptedEvent(topic);
     });
-    await this.stateSync.hydrate();
-    this.workspace.start();
-    this.coordinator.jobs.enqueueDueSchedules();
-
+    // Arm lease renewal and the OS lease-watchdog BEFORE network-bound DWN hydration so a stalled
+    // DWN hydrate can never outrun Key Locker's 60s fencing window.
     if (credentials.wake) {
       this.armLeaseWatchdog(credentials.wake.leaseId, credentials.wake.leaseExpiresAtMs);
     }
+
+    const hydrated = await this.stateSync.hydrate();
+    this.workspace.start();
+    if (hydrated) {
+      if (unattended) {
+        await this.syncWakeScheduleToRelay();
+      } else {
+        void this.syncWakeScheduleToRelay();
+      }
+    }
+
     this.audit('credentials_unsealed');
   }
 
+  private clearLeaseTimers(): void {
+    if (this.leaseRenewTimer) {
+      clearInterval(this.leaseRenewTimer);
+      this.leaseRenewTimer = undefined;
+    }
+    if (this.leaseWatchdogTimer) {
+      clearTimeout(this.leaseWatchdogTimer);
+      this.leaseWatchdogTimer = undefined;
+    }
+  }
+
+  private removeLeaseDeadlineFile(): void {
+    if (!this.options.leaseDeadlineFilePath) return;
+    try {
+      unlinkSync(this.options.leaseDeadlineFilePath);
+    } catch {
+      /* ignore if absent */
+    }
+  }
+
+  private async releaseKeyLockerLeaseOnInteractiveTakeover(): Promise<void> {
+    if (!this.leaseId || !this.ownerDid) return;
+    const leaseId = this.leaseId;
+    const ownerDid = this.ownerDid;
+    const leaseClient = this.getLeaseClient();
+    // The interactive delegate has already replaced the Key Locker delegate via `refreshSession`:
+    // disarm unattended lease timers and OS watchdog immediately so a Key Locker purge/503 can never
+    // kill the active interactive browser session, then release the Key Locker lease best-effort.
+    this.leaseId = undefined;
+    this.leaseExpiresAtMs = undefined;
+    this.clearLeaseTimers();
+    this.removeLeaseDeadlineFile();
+    if (leaseClient) {
+      // Best-effort lease release; if Key Locker is transiently unavailable, the lease expires in <=60s anyway.
+      await leaseClient.releaseLease({ sessionId: this.sessionId, leaseId, ownerDid }).catch(() => {});
+    }
+  }
+
+  private writeLeaseDeadlineFile(leaseExpiresAtMs: number): boolean {
+    const target = this.options.leaseDeadlineFilePath;
+    if (!target) return true;
+    const tmp = `${target}.tmp`;
+    try {
+      const deadlineEpochSeconds = Math.max(0, Math.floor((leaseExpiresAtMs - this.leaseSafetyMarginMs) / 1000));
+      writeFileSync(tmp, `${deadlineEpochSeconds}\n`, { mode: 0o600 });
+      renameSync(tmp, target);
+      return true;
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore cleanup error */
+      }
+      return false;
+    }
+  }
+
   private armLeaseWatchdog(leaseId: string, leaseExpiresAtMs: number): void {
+    if (!this.writeLeaseDeadlineFile(leaseExpiresAtMs)) {
+      this.audit('lease_watchdog_fired', { code: 'LEASE_WATCHDOG_ARM_FAILED' });
+      throw new ConfidentialSecurityError(
+        'Failed to arm OS lease watchdog deadline file before starting unattended work.',
+        'LEASE_WATCHDOG_ARM_FAILED',
+        500,
+      );
+    }
     this.leaseId = leaseId;
     this.leaseExpiresAtMs = leaseExpiresAtMs;
     const armExpiryTimer = () => {
@@ -2164,19 +2749,40 @@ export class ConfidentialWorkerRuntime {
     };
     armExpiryTimer();
 
-    if (this.options.leaseClient && !this.leaseRenewTimer) {
+    const leaseClient = this.getLeaseClient();
+    if (leaseClient && !this.leaseRenewTimer) {
+      let renewInFlight = false;
       this.leaseRenewTimer = setInterval(() => {
-        if (this.shuttingDown || !this.ownerDid || !this.leaseId) return;
-        void this.options
-          .leaseClient!.renewLease({
+        const expectedLeaseId = this.leaseId;
+        if (renewInFlight || this.shuttingDown || !this.isUnattendedWake || !this.ownerDid || !expectedLeaseId) return;
+        renewInFlight = true;
+        void leaseClient
+          .renewLease({
             sessionId: this.sessionId,
-            leaseId: this.leaseId,
+            leaseId: expectedLeaseId,
             ownerDid: this.ownerDid,
           })
           .then(res => {
+            // Drop stale in-flight responses if an interactive browser took over or shutdown began.
+            if (this.shuttingDown || !this.isUnattendedWake || this.leaseId !== expectedLeaseId) return;
             if (!res.ok || !res.leaseExpiresAtMs) {
+              // Key Locker preserves leases on transient DWN unreachability; retry on next tick while
+              // leaseWatchdogTimer + OS briand-lease-watchdog enforce the hard lease expiry boundary.
+              if (res.reason === 'dwn_unavailable') {
+                this.audit('lease_renew_error', { code: 'DWN_UNAVAILABLE' });
+                return;
+              }
               this.audit('lease_watchdog_fired', { code: 'LEASE_RENEW_FAILED' });
               void this.initiateShutdown('lease_renew_failed');
+              return;
+            }
+            // Enforce strict monotonicity so a delayed renewal can never roll the OS watchdog deadline backwards.
+            if (res.leaseExpiresAtMs <= (this.leaseExpiresAtMs ?? 0)) {
+              return;
+            }
+            if (!this.writeLeaseDeadlineFile(res.leaseExpiresAtMs)) {
+              // Preserve the last confirmed deadline & timer so the worker drains cleanly before the OS watchdog fires.
+              this.audit('lease_renew_error', { code: 'LEASE_WATCHDOG_WRITE_FAILED' });
               return;
             }
             this.leaseExpiresAtMs = res.leaseExpiresAtMs;
@@ -2184,8 +2790,12 @@ export class ConfidentialWorkerRuntime {
             this.audit('lease_renewed');
           })
           .catch(() => {
-            this.audit('lease_watchdog_fired', { code: 'LEASE_RENEW_ERROR' });
-            void this.initiateShutdown('lease_renew_failed');
+            // Transient network error during renewal: keep retrying on the next tick while the hard
+            // leaseWatchdogTimer + OS briand-lease-watchdog guarantee self-poweroff before lease expiry.
+            this.audit('lease_renew_error', { code: 'LEASE_RENEW_ERROR' });
+          })
+          .finally(() => {
+            renewInFlight = false;
           });
       }, this.leaseRenewIntervalMs);
       this.leaseRenewTimer.unref?.();
@@ -2574,7 +3184,12 @@ export class ConfidentialWorkerRuntime {
   }
 
   private hasActiveWork(): boolean {
-    return Boolean(this.coordinator?.hasActiveJobs()) || this.inFlightRpcs.size > 0;
+    return (
+      Boolean(this.coordinator?.hasActiveJobs()) ||
+      this.inFlightRpcs.size > 0 ||
+      this.bindingInFlight ||
+      (this.isUnattendedWake && this.devices.size > 0)
+    );
   }
 
   private clearIdleTimer(): void {
@@ -2641,14 +3256,7 @@ export class ConfidentialWorkerRuntime {
       clearTimeout(this.lifetimeTimer);
       this.lifetimeTimer = undefined;
     }
-    if (this.leaseWatchdogTimer) {
-      clearTimeout(this.leaseWatchdogTimer);
-      this.leaseWatchdogTimer = undefined;
-    }
-    if (this.leaseRenewTimer) {
-      clearInterval(this.leaseRenewTimer);
-      this.leaseRenewTimer = undefined;
-    }
+    this.clearLeaseTimers();
 
     this.emitStatus('draining');
 
@@ -2675,9 +3283,40 @@ export class ConfidentialWorkerRuntime {
     if (this.coordinator) {
       await this.coordinator.stopRunner().catch(() => {});
     }
+    const leaseFenceActive = reason === 'lease_expiring' || reason === 'lease_renew_failed';
+    const fencedShutdown = reason === 'owner_purge' || leaseFenceActive;
+    if (fencedShutdown) {
+      this.wakeSyncDirty = false;
+      this.wakeSyncFinalFlush = false;
+    }
     if (this.stateSync) {
-      if (reason !== 'owner_purge') {
+      if (!fencedShutdown) {
         await this.stateSync.flush(5_000).catch(() => {});
+        if (this.stateSync.isHydrated() && this.coordinator && this.ownerDid && this.queueClient?.putWakeSchedule) {
+          let flushTimer: ReturnType<typeof setTimeout> | undefined;
+          let flushTimedOut = false;
+          const flushOk = await Promise.race([
+            this.syncWakeScheduleToRelay({ finalFlush: true }),
+            new Promise<boolean>(resolve => {
+              flushTimer = setTimeout(() => {
+                flushTimedOut = true;
+                resolve(false);
+              }, this.wakeFlushTimeoutMs);
+              flushTimer.unref?.();
+            }),
+          ]).catch(() => false);
+          if (flushTimer) clearTimeout(flushTimer);
+          if (flushTimedOut) {
+            this.wakeSyncDirty = false;
+            this.wakeSyncFinalFlush = false;
+          }
+          if (!flushOk) {
+            this.audit('state_sync_warning', {
+              code: 'WAKE_SCHEDULE_FLUSH_FAILED',
+              reason: flushTimedOut ? 'timeout' : 'publish_failed',
+            });
+          }
+        }
       }
       this.stateSync.dispose();
       this.stateSync = undefined;
@@ -2685,6 +3324,7 @@ export class ConfidentialWorkerRuntime {
     this.queueTrackedJobs.clear();
     this.publishedTerminalJobs.clear();
     this.forgottenJobIds.clear();
+    this.notifiedPushJobTransitions.clear();
     if (this.coordinator) {
       await this.coordinator.close();
       this.coordinator = undefined;
@@ -2693,10 +3333,19 @@ export class ConfidentialWorkerRuntime {
       await this.dwnBackend.zeroize();
       this.dwnBackend = undefined;
     }
-    if (this.leaseId && this.ownerDid && this.options.leaseClient && reason !== 'lease_expiring') {
-      await this.options.leaseClient
-        .releaseLease({ sessionId: this.sessionId, leaseId: this.leaseId, ownerDid: this.ownerDid })
-        .catch(() => {});
+    const leaseClient = this.getLeaseClient();
+    let leaseReleased = !this.leaseId;
+    if (this.leaseId && this.ownerDid && leaseClient && !leaseFenceActive) {
+      try {
+        await leaseClient.releaseLease({ sessionId: this.sessionId, leaseId: this.leaseId, ownerDid: this.ownerDid });
+        leaseReleased = true;
+      } catch {
+        leaseReleased = false;
+      }
+    }
+    // Never disarm the root-owned OS lease watchdog unless the lease was cleanly released (or no lease was held).
+    if (leaseReleased && !leaseFenceActive) {
+      this.removeLeaseDeadlineFile();
     }
 
     if (this.kUserBytes) {
@@ -2707,6 +3356,11 @@ export class ConfidentialWorkerRuntime {
     this.workerProxyToken = undefined;
     this.proxyBaseUrl = undefined;
     this.braveApiKey = undefined;
+    this.vapidSecret = undefined;
+    this.webPush = undefined;
+    this.keyLockerClient?.zeroize();
+    this.keyLockerClient = undefined;
+    this.pendingWake = undefined;
     this.workerKeys = undefined;
     this.currentModules.clear();
     this.currentGrantGen = 0;

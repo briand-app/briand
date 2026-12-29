@@ -365,3 +365,37 @@ export class WebPushService {
     return { attempted: subs.length, delivered, removed };
   }
 }
+
+/** Shared high-level Web Push dispatcher for job status transitions (`job_needs_you` and `app_ready`). */
+export function notifyJobPushTransition(
+  webPush: WebPushService | undefined,
+  ownerDid: string,
+  job: { id: string; kind: string; status: string; stage?: string; title?: string },
+  shouldNotify: (dedupeKey: string) => boolean,
+): void {
+  if (!webPush || job.kind === 'routine.run') return;
+  const dedupeKey = `${job.id}:${job.status}:${job.stage ?? ''}`;
+  if ((job.status === 'waiting_permission' || job.status === 'waiting_review') && shouldNotify(dedupeKey)) {
+    void webPush
+      .notifyOwner(ownerDid, 'job_needs_you', {
+        title: job.status === 'waiting_permission' ? 'Wallet access needed' : 'Needs your review',
+        body: `${job.title || 'A request'} is waiting in Briand Inbox.`,
+        url: `/?view=activity&job=${encodeURIComponent(job.id)}`,
+        tag: `job-${job.id}`,
+      })
+      .catch(() => {});
+  } else if (
+    (job.kind === 'apps.build' || job.kind === 'apps.publish') &&
+    job.status === 'succeeded' &&
+    shouldNotify(dedupeKey)
+  ) {
+    void webPush
+      .notifyOwner(ownerDid, 'app_ready', {
+        title: job.kind === 'apps.publish' ? 'Your app is live' : 'Your app is ready',
+        body: `${job.title || 'Personal app'} finished in Briand.`,
+        url: '/?view=apps',
+        tag: `app-${job.id}`,
+      })
+      .catch(() => {});
+  }
+}

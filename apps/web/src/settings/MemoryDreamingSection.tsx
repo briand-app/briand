@@ -3,7 +3,7 @@ import { LoaderCircle, Moon } from 'lucide-react';
 import type { BackgroundSchedule } from '@briand/shared/background-jobs';
 import type { MemoryDreamConfig, MemoryDreamMode } from '@briand/shared/memory';
 import { backgroundApi } from '../background-client';
-import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
+import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
 
@@ -14,11 +14,13 @@ export function MemoryDreamingSection({
   ownerDid,
   needsRenewal,
   tenantInactive,
+  keyLockerReady,
 }: {
   connected: boolean;
   ownerDid?: string;
   needsRenewal: boolean;
   tenantInactive: boolean;
+  keyLockerReady?: boolean;
 }) {
   const [dreamConfig, setDreamConfig] = useState<MemoryDreamConfig>(() => ({ ...DEFAULT_DREAM_CONFIG }));
   const [dreamSchedule, setDreamSchedule] = useState<BackgroundSchedule | null>(null);
@@ -26,7 +28,10 @@ export function MemoryDreamingSection({
   const [dreamRunning, setDreamRunning] = useState(false);
   const [dreamNotice, setDreamNotice] = useState('');
   const [dreamError, setDreamError] = useState('');
-  const keyLockerOptOut = useKeyLockerOptOut(ownerDid);
+  const { optOut: keyLockerOptOut, needsReenroll: keyLockerNeedsReenroll } = useKeyLockerLiveStatus(
+    ownerDid,
+    keyLockerReady,
+  );
 
   useEffect(() => {
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
@@ -100,11 +105,16 @@ export function MemoryDreamingSection({
         </p>
       </div>
       <div className="settings-body">
-        {keyLockerOptOut && (
+        {keyLockerOptOut ? (
           <p className="inline-warning" role="status" data-testid="dream-key-locker-paused">
             Key Locker storage is turned off. Overnight Memory cleanup pauses while all tabs are closed.
           </p>
-        )}
+        ) : keyLockerNeedsReenroll ? (
+          <p className="inline-warning" role="status" data-testid="dream-key-locker-reset">
+            Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background
+            wakes in Settings to resume overnight Memory cleanup.
+          </p>
+        ) : null}
         <label className="settings-toggle-row">
           <input
             type="checkbox"

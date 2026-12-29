@@ -22,7 +22,7 @@ export interface BackgroundDwnStoreOptions {
   acquire: (
     operation?: BackgroundDataOperation,
     verify?: boolean,
-  ) => Promise<{ enbox: Enbox; allowedModules: readonly string[] }>;
+  ) => Promise<{ enbox: Enbox; allowedModules: readonly string[]; release?: () => void }>;
   resolveBundle: (module: string, enbox: Enbox) => Promise<ProtocolBundle | undefined>;
 }
 

@@ -29,6 +29,7 @@ import {
 } from './records';
 import {
   exportDelegatedSessionPayloadForClient,
+  mintDedicatedKeyLockerSessionForClient,
   sealWorkspaceSessionForClient,
   syncRemoteGrantsForClient,
 } from './remote-grants';
@@ -270,6 +271,9 @@ export class BrowserDataClient {
   }
   exportDelegatedSessionPayload(expectedOwner?: string) {
     return exportDelegatedSessionPayloadForClient(this, expectedOwner);
+  }
+  mintDedicatedKeyLockerSession(expectedOwner?: string) {
+    return mintDedicatedKeyLockerSessionForClient(this, expectedOwner);
   }
   isAuthorized(protocolUri: string, access: ModuleAccess = 'read') {
     return checkIsAuthorized(this, protocolUri, access);

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
+import { DwnPermissionGrant, EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { Enbox } from '@enbox/api';
 import type { ConnectPermissionRequest } from '@enbox/connect';
@@ -36,6 +36,7 @@ import { ConfidentialWorkerRuntime, createRamBackgroundDwnBackend } from './conf
 import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
 import { typedProtocol } from './protocols.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
+import { createDwnRevocationChecker } from '../../key-locker/src/revocation.js';
 import { KeyLockerService } from '../../key-locker/src/service.js';
 import {
   KEY_LOCKER_COOLING_OFF_SECONDS,
@@ -232,11 +233,18 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         zone: 'us-central1-a',
         role: 'active',
         verifier,
-        revocationChecker: {
-          async check() {
-            return { revoked: false };
+        revocationChecker: createDwnRevocationChecker({
+          resolveEndpoints: async () => [endpoint],
+          transport: {
+            async sendDwnRequest(req) {
+              return rpc.sendDwnRequest({
+                dwnUrl: req.dwnUrl,
+                targetDid: req.targetDid,
+                message: req.message as any,
+              });
+            },
           },
-        },
+        }),
         nowMs: () => NOW_MS,
       });
       const kUser = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -343,33 +351,14 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         assert.equal(access.ready, true);
 
         // 4b. Dedicated Key Locker delegate CAN read both user Goals and custom published:false collection
-        //     (including Modules.Query on the unpublished custom module!).
+        //     directly via `dwnBackend.execute` (proving `resolveCatalogBundleFromEnbox` queries `briand-private/v1`
+        //     + falls back to `Modules.Query` for custom unpublished collections!).
         const goalsRead = await dwnBackend.execute({ operation: 'query', module: goalsUri, path: 'goal' }, noop);
         assert.equal(goalsRead.records?.length, 1);
         assert.equal((goalsRead.records?.[0]?.data as { name?: string })?.name, 'Ship Key Locker safely');
-        const customHandle = await pool.acquireHandle(
-          {
-            ownerDid: unwrapped.ownerDid,
-            contextId: 'key-locker-sdk',
-            grantGeneration: unwrapped.grantGeneration,
-            allowedProtocols: [...unwrapped.allowedProtocols],
-            session: unwrapped.delegatedDwnSession as any,
-          },
-          { verify: false },
-        );
-        const customModQuery = await customHandle.enbox.dwn.modules.query({
-          from: owner.did.uri,
-          filter: { module: customUri },
-        });
-        assert.equal(customModQuery.status.code, 200);
-        assert.equal(customModQuery.modules.length, 1);
-        const customQuery = await customHandle.enbox.dwn.records.query({
-          from: owner.did.uri,
-          filter: { module: customUri, modulePath: 'entry' },
-        });
-        assert.equal(customQuery.status.code, 200);
-        assert.equal(customQuery.records.length, 1);
-        assert.deepEqual(await customQuery.records[0]!.data.json(), {
+        const customRead = await dwnBackend.execute({ operation: 'query', module: customUri, path: 'entry' }, noop);
+        assert.equal(customRead.records?.length, 1);
+        assert.deepEqual(customRead.records?.[0]?.data, {
           note: 'Private unpublished custom collection entry',
         });
 
@@ -443,6 +432,44 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
               /permission|grant|401|403/i.test(e?.message ?? '')
             );
           },
+        );
+        // 4f. Live Enbox 0.5.2 DWN revocation (`createRevocation` with recipient === grantee) immediately
+        //     fails both `renewLease` and `wakeUnwrap` through real `createDwnRevocationChecker`!
+        const firstGrantMsg = compactSession.delegateGrants[0] as any;
+        const rev = await harness.agent.permissions.createRevocation({
+          author: owner.did.uri,
+          grant: DwnPermissionGrant.parse(firstGrantMsg),
+          store: true,
+        });
+        assert.equal(rev.message.descriptor.recipient, firstGrantMsg.descriptor.recipient);
+        const renewAfterRevoke = await kl.renewLease({
+          ownerDid: owner.did.uri,
+          sessionId: 'sess-kl-sdk-1',
+          leaseId: wake.leaseId,
+        });
+        assert.deepEqual(renewAfterRevoke, { ok: false, reason: 'delegation_revoked' });
+        assert.equal(kl.getOwnerStatus({ ownerDid: owner.did.uri }).enrolled, false);
+
+        const chalRevoked = kl.issueChallenge('wake');
+        await assert.rejects(
+          () =>
+            kl.wakeUnwrap({
+              ownerDid: owner.did.uri,
+              wakeReason: 'routine',
+              challengeB: chalRevoked.challengeB,
+              workerEvidence: {
+                quote: Buffer.from('sdk-tdx-quote-revoked').toString('base64url'),
+                mrOwner: 'aa'.repeat(48),
+                mrTd: 'bb'.repeat(48),
+                pkW: workerKeys.publicKeyBase64Url,
+                sessionId: 'sess-kl-sdk-2',
+                role: 'worker',
+                challengeB: chalRevoked.challengeB,
+                guestTimeSeconds: NOW_SEC,
+                imageBuildTimeSeconds: NOW_SEC - 3600,
+              },
+            }),
+          { code: 'BUNDLE_NOT_FOUND' },
         );
       } finally {
         await dwnBackend.zeroize();
