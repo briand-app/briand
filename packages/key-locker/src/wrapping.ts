@@ -153,20 +153,25 @@ export class WrappingKeyRing {
     const newVersion = this.activeVersion + 1;
     const newKey = randomBytes(32);
 
-    // Unwrap every surviving record BEFORE destroying old keys.
+    // Unwrap AND re-wrap every surviving record BEFORE mutating activeVersion or destroying old keys,
+    // so any validation/wrap error leaves the keyring untouched.
+    const prevActive = this.activeVersion;
     const unsealed: StaticCredentialBundle[] = [];
-    for (const rec of records) {
-      unsealed.push(this.unwrap(rec));
-    }
-
-    this.keys.set(newVersion, newKey);
-    this.activeVersion = newVersion;
-
     const rewrapped: WrappedBundleRecord[] = [];
     try {
+      for (const rec of records) {
+        unsealed.push(this.unwrap(rec));
+      }
+      this.keys.set(newVersion, newKey);
+      this.activeVersion = newVersion;
       for (const bundle of unsealed) {
         rewrapped.push(this.wrap(bundle, nowMs));
       }
+    } catch (err) {
+      this.activeVersion = prevActive;
+      this.keys.delete(newVersion);
+      newKey.fill(0);
+      throw err;
     } finally {
       unsealed.length = 0;
     }

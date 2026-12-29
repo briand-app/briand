@@ -840,8 +840,9 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
         .digest();
       const noteBody = `${origin}\n1\n${leafHash.toString('base64')}`;
       const noteSig = await signRekor(Buffer.from(`${noteBody}\n`, 'utf8'));
-      const keyHint = await computeC2spKeyHint(rekorSpki, 'ES256', origin);
-      const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+      const c2spKeyName = origin.split(/\s+/)[0]!;
+      const keyHint = await computeC2spKeyHint(rekorSpki, 'ES256', c2spKeyName);
+      const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
       const globalLogIndex = 4_616_970_053;
       const setPayload = serializeRekorSetPayload({
         entryBodyBase64,

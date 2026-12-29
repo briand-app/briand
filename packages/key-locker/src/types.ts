@@ -98,6 +98,8 @@ export interface AttestationVerificationResult {
   rekorIntegratedTimeSeconds?: number;
   /** Verified manifest enclave role ('worker' | 'key-locker'). */
   verifiedRole?: 'worker' | 'key-locker';
+  /** Key Locker's attested X25519 public key (`localPkB`) committed in the peer TDX quote's report_data. */
+  verifiedPkB?: string;
 }
 
 /**

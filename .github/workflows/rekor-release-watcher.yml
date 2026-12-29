@@ -11,9 +11,9 @@ on:
         required: false
         default: 'https://private.briand.app/.well-known/briand-release-manifest.json'
       require_rekor:
-        description: 'Fail if transparencyProof is missing (set true once Rekor signing is live)'
+        description: 'Fail if transparencyProof is missing (empty inherits BRIAND_REQUIRE_REKOR_AUDIT)'
         required: false
-        default: 'false'
+        default: ''
 
 permissions:
   contents: read
@@ -98,6 +98,9 @@ jobs:
               : [{ keyId: manifest.keyId, signature: manifest.signature }];
 
           // Cryptographically verify every Ed25519 manifest signature matching a pinned key.
+          if (requireRekor && pinnedManifestKeys.length === 0) {
+            throw new Error('BRIAND_PINNED_RELEASE_KEYS_JSON must be configured when require_rekor=true.');
+          }
           if (pinnedManifestKeys.length > 0) {
             const verifiedX = new Set();
             for (const s of sigs) {
@@ -111,13 +114,14 @@ jobs:
               verifiedX.add(pinned.publicKeyJwk.x);
             }
             console.log(`Cryptographically verified ${verifiedX.size} distinct pinned manifest signer(s).`);
-            if (requireRekor && verifiedX.size < 2) {
-              throw new Error(`Expected >= 2 cryptographically verified pinned signers; got ${verifiedX.size}.`);
+            const minRequired = requireRekor ? 2 : 1;
+            if (verifiedX.size < minRequired) {
+              throw new Error(`Expected >= ${minRequired} cryptographically verified pinned signer(s); got ${verifiedX.size}.`);
             }
           }
 
-          // Require the release commit token to exist in this public repository.
-          const commitMatch = String(payload.buildFingerprint || payload.releaseId || '').match(/\b([0-9a-f]{7,40})\b/i);
+          // Require the release commit token to exist in this public repository (search both fields so a 64-hex buildFingerprint doesn't shadow releaseId).
+          const commitMatch = `${payload.buildFingerprint || ''} ${payload.releaseId || ''}`.match(/\b([0-9a-f]{7,40})\b/i);
           if (!commitMatch) {
             throw new Error('Release manifest buildFingerprint/releaseId has no verifiable git commit SHA.');
           }
@@ -162,6 +166,9 @@ jobs:
               if (!entry) {
                 throw new Error(`Rekor returned empty payload for entry ${uuid}.`);
               }
+              if (typeof entry.integratedTime !== 'number' || !Number.isFinite(entry.integratedTime)) {
+                throw new Error(`Rekor entry ${uuid} missing numeric integratedTime.`);
+              }
               const entryBody = JSON.parse(Buffer.from(entry.body, 'base64').toString('utf8'));
               const digest = String(entryBody?.spec?.data?.hash?.value || '').toLowerCase();
               const ageHours = ((nowSec - entry.integratedTime) / 3600).toFixed(2);
@@ -194,6 +201,20 @@ jobs:
           if (entryHash !== expectedSha256) {
             throw new Error(`Rekor entry hash mismatch: entry=${entryHash} expected=${expectedSha256}`);
           }
+          if (pinnedLoggingKeys.length > 0) {
+            const pubPem = Buffer.from(String(bodyJson?.spec?.signature?.publicKey?.content || ''), 'base64').toString('utf8').trim();
+            const pubDerB64 = pubPem
+              .replace(/^-----BEGIN PUBLIC KEY-----/, '')
+              .replace(/-----END PUBLIC KEY-----$/, '')
+              .replace(/\s+/g, '');
+            const matchedLoggingKey = pinnedLoggingKeys.find(
+              k => k.publicKeySpkiDerBase64?.replace(/\s+/g, '') === pubDerB64,
+            );
+            if (!matchedLoggingKey) {
+              throw new Error('Live manifest transparencyProof was not signed by a pinned ECDSA P-256 Rekor logging key.');
+            }
+            console.log(`Live transparencyProof signed by pinned logging key: ${matchedLoggingKey.keyId}`);
+          }
 
           const rekorUrl = `https://rekor.sigstore.dev/api/v1/log/entries?logIndex=${encodeURIComponent(String(proof.logIndex))}`;
           const rekorRes = await fetch(rekorUrl, { headers: { accept: 'application/json' } });
@@ -204,6 +225,9 @@ jobs:
           const firstEntry = Object.values(entries)[0];
           if (!firstEntry) {
             throw new Error(`Rekor logIndex=${proof.logIndex} returned no entry.`);
+          }
+          if (String(firstEntry.logID || '').toLowerCase() !== String(proof.logId || '').toLowerCase()) {
+            throw new Error(`Public Rekor logID mismatch at logIndex=${proof.logIndex}.`);
           }
           if (firstEntry.body !== proof.entryBodyBase64) {
             throw new Error(`Public Rekor entry body at logIndex=${proof.logIndex} does not match manifest transparencyProof.`);

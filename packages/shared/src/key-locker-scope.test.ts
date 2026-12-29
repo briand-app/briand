@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI } from './briand-private-protocol.js';
+import { BRIAND_PROTOCOL_URI } from './briand-protocol.js';
 import {
+  ENCRYPTION_PROTOCOL_URI,
   PERMISSIONS_PROTOCOL_URI,
   assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
@@ -38,12 +40,17 @@ test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Quer
     scopes.some(s => s.interface === 'Modules' && s.method === 'Query' && s.module === BRIAND_PRIVATE_PROTOCOL_URI),
     true,
   );
+  assert.equal(
+    scopes.some(s => s.interface === 'Modules' && s.method === 'Query' && s.module === TASKS_URI),
+    true,
+  );
   assert.deepEqual(
     scopes.filter(s => s.method === 'Write').map(s => [s.module, s.modulePath]),
     [
       [BRIAND_PRIVATE_PROTOCOL_URI, 'catalog'],
       [BRIAND_PRIVATE_PROTOCOL_URI, 'review'],
       [BRIAND_PRIVATE_PROTOCOL_URI, 'memory'],
+      [BRIAND_PRIVATE_PROTOCOL_URI, 'trace'],
     ],
   );
 
@@ -83,7 +90,7 @@ test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Quer
     { ok: true },
   );
 
-  // Reusing the interactive browser delegateDid is rejected with SHARED_DELEGATE_FORBIDDEN
+  // Reusing the interactive browser delegateDid or passing empty interactiveDelegateDid is rejected
   const sharedRes = assertDedicatedKeyLockerDelegateSession(
     cleaned,
     cleaned.scopeProtocols,
@@ -91,6 +98,19 @@ test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Quer
   );
   assert.equal(sharedRes.ok, false);
   assert.equal(sharedRes.code, 'SHARED_DELEGATE_FORBIDDEN');
+  assert.equal(assertDedicatedKeyLockerDelegateSession(cleaned, cleaned.scopeProtocols, '').ok, false);
+
+  // An unmatched permissions write grant (targeting a foreign grant not in sessionRevocations) is NOT stripped
+  const foreignRev = encodeGrant(
+    { interface: 'Records', method: 'Write', module: PERMISSIONS_PROTOCOL_URI, contextId: 'foreign-session-grant' },
+    'rev-foreign',
+  );
+  const withForeign = stripWalletSelfRevocationGrants({
+    ...rawWalletSession,
+    delegateGrants: [...rawWalletSession.delegateGrants, foreignRev],
+  });
+  assert.equal(withForeign.delegateGrants.length, baseGrants.length + 1);
+  assert.equal(validateKeyLockerDelegatedScope(withForeign, withForeign.scopeProtocols).ok, false);
 });
 
 test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every over-privileged or malformed grant class', () => {
@@ -186,6 +206,38 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
       session: { delegateGrants: [{ recordId: 'corrupt', encodedData: '!!!not-json!!!' }] },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
+    {
+      name: 'outer benign scope cannot shadow over-privileged encodedData',
+      session: {
+        delegateGrants: [
+          {
+            recordId: 'shadowed-1',
+            scope: { interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI },
+            encodedData: Buffer.from(
+              JSON.stringify({ scope: { interface: 'Records', method: 'Delete', module: TASKS_URI } }),
+              'utf8',
+            ).toString('base64url'),
+          },
+        ],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'trailing-slash workspace-secrets URI rejected via normalization',
+      session: {
+        delegateGrants: [
+          encodeGrant({ interface: 'Records', method: 'Read', module: `${WORKSPACE_SECRETS_PROTOCOL_URI}/` }),
+        ],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'EncryptionModule.uri grant rejected',
+      session: {
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: ENCRYPTION_PROTOCOL_URI })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
   ];
   for (const tc of cases) {
     const res = validateKeyLockerDelegatedScope(tc.session, tc.protocols);
@@ -196,7 +248,7 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
 
 test('checkUnattendedWakeDwnOperation permits reads and briand-private catalog/review/memory commits only', () => {
   assert.equal(checkUnattendedWakeDwnOperation({ operation: 'query', module: TASKS_URI, path: 'task' }).allowed, true);
-  for (const path of ['catalog', 'review', 'memory']) {
+  for (const path of ['catalog', 'review', 'memory', 'trace']) {
     assert.equal(
       checkUnattendedWakeDwnOperation({
         operation: 'commit',
@@ -209,6 +261,17 @@ test('checkUnattendedWakeDwnOperation permits reads and briand-private catalog/r
       `commit to briand-private/${path} must be allowed`,
     );
   }
+  assert.equal(
+    checkUnattendedWakeDwnOperation({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'catalog',
+      operationId: 'op-std-briand',
+      data: {},
+    }).allowed,
+    false,
+    'unremapped standard briand/v1 commit must be rejected directly',
+  );
   for (const path of ['message', 'conversation', 'app']) {
     assert.equal(
       checkUnattendedWakeDwnOperation({

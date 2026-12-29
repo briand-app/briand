@@ -1137,10 +1137,11 @@ export class ConfidentialWorkerRuntime {
         if (isReseal) {
           auth.kUserBytes.fill(0);
           const hasNewModules = auth.verifiedModules.some(m => !this.currentModules.has(m));
+          const upgradingFromUnattended = this.isUnattendedWake;
           let modules = [...(this.currentModules.size ? this.currentModules : auth.verifiedModules)];
           if (
             this.dwnBackend?.refreshSession &&
-            (credentials.grantGeneration > this.currentGrantGen || hasNewModules)
+            (upgradingFromUnattended || credentials.grantGeneration > this.currentGrantGen || hasNewModules)
           ) {
             const refreshed = await this.dwnBackend.refreshSession({
               ...credentials,
@@ -1149,6 +1150,9 @@ export class ConfidentialWorkerRuntime {
             this.currentGrantGen = Math.max(this.currentGrantGen + 1, credentials.grantGeneration);
             this.currentModules = new Set(refreshed.modules);
             modules = [...refreshed.modules];
+          }
+          if (upgradingFromUnattended) {
+            this.isUnattendedWake = false;
           }
           dev.verifiedOwner = true;
           dev.delegateDid = auth.delegateDid;
@@ -1293,7 +1297,15 @@ export class ConfidentialWorkerRuntime {
       }
       let modules = [...(this.currentModules.size ? this.currentModules : auth.verifiedModules)];
       const hasNewModules = auth.verifiedModules.some(m => !this.currentModules.has(m));
-      if (hasNewModules && this.dwnBackend.refreshSession && this.kUserBytes && this.keyId) {
+      const upgradingFromUnattended =
+        this.isUnattendedWake &&
+        Boolean(proof.delegatedDwnSession && Object.keys(proof.delegatedDwnSession).length > 0);
+      if (
+        (upgradingFromUnattended || hasNewModules) &&
+        this.dwnBackend.refreshSession &&
+        this.kUserBytes &&
+        this.keyId
+      ) {
         const refreshed = await this.dwnBackend.refreshSession({
           ownerDid: this.ownerDid,
           workspaceId: this.opaqueWorkspaceId,
@@ -1307,6 +1319,9 @@ export class ConfidentialWorkerRuntime {
         this.currentGrantGen += 1;
         this.currentModules = new Set(refreshed.modules);
         modules = [...refreshed.modules];
+        if (upgradingFromUnattended) {
+          this.isUnattendedWake = false;
+        }
       } else if (this.options.getAuthorizedModules) {
         modules = [...(await this.options.getAuthorizedModules())];
       }
@@ -1388,6 +1403,7 @@ export class ConfidentialWorkerRuntime {
           : { modules: auth.verifiedModules };
         this.currentGrantGen = Math.max(this.currentGrantGen + 1, credentials.grantGeneration);
         this.currentModules = new Set(refreshed.modules);
+        this.isUnattendedWake = false;
         dev.delegateDid = auth.delegateDid;
         this.audit('join_accepted');
         await this.sendToDevice(dev, 'session.ready', {
@@ -1961,13 +1977,15 @@ export class ConfidentialWorkerRuntime {
       ...(backend.refreshSession ? { refreshSession: creds => backend.refreshSession!(creds) } : {}),
       verifyDeviceDelegate: proof => backend.verifyDeviceDelegate(proof),
       execute: async (op, assertActive, hooks) => {
+        const remapped = remapBriandOperation(op);
         if (this.isUnattendedWake) {
-          const check = checkUnattendedWakeDwnOperation(op);
+          const check = checkUnattendedWakeDwnOperation(remapped.op);
           if (!check.allowed) {
             throw new ConfidentialSecurityError(check.reason, 'UNATTENDED_WRITE_FORBIDDEN', 403);
           }
         }
-        return backend.execute(op, assertActive, hooks);
+        const result = await backend.execute(remapped.op, assertActive, hooks);
+        return remapBriandResult(result, remapped.requestedStandardBriand);
       },
       probeRecordVersion: (mod, path, recordId) => backend.probeRecordVersion(mod, path, recordId),
       ...(backend.forget ? { forget: (recordIds, jobIds) => backend.forget!(recordIds, jobIds) } : {}),

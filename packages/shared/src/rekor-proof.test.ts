@@ -161,8 +161,9 @@ async function createFakeRekorLog(algorithm: 'ES256' | 'Ed25519', customOrigin?:
     const rootB64 = Buffer.from(rootHex, 'hex').toString('base64');
     const noteBody = `${activeOrigin}\n${treeSize}\n${rootB64}`;
     const noteSig = await signRaw(Buffer.from(`${noteBody}\n`, 'utf8'));
-    const keyHint = await computeC2spKeyHint(spkiDer, algorithm, activeOrigin);
-    const checkpoint = `${noteBody}\n\n\u2014 ${activeOrigin} ${Buffer.from(concat(keyHint, noteSig)).toString('base64')}\n`;
+    const c2spKeyName = activeOrigin.split(/\s+/)[0]!;
+    const keyHint = await computeC2spKeyHint(spkiDer, algorithm, c2spKeyName);
+    const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.from(concat(keyHint, noteSig)).toString('base64')}\n`;
 
     const setPayload = serializeRekorSetPayload({
       entryBodyBase64,
@@ -220,6 +221,8 @@ test('derEcdsaSigToP1363 rejects malformed or non-minimal DER encodings and roun
 
   const nonMinimal = Uint8Array.from([0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x02]);
   assert.equal(derEcdsaSigToP1363(nonMinimal), null);
+  const nonMinimalSeqLen = Uint8Array.from([0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+  assert.equal(derEcdsaSigToP1363(nonMinimalSeqLen), null);
   const negative = Uint8Array.from([0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x02]);
   assert.equal(derEcdsaSigToP1363(negative), null);
 
@@ -260,12 +263,24 @@ test('verifyRekorTransparencyProof verifies sharded P-256 hashedrekord entries a
       enforceCoolingOff: true,
     });
     assert.equal(ok.ok, true, `${alg} sharded proof on shard 2 must pass`);
+    assert.ok(proof.checkpoint.includes('\n\n\u2014 rekor.sigstore.dev '));
     if (ok.ok) {
       assert.equal(ok.origin, shard2Origin);
       assert.equal(ok.logIndex, 4_616_970_053);
       assert.equal(ok.inclusionLogIndex, 4);
       assert.equal(ok.loggingKeyId, 'rekor-p256-1');
     }
+
+    // Explicitly passing empty pinnedLoggingKeys must fail closed.
+    const emptyPin = await verifyRekorTransparencyProof({
+      manifestBytes,
+      proof,
+      pinnedLogs: pinnedShards,
+      pinnedLoggingKeys: [],
+      referenceTimeSeconds: BASE_TIME,
+      enforceCoolingOff: true,
+    });
+    assert.equal(emptyPin.ok, false);
 
     // Rekor entry signed by an unpinned throwaway P-256 key fails closed!
     const hiddenProof = await log.createProof({

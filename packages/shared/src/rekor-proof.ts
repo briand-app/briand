@@ -214,6 +214,8 @@ export function derEcdsaSigToP1363(der: Uint8Array, coordBytes = 32): Uint8Array
     if (lenBytes === 0 || lenBytes > 2 || offset + lenBytes > der.byteLength) return null;
     seqLen = 0;
     for (let i = 0; i < lenBytes; i += 1) seqLen = (seqLen << 8) | der[offset++]!;
+    // Enforce minimal DER length encoding (no long-form for <128 or leading-zero multi-byte lengths).
+    if ((lenBytes === 1 && seqLen < 128) || (lenBytes === 2 && seqLen < 256)) return null;
   }
   if (offset + seqLen !== der.byteLength) return null;
 
@@ -266,7 +268,7 @@ export async function verifyRfc6962InclusionProof(
 
   while (sn > 0) {
     if (hashIdx >= hashes.length) return false;
-    const sibHex = hashes[hashIdx++]!;
+    const sibHex = hashes[hashIdx++]!.toLowerCase();
     if (!HEX_64_RE.test(sibHex)) return false;
     const sib = fromHex(sibHex);
     if (!sib || sib.byteLength !== 32) return false;
@@ -366,7 +368,7 @@ async function verifyC2spCheckpoint(
   if (originLine !== pinnedLog.origin) {
     return { ok: false, reason: `Checkpoint origin mismatch: expected "${pinnedLog.origin}".` };
   }
-  if (!/^\d+$/.test(sizeLine!) || Number.parseInt(sizeLine!, 10) !== expectedTreeSize) {
+  if (sizeLine !== String(expectedTreeSize)) {
     return { ok: false, reason: 'Checkpoint treeSize mismatch.' };
   }
   const rootBytes = decodeBase64Strict(rootB64!);
@@ -374,7 +376,12 @@ async function verifyC2spCheckpoint(
     return { ok: false, reason: 'Checkpoint rootHash mismatch.' };
   }
 
-  const expectedKeyName = pinnedLog.keyName ?? pinnedLog.origin;
+  // Real Sigstore Rekor checkpoints use origin `rekor.sigstore.dev - <treeId>` with C2SP signer
+  // name `rekor.sigstore.dev` (C2SP Signed Note key names cannot contain whitespace).
+  const expectedKeyName = (pinnedLog.keyName ?? pinnedLog.origin.split(/\s+/)[0] ?? '').trim();
+  if (!expectedKeyName || /\s/.test(expectedKeyName)) {
+    return { ok: false, reason: 'Invalid pinned Rekor C2SP checkpoint keyName.' };
+  }
   const expectedHint = await computeC2spKeyHint(spkiDer, pinnedLog.algorithm, expectedKeyName);
   const signedNoteBytes = textEncoder.encode(`${noteBody}\n`);
 
@@ -537,8 +544,16 @@ export async function verifyRekorTransparencyProof(input: {
 
   // 2. When pinned ECDSA P-256 Rekor logging keys are provided, require the Rekor entry itself
   //    to be signed with one of them (accepted natively by Sigstore Rekor v1 hashedrekord + SHA-256).
+  //    Fail closed if `pinnedLoggingKeys` was explicitly passed as an empty array.
   let loggingKeyId: string | undefined;
-  if (input.pinnedLoggingKeys && input.pinnedLoggingKeys.length > 0) {
+  if (input.pinnedLoggingKeys !== undefined) {
+    if (input.pinnedLoggingKeys.length === 0) {
+      return {
+        ok: false,
+        code: 'TRANSPARENCY_PROOF_INVALID',
+        reason: 'pinnedLoggingKeys must be non-empty when specified.',
+      };
+    }
     const sigContent = parsedBody.spec?.signature?.content;
     const pubContent = parsedBody.spec?.signature?.publicKey?.content;
     if (typeof sigContent !== 'string' || typeof pubContent !== 'string') {

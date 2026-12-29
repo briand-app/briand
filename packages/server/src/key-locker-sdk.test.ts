@@ -22,6 +22,7 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
   type ConfidentialChannelBinding,
+  createConfidentialChannel,
   deriveUserKeyId,
   encodeBase64Url,
   generateX25519RawKeyPair,
@@ -101,13 +102,34 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
       assert.ok(goalsBundle, 'goals bundle must exist in catalog');
       const goalsUri = goalsBundle.definition.module;
 
-      // Configure BriandPrivateProtocol & Goals on the owner's DWN and seed one Goal record.
+      // Also create a custom, unpublished (`published: false`) user collection NOT in PROTOCOL_CATALOG
+      // to verify both `Modules.Query` on read modules and preserved `moduleRequests` work on wake!
+      const customUri = 'https://custom.briand.test/modules/private-journal/v1';
+      const customDef = {
+        module: customUri,
+        published: false,
+        types: {
+          entry: {
+            schema: 'https://custom.briand.test/schemas/entry/v1',
+            dataFormats: ['application/json'],
+            encryptionRequired: true,
+          },
+        },
+        structure: {
+          entry: { $size: { max: 65_536 } },
+        },
+      } as const;
+
+      // Configure BriandPrivateProtocol, Goals, and custom unpublished module on the owner's DWN.
       const privConfig = await ownerEnbox.dwn.modules.configure({ definition: BriandPrivateProtocol.definition });
       assert.ok(privConfig.status.code < 300);
 
       const goalsTyped = typedProtocol(goalsBundle);
       const goalsConfig = await ownerEnbox.dwn.modules.configure({ definition: goalsTyped.definition });
       assert.ok(goalsConfig.status.code < 300);
+
+      const customConfig = await ownerEnbox.dwn.modules.configure({ definition: customDef as any });
+      assert.ok(customConfig.status.code < 300);
 
       const seedGoal = await ownerEnbox.dwn.records.write({
         from: owner.did.uri,
@@ -121,8 +143,19 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
       });
       assert.equal(seedGoal.status.code, 202);
 
+      const seedCustom = await ownerEnbox.dwn.records.write({
+        module: customUri,
+        modulePath: 'entry',
+        schema: customDef.types.entry.schema,
+        dataFormat: 'application/json',
+        data: new Blob([JSON.stringify({ note: 'Private unpublished custom collection entry' })], {
+          type: 'application/json',
+        }),
+      });
+      assert.equal(seedCustom.status.code, 202);
+
       // 1. Mint a dedicated Key Locker delegateDid through the REAL Enbox wallet SDK using buildKeyLockerPermissionScopes!
-      const narrowScopes = buildKeyLockerPermissionScopes([goalsUri]);
+      const narrowScopes = buildKeyLockerPermissionScopes([goalsUri, customUri]);
       const byModule = new Map<string, typeof narrowScopes>();
       for (const scope of narrowScopes) {
         const list = byModule.get(scope.module) ?? [];
@@ -138,6 +171,10 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         {
           moduleDefinition: goalsTyped.definition as ConnectPermissionRequest['moduleDefinition'],
           permissionScopes: (byModule.get(goalsUri) ?? []) as ConnectPermissionRequest['permissionScopes'],
+        },
+        {
+          moduleDefinition: customDef as unknown as ConnectPermissionRequest['moduleDefinition'],
+          permissionScopes: (byModule.get(customUri) ?? []) as ConnectPermissionRequest['permissionScopes'],
         },
       ];
 
@@ -158,8 +195,13 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         delegatePortableDid: approval.delegatePortableDid!,
         delegateGrants: approval.delegateGrants!,
         sessionRevocations: approval.sessionRevocations ?? [],
+        moduleRequests: [
+          { module: BriandPrivateProtocol.definition, permissions: ['read', 'write'] },
+          { module: goalsTyped.definition, permissions: ['read'] },
+          { module: customDef, permissions: ['read'] },
+        ],
         dwnEndpoints: [endpoint],
-        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, goalsUri],
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, goalsUri, customUri],
         createdAt: new Date(NOW_MS).toISOString(),
       };
       const rawBytes = Buffer.byteLength(JSON.stringify(rawSession), 'utf8');
@@ -244,15 +286,12 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         wakeBinding,
       );
 
-      // 4. Restore the unwrapped session via the REAL worker DelegatedDwnSessionPool & createRamBackgroundDwnBackend!
+      // 4. Restore the unwrapped session via the REAL worker DelegatedDwnSessionPool WITHOUT passing
+      //    additionalModules for customUri — proves preserved `moduleRequests` + `Modules.Query` work!
       const pool = new DelegatedDwnSessionPool({
         didResolver: harness.agent.did,
         rpcClient: rpc,
         backgroundWrites: true,
-        additionalModules: [
-          { module: BriandPrivateProtocol, permissions: ['read', 'write'] as const },
-          { module: goalsTyped, permissions: ['read'] as const },
-        ],
       });
       const dwnBackend = createRamBackgroundDwnBackend({
         ownerDid: owner.did.uri,
@@ -275,14 +314,40 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
       });
       try {
         const noop = () => {};
-        // 4a. Check-access (which runs verify=true / getConnectionStatus without permissions-protocol scopes) succeeds!
+        // 4a. Check-access (verify=true) succeeds on catalog Goals!
         const access = await dwnBackend.execute({ operation: 'check-access', module: goalsUri, access: 'read' }, noop);
         assert.equal(access.ready, true);
 
-        // 4b. Dedicated Key Locker delegate CAN read user Goals.
+        // 4b. Dedicated Key Locker delegate CAN read both user Goals and custom published:false collection
+        //     (including Modules.Query on the unpublished custom module!).
         const goalsRead = await dwnBackend.execute({ operation: 'query', module: goalsUri, path: 'goal' }, noop);
         assert.equal(goalsRead.records?.length, 1);
         assert.equal((goalsRead.records?.[0]?.data as { name?: string })?.name, 'Ship Key Locker safely');
+        const customHandle = await pool.acquireHandle(
+          {
+            ownerDid: unwrapped.ownerDid,
+            contextId: 'key-locker-sdk',
+            grantGeneration: unwrapped.grantGeneration,
+            allowedProtocols: [...unwrapped.allowedProtocols],
+            session: unwrapped.delegatedDwnSession as any,
+          },
+          { verify: false },
+        );
+        const customModQuery = await customHandle.enbox.dwn.modules.query({
+          from: owner.did.uri,
+          filter: { module: customUri },
+        });
+        assert.equal(customModQuery.status.code, 200);
+        assert.equal(customModQuery.modules.length, 1);
+        const customQuery = await customHandle.enbox.dwn.records.query({
+          from: owner.did.uri,
+          filter: { module: customUri, modulePath: 'entry' },
+        });
+        assert.equal(customQuery.status.code, 200);
+        assert.equal(customQuery.records.length, 1);
+        assert.deepEqual(await customQuery.records[0]!.data.json(), {
+          note: 'Private unpublished custom collection entry',
+        });
 
         // 4c. Dedicated Key Locker delegate CAN write to briand-private/catalog & memory (Modules.Query works!).
         const catWrite = await dwnBackend.execute(
@@ -369,6 +434,7 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
   it('rejects over-broad credentials and blocks disallowed DWN writes inside ConfidentialWorkerRuntime during unattended wakes', async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-runtime-'));
     const executedOps: string[] = [];
+    let refreshCalls = 0;
     const ownerDid = 'did:dht:unattendedowner';
     const kUser = crypto.getRandomValues(new Uint8Array(32));
     const keyId = await deriveUserKeyId(kUser);
@@ -389,6 +455,10 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
       dwnBackend: {
         async initializeSession() {},
+        async refreshSession(creds) {
+          refreshCalls += 1;
+          return { modules: [...creds.allowedProtocols] };
+        },
         async verifyDeviceDelegate() {
           return { valid: true };
         },
@@ -510,6 +580,78 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         executedOps.some(op => op.includes(':message')),
         false,
       );
+
+      // When an interactive browser later attaches via session.seal (even with the SAME grantGeneration=1
+      // and same allowedProtocols), the runtime must refresh into the interactive delegate and clear
+      // isUnattendedWake so interactive writes succeed.
+      const browserKeys = await generateX25519RawKeyPair();
+      const workerBinding: ConfidentialChannelBinding = {
+        version: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: 'sess-wake-scope-1',
+        quoteHash: 'cd'.repeat(32),
+        challengeB: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        pkB: browserKeys.publicKeyBase64Url,
+        pkW: workerPkW,
+        role: 'worker',
+        peerRole: 'browser',
+      };
+      const browserBinding: ConfidentialChannelBinding = {
+        ...workerBinding,
+        role: 'browser',
+        peerRole: 'worker',
+      };
+      const workerChannel = await createConfidentialChannel({
+        binding: workerBinding,
+        localPrivateKey: (runtime as unknown as { workerKeys: { privateKey: CryptoKey } }).workerKeys.privateKey,
+        isInitiator: false,
+      });
+      const browserChannel = await createConfidentialChannel({
+        binding: browserBinding,
+        localPrivateKey: browserKeys.privateKey,
+        isInitiator: true,
+      });
+      (runtime as unknown as { devices: Map<string, unknown> }).devices.set('dev-browser-1', {
+        deviceId: 'dev-browser-1',
+        channel: workerChannel,
+        binding: workerBinding,
+        verifiedOwner: false,
+        zeroized: false,
+        recvChain: Promise.resolve(),
+        sendChain: Promise.resolve(),
+        inFlightRpcs: new Map(),
+      });
+      const interactiveEnvelope = await sealWorkerCredentials(browserBinding, workerPkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:browser-interactive' }, delegateGrants: [] },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      const sealFrame = await browserChannel.sealFrame('session.seal', {
+        requestId: 'req-seal-upgrade',
+        envelope: interactiveEnvelope,
+      });
+      await (
+        runtime as unknown as { handleChannelFrame: (id: string, f: unknown) => Promise<void> }
+      ).handleChannelFrame('dev-browser-1', sealFrame);
+      assert.equal(
+        refreshCalls,
+        1,
+        'attaching interactive browser must force refreshSession even on same grantGeneration',
+      );
+      await guarded.execute(
+        {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'message',
+          operationId: 'op-interactive-msg',
+          data: {},
+        },
+        () => {},
+      );
+      assert.ok(executedOps.includes(`commit:${BRIAND_PRIVATE_PROTOCOL_URI}:message`));
     } finally {
       await runtime.initiateShutdown('explicit_stop');
       await rm(workDir, { recursive: true, force: true });

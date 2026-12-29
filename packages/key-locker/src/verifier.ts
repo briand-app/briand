@@ -46,14 +46,24 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
   if (localPkBytes.byteLength !== 32) {
     throw new KeyLockerError('localPkB must be a 32-byte base64url X25519 public key.', 'INVALID_VERIFIER_CONFIG', 500);
   }
-  const distinctPinnedKeys = new Set(
-    (config.pinnedManifestKeys ?? [])
-      .filter(k => k && typeof k.keyId === 'string' && k.keyId && k.publicKeyJwk?.x)
-      .map(k => k.publicKeyJwk.x),
+  const validPinnedKeys = (config.pinnedManifestKeys ?? []).filter(
+    k =>
+      k &&
+      typeof k.keyId === 'string' &&
+      k.keyId.length > 0 &&
+      k.publicKeyJwk?.kty === 'OKP' &&
+      k.publicKeyJwk?.crv === 'Ed25519' &&
+      typeof k.publicKeyJwk?.x === 'string' &&
+      k.publicKeyJwk.x.length > 0,
   );
+  const distinctKeyIds = new Set(validPinnedKeys.map(k => k.keyId));
+  if (distinctKeyIds.size !== validPinnedKeys.length) {
+    throw new KeyLockerError('pinnedManifestKeys contains duplicate keyIds.', 'INVALID_VERIFIER_CONFIG', 500);
+  }
+  const distinctPinnedKeys = new Set(validPinnedKeys.map(k => k.publicKeyJwk.x));
   if (distinctPinnedKeys.size < KEY_LOCKER_MIN_RELEASE_SIGNATURES) {
     throw new KeyLockerError(
-      `Key Locker verifier requires at least ${KEY_LOCKER_MIN_RELEASE_SIGNATURES} distinct pinned manifest keys.`,
+      `Key Locker verifier requires at least ${KEY_LOCKER_MIN_RELEASE_SIGNATURES} distinct pinned Ed25519 manifest keys.`,
       'INVALID_VERIFIER_CONFIG',
       500,
     );
@@ -139,6 +149,7 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
         verifiedKeyIds: result.verifiedKeyIds,
         rekorIntegratedTimeSeconds: result.rekorIntegratedTimeSeconds,
         verifiedRole: result.verifiedManifest.role,
+        verifiedPkB: config.localPkB,
       };
     },
   };

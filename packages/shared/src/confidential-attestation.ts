@@ -507,8 +507,8 @@ export async function verifySignedReleaseManifest(
 
   const candidates: ReleaseManifestSignature[] = [];
   if (manifest.signatures !== undefined) {
-    if (!Array.isArray(manifest.signatures) || manifest.signatures.length === 0) {
-      return { ok: false, code: 'INVALID_MANIFEST', reason: 'Manifest signatures array must be non-empty.' };
+    if (!Array.isArray(manifest.signatures) || manifest.signatures.length === 0 || manifest.signatures.length > 16) {
+      return { ok: false, code: 'INVALID_MANIFEST', reason: 'Manifest signatures array must contain 1–16 entries.' };
     }
     for (const entry of manifest.signatures) {
       if (!entry || typeof entry.keyId !== 'string' || !entry.keyId || typeof entry.signature !== 'string') {
@@ -550,7 +550,12 @@ export async function verifySignedReleaseManifest(
     } catch {
       return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Malformed Ed25519 manifest signature.' };
     }
-    const verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
+    let verifyKey: CryptoKey;
+    try {
+      verifyKey = await crypto.subtle.importKey('jwk', pinned.publicKeyJwk, { name: 'Ed25519' }, false, ['verify']);
+    } catch {
+      return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Failed to import pinned Ed25519 manifest key.' };
+    }
     const valid = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, message as BufferSource);
     if (!valid) {
       return {
@@ -615,14 +620,15 @@ export async function verifySignedReleaseManifest(
       };
     }
     const expectedRoleToken = `briand.role=${options.expectedRole}`;
-    const hasRoleToken = manifest.payload.measurements.expectedCmdline
+    const roleTokens = manifest.payload.measurements.expectedCmdline
       .split(/\s+/)
-      .some(token => token.replace(/^["']|["']$/g, '') === expectedRoleToken);
-    if (!hasRoleToken) {
+      .map(token => token.replace(/^["']|["']$/g, ''))
+      .filter(token => token.startsWith('briand.role='));
+    if (roleTokens.length !== 1 || roleTokens[0] !== expectedRoleToken) {
       return {
         ok: false,
         code: 'ROLE_MISMATCH',
-        reason: `Manifest expectedCmdline must contain exact token "${expectedRoleToken}".`,
+        reason: `Manifest expectedCmdline must contain exactly one "${expectedRoleToken}" token.`,
       };
     }
   }
@@ -817,13 +823,19 @@ export async function verifyAttestationEvidence(
   }
 
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
+  const effectiveManifestRole =
+    params.expectedManifestRole ??
+    (bundle.manifest?.payload?.role !== undefined &&
+    (params.expectedRole === 'worker' || params.expectedRole === 'key-locker')
+      ? params.expectedRole
+      : undefined);
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     nowSeconds: params.browserTimeSeconds,
     expectedChannel,
     expectedTrustRootsSha256: params.expectedTrustRootsSha256,
     skipExpiryCheck: true,
     minSignatures: params.minSignatures,
-    expectedRole: params.expectedManifestRole,
+    expectedRole: effectiveManifestRole,
     pinnedRekorLogs: params.pinnedRekorLogs,
     pinnedRekorLoggingKeys: params.pinnedRekorLoggingKeys,
     requireRekorCoolingOff: params.requireRekorCoolingOff,

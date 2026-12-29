@@ -373,11 +373,10 @@ export async function buildKeyLockerEnrollmentScopesForClient(
 
 /**
  * Validates and compacts a dedicated Key Locker delegate session for storage in Key Locker.
- * Strips wallet-minted per-grant self-revocation grants together with `sessionRevocations`
- * (both must be removed together so `@enbox/auth` accepts the session on wake and bundle size
- * drops ~45%), omits redundant built-in `moduleRequests`, and fails closed (`403`) if the
- * session reuses the interactive browser `delegateDid` or holds any grant outside the strict
- * Key Locker least-privilege allowlist.
+ * Strips ONLY wallet-minted per-grant self-revocation grants paired in `sessionRevocations`
+ * together with `sessionRevocations` (preserving `moduleRequests` so custom collections work on wake),
+ * and fails closed (`403`) if `interactiveDelegateDid` is missing, reused, or any grant exceeds
+ * the strict Key Locker least-privilege allowlist.
  */
 export function prepareDedicatedKeyLockerSessionPayload<
   T extends {
@@ -391,10 +390,11 @@ export function prepareDedicatedKeyLockerSessionPayload<
     moduleRequests?: Array<{ module: Record<string, unknown>; permissions: ModuleAccess[] }>;
     createdAt: string;
   },
->(session: T, interactiveDelegateDid: string): Omit<T, 'sessionRevocations' | 'moduleRequests'> {
-  const withoutSelfRevocations = stripWalletSelfRevocationGrants(session);
-  const { sessionRevocations: _rev, moduleRequests: _reqs, ...rest } = session;
-  const compact = { ...rest, delegateGrants: withoutSelfRevocations.delegateGrants };
+>(session: T, interactiveDelegateDid: string): Omit<T, 'sessionRevocations'> {
+  if (!interactiveDelegateDid?.trim()) {
+    throw new BrowserDataError('Interactive delegate DID is required to validate Key Locker separation.', 403);
+  }
+  const compact = stripWalletSelfRevocationGrants(session);
   const check = assertDedicatedKeyLockerDelegateSession(compact, compact.scopeProtocols, interactiveDelegateDid);
   if (!check.ok) {
     throw new BrowserDataError(check.reason ?? 'Delegated session is not eligible for Key Locker storage.', 403);

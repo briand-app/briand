@@ -269,13 +269,13 @@ export class KeyLockerService {
     const bundle = this.keyRing.unwrap(record);
     const leaseId = `lease-${randomBytes(12).toString('hex')}`;
     const leaseExpiresAtMs = now + this.leaseDurationMs;
-    const ephemKeyPair = await generateX25519RawKeyPair();
+    const pkB = verification.verifiedPkB ?? (await generateX25519RawKeyPair()).publicKeyBase64Url;
     const binding: ConfidentialChannelBinding = {
       version: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: input.workerEvidence.sessionId,
       quoteHash: verification.quoteHash,
       challengeB: input.challengeB,
-      pkB: ephemKeyPair.publicKeyBase64Url,
+      pkB,
       pkW: input.workerEvidence.pkW,
       role: 'key-locker',
       peerRole: 'worker',

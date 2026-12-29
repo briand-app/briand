@@ -777,8 +777,9 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
     const noteSig = new Uint8Array(
       await crypto.subtle.sign('Ed25519', rekorPair.privateKey, Buffer.from(`${noteBody}\n`, 'utf8')),
     );
-    const keyHint = await computeC2spKeyHint(rekorSpki, 'Ed25519', origin);
-    const checkpoint = `${noteBody}\n\n\u2014 ${origin} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
+    const c2spKeyName = origin.split(/\s+/)[0]!;
+    const keyHint = await computeC2spKeyHint(rekorSpki, 'Ed25519', c2spKeyName);
+    const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
     const globalLogIndex = 4_616_970_053;
     const setPayload = serializeRekorSetPayload({
       entryBodyBase64,
@@ -878,6 +879,26 @@ test('cosigned release manifest enforces M-of-N distinct keys, role cmdline bind
   });
   assert.equal(wrongRole.ok, false);
   if (!wrongRole.ok) assert.equal(wrongRole.code, 'ROLE_MISMATCH');
+
+  // Duplicate/conflicting briand.role tokens in cmdline rejected
+  const dupRolePayload = makePayload({
+    role: 'worker',
+    measurements: {
+      ...makePayload().measurements,
+      expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} briand.role=worker briand.role=key-locker`,
+    },
+  });
+  const dupRoleSigned = await cosignReleaseManifest(dupRolePayload, [
+    { keyId: s1.pinned.keyId, privateKey: s1.privateKey },
+    { keyId: s2.pinned.keyId, privateKey: s2.privateKey },
+  ]);
+  const dupRoleRes = await verifySignedReleaseManifest(dupRoleSigned, pinnedKeys, {
+    nowSeconds: NOW_TS,
+    minSignatures: 2,
+    expectedRole: 'worker',
+  });
+  assert.equal(dupRoleRes.ok, false);
+  if (!dupRoleRes.ok) assert.equal(dupRoleRes.code, 'ROLE_MISMATCH');
 
   // Rekor cooling-off boundary enforced (47h59m rejected)
   const youngRes = await verifySignedReleaseManifest(cosigned, pinnedKeys, {
