@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type Dispatch,
+  type DragEvent,
+  type RefObject,
+  type SetStateAction,
+} from 'react';
 import { validateAttachmentBatch } from '@briand/shared/attachments';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { browserAttachments } from '../attachment-store';
@@ -28,7 +38,13 @@ export type ChatAttachmentsController = ReturnType<typeof useChatAttachments>;
 export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseChatAttachmentsOptions) {
   const { browser, status, needsRenewal, tenantInactive, setError, startConnection } = session;
   const connected = Boolean(status?.connected);
-  const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
+  const [draftAttachments, setDraftAttachmentsState] = useState<DraftAttachment[]>([]);
+  const draftAttachmentsRef = useRef<DraftAttachment[]>(draftAttachments);
+  const setDraftAttachments = useCallback<Dispatch<SetStateAction<DraftAttachment[]>>>(next => {
+    const resolved = typeof next === 'function' ? next(draftAttachmentsRef.current) : next;
+    draftAttachmentsRef.current = resolved;
+    setDraftAttachmentsState(resolved);
+  }, []);
   const [attachmentsAllowed, setAttachmentsAllowed] = useState(false);
   const [enablingAttachments, setEnablingAttachments] = useState(false);
   const [removingAttachment, setRemovingAttachment] = useState<string | null>(null);
@@ -53,28 +69,32 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
   }, [browser.did, browser.phase, browser.connection, browser.delegateDid, needsRenewal, tenantInactive]);
 
   const addFiles = useCallback(
-    (files: File[]) => {
+    (files: File[]): boolean => {
       if (bridgeRef.current?.isBusy() || removingAttachment) {
         setError('Finish the current operation before adding files.');
-        return;
+        return false;
       }
-      if (!files.length) return;
+      if (!files.length) return false;
       try {
-        validateAttachmentBatch([...draftAttachments.map(item => item.file), ...files]);
-        setDraftAttachments(previous => [
-          ...previous,
+        const current = draftAttachmentsRef.current;
+        validateAttachmentBatch([...current.map(item => item.file), ...files]);
+        const next: DraftAttachment[] = [
+          ...current,
           ...files.map(file => ({
             uploadId: crypto.randomUUID(),
             file,
             status: 'ready' as const,
           })),
-        ]);
+        ];
+        setDraftAttachments(next);
         setError('');
+        return true;
       } catch (err) {
         setError(errorText(err));
+        return false;
       }
     },
-    [bridgeRef, draftAttachments, removingAttachment, setError],
+    [bridgeRef, removingAttachment, setDraftAttachments, setError],
   );
 
   const addFilesRef = useRef(addFiles);
@@ -152,7 +172,7 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
   const removeAttachment = useCallback(
     async (uploadId: string) => {
       if (bridgeRef.current?.isBusy() || removingAttachment) return;
-      const item = draftAttachments.find(file => file.uploadId === uploadId);
+      const item = draftAttachmentsRef.current.find(file => file.uploadId === uploadId);
       if (!item) return;
       if (item.status === 'ready') {
         setDraftAttachments(previous => previous.filter(file => file.uploadId !== uploadId));
@@ -174,7 +194,7 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
         if (browserData.getSnapshot().did === owner) setRemovingAttachment(null);
       }
     },
-    [bridgeRef, draftAttachments, removingAttachment],
+    [bridgeRef, removingAttachment, setDraftAttachments],
   );
 
   const pasteFiles = useCallback(
@@ -221,17 +241,20 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
     }
   }, []);
 
-  const resetForOwnerSwitch = useCallback((hadPreviousOwner: boolean) => {
-    if (hadPreviousOwner) setDraftAttachments([]);
-    setAttachmentsAllowed(false);
-    setEnablingAttachments(false);
-    setRemovingAttachment(null);
-    setDraggingFiles(false);
-  }, []);
+  const resetForOwnerSwitch = useCallback(
+    (hadPreviousOwner: boolean) => {
+      if (hadPreviousOwner) setDraftAttachments([]);
+      setAttachmentsAllowed(false);
+      setEnablingAttachments(false);
+      setRemovingAttachment(null);
+      setDraggingFiles(false);
+    },
+    [setDraftAttachments],
+  );
 
   const clearDraftAttachments = useCallback(() => {
     setDraftAttachments([]);
-  }, []);
+  }, [setDraftAttachments]);
 
   return {
     draftAttachments,

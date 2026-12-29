@@ -15,6 +15,7 @@ import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
 import { buildJobFailureContext, jobConversationId } from '../trace-bundle';
 import { clearConversationDeletedReplyIds, recordDeletedReplyIds } from './deleted-messages';
+import { clearSavedDraft } from './draft-storage';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState } from './types';
 import type { ConversationViewSnapshot } from './useConversationSync';
 
@@ -248,6 +249,7 @@ export function useChatMutations({
     try {
       await browserData.deleteConversation(target.id, owner);
       clearConversationDeletedReplyIds(owner, target.id);
+      clearSavedDraft(owner, target.id);
       if (browserData.getSnapshot().did !== owner) {
         setDeleting(null);
         return;
@@ -268,6 +270,7 @@ export function useChatMutations({
         const fresh = await browserData.conversations(owner);
         if (browserData.getSnapshot().did === owner && !fresh.some(c => c.id === target.id)) {
           stillExists = false;
+          clearSavedDraft(owner, target.id);
           setConversations(fresh);
           if (conversationViewRef.current.selected === target.id) void selectConversation(null);
           setDeleting(null);

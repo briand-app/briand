@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { clearAllOwnerDrafts } from '../chat/draft-storage';
 import { type ChatAttachmentsBridge, useChatAttachments } from '../chat/useChatAttachments';
 import { type ChatTurnBridge, useChatTurn } from '../chat/useChatTurn';
 import {
@@ -54,6 +55,7 @@ export function useWorkspaceApp() {
     },
     onOwnerChange: previousOwner => {
       const hadPrevious = Boolean(previousOwner);
+      if (previousOwner) clearAllOwnerDrafts(previousOwner);
       chat.resetForOwnerSwitch(hadPrevious);
       voice.resetVoice();
       data.resetForOwnerSwitch(hadPrevious);
@@ -101,6 +103,10 @@ export function useWorkspaceApp() {
   navRef.current = nav;
   const chatRef = useRef(chat);
   chatRef.current = chat;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const setErrorRef = useRef(session.setError);
+  setErrorRef.current = session.setError;
 
   useEffect(() => {
     const initialNormalizedUrl = normalizeLaunchUrl(new URL(window.location.href));
@@ -142,7 +148,34 @@ export function useWorkspaceApp() {
 
     applyUrlShortcuts();
     window.addEventListener('popstate', applyUrlShortcuts);
-    const unsubscribeLaunch = subscribeLaunchQueue(url => applyExternalTargetUrl(url, true));
+    const unsubscribeLaunch = subscribeLaunchQueue(
+      url => applyExternalTargetUrl(url, true),
+      files => {
+        if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
+        if (!attachmentsRef.current.addFiles(files)) return;
+        attachmentsRef.current.setShareBanner(
+          files.length === 1
+            ? `Opened ${files[0]!.name} — press Quick capture or Send when ready.`
+            : `Opened ${files.length} files — press Quick capture or Send when ready.`,
+        );
+        requestAnimationFrame(() => chatRef.current.composerRef.current?.focus());
+      },
+      ({ emptyCount, failedCount }) => {
+        if (navRef.current.workspaceView !== 'chat') navRef.current.navigate('chat');
+        const skipped = emptyCount + failedCount;
+        setErrorRef.current(
+          failedCount > 0 && emptyCount > 0
+            ? `${skipped} opened files could not be attached (empty or unreadable).`
+            : failedCount > 0
+              ? failedCount === 1
+                ? 'Could not read the opened file.'
+                : `Could not read ${failedCount} opened files.`
+              : emptyCount === 1
+                ? 'Could not attach an empty file.'
+                : `Could not attach ${emptyCount} empty files.`,
+        );
+      },
+    );
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type !== 'briand:navigate' || typeof event.data.url !== 'string') return;
       try {

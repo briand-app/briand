@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2, X } from 'lucide-react';
+import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Share2, Trash2, X } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
+import { copyTextToClipboard } from '../format';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
+import { canNativeShare, nativeShare } from '../pwa';
 import { browserTimeZone } from '../shared/browser-utils';
 import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
@@ -244,6 +246,21 @@ export function RoutinesPanel({
                       </small>
                     </div>
                     <div className="job-actions">
+                      {canNativeShare({ title: brief.headline, text: brief.markdown }) && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`Share ${brief.headline}`}
+                          title="Share briefing"
+                          onClick={() =>
+                            void nativeShare({ title: brief.headline, text: brief.markdown }).then(result => {
+                              if (result === 'unsupported') void copyTextToClipboard(brief.markdown);
+                            })
+                          }
+                        >
+                          <Share2 size={14} aria-hidden="true" />
+                        </button>
+                      )}
                       {!brief.readAt && (
                         <button
                           type="button"

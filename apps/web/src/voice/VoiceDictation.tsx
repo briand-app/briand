@@ -9,6 +9,7 @@ import {
   type VoiceCaptureSession,
 } from '../voice-capture';
 import { errorText } from '../error-text';
+import { hapticTap } from '../pwa';
 import './voice-dictation.css';
 
 export type VoiceDictationPhase = 'idle' | 'starting' | 'recording' | 'transcribing';
@@ -132,6 +133,7 @@ export function useVoiceDictation({
   const cancel = useCallback(() => {
     startSeqRef.current++;
     const wasActive = phaseRef.current !== 'idle';
+    if (phaseRef.current === 'recording') hapticTap('light');
     sessionRef.current?.cancel();
     sessionRef.current = null;
     abortRef.current?.abort();
@@ -147,6 +149,7 @@ export function useVoiceDictation({
     async (options?: { autoSubmit?: boolean }) => {
       const activeSession = sessionRef.current;
       if (!activeSession || phaseRef.current !== 'recording') return;
+      hapticTap('light');
       sessionRef.current = null;
       levelRef.current = 0;
       updatePhase('transcribing');
@@ -230,6 +233,7 @@ export function useVoiceDictation({
       sessionRef.current = session;
       startedAtRef.current = Date.now();
       setElapsedMs(0);
+      hapticTap('medium');
       updatePhase('recording');
     } catch (error) {
       if (!mountedRef.current || startSeqRef.current !== seq) return;

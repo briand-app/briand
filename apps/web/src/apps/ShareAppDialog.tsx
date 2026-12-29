@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, QrCode, Sparkles, Wallet } from 'lucide-react';
+import { Check, Copy, ExternalLink, QrCode, Share2, Sparkles, Wallet } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { copyTextToClipboard } from '../format';
+import { canNativeShare, nativeShare } from '../pwa';
 import { Modal } from '../shared/ui';
 import { buildShareAppUrls, type ShareAppMode } from '../share-app-urls';
 import { refreshSharedApps } from '../workspace-stores';
@@ -231,6 +232,19 @@ export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialo
               </>
             )}
           </button>
+          {canNativeShare({ title: appName, url: activeUrl }) && (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() =>
+                void nativeShare({ title: appName, url: activeUrl }).then(result => {
+                  if (result === 'unsupported') void handleCopy();
+                })
+              }
+            >
+              <Share2 size={14} aria-hidden="true" /> Share
+            </button>
+          )}
           <a className="button secondary" href={activeUrl} target="_blank" rel="noopener noreferrer">
             Open <ExternalLink size={14} aria-hidden="true" />
           </a>

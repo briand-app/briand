@@ -20,6 +20,7 @@ import { browserData } from '../enbox';
 import { errorCodeOf, errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
 import { cancelJob } from '../job-access';
+import { hapticTap } from '../pwa';
 import type { FeedbackModalState } from '../shell/types';
 import type { WorkspaceDataController } from '../shell/useWorkspaceData';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
@@ -27,6 +28,13 @@ import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
 import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
+import {
+  clearSavedDraft,
+  clearSavedDraftIfMatches,
+  mergeSavedDraft,
+  readSavedDraft,
+  writeSavedDraft,
+} from './draft-storage';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
@@ -154,6 +162,12 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const draftOwnerKey = browser.did ? `${browser.did}:${selected ?? '__new__'}` : null;
+  const prevDraftOwnerKeyRef = useRef<string | null>(null);
+  const suppressPersistKeyRef = useRef<string | null>(null);
+  const suppressEmptyPersistKeyRef = useRef<string | null>(null);
+  const skipRestoreKeyRef = useRef<string | null>(null);
+  const promotingNewConversationIdRef = useRef<string | null>(null);
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
   // An explicit jump should stay at the newest text, even on later refreshes.
@@ -315,6 +329,54 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setShowScroll(bottom - viewport.scrollTop > 60);
   }, [messages, busy, conversationWork.length, finishedReplies.length, workspaceView]);
 
+  useEffect(() => {
+    if (!draftOwnerKey || !browser.did) {
+      prevDraftOwnerKeyRef.current = null;
+      suppressEmptyPersistKeyRef.current = null;
+      skipRestoreKeyRef.current = null;
+      promotingNewConversationIdRef.current = null;
+      return;
+    }
+    if (prevDraftOwnerKeyRef.current === draftOwnerKey) return;
+    const wasNull = prevDraftOwnerKeyRef.current === null;
+    prevDraftOwnerKeyRef.current = draftOwnerKey;
+    if (selected && promotingNewConversationIdRef.current === selected) {
+      promotingNewConversationIdRef.current = null;
+      if (draftRef.current.trim()) {
+        clearSavedDraft(browser.did, null);
+      }
+      return;
+    }
+    suppressEmptyPersistKeyRef.current = null;
+    if (skipRestoreKeyRef.current === draftOwnerKey) {
+      skipRestoreKeyRef.current = null;
+      return;
+    }
+    const saved = readSavedDraft(browser.did, selected);
+    if (wasNull && draftRef.current.length > 0) {
+      const merged = mergeSavedDraft(saved, draftRef.current);
+      if (merged !== draftRef.current) setDraft(merged);
+      return;
+    }
+    if (saved !== draftRef.current) {
+      suppressPersistKeyRef.current = draftOwnerKey;
+      setDraft(saved);
+    }
+  }, [browser.did, draftOwnerKey, selected]);
+
+  useEffect(() => {
+    if (!draftOwnerKey || !browser.did) return;
+    if (suppressPersistKeyRef.current === draftOwnerKey) {
+      suppressPersistKeyRef.current = null;
+      return;
+    }
+    if (suppressEmptyPersistKeyRef.current === draftOwnerKey) {
+      if (!draft.trim()) return;
+      suppressEmptyPersistKeyRef.current = null;
+    }
+    writeSavedDraft(browser.did, selected, draft);
+  }, [browser.did, draft, draftOwnerKey, selected]);
+
   useEffect(() => () => controller.current?.abort(), []);
 
   const trackingStart = busy ? turnStartedAt : null;
@@ -378,6 +440,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     const content = rawDraft.trim();
     const turnOwner = browserData.getSnapshot().did;
     if (!turnOwner) return;
+    hapticTap('light');
+    const startedWithoutConversation = selected === null;
     const turnGeneration = sync.selectionGeneration.current;
     const isCurrentTurn = () =>
       sync.selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
@@ -456,6 +520,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       },
     ]);
     if (customMessage === undefined && !sendingDrafts.length) {
+      // Keep the persisted draft until server acceptance (user-message) so reloads/failures don't lose it.
+      suppressEmptyPersistKeyRef.current = draftOwnerKey;
       setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
     }
     const abort = new AbortController();
@@ -495,6 +561,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
               ...previous.filter(item => item.id !== id),
             ]);
             if (sameView) {
+              if (startedWithoutConversation) promotingNewConversationIdRef.current = id;
               setSelected(id);
               rememberConversation(id);
             }
@@ -512,6 +579,15 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
             submittedUserLogicalId = realUser.logicalId ?? submittedUserLogicalId;
             submittedAttachments = realUser.attachments;
             if (outgoingDraft.current?.ids === logicalIds) outgoingDraft.current = undefined;
+            const acceptedKey = `${turnOwner}:${id ?? '__new__'}`;
+            if (
+              suppressEmptyPersistKeyRef.current === acceptedKey ||
+              (startedWithoutConversation && suppressEmptyPersistKeyRef.current === `${turnOwner}:__new__`)
+            ) {
+              suppressEmptyPersistKeyRef.current = null;
+            }
+            clearSavedDraftIfMatches(turnOwner, id, typedDraft);
+            if (startedWithoutConversation) clearSavedDraftIfMatches(turnOwner, null, typedDraft);
             if (sameView) {
               setMessages(previous => [
                 ...previous.filter(
@@ -727,6 +803,16 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setDraft(prev => (prev.trim() ? `${prev.trim()}\n${text}` : text));
   }, []);
 
+  function startNewChatWithDraft(prompt: string) {
+    const owner = browserData.getSnapshot().did ?? browser.did;
+    const existingNewDraft = (selected === null ? draftRef.current : '') || (owner ? readSavedDraft(owner, null) : '');
+    if (owner && selected !== null) {
+      skipRestoreKeyRef.current = `${owner}:__new__`;
+    }
+    void sync.selectConversation(null);
+    setDraft(mergeSavedDraft(existingNewDraft, prompt));
+  }
+
   const clearSelectedChat = useCallback(() => {
     setSelected(null);
     setMessages([]);
@@ -801,6 +887,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     ...derived,
     ...mutations,
     selectConversation: sync.selectConversation,
+    startNewChatWithDraft,
     send,
     stopTurn,
     sendSteering,
