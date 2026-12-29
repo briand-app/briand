@@ -131,6 +131,29 @@ export class UsageLedger {
         generation_id TEXT, duplicate_of TEXT, cost_micros INTEGER, input_tokens INTEGER, output_tokens INTEGER,
         http_status INTEGER, reconcile_attempts INTEGER NOT NULL DEFAULT 0, reconcile_next_at INTEGER NOT NULL DEFAULT 0
       ) STRICT;
+    `);
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(usage_attempts)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (!cols.has('cost_micros')) {
+      this.db.exec('ALTER TABLE usage_attempts ADD COLUMN cost_micros INTEGER');
+      if (cols.has('reported_cost_decimal')) {
+        const legacyRows = this.db
+          .prepare('SELECT seq, reported_cost_decimal FROM usage_attempts WHERE reported_cost_decimal IS NOT NULL')
+          .all() as Array<{ seq: number; reported_cost_decimal: string }>;
+        const updateCost = this.db.prepare('UPDATE usage_attempts SET cost_micros = ? WHERE seq = ?');
+        runSqliteTx(this.db, () => {
+          for (const row of legacyRows) {
+            const micros = usdToMicros(row.reported_cost_decimal);
+            if (micros !== null) updateCost.run(micros, row.seq);
+          }
+        });
+      }
+    }
+    if (!cols.has('reconcile_next_at')) {
+      this.db.exec('ALTER TABLE usage_attempts ADD COLUMN reconcile_next_at INTEGER NOT NULL DEFAULT 0');
+    }
+    this.db.exec(`
       CREATE INDEX IF NOT EXISTS usage_generation ON usage_attempts(provider, generation_id) WHERE generation_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS usage_account_date ON usage_attempts(account_id, started_at, seq);
       CREATE INDEX IF NOT EXISTS usage_cost_pending ON usage_attempts(reconcile_attempts, reconcile_next_at, seq) WHERE generation_id IS NOT NULL AND cost_micros IS NULL AND duplicate_of IS NULL;

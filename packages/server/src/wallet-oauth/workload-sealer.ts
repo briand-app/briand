@@ -90,6 +90,9 @@ export interface WorkloadKeySealer {
 const ISSUER_KEY_INFO = 'enbox-oauth-issuer-key-v1';
 const ISSUER_KEY_AAD = 'enbox-oauth-issuer-signing-key-singleton';
 const ENVELOPE_MAGIC = Buffer.from('ENBXK1', 'ascii');
+const LEGACY_ISSUER_KEY_INFO = 'enbox-oauth-issuer-ed25519-key:v1';
+const LEGACY_ISSUER_KEY_AAD = 'oauth-issuer-ed25519-key:v1';
+const LEGACY_ENVELOPE_MAGIC = Buffer.from([0x01]);
 
 /**
  * Encrypts per-connector delegated credentials and OAuth issuer signing keys at rest
@@ -149,6 +152,16 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
         PRIMARY KEY (owner_did, entry_id)
       );
     `);
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sealed_connector_delegates'").get()) {
+      this.db.exec(`
+        INSERT OR IGNORE INTO sealed_delegates (
+          owner_did, entry_id, grant_generation, salt_hex, iv_hex, tag_hex, ciphertext_hex, sealed_at
+        )
+        SELECT owner_did, entry_id, grant_generation, salt_hex, iv_hex, tag_hex, ciphertext_hex, sealed_at
+        FROM sealed_connector_delegates;
+        DROP TABLE sealed_connector_delegates;
+      `);
+    }
 
     this.upsertDelegateStmt = this.db.prepare(`
       INSERT INTO sealed_delegates (
@@ -255,20 +268,32 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
     const generation = Number(row.grant_generation);
     if (generation !== expectedGrantGeneration) return undefined;
 
-    const decrypted = openWithHkdf(
-      this.masterKey,
-      {
-        salt: Buffer.from(String(row.salt_hex), 'hex'),
-        iv: Buffer.from(String(row.iv_hex), 'hex'),
-        tag: Buffer.from(String(row.tag_hex), 'hex'),
-        ciphertext: Buffer.from(String(row.ciphertext_hex), 'hex'),
-      },
-      {
+    const parts = {
+      salt: Buffer.from(String(row.salt_hex), 'hex'),
+      iv: Buffer.from(String(row.iv_hex), 'hex'),
+      tag: Buffer.from(String(row.tag_hex), 'hex'),
+      ciphertext: Buffer.from(String(row.ciphertext_hex), 'hex'),
+    };
+    const aad = this.buildAad(ownerDid, entryId, generation);
+    let decrypted: Buffer;
+    try {
+      decrypted = openWithHkdf(this.masterKey, parts, {
         info: this.delegateInfo(ownerDid, entryId, generation),
-        aad: this.buildAad(ownerDid, entryId, generation),
-      },
-    );
-    return JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload;
+        aad,
+      });
+    } catch {
+      decrypted = openWithHkdf(this.masterKey, parts, {
+        info: `enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${generation}`,
+        aad,
+      });
+    }
+    const parsed = JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload & {
+      delegatedSession?: SealedDelegatedSessionPayload;
+    };
+    if (!parsed.session && parsed.delegatedSession) {
+      parsed.session = parsed.delegatedSession;
+    }
+    return parsed;
   }
 
   deleteDelegate(ownerDid: string, entryId: string): void {
@@ -287,13 +312,26 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   }
 
   unsealIssuerKey(sealed: Uint8Array): SealedIssuerSigningKeyPayload {
-    const plaintext = unpackHkdfEnvelope(this.masterKey, sealed, {
-      magic: ENVELOPE_MAGIC,
-      info: ISSUER_KEY_INFO,
-      aad: ISSUER_KEY_AAD,
-      headerError: 'Invalid sealed OAuth issuer signing key envelope.',
-    });
-    return JSON.parse(plaintext.toString('utf8')) as SealedIssuerSigningKeyPayload;
+    try {
+      const plaintext = unpackHkdfEnvelope(this.masterKey, sealed, {
+        magic: ENVELOPE_MAGIC,
+        info: ISSUER_KEY_INFO,
+        aad: ISSUER_KEY_AAD,
+        headerError: 'Invalid sealed OAuth issuer signing key envelope.',
+      });
+      return JSON.parse(plaintext.toString('utf8')) as SealedIssuerSigningKeyPayload;
+    } catch (err) {
+      if (sealed.byteLength > 1 && sealed[0] === 0x01) {
+        const plaintext = unpackHkdfEnvelope(this.masterKey, sealed, {
+          magic: LEGACY_ENVELOPE_MAGIC,
+          info: LEGACY_ISSUER_KEY_INFO,
+          aad: LEGACY_ISSUER_KEY_AAD,
+          headerError: 'Invalid sealed OAuth issuer signing key envelope.',
+        });
+        return JSON.parse(plaintext.toString('utf8')) as SealedIssuerSigningKeyPayload;
+      }
+      throw err;
+    }
   }
 
   close(): void {

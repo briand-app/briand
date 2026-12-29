@@ -90,6 +90,46 @@ export class FleetLedger {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_pending_machine_ops_dedupe ON fleet_pending_machine_ops(account_id, kind, dedupe_key) WHERE dedupe_key IS NOT NULL;
     `);
 
+    const machineCols = new Set(
+      (this.db.prepare('PRAGMA table_info(fleet_machines)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (machineCols.has('tier')) {
+      runSqliteTx(this.db, () => {
+        this.db.exec(`
+          CREATE TABLE fleet_machines_v2 (
+            account_id TEXT PRIMARY KEY,
+            machine_id TEXT NOT NULL,
+            volume_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            status TEXT NOT NULL,
+            active_compute_seconds INTEGER NOT NULL DEFAULT 0,
+            active_started_at TEXT,
+            internal_url TEXT,
+            enclave_public_key_jwk TEXT,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO fleet_machines_v2 (
+            account_id, machine_id, volume_id, region, status,
+            active_compute_seconds, active_started_at, internal_url, enclave_public_key_jwk, updated_at
+          )
+          SELECT
+            account_id, machine_id, volume_id, region, status,
+            active_compute_seconds, active_started_at,
+            ${machineCols.has('internal_url') ? 'internal_url' : 'NULL'},
+            ${machineCols.has('enclave_public_key_jwk') ? 'enclave_public_key_jwk' : 'NULL'},
+            updated_at
+          FROM fleet_machines;
+          DROP TABLE fleet_machines;
+          ALTER TABLE fleet_machines_v2 RENAME TO fleet_machines;
+        `);
+      });
+    } else {
+      if (!machineCols.has('internal_url')) this.db.exec('ALTER TABLE fleet_machines ADD COLUMN internal_url TEXT');
+      if (!machineCols.has('enclave_public_key_jwk')) {
+        this.db.exec('ALTER TABLE fleet_machines ADD COLUMN enclave_public_key_jwk TEXT');
+      }
+    }
+
     this.getMachineStmt = this.db.prepare(`SELECT * FROM fleet_machines WHERE account_id = ?`);
     this.insertMachineStmt = this.db.prepare(`
       INSERT INTO fleet_machines (

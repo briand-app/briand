@@ -78,6 +78,33 @@ export class R2AppPublisher implements AppPublisher {
         active_version_id TEXT NOT NULL DEFAULT '', active_url TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL, PRIMARY KEY (owner_did, app_id)
       );`);
+    const genCols = new Set(
+      (this.db.prepare('PRAGMA table_info(app_generations)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (!genCols.has('slug')) {
+      this.db.exec('ALTER TABLE app_generations ADD COLUMN slug TEXT');
+      const hasLegacySlugs = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_slugs'").get(),
+      );
+      if (hasLegacySlugs) {
+        this.db.exec(`
+          UPDATE app_generations
+          SET slug = (
+            SELECT s.slug FROM app_slugs s
+            WHERE s.owner_did = app_generations.owner_did AND s.app_id = app_generations.app_id
+          )
+          WHERE slug IS NULL;
+          INSERT OR IGNORE INTO app_generations (owner_did, app_id, slug, updated_at)
+          SELECT owner_did, app_id, slug, created_at FROM app_slugs;
+        `);
+      }
+      if (genCols.has('last_slug')) {
+        this.db.exec(`UPDATE app_generations SET slug = NULLIF(last_slug, '') WHERE slug IS NULL`);
+      }
+      this.db.exec(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_app_generations_slug ON app_generations(slug) WHERE slug IS NOT NULL',
+      );
+    }
     this.fetchImpl = options.fetch ?? fetch;
     this.hostApiUrl = (options.hostApiUrl ?? '').replace(/\/+$/, '');
     this.publicDomain = (options.publicDomain ?? '')

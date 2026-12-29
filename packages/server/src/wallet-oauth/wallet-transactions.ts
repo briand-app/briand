@@ -102,6 +102,22 @@ export class WalletTransactionStore {
       this.ownsDb = true;
     }
 
+    const txTableExists = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wallet_transactions'").get(),
+    );
+    if (txTableExists) {
+      const txCols = new Set(
+        (this.db.prepare('PRAGMA table_info(wallet_transactions)').all() as Array<{ name: string }>).map(c => c.name),
+      );
+      if (!txCols.has('authorize_handle_hash') || txCols.has('mode')) {
+        // Ephemeral 10-minute connect transactions; drop legacy split-table schema cleanly.
+        this.db.exec(`
+          DROP TABLE IF EXISTS wallet_transport_indexes;
+          DROP TABLE IF EXISTS wallet_transactions;
+        `);
+      }
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         transaction_id TEXT PRIMARY KEY,
