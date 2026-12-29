@@ -214,6 +214,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   relayUrl: string;
   /** RAM-only `tmpfs` working directory (e.g. `/run/briand-worker/<sessionId>`). */
   workDir: string;
+  /** Dedicated sandbox-allowed session directory for micro-app builds (e.g. `/var/lib/briand/microapps/<sessionId>`). */
+  artifactRootDir?: string;
   /** Signed release manifest baked into the measured UKI. */
   manifest: SignedReleaseManifest;
   /** Hardware `ConfigfsTsmQuoteProvider` in production; `SoftwareFixtureQuoteProvider` strictly in tests. */
@@ -1944,10 +1946,11 @@ export class ConfidentialWorkerRuntime {
     this.isUnattendedWake = unattended;
     this.dwnBackend = backend;
 
-    // Store built app artifacts inside workDir (/var/lib/briand 2 GiB 0700 tmpfs in prod),
-    // automatically zeroized on shutdown alongside workDir.
+    // Store built app artifacts inside a dedicated session directory under `/var/lib/briand/microapps`
+    // (sandbox-allowed tmpfs, separate from `/run/briand-worker` private SQLite/credentials),
+    // automatically removed on shutdown alongside `workDir`.
     const artifactStore = new MicroAppArtifactStore({
-      rootDir: join(this.options.workDir, 'microapps'),
+      rootDir: this.options.artifactRootDir ?? join(this.options.workDir, 'microapps'),
       capturePreviews: true,
       capturePreviewImages: true,
       now: this.nowMs,
@@ -2665,6 +2668,9 @@ export class ConfidentialWorkerRuntime {
     this.relayClient?.close(reason);
 
     await rm(this.options.workDir, { recursive: true, force: true }).catch(() => {});
+    if (this.options.artifactRootDir) {
+      await rm(this.options.artifactRootDir, { recursive: true, force: true }).catch(() => {});
+    }
     this.audit('shutdown_complete', { reason });
     await this.options.poweroff?.(reason);
   }

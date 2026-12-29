@@ -154,6 +154,7 @@ export class MicroAppService {
         {
           operation: 'build',
           versionId: version.versionId,
+          expectedDigest: version.artifactDigest,
           package: {
             manifest: version.manifest,
             modules,
@@ -165,15 +166,19 @@ export class MicroAppService {
         options?.signal,
       );
     }
-    if (!(options?.previewsOnly && rebuilt) && artifact.digest !== version.artifactDigest)
-      throw new JobExecutionError('APP_ARTIFACT_MISMATCH', 'The app artifact does not match its DWN version.', false);
+    if (artifact.digest !== version.artifactDigest)
+      throw new JobExecutionError(
+        'APP_ARTIFACT_MISMATCH',
+        'This app version was built with an older runtime template and needs to be rebuilt.',
+        false,
+      );
     const normalized: AppArtifact = rebuilt ? { ...artifact, versionId: version.versionId } : artifact;
     if (options?.previewsOnly) {
       // Omit the ~10 MiB JS/SW/fixtures files array so confidential screenshot fetches stay
-      // well below the 8 MiB encrypted RPC response cap.
+      // well below the 8 MiB encrypted RPC response cap while preserving manifest.json (dataSources).
       return {
         ...normalized,
-        files: [],
+        files: normalized.files.filter(file => file.path === 'manifest.json'),
       };
     }
     return normalized;

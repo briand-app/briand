@@ -399,7 +399,7 @@ export class MicroAppArtifactStore {
 
   async build(
     input: AppBuildPackage,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; cacheVersionId?: string },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; cacheVersionId?: string; expectedDigest?: string },
   ): Promise<AppArtifact> {
     buildOptions?.signal?.throwIfAborted();
     if (
@@ -447,7 +447,12 @@ export class MicroAppArtifactStore {
     return coalesceAbortable(
       this.active,
       `${input.manifest.appId}/${versionId}`,
-      signal => this.buildOnce(input, versionId, fixtureJson, { timeoutMs: buildOptions?.timeoutMs, signal }),
+      signal =>
+        this.buildOnce(input, versionId, fixtureJson, {
+          timeoutMs: buildOptions?.timeoutMs,
+          expectedDigest: buildOptions?.expectedDigest,
+          signal,
+        }),
       buildOptions?.signal,
     );
   }
@@ -456,7 +461,7 @@ export class MicroAppArtifactStore {
     input: AppBuildPackage,
     versionId: string,
     fixtureJson: string,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; expectedDigest?: string },
   ): Promise<AppArtifact> {
     const needsVerification = Boolean(this.options.capturePreviews || this.options.remoteBuilderUrl);
     const ephemeral = this.options.ephemeralArtifacts === true;
@@ -564,6 +569,13 @@ export class MicroAppArtifactStore {
         data: bytes.toString('base64'),
       }));
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
+      if (buildOptions?.expectedDigest && digest !== buildOptions.expectedDigest) {
+        throw new MicroAppBuildError(
+          'This app version was built with an older runtime template and needs to be rebuilt.',
+          'APP_ARTIFACT_MISMATCH',
+          409,
+        );
+      }
       let verification: AppVerificationSummary;
       let previews: AppPreviewScreenshot[] | undefined;
       if (this.options.capturePreviews) {
@@ -680,7 +692,7 @@ export class MicroAppArtifactStore {
     input: AppBuildPackage,
     versionId: string,
     root: string,
-    buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
+    buildOptions?: { signal?: AbortSignal; timeoutMs?: number; expectedDigest?: string },
   ): Promise<AppArtifact> {
     const fetchFn = this.options.remoteBuilderFetch ?? fetch;
     const bodyStr = JSON.stringify(input);
@@ -790,6 +802,13 @@ export class MicroAppArtifactStore {
       verification: artifactVerification,
       ...(validatedPreviews?.length ? { previews: validatedPreviews } : {}),
     };
+    if (buildOptions?.expectedDigest && validatedArtifact.digest !== buildOptions.expectedDigest) {
+      throw new MicroAppBuildError(
+        'This app version was built with an older runtime template and needs to be rebuilt.',
+        'APP_ARTIFACT_MISMATCH',
+        409,
+      );
+    }
     await writeArtifactAtomically(root, validatedArtifact);
     return validatedArtifact;
   }

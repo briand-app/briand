@@ -555,11 +555,17 @@ export function createBoundConfidentialDwnBackend(input: {
   };
 }
 
+export function resolveConfidentialArtifactRootDir(sessionId: string): string {
+  return join(process.env.BRIAND_SANDBOX_TMPFS_DIR || '/var/lib/briand', 'microapps', sessionId);
+}
+
 export async function runConfidentialWorkerMain(): Promise<void> {
   process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
   const meta = loadGuestInstanceMetadata(process.env.BRIAND_INSTANCE_METADATA_PATH || DEFAULT_INSTANCE_METADATA_PATH);
   const workDir = join(process.env.BRIAND_WORKER_TMPFS_DIR || '/run/briand-worker', meta.sessionId);
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
+  const artifactRootDir = resolveConfidentialArtifactRootDir(meta.sessionId);
+  mkdirSync(artifactRootDir, { recursive: true, mode: 0o700 });
 
   const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
   const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
@@ -908,6 +914,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     imageBuildSha: process.env.ENBOX_BUILD_SHA || manifest.payload.buildFingerprint,
     relayUrl: `${relayOrigin}/v1/sessions/${encodeURIComponent(meta.sessionId)}/worker`,
     workDir,
+    artifactRootDir,
     manifest,
     quoteProvider,
     keepAlive: true,

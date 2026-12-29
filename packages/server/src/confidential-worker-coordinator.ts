@@ -253,7 +253,7 @@ export class ConfidentialWorkerCoordinator {
   async appArtifact(
     ownerDid?: string,
     request?:
-      | { operation: 'build'; package: AppBuildPackage; versionId?: string }
+      | { operation: 'build'; package: AppBuildPackage; versionId?: string; expectedDigest?: string }
       | { operation: 'read'; appId: string; versionId: string },
     signal?: AbortSignal,
   ): Promise<AppArtifact> {
@@ -272,6 +272,7 @@ export class ConfidentialWorkerCoordinator {
       return this.options.artifactStore.build(request.package, {
         signal,
         ...(request.versionId ? { cacheVersionId: request.versionId } : {}),
+        ...(request.expectedDigest ? { expectedDigest: request.expectedDigest } : {}),
       });
     }
     return this.options.artifactStore.read(request.appId, request.versionId);

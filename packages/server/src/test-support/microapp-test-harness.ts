@@ -28,7 +28,7 @@ export { waitUntil };
 
 type BackgroundWorkspaceOptions = NonNullable<ConstructorParameters<typeof BackgroundWorkspace>[1]>;
 type AppArtifactRequest =
-  | { operation: 'build'; package: AppBuildPackage; versionId?: string }
+  | { operation: 'build'; package: AppBuildPackage; versionId?: string; expectedDigest?: string }
   | { operation: 'read'; appId: string; versionId: string };
 
 export const sha256Hex = (buf: Buffer | string): string => createHash('sha256').update(buf).digest('hex');
@@ -331,7 +331,15 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
   const defaultArtifact = (req: AppArtifactRequest): Promise<AppArtifact> => {
     if (!artifacts) throw new Error('Artifacts store is disabled in this test env.');
     return req.operation === 'build'
-      ? artifacts.build(req.package, req.versionId ? { cacheVersionId: req.versionId } : undefined)
+      ? artifacts.build(
+          req.package,
+          req.versionId || req.expectedDigest
+            ? {
+                ...(req.versionId ? { cacheVersionId: req.versionId } : {}),
+                ...(req.expectedDigest ? { expectedDigest: req.expectedDigest } : {}),
+              }
+            : undefined,
+        )
       : artifacts.read(req.appId, req.versionId);
   };
 

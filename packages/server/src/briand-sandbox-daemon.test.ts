@@ -17,6 +17,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { resolveConfidentialArtifactRootDir } from './confidential-worker-main.js';
 import { executeHardenedSandbox, executeViaSandboxDaemon, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const require = createRequire(import.meta.url);
@@ -970,5 +971,78 @@ test('briand-sandbox-daemon screenshot profile configures Chromium IPC syscalls 
     assert.equal(pdftoppmSyscalls.has('capset'), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveConfidentialArtifactRootDir places guest micro-app builds under /var/lib/briand (accepted by sandbox daemon) and keeps /run/briand-worker rejected', async () => {
+  const prevEnv = process.env.BRIAND_SANDBOX_TMPFS_DIR;
+  delete process.env.BRIAND_SANDBOX_TMPFS_DIR;
+  try {
+    assert.equal(resolveConfidentialArtifactRootDir('sess-guest-1'), '/var/lib/briand/microapps/sess-guest-1');
+  } finally {
+    if (prevEnv !== undefined) process.env.BRIAND_SANDBOX_TMPFS_DIR = prevEnv;
+  }
+
+  const fakeRoot = await mkdtemp(join(tmpdir(), 'briand-guest-fs-'));
+  const varLibBriand = join(fakeRoot, 'var/lib/briand');
+  const runBriandWorker = join(fakeRoot, 'run/briand-worker');
+  const roMods = join(fakeRoot, 'opt/briand-worker/node_modules');
+  const roPkgs = join(fakeRoot, 'opt/briand-worker/packages');
+  try {
+    process.env.BRIAND_SANDBOX_TMPFS_DIR = varLibBriand;
+    const guestArtifactRoot = resolveConfidentialArtifactRootDir('sess-guest-1');
+    const guestBuildWorkDir = join(guestArtifactRoot, 'app-1', 'v-1', 'build-1', 'work');
+    const privateWorkerWorkDir = join(runBriandWorker, 'sess-guest-1', 'microapps', 'app-1', 'v-1', 'build-1', 'work');
+    await mkdir(guestBuildWorkDir, { recursive: true });
+    await mkdir(privateWorkerWorkDir, { recursive: true });
+    await mkdir(roMods, { recursive: true });
+    await mkdir(roPkgs, { recursive: true });
+
+    const validateOpts = {
+      enforceUserNs: false,
+      allowedWorkDirRoots: [varLibBriand],
+      allowedRoBindRoots: [roMods, roPkgs],
+    };
+
+    const buildOk = daemon.validateRequest(
+      {
+        profile: 'build_mjs',
+        workDir: guestBuildWorkDir,
+        command: ['/usr/bin/node', '--max-old-space-size=512', 'build.mjs'],
+        roBinds: [{ source: roMods, destination: '/deps/node_modules' }],
+      },
+      validateOpts,
+    );
+    assert.equal(buildOk.ok, true);
+
+    const shotOk = daemon.validateRequest(
+      {
+        profile: 'screenshot',
+        workDir: guestBuildWorkDir,
+        command: ['/usr/bin/node', '/deps/packages/server/src/microapps/screenshots/sandbox-runner.mjs'],
+        roBinds: [
+          { source: roMods, destination: '/deps/node_modules' },
+          { source: roPkgs, destination: '/deps/packages' },
+        ],
+      },
+      validateOpts,
+    );
+    assert.equal(shotOk.ok, true);
+
+    const runDirRejected = daemon.validateRequest(
+      {
+        profile: 'build_mjs',
+        workDir: privateWorkerWorkDir,
+        command: ['/usr/bin/node', '--max-old-space-size=512', 'build.mjs'],
+        roBinds: [{ source: roMods, destination: '/deps/node_modules' }],
+      },
+      validateOpts,
+    );
+    assert.equal(runDirRejected.ok, false);
+    if (!runDirRejected.ok) assert.equal(runDirRejected.code, 'WORKDIR_NOT_ISOLATED');
+  } finally {
+    if (prevEnv === undefined) delete process.env.BRIAND_SANDBOX_TMPFS_DIR;
+    else process.env.BRIAND_SANDBOX_TMPFS_DIR = prevEnv;
+    await rm(fakeRoot, { recursive: true, force: true });
   }
 });

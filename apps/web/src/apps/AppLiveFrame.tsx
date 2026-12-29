@@ -182,15 +182,24 @@ export default function AppLiveFrame({
           const encoded = fileMap.get(path);
           return encoded ? decodeBase64Utf8(encoded) : undefined;
         };
-        const loaded: LoadedDraftArtifact = {
-          key: artifactKey,
-          appJs: readText('app.js'),
-          stylesCss: readText('styles.css') ?? '',
-          manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
-          modules: parseJsonSafe<unknown[]>(readText('modules.json'), []),
-          fixtures: parseJsonSafe<Record<string, unknown>>(readText('fixtures.json'), {}),
-          previews: res.previews,
-        };
+        const loaded: LoadedDraftArtifact = confidentialMode
+          ? {
+              key: artifactKey,
+              stylesCss: '',
+              manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
+              modules: [],
+              fixtures: {},
+              previews: res.previews,
+            }
+          : {
+              key: artifactKey,
+              appJs: readText('app.js'),
+              stylesCss: readText('styles.css') ?? '',
+              manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
+              modules: parseJsonSafe<unknown[]>(readText('modules.json'), []),
+              fixtures: parseJsonSafe<Record<string, unknown>>(readText('fixtures.json'), {}),
+              previews: res.previews,
+            };
         setArtifact(loaded);
         setArtifactLoading(false);
         if (!confidentialMode && !loaded.appJs) {

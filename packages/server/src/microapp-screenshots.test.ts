@@ -730,7 +730,12 @@ test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG
             buildCalls += 1;
             return origBuild(
               { ...pkg, fixtureDate: req.package.fixtureDate },
-              req.versionId ? { cacheVersionId: req.versionId } : undefined,
+              req.versionId || req.expectedDigest
+                ? {
+                    ...(req.versionId ? { cacheVersionId: req.versionId } : {}),
+                    ...(req.expectedDigest ? { expectedDigest: req.expectedDigest } : {}),
+                  }
+                : undefined,
             );
           },
         },
@@ -741,19 +746,77 @@ test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG
       previewsOnly: true,
     });
     assert.equal(firstCold.versionId, origVersionId);
+    assert.deepEqual(
+      firstCold.files.map(file => file.path),
+      ['manifest.json'],
+      'previewsOnly must retain manifest.json so external dataSources remain visible',
+    );
+    const parsedManifest = JSON.parse(Buffer.from(firstCold.files[0]!.data, 'base64').toString('utf8')) as {
+      dataSources?: Array<{ id: string }>;
+    };
+    assert.equal(parsedManifest.dataSources?.[0]?.id, 'tiles');
     assert.equal(buildCalls, 1);
     const secondCold = await coldService.artifact('did:dht:owner', pkg.manifest.appId, origVersionId, {
       previewsOnly: true,
     });
     assert.equal(secondCold.versionId, origVersionId);
     assert.equal(buildCalls, 1, 'second read after cold-restart rebuild must hit cache under origVersionId');
+
+    // A digest-mismatched rebuild must reject consistently on consecutive previewsOnly calls and NEVER cache under origVersionId.
+    const driftVersionId = `v-${'b'.repeat(40)}`;
+    const driftVersion = { ...coldVersion, versionId: driftVersionId, artifactDigest: 'sha256:stale-template-digest' };
+    const driftService = new MicroAppService(
+      {
+        capture: {
+          records: async () => [{ data: driftVersion }],
+          directory: async () => pkg.modules.map(m => ({ bundle: m })),
+        },
+        coordinator: {
+          appArtifact: async (_owner: string, req: any) => {
+            if (req.operation === 'read') return coldStore.read(req.appId, req.versionId);
+            return origBuild(
+              { ...pkg, fixtureDate: req.package.fixtureDate },
+              {
+                ...(req.versionId ? { cacheVersionId: req.versionId } : {}),
+                ...(req.expectedDigest ? { expectedDigest: req.expectedDigest } : {}),
+              },
+            );
+          },
+        },
+      } as any,
+      {},
+    );
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await assert.rejects(
+        () => driftService.artifact('did:dht:owner', pkg.manifest.appId, driftVersionId, { previewsOnly: true }),
+        (err: unknown) => {
+          assert.equal((err as { code?: unknown })?.code, 'APP_ARTIFACT_MISMATCH');
+          assert.match((err as Error).message, /needs to be rebuilt/i);
+          return true;
+        },
+      );
+    }
+    await assert.rejects(() => coldStore.read(pkg.manifest.appId, driftVersionId), {
+      code: 'APP_ARTIFACT_NOT_FOUND',
+    });
   });
 });
 
-test('MicroAppService.artifact uses persisted fixtureDate across midnight restarts and allows previewsOnly to omit files or survive template digest drift', async () => {
+test('MicroAppService.artifact uses persisted fixtureDate across midnight restarts, preserves manifest.json in previewsOnly, and rejects digest drift consistently', async () => {
   const { MicroAppService } = await import('./microapps/service.js');
   const seenBuildFixtureDates: Array<string | undefined> = [];
   let rebuildDigest = 'sha256:expected-digest';
+  const manifestJsonB64 = Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      appId: 'app-restart-1',
+      name: 'Midnight App',
+      description: 'Crosses midnight UTC',
+      bindings: [],
+      dataSources: [{ id: 'weather', label: 'Weather API', url: 'https://api.weather.gov', format: 'json' }],
+    }),
+    'utf8',
+  ).toString('base64');
   const storedVersion = {
     schemaVersion: 1 as const,
     appId: 'app-restart-1',
@@ -764,6 +827,7 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
       name: 'Midnight App',
       description: 'Crosses midnight UTC',
       bindings: [],
+      dataSources: [{ id: 'weather', label: 'Weather API', url: 'https://api.weather.gov', format: 'json' as const }],
     },
     // Build finished after midnight UTC, while fixtureDate was captured before midnight.
     createdAt: '2026-12-30T00:02:00.000Z',
@@ -789,7 +853,10 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
           versionId: 'v-rebuilt-after-upgrade',
           digest: rebuildDigest,
           createdAt: '2026-12-30T01:00:00.000Z',
-          files: [{ path: 'app.js', mimeType: 'application/javascript', data: 'QUFB' }],
+          files: [
+            { path: 'app.js', mimeType: 'application/javascript', data: 'QUFB' },
+            { path: 'manifest.json', mimeType: 'application/json', data: manifestJsonB64 },
+          ],
           previews: [
             {
               id: 'desktop-overview',
@@ -809,24 +876,34 @@ test('MicroAppService.artifact uses persisted fixtureDate across midnight restar
   const service = new MicroAppService(fakeWorkspace, {});
 
   // 1. Cold-restart rebuild passes stored fixtureDate ('2026-12-29'), NOT createdAt date ('2026-12-30'),
-  //    and normalizes versionId back to storedVersion.versionId on BOTH full and previewsOnly responses.
+  //    normalizes versionId back to storedVersion.versionId, and keeps manifest.json (while dropping app.js) in previewsOnly.
   const exact = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId);
   assert.equal(seenBuildFixtureDates[0], '2026-12-29');
   assert.equal(exact.versionId, storedVersion.versionId);
-  assert.equal(exact.files.length, 1);
+  assert.equal(exact.files.length, 2);
 
-  // 2. When a worker image upgrade changes the rebuilt digest, full artifact rejects mismatch,
-  //    while previewsOnly=true returns stripped files[] and renders screenshots cleanly.
+  const previewOk = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId, {
+    previewsOnly: true,
+  });
+  assert.equal(previewOk.versionId, storedVersion.versionId);
+  assert.deepEqual(
+    previewOk.files.map(file => file.path),
+    ['manifest.json'],
+  );
+  assert.equal(previewOk.previews?.length, 1);
+
+  // 2. When a worker image upgrade changes the rebuilt digest, BOTH full and consecutive previewsOnly requests reject
+  //    with APP_ARTIFACT_MISMATCH so first-load and refresh behave identically.
   rebuildDigest = 'sha256:newer-worker-template-digest';
   await assert.rejects(() => service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId), {
     code: 'APP_ARTIFACT_MISMATCH',
   });
-  const previewOnly = await service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId, {
-    previewsOnly: true,
-  });
-  assert.deepEqual(previewOnly.files, []);
-  assert.equal(previewOnly.versionId, storedVersion.versionId);
-  assert.equal(previewOnly.previews?.length, 1);
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    await assert.rejects(
+      () => service.artifact('did:dht:owner', storedVersion.appId, storedVersion.versionId, { previewsOnly: true }),
+      { code: 'APP_ARTIFACT_MISMATCH' },
+    );
+  }
 
   // 3. sanitizeAppPreviewScreenshots rejects non-JPEG headers and oversized dimensions.
   const { sanitizeAppPreviewScreenshots } = await import('@briand/shared/app-artifacts');
