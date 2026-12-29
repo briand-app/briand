@@ -2,6 +2,8 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import {
   KeyLockerError,
   assertStaticCredentialBundle,
+  extractBundleDwnEndpoints,
+  extractBundleGrantRecordIds,
   type StaticCredentialBundle,
   type WrappedBundleRecord,
 } from './types.js';
@@ -46,8 +48,33 @@ export class WrappingKeyRing {
     return this.activeVersion;
   }
 
-  listVersions(): number[] {
-    return [...this.keys.keys()].sort((a, b) => a - b);
+  /** Transfers live key Buffers from `other` into this ring (zeroizing retired keys and emptying `other`). */
+  adopt(other: WrappingKeyRing): void {
+    if (other === this) return;
+    if (!other.keys.has(other.activeVersion)) {
+      throw new KeyLockerError('Active wrapping key missing.', 'WRAPPING_KEY_MISSING', 500);
+    }
+    this.zeroize();
+    this.activeVersion = other.activeVersion;
+    for (const [ver, buf] of other.keys) {
+      this.keys.set(ver, buf);
+    }
+    other.keys.clear();
+  }
+
+  /** Deep-clones live key Buffers into an isolated ring without encoding base64url strings. */
+  clone(): WrappingKeyRing {
+    const activeKey = this.keys.get(this.activeVersion);
+    if (!activeKey) {
+      throw new KeyLockerError('Active wrapping key missing.', 'WRAPPING_KEY_MISSING', 500);
+    }
+    const copy = new WrappingKeyRing(this.activeVersion, activeKey);
+    for (const [ver, buf] of this.keys) {
+      if (ver !== this.activeVersion) {
+        copy.keys.set(ver, Buffer.from(buf));
+      }
+    }
+    return copy;
   }
 
   exportKeysForPeerHandoff(): Array<{ version: number; keyBase64Url: string }> {
@@ -58,18 +85,39 @@ export class WrappingKeyRing {
   }
 
   importKeysFromPeerHandoff(activeVersion: number, entries: Array<{ version: number; keyBase64Url: string }>): void {
+    if (!Number.isSafeInteger(activeVersion) || activeVersion < 1 || !Array.isArray(entries) || entries.length === 0) {
+      throw new KeyLockerError('Peer handoff contained invalid wrapping key set.', 'INVALID_WRAPPING_KEY', 400);
+    }
+    const nextKeys = new Map<number, Buffer>();
+    try {
+      for (const entry of entries) {
+        if (
+          !entry ||
+          !Number.isSafeInteger(entry.version) ||
+          entry.version < 1 ||
+          typeof entry.keyBase64Url !== 'string'
+        ) {
+          throw new KeyLockerError('Peer handoff contained malformed wrapping key entry.', 'INVALID_WRAPPING_KEY', 400);
+        }
+        const buf = Buffer.from(entry.keyBase64Url, 'base64url');
+        if (buf.byteLength !== 32) {
+          buf.fill(0);
+          throw new KeyLockerError('Peer handoff contained invalid wrapping key length.', 'INVALID_WRAPPING_KEY', 400);
+        }
+        nextKeys.set(entry.version, buf);
+      }
+      if (!nextKeys.has(activeVersion)) {
+        throw new KeyLockerError('Peer handoff missing active wrapping key.', 'INVALID_WRAPPING_KEY', 400);
+      }
+    } catch (err) {
+      for (const key of nextKeys.values()) key.fill(0);
+      nextKeys.clear();
+      throw err;
+    }
     this.zeroize();
     this.activeVersion = activeVersion;
-    for (const entry of entries) {
-      const buf = Buffer.from(entry.keyBase64Url, 'base64url');
-      if (buf.byteLength !== 32) {
-        this.zeroize();
-        throw new KeyLockerError('Peer handoff contained invalid wrapping key length.', 'INVALID_WRAPPING_KEY', 400);
-      }
-      this.keys.set(entry.version, buf);
-    }
-    if (!this.keys.has(activeVersion)) {
-      throw new KeyLockerError('Peer handoff missing active wrapping key.', 'INVALID_WRAPPING_KEY', 400);
+    for (const [ver, buf] of nextKeys) {
+      this.keys.set(ver, buf);
     }
   }
 
@@ -88,6 +136,8 @@ export class WrappingKeyRing {
       cipher.setAAD(aad);
       const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
       const tag = cipher.getAuthTag();
+      const grantRecordIds = extractBundleGrantRecordIds(bundle.delegatedDwnSession);
+      const dwnEndpoints = extractBundleDwnEndpoints(bundle.delegatedDwnSession);
       return {
         ownerDid: bundle.ownerDid,
         keyVersion: version,
@@ -98,6 +148,8 @@ export class WrappingKeyRing {
         updatedAt: nowMs,
         nonce: nonce.toString('base64url'),
         ciphertext: Buffer.concat([ct, tag]).toString('base64url'),
+        ...(grantRecordIds.length > 0 ? { grantRecordIds } : {}),
+        ...(dwnEndpoints.length > 0 ? { dwnEndpoints } : {}),
       };
     } finally {
       plaintext.fill(0);

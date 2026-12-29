@@ -38,7 +38,10 @@ export interface KeyLockerAttestationVerifierConfig {
  * - Offline Sigstore Rekor v1 transparency proof (`hashedrekord` + RFC 6962 Merkle + C2SP checkpoint + SET)
  *   with a mandatory, non-bypassable 48-hour cooling-off window.
  */
-export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationVerifierConfig): AttestationVerifier {
+function createConfiguredKeyLockerAttestationVerifier(
+  config: KeyLockerAttestationVerifierConfig,
+  requireRekorCoolingOff: boolean,
+): AttestationVerifier {
   if (!config || typeof config !== 'object') {
     throw new KeyLockerError('Missing Key Locker verifier configuration.', 'INVALID_VERIFIER_CONFIG', 500);
   }
@@ -107,7 +110,8 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
         evidence.role !== expectedRole ||
         evidence.bundle.role !== expectedRole ||
         evidence.bundle.pkW !== evidence.pkW ||
-        evidence.bundle.sessionId !== evidence.sessionId
+        evidence.bundle.sessionId !== evidence.sessionId ||
+        evidence.bundle.quote !== evidence.quote
       ) {
         return {
           ok: false,
@@ -134,7 +138,7 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
           minSignatures: KEY_LOCKER_MIN_RELEASE_SIGNATURES,
           pinnedRekorLogs: config.pinnedRekorLogs,
           pinnedRekorLoggingKeys: config.pinnedRekorLoggingKeys,
-          requireRekorCoolingOff: true,
+          requireRekorCoolingOff,
         },
         config.verifierBackend,
       );
@@ -143,14 +147,39 @@ export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationV
         return { ok: false, code: result.code, reason: result.reason };
       }
 
+      const verifiedRole =
+        result.verifiedManifest.role === 'worker' || result.verifiedManifest.role === 'key-locker'
+          ? result.verifiedManifest.role
+          : undefined;
       return {
         ok: true,
         quoteHash: result.quoteHash,
         verifiedKeyIds: result.verifiedKeyIds,
         rekorIntegratedTimeSeconds: result.rekorIntegratedTimeSeconds,
-        verifiedRole: result.verifiedManifest.role,
+        verifiedRole,
         verifiedPkB: config.localPkB,
       };
     },
   };
+}
+
+/**
+ * Production Key Locker TDX attestation verifier for unattended wakes and peer handoffs.
+ * Unconditionally enforces the 48-hour Sigstore Rekor cooling-off window (`requireRekorCoolingOff: true`).
+ */
+export function createKeyLockerAttestationVerifier(config: KeyLockerAttestationVerifierConfig): AttestationVerifier {
+  return createConfiguredKeyLockerAttestationVerifier(config, true);
+}
+
+/**
+ * Interactive worker-auth TDX verifier used ONLY for `/kl/v1/worker-auth` so newly rolled-out
+ * interactive worker VMs can immediately proxy browser-sealed Key Locker actions (which remain
+ * end-to-end HPKE-encrypted to Key Locker's attested key) and query non-secret enrollment status.
+ * Still enforces full TDX quote + PCS + CCEL + Custom Secure Boot + 2-of-3 cosigning + Rekor proof.
+ * Never used for `/kl/v1/wake` or `/kl/v1/peer/*`.
+ */
+export function createInteractiveWorkerAttestationVerifier(
+  config: KeyLockerAttestationVerifierConfig,
+): AttestationVerifier {
+  return createConfiguredKeyLockerAttestationVerifier(config, false);
 }

@@ -6,6 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 BRIAND_REF=""
+BRIAND_ROLE="worker"
 OUT_DIR=""
 SOURCE_DATE_EPOCH=""
 DEBUG_SERIAL=0
@@ -15,17 +16,26 @@ KEEP_RUNS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref) BRIAND_REF="$2"; shift 2 ;;
+    --role) BRIAND_ROLE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --source-date-epoch) SOURCE_DATE_EPOCH="$2"; shift 2 ;;
     --debug-serial) DEBUG_SERIAL=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --keep-runs) KEEP_RUNS=1; shift ;;
     *)
-      echo "Usage: $0 [--ref GIT_REF] [--out-dir DIR] [--source-date-epoch EPOCH] [--debug-serial] [--allow-dirty] [--keep-runs]" >&2
+      echo "Usage: $0 [--ref GIT_REF] [--role worker|key-locker] [--out-dir DIR] [--source-date-epoch EPOCH] [--debug-serial] [--allow-dirty] [--keep-runs]" >&2
       exit 2
       ;;
   esac
 done
+
+case "$BRIAND_ROLE" in
+  worker|key-locker) ;;
+  *)
+    echo "ERROR: invalid --role '$BRIAND_ROLE' (expected worker or key-locker)" >&2
+    exit 2
+    ;;
+esac
 
 WORK="$(mktemp -d)"
 cleanup() {
@@ -37,7 +47,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-COMMON_ARGS=(--no-cache)
+COMMON_ARGS=(--no-cache --role "$BRIAND_ROLE")
 if [[ -n "$BRIAND_REF" ]]; then COMMON_ARGS+=(--ref "$BRIAND_REF"); fi
 if [[ -n "$SOURCE_DATE_EPOCH" ]]; then COMMON_ARGS+=(--source-date-epoch "$SOURCE_DATE_EPOCH"); fi
 if [[ "$DEBUG_SERIAL" -eq 1 ]]; then COMMON_ARGS+=(--debug-serial); fi

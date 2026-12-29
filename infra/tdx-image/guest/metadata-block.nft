@@ -19,7 +19,8 @@ table inet briand_guest {
     ip saddr 169.254.169.254 counter drop
     ip6 saddr fe80::/10 counter drop
 
-    # Optional internal VPC rules are added only for Key Locker / MCP roles by role policy.
+    # Allow internal VPC MCP Front Door -> worker mutually attested tunnel (:9443; VPC firewall limits source to briand-mcp-ingress).
+    ip saddr 10.42.0.0/20 tcp dport 9443 accept
   }
 
   chain forward {
@@ -35,14 +36,21 @@ table inet briand_guest {
     # Allow DHCPv4 lease renewal before blocking link-local metadata IP (GCP DHCP uses 169.254.169.254:67).
     ip daddr { 255.255.255.255, 169.254.169.254 } udp sport 68 udp dport 67 accept
 
-    # Hard-block GCP metadata server (HTTP :80, DNS :53, and every other port) and link-local/RFC1918 egress.
+    # Hard-block GCP metadata server (HTTP :80, DNS :53, and every other port) and link-local egress.
     ip daddr 169.254.169.254 counter reject with icmp type admin-prohibited
     ip6 daddr { fe80::/10, fd00:ec2::254 } counter reject with icmpv6 type admin-prohibited
     ip daddr 169.254.0.0/16 counter drop
+
+    # Permit replies to accepted inbound (:9443) and outbound flows AFTER metadata/link-local hard-blocks.
+    ct state established,related accept
+
+    # Allow worker -> Key Locker wake/attestation/enrollment RPC strictly on :8443 inside the confidential VPC subnet.
+    ip daddr 10.42.0.0/20 tcp dport 8443 accept
+
+    # Drop all other RFC1918 lateral egress.
     ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
 
-    # Default user worker only speaks established replies, HTTPS, external DNS, and NTP over Cloud NAT.
-    ct state established,related accept
+    # Default user worker only speaks HTTPS, external DNS, and NTP over Cloud NAT.
     tcp dport { 443, 53 } accept
     udp dport { 53, 123 } accept
   }
