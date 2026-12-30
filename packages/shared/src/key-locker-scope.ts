@@ -1,3 +1,4 @@
+import { EncryptionModule, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { getBackgroundDataOperationMeta, type BackgroundDataOperation } from './background-data.js';
 import {
   BRIAND_PRIVATE_PROTOCOL_URI,
@@ -25,9 +26,14 @@ import {
  */
 export const KEY_LOCKER_ALLOWED_PRIVATE_WRITE_PATHS = ['catalog', 'review', 'memory', 'trace'] as const;
 const ALLOWED_PRIVATE_WRITE_PATH_SET = new Set<string>(KEY_LOCKER_ALLOWED_PRIVATE_WRITE_PATHS);
-export const PERMISSIONS_PROTOCOL_URI = 'https://identity.foundation/dwn/permissions';
-export const ENCRYPTION_PROTOCOL_URI = 'https://identity.foundation/dwn/encryption';
-const FORBIDDEN_MODULES = new Set<string>([WORKSPACE_SECRETS_PROTOCOL_URI, ENCRYPTION_PROTOCOL_URI]);
+export const PERMISSIONS_PROTOCOL_URI = PermissionsModule.uri;
+export const ENCRYPTION_PROTOCOL_URI = EncryptionModule.uri;
+const LEGACY_ENCRYPTION_PROTOCOL_URI = 'https://identity.foundation/dwn/encryption';
+const FORBIDDEN_MODULES = new Set<string>([
+  WORKSPACE_SECRETS_PROTOCOL_URI,
+  ENCRYPTION_PROTOCOL_URI,
+  LEGACY_ENCRYPTION_PROTOCOL_URI,
+]);
 const ALLOWED_READ_METHODS = new Set(['Read', 'Query', 'Subscribe']);
 const ALLOWED_PERMISSION_METHODS = new Set(['Read', 'Query']);
 const ALLOWED_MODULE_REQUEST_PERMISSIONS = new Set(['read', 'write']);
