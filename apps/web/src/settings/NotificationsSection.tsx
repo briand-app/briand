@@ -6,7 +6,7 @@ import {
   type PushSubscriptionPublic,
 } from '@briand/shared/routines';
 import { browserData } from '../enbox';
-import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
+import { BackgroundAccessInlineNotice, useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import {
   getPushPermissionState,
   isWebPushSupported,
@@ -47,11 +47,7 @@ export function NotificationsSection({
   const [pushNotice, setPushNotice] = useState('');
   const [pushError, setPushError] = useState('');
   const pwa = usePwaInstall();
-  const {
-    optOut: keyLockerOptedOut,
-    needsReenroll: keyLockerNeedsReenroll,
-    sessionReady: confidentialSessionReady,
-  } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const { sessionReady: confidentialSessionReady } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
 
   const prefsGenRef = useRef(0);
 
@@ -112,17 +108,17 @@ export function NotificationsSection({
           </>
         ) : (
           <>
-            {keyLockerOptedOut ? (
-              <p className="field-hint" data-testid="notifications-key-locker-paused">
-                Background wakes are paused (zero-storage opt-out is enabled). Overnight routine briefings and
-                background alerts will only fire while a Private Briand tab is open.
-              </p>
-            ) : keyLockerNeedsReenroll ? (
-              <p className="inline-warning" role="status" data-testid="notifications-key-locker-reset">
-                Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background
-                wakes below to resume overnight routine alerts.
-              </p>
-            ) : null}
+            <BackgroundAccessInlineNotice
+              ownerDid={ownerDid}
+              keyLockerReady={keyLockerReady}
+              featureLabel="overnight routine alerts"
+              pausedTestId="notifications-key-locker-paused"
+              resetTestId="notifications-key-locker-reset"
+              setupTestId="notifications-key-locker-setup"
+              pausedCopy="Background access is paused below. Routine briefings and background alerts will only fire while a Private Briand tab is open."
+              resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume overnight routine alerts."
+              setupCopy="Enable background access so scheduled briefings and alerts can be delivered while your browser is closed."
+            />
             {pushError && <p className="inline-error">{pushError}</p>}
             {pushNotice && <p className="field-hint">{pushNotice}</p>}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>

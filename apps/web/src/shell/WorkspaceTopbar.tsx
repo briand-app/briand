@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import { ConfidentialBadge } from '../confidential/ConfidentialBadge';
+import { BackgroundAccessTopbarBanner } from '../confidential/KeyLockerSettingsSection';
 import { PausedCheckpointsBanner } from '../confidential/PausedCheckpointsBanner';
 import { confidentialTransport } from '../confidential/transport';
 import { dismissStaleReviewNotice, getStaleReviewNotice, subscribeStaleReviewNotice } from '../inbox/review-store';
@@ -13,11 +14,19 @@ import { WorkspaceSearch } from './LocalSearchPanel';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
 export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; signingIn: boolean }) {
-  const { nav, session, chat, updateBlocked } = app;
+  const { nav, session, chat, data, updateBlocked } = app;
   const connected = !!session.status?.connected;
   const ownerDid = session.browser.did;
   const hasDetails = chat.runs.length > 0;
   const showThread = nav.workspaceView === 'chat' && (!!chat.selected || hasDetails);
+  const onboardingCardVisible = Boolean(
+    nav.workspaceView === 'chat' &&
+      !chat.selected &&
+      !chat.shownMessages.length &&
+      session.justConnected &&
+      session.backgroundConnection.phase === 'ready' &&
+      !data.loadingData,
+  );
   const searchable = ownerDid && session.dataReady && nav.workspaceView !== 'search';
   const overCoast = searchable && nav.workspaceView === 'chat' && !showThread;
   const staleReviewNotice = useSyncExternalStore(
@@ -235,6 +244,20 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           </button>
         </div>
       )}
+
+      {connected &&
+        ownerDid &&
+        !session.needsRenewal &&
+        !session.definitionOutdated &&
+        !session.tenantInactive && (
+          <BackgroundAccessTopbarBanner
+            ownerDid={ownerDid}
+            keyLockerReady={session.status?.keyLockerReady}
+            suppressed={
+              onboardingCardVisible || nav.workspaceView === 'connections' || nav.workspaceView === 'settings'
+            }
+          />
+        )}
 
       {nav.workspaceView !== 'chat' && session.error && (
         <div className="error-banner page-banner" role="alert">

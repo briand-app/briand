@@ -8,7 +8,7 @@ import {
   subscribeWorkspaceReady,
   WORKSPACE_STOPPED_MESSAGE,
 } from '../background-client';
-import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
+import { BackgroundAccessInlineNotice } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
 
@@ -37,10 +37,6 @@ export function MemoryDreamingSection({
   const [dreamRunning, setDreamRunning] = useState(false);
   const [dreamNotice, setDreamNotice] = useState('');
   const [dreamError, setDreamError] = useState('');
-  const { optOut: keyLockerOptOut, needsReenroll: keyLockerNeedsReenroll } = useKeyLockerLiveStatus(
-    ownerDid,
-    keyLockerReady,
-  );
 
   const load = useCallback(async () => {
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
@@ -141,16 +137,17 @@ export function MemoryDreamingSection({
         </p>
       </div>
       <div className="settings-body">
-        {keyLockerOptOut ? (
-          <p className="inline-warning" role="status" data-testid="dream-key-locker-paused">
-            Key Locker storage is turned off. Overnight Memory cleanup pauses while all tabs are closed.
-          </p>
-        ) : keyLockerNeedsReenroll ? (
-          <p className="inline-warning" role="status" data-testid="dream-key-locker-reset">
-            Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background
-            wakes in Settings to resume overnight Memory cleanup.
-          </p>
-        ) : null}
+        <BackgroundAccessInlineNotice
+          ownerDid={ownerDid}
+          keyLockerReady={keyLockerReady}
+          featureLabel="overnight Memory cleanup"
+          pausedTestId="dream-key-locker-paused"
+          resetTestId="dream-key-locker-reset"
+          setupTestId="dream-key-locker-setup"
+          pausedCopy="Background access is paused below. Overnight Memory cleanup only runs while Briand is open."
+          resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume overnight Memory cleanup."
+          setupCopy="Enable background access so automatic Memory cleanup runs even while your browser is closed."
+        />
         {workspaceStopped && !dreamLoaded && (
           <p className="inline-warning" role="status" data-testid="dream-workspace-stopped">
             {WORKSPACE_STOPPED_MESSAGE}

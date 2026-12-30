@@ -9,7 +9,7 @@ import {
   WORKSPACE_STOPPED_MESSAGE,
 } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
+import { BackgroundAccessInlineNotice, useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { copyTextToClipboard } from '../format';
 import {
@@ -81,11 +81,7 @@ export function RoutinesPanel({
   const [pushCount, setPushCount] = useState(0);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
-  const {
-    optOut: keyLockerOptOut,
-    needsReenroll: keyLockerNeedsReenroll,
-    sessionReady: confidentialSessionReady,
-  } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const { sessionReady: confidentialSessionReady } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
 
   const isCurrentOwner = () => Boolean(ownerDid && browserData.getSnapshot().did === ownerDid);
 
@@ -220,17 +216,17 @@ export function RoutinesPanel({
           {pushNotice}
         </p>
       )}
-      {keyLockerOptOut ? (
-        <p className="inline-warning" role="status" data-testid="routines-key-locker-paused">
-          Key Locker storage is turned off in Settings. Overnight routines stay paused while all browser tabs are
-          closed.
-        </p>
-      ) : keyLockerNeedsReenroll ? (
-        <p className="inline-warning" role="status" data-testid="routines-key-locker-reset">
-          Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background wakes
-          in Settings so routines keep running while Briand is closed.
-        </p>
-      ) : null}
+      <BackgroundAccessInlineNotice
+        ownerDid={ownerDid}
+        keyLockerReady={keyLockerReady}
+        featureLabel="scheduled routines"
+        pausedTestId="routines-key-locker-paused"
+        resetTestId="routines-key-locker-reset"
+        setupTestId="routines-key-locker-setup"
+        pausedCopy="Background access is paused in Settings. Scheduled routines only run while a Private Briand tab is open."
+        resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect so routines keep running while Briand is closed."
+        setupCopy="Enable background access so scheduled routines keep running while your browser is closed."
+      />
 
       {showPushBanner && (
         <div className="routines-push-banner">

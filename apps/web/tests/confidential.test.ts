@@ -21,7 +21,11 @@ import { REKOR_COOLING_OFF_SECONDS } from '@briand/shared/rekor-proof';
 import { createSyntheticRekorAuthority } from '@briand/shared/test-helpers/enclave-crypto-fixture';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { buildConfidentialSetupBundle, presetKindForConnector } from '../src/connectors/connector-helpers';
-import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
+import {
+  BackgroundAccessTopbarBanner,
+  KeyLockerSettingsSection,
+} from '../src/confidential/KeyLockerSettingsSection';
+import { OnboardingFlow } from '../src/shell/OnboardingFlow';
 import {
   enrollKeyLocker,
   getCachedKeyLockerStatus,
@@ -4805,13 +4809,13 @@ describe('private static build headers & manifest', () => {
         createElement(KeyLockerSettingsSection, { ownerDid: 'did:dht:alice-kl-ui', keyLockerReady: true }),
       );
       expect(html).toContain('key-locker-enroll-button');
-      expect(html).toContain('Enable background wakes');
+      expect(html).toContain('Enable background access');
 
-      // 8. Previously enrolled owner sees reset warning across Routines + Settings after Key Locker RAM reset,
-      //    and clearing wasEnrolled (e.g. via explicit purge/opt-out) removes the warning.
+      // 8. Onboarding, global topbar, Routines, and Settings show 1-click setup / reconnect prompts
+      //    and respect opt-out without spurious reset notices.
       const resetOwner = 'did:dht:alice-kl-reset';
       resetKeyLockerStatusCacheForTesting();
-      writeKeyLockerWasEnrolled(resetOwner, true);
+      writeKeyLockerWasEnrolled(resetOwner, false);
       let openOwner: string | undefined = resetOwner;
       const statusOpenSpy = spyOn(confidentialTransport, 'isSessionOpen').mockImplementation(
         owner => openOwner !== undefined && (!owner || owner === openOwner),
@@ -4821,19 +4825,68 @@ describe('private static build headers & manifest', () => {
       );
       try {
         await refreshKeyLockerStatus(resetOwner);
+        // First-time user (not yet enrolled, not opted out) gets onboarding step + topbar + inline Routines setup CTA.
+        const onboardingHtml = renderToStaticMarkup(
+          createElement(OnboardingFlow, {
+            initializing: false,
+            connected: true,
+            ownerDid: resetOwner,
+            walletConnecting: false,
+            workspacePhase: 'ready',
+            loadingData: false,
+            justConnected: true,
+            keyLockerReady: true,
+            onConnect: () => {},
+            onRetryWorkspace: () => {},
+            onDismissReady: () => {},
+          }),
+        );
+        expect(onboardingHtml).toContain('onboarding-background-setup');
+        expect(onboardingHtml).toContain('onboarding-enable-background-button');
+
+        const topbarSetupHtml = renderToStaticMarkup(
+          createElement(BackgroundAccessTopbarBanner, { ownerDid: resetOwner, keyLockerReady: true }),
+        );
+        expect(topbarSetupHtml).toContain('topbar-key-locker-setup');
+        expect(topbarSetupHtml).toContain('topbar-enable-background-button');
+
+        const topbarSuppressedHtml = renderToStaticMarkup(
+          createElement(BackgroundAccessTopbarBanner, {
+            ownerDid: resetOwner,
+            keyLockerReady: true,
+            suppressed: true,
+          }),
+        );
+        expect(topbarSuppressedHtml).toBe('');
+
+        const routinesSetupHtml = renderToStaticMarkup(
+          createElement(RoutinesPanel, { ownerDid: resetOwner, connected: true, keyLockerReady: true }),
+        );
+        expect(routinesSetupHtml).toContain('routines-key-locker-setup');
+        expect(routinesSetupHtml).not.toContain('routines-key-locker-reset');
+
+        // Previously enrolled owner sees reset warning + 1-click Reconnect across Settings, Topbar, and Routines.
+        writeKeyLockerWasEnrolled(resetOwner, true);
         const settingsResetHtml = renderToStaticMarkup(
           createElement(KeyLockerSettingsSection, { ownerDid: resetOwner, keyLockerReady: true }),
         );
         expect(settingsResetHtml).toContain('key-locker-reset-warning');
-        expect(settingsResetHtml).toContain('Background wakes were turned off');
+        expect(settingsResetHtml).toContain('Background access was turned off');
+
+        const topbarResetHtml = renderToStaticMarkup(
+          createElement(BackgroundAccessTopbarBanner, { ownerDid: resetOwner, keyLockerReady: true }),
+        );
+        expect(topbarResetHtml).toContain('topbar-key-locker-reset');
+        expect(topbarResetHtml).toContain('Reconnect');
+
         const routinesResetHtml = renderToStaticMarkup(
           createElement(RoutinesPanel, { ownerDid: resetOwner, connected: true, keyLockerReady: true }),
         );
         expect(routinesResetHtml).toContain('routines-key-locker-reset');
-        expect(routinesResetHtml).toContain('Re-enable background wakes in Settings');
+        expect(routinesResetHtml).toContain('Reconnect');
 
         // Cross-device opt-out (Key Locker reports zeroStorageOptOut=true while localStorage optOut is still false)
-        // shows the paused opt-out banner rather than a false "Key Locker restarted" warning.
+        // shows the paused opt-out banner rather than a false "Key Locker restarted" warning, and hides topbar prompt.
         writeKeyLockerWasEnrolled(resetOwner, true);
         fetchSpy.mockResolvedValueOnce(statusResp(false, { zeroStorageOptOut: true, nextGrantGeneration: 2 }));
         await refreshKeyLockerStatus(resetOwner);
@@ -4842,6 +4895,11 @@ describe('private static build headers & manifest', () => {
         );
         expect(routinesCrossDeviceOptOutHtml).toContain('routines-key-locker-paused');
         expect(routinesCrossDeviceOptOutHtml).not.toContain('routines-key-locker-reset');
+        expect(
+          renderToStaticMarkup(
+            createElement(BackgroundAccessTopbarBanner, { ownerDid: resetOwner, keyLockerReady: true }),
+          ),
+        ).toBe('');
 
         // Explicit purge / opt-out clears wasEnrolled -> no spurious reset notice.
         writeKeyLockerWasEnrolled(resetOwner, false);

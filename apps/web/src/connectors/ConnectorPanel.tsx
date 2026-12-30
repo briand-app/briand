@@ -14,7 +14,7 @@ import {
 import { watchChanges } from '../change-stream';
 import { getConfidentialMcpUrl, isKeyLockerEnabled } from '../confidential/config';
 import { needsKeyLockerMcpWake } from '../confidential/key-locker-client';
-import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
+import { useKeyLockerEnrollAction, useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
 import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
@@ -122,7 +122,11 @@ export function ConnectorPanel({
   const mcpAvailable = mcpReady === true;
   const mcpUnavailable = mcpReady === false;
   const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
-  const { optOut: klOptOut, status: klStatus } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const { optOut: klOptOut, needsReenroll: klNeedsReenroll, status: klStatus } = useKeyLockerLiveStatus(
+    ownerDid,
+    keyLockerReady,
+  );
+  const keyLockerEnroll = useKeyLockerEnrollAction(ownerDid);
   const needsMcpWakeSetup =
     mcpAvailable &&
     connected &&
@@ -323,16 +327,39 @@ export function ConnectorPanel({
         </p>
       )}
       {needsMcpWakeSetup && (
-        <div className="notice-banner page-banner" role="status" data-testid="confidential-mcp-wake-notice">
+        <div
+          className="notice-banner page-banner background-access-banner"
+          role="status"
+          data-testid="confidential-mcp-wake-notice"
+        >
           <span>
             {klOptOut
-              ? 'Background wakes are turned off — connected tools can reach Private Briand while this tab is open.'
-              : 'Connected tools work while Private Briand is open. Enable 24/7 background wakes in Settings so tools can wake your workspace while your browser is closed.'}
+              ? 'Background access is paused in Settings — connected tools can only reach Private Briand while this tab is open.'
+              : klNeedsReenroll
+                ? 'Background access was turned off (Key Locker restarted or your permission expired). Reconnect so connected tools keep working while your browser is closed.'
+                : 'Enable background access so connected AI tools (Claude, ChatGPT, Cursor) can reach Private Briand 24/7 even when your browser is closed.'}
           </span>
-          {onOpenSettings && (
-            <button type="button" className="button secondary small" onClick={onOpenSettings}>
-              Open Settings
+          {klOptOut ? (
+            onOpenSettings && (
+              <button type="button" className="button secondary small" onClick={onOpenSettings}>
+                Open Settings
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="button primary small"
+              data-testid="connectors-enable-background-button"
+              disabled={keyLockerEnroll.busy}
+              onClick={() => void keyLockerEnroll.enroll()}
+            >
+              {keyLockerEnroll.busy ? 'Waiting for wallet…' : klNeedsReenroll ? 'Reconnect' : 'Enable background access'}
             </button>
+          )}
+          {keyLockerEnroll.error && (
+            <span className="inline-error background-access-banner-error" role="alert">
+              {keyLockerEnroll.error}
+            </span>
           )}
         </div>
       )}

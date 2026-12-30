@@ -245,3 +245,80 @@
   gap: 10px;
   flex-wrap: wrap;
 }
+
+.background-access-banner {
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.background-access-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.background-access-banner-copy svg {
+  flex: 0 0 auto;
+}
+
+.background-access-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.background-access-banner-error {
+  flex: 1 0 100%;
+  margin: 0;
+}
+
+.background-access-inline {
+  display: grid;
+  gap: 8px;
+}
+
+.background-access-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.background-access-inline-row > span {
+  flex: 1 1 260px;
+}
+
+.onboarding-background-card {
+  display: grid;
+  gap: 14px;
+  text-align: left;
+}
+
+.onboarding-background-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.onboarding-background-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.onboarding-background-head p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+
+.onboarding-background-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
