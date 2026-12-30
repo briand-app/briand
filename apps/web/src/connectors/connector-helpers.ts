@@ -1,5 +1,6 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isPlatformModule } from '@briand/shared/module-directory';
+import { buildPublicOAuthSetupBundle } from '@briand/shared/oauth-mcp';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { getConfidentialMcpUrl } from '../confidential/config';
 import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
@@ -16,34 +17,6 @@ export interface ConnectorConnectionBundle {
   chatGptWebSettingsUrl?: string;
   cursorDeepLink?: string;
   vscodeDeepLink?: string;
-}
-
-function encodeBase64Utf8(value: string): string {
-  if (typeof btoa === 'function') {
-    const bytes = new TextEncoder().encode(value);
-    let binary = '';
-    for (const b of bytes) binary += String.fromCharCode(b);
-    return btoa(binary);
-  }
-  return Buffer.from(value, 'utf8').toString('base64');
-}
-
-export function buildConfidentialSetupBundle(
-  mcpUrl = getConfidentialMcpUrl(),
-  existing?: Partial<ConnectorConnectionBundle>,
-): ConnectorConnectionBundle {
-  const cursorConfigBase64 = encodeBase64Utf8(JSON.stringify({ url: mcpUrl }));
-  const vscodePayload = encodeURIComponent(JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }));
-  return {
-    mcpUrl,
-    claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
-    codexCommand: `codex mcp add briand --url ${mcpUrl}`,
-    openCodeCommand: `opencode mcp add briand --url ${mcpUrl}`,
-    claudeWebSettingsUrl: existing?.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors',
-    chatGptWebSettingsUrl: existing?.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors',
-    cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
-    vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
-  };
 }
 
 export interface QuickConnectPreset {
@@ -109,6 +82,28 @@ export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
   },
 ];
 
+export type ConnectorIconKind = QuickConnectPreset['kind'] | 'vscode';
+
+export const VERIFIED_ORIGIN_TO_KIND: ReadonlyMap<string, ConnectorIconKind> = new Map([
+  ['https://claude.ai', 'claude'],
+  ['https://chatgpt.com', 'chatgpt'],
+  ['https://gemini.google.com', 'gemini'],
+  ['https://grok.com', 'grok'],
+  ['https://cursor.com', 'cursor'],
+  ['https://opencode.ai', 'opencode'],
+  ['https://vscode.dev', 'vscode'],
+]);
+
+/** Matches a preset or CIMD/legacy connector to its known preset kind via verifiedOrigin (falling back to clientId). */
+export function presetKindForConnector(
+  connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'verifiedOrigin'> | QuickConnectPreset,
+): QuickConnectPreset['kind'] | undefined {
+  if ('kind' in connector) return connector.kind;
+  const fromOrigin = connector.verifiedOrigin ? VERIFIED_ORIGIN_TO_KIND.get(connector.verifiedOrigin) : undefined;
+  if (fromOrigin) return fromOrigin === 'vscode' ? 'cursor' : fromOrigin;
+  return QUICK_CONNECT_PRESETS.find(preset => preset.clientId === connector.clientId)?.kind;
+}
+
 export const CONNECTOR_CAPABILITY_OPTIONS: ReadonlyArray<{ scope: string; label: string }> = [
   { scope: 'memory:read', label: 'Read memories' },
   { scope: 'memory:propose', label: 'Suggest memories for review' },
@@ -153,4 +148,20 @@ export function verifiedDomainLabel(verifiedOrigin?: string): string | null {
 
 export function downloadMarkdownFile(filename: string, content: string): void {
   downloadBlob(new Blob([content], { type: 'text/markdown;charset=utf-8' }), filename);
+}
+
+/** Rewrites all CLI commands and editor deep links consistently to the confidential MCP endpoint URL. */
+export function buildConfidentialSetupBundle(
+  base?: Partial<ConnectorConnectionBundle>,
+  mcpUrl = getConfidentialMcpUrl(),
+): ConnectorConnectionBundle {
+  const originBase = mcpUrl.replace(/\/mcp\/?$/, '').replace(/\/+$/, '');
+  const generated = buildPublicOAuthSetupBundle(originBase);
+  return {
+    ...(base ?? {}),
+    ...generated,
+    mcpUrl,
+    claudeWebSettingsUrl: base?.claudeWebSettingsUrl || generated.claudeWebSettingsUrl,
+    chatGptWebSettingsUrl: base?.chatGptWebSettingsUrl || generated.chatGptWebSettingsUrl,
+  };
 }

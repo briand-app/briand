@@ -13,6 +13,7 @@ export const PRIVATE_MCP_ORIGIN = 'https://private-mcp.briand.app';
 let pinnedManifestKeysOverride: readonly PinnedManifestPublicKey[] | undefined;
 let imageBuildTimeOverride: number | undefined;
 let relayOriginOverride: string | undefined;
+let mcpOriginOverride: string | undefined;
 let expectedReleaseChannelOverride: ReleaseManifestPayload['channel'] | undefined;
 let expectedTrustRootsSha256Override: string | undefined;
 let pinnedRekorLogsOverride: readonly PinnedRekorLogKey[] | undefined;
@@ -46,10 +47,18 @@ export function setConfidentialApiOriginForTesting(origin: string | undefined): 
   relayOriginOverride = origin === undefined ? undefined : origin.trim().replace(/\/+$/, '');
 }
 
-export function getConfidentialMcpUrl(): string {
+export function getConfidentialMcpOrigin(): string {
+  if (mcpOriginOverride !== undefined) return mcpOriginOverride;
   const configured = readEnvFlag('VITE_PRIVATE_MCP_ORIGIN');
-  const origin = configured?.trim() ? configured.trim().replace(/\/+$/, '') : PRIVATE_MCP_ORIGIN;
-  return `${origin}/mcp`;
+  return configured?.trim() ? configured.trim().replace(/\/+$/, '') : PRIVATE_MCP_ORIGIN;
+}
+
+export function setConfidentialMcpOriginForTesting(origin: string | undefined): void {
+  mcpOriginOverride = origin === undefined ? undefined : origin.trim().replace(/\/+$/, '');
+}
+
+export function getConfidentialMcpUrl(): string {
+  return `${getConfidentialMcpOrigin()}/mcp`;
 }
 
 export function getImageBuildTimeSeconds(): number {

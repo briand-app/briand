@@ -2,7 +2,12 @@ import { ToolIcon, type SetupTarget } from './ToolIcon';
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { ArrowRight, Check, ChevronDown, Copy, ExternalLink } from 'lucide-react';
-import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS, type QuickConnectPreset } from './connector-helpers';
+import {
+  type ConnectorConnectionBundle,
+  presetKindForConnector,
+  QUICK_CONNECT_PRESETS,
+  type QuickConnectPreset,
+} from './connector-helpers';
 import { CopyField, OAuthSnippetFields } from './ConnectorSetupCard';
 
 interface QuickConnectPresetCardProps {
@@ -139,7 +144,7 @@ export function ConnectorQuickConnect({
           <QuickConnectPresetCard
             key={preset.clientId}
             preset={preset}
-            existing={activeConnectors.find(c => c.clientId === preset.clientId)}
+            existing={activeConnectors.find(c => presetKindForConnector(c) === preset.kind)}
             bundle={publicSetup ?? undefined}
             copiedKey={copiedKey}
             onCopy={onCopy}

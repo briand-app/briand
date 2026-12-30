@@ -1,3 +1,11 @@
+export type BackgroundDataDateSort =
+  | 'createdAscending'
+  | 'createdDescending'
+  | 'publishedAscending'
+  | 'publishedDescending'
+  | 'updatedAscending'
+  | 'updatedDescending';
+
 /** Trusted background data operations. The worker binds owner and delegate;
  * neither can be selected by a model or by a generated application. */
 export type BackgroundDataOperation = (
@@ -44,6 +52,7 @@ export type BackgroundDataOperation = (
       path: string;
       limit?: number;
       cursor?: unknown;
+      dateSort?: BackgroundDataDateSort;
       recordId?: string;
       parentContextId?: string;
       tags?: Record<string, string>;

@@ -278,6 +278,7 @@ export async function mockStandardApiRoutes(
           ownerDid: 'did:jwk:user',
           expiresAt: '2099-01-01T00:00:00Z',
           inferenceReady: true,
+          mcpReady: true,
           ...options.status,
         });
       }

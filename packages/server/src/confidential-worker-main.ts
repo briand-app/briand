@@ -16,9 +16,11 @@ import {
   createHardwareTsmQuoteProvider,
   DEFAULT_ENCLAVE_INSTANCE_METADATA_PATH,
   DEFAULT_ENCLAVE_LOCAL_MANIFEST_PATH,
+  loadTdxVerifierWasmBytes,
   loadVerifiedReleaseManifest,
   readEnclaveInstanceMetadata,
 } from '@briand/shared/enclave-bootstrap';
+import { isPrivateIpv4 } from '@briand/shared/oauth-mcp';
 import {
   DEFAULT_PINNED_REKOR_LOGGING_KEYS,
   DEFAULT_PINNED_REKOR_LOGS,
@@ -31,6 +33,7 @@ import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { KeyLockerError } from '../../key-locker/src/types.js';
+import { createWasmTdxVerifierBackend } from '../../tdx-verifier/src/index.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { mountSpeechRoutes, type SpeechRouteControl } from './app/speech-routes.js';
 import { EntitlementError, TurnError, type OwnerAuth } from './http-error.js';
@@ -53,6 +56,11 @@ import {
   type SignedReleaseManifest,
 } from './confidential-contracts.js';
 import { fetchIntelPcsCollateralForQuote } from './confidential-pcs-collateral.js';
+import {
+  ConfidentialMcpTunnelListener,
+  createConfidentialConnectorsRouter,
+  createWorkerIngressAttestationVerifier,
+} from './confidential-mcp/index.js';
 import { ConfidentialBraveWebSearch } from './confidential-web-search.js';
 import {
   ConfidentialWorkerRuntime,
@@ -184,6 +192,7 @@ export interface GuestInstanceMetadata {
   instanceId: string;
   zone: string;
   projectNumber?: string;
+  internalIp?: string;
 }
 
 export function loadGuestInstanceMetadata(path = DEFAULT_INSTANCE_METADATA_PATH): GuestInstanceMetadata {
@@ -200,6 +209,7 @@ export function loadGuestInstanceMetadata(path = DEFAULT_INSTANCE_METADATA_PATH)
     instanceId: meta.instanceId,
     zone: meta.zone,
     ...(meta.projectNumber ? { projectNumber: meta.projectNumber } : {}),
+    ...(meta.internalIp ? { internalIp: meta.internalIp } : {}),
   };
 }
 
@@ -371,6 +381,7 @@ export class LazyTinfoilSuite {
 export function normalizeLoopbackRpcPath(path: string): string {
   const withSlash = path.startsWith('/') ? path : `/${path}`;
   if (/^\/background(?:\/|\?|$)/.test(withSlash)) return `/api${withSlash}`;
+  if (/^\/connectors(?:\/|\?|$)/.test(withSlash)) return `/api${withSlash}`;
   if (/^\/inference\/(?:transcribe|speak)(?:\?|$)/.test(withSlash)) return `/api${withSlash}`;
   return withSlash;
 }
@@ -831,6 +842,18 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           webPush: () => runtime.getWebPush(),
         }),
       );
+      const mcpOrigin = (process.env.BRIAND_MCP_ORIGIN || 'https://private-mcp.briand.app').replace(/\/+$/, '');
+      app.use(
+        '/api/connectors',
+        express.json({ limit: '2mb' }),
+        createConfidentialConnectorsRouter({
+          mcpOrigin,
+          getOwnerDid: () => runtime.getOwnerDid(),
+          getConnectorStore: () => runtime.getConnectorStore(),
+          getWorkspace: () => runtime.getWorkspace(),
+          buildWorkerEvidence: (challengeB, pkB) => runtime.buildWorkerEvidence(challengeB, pkB),
+        }),
+      );
       // Key Locker proxy routes: forward browser attestation & HPKE-sealed actions verbatim to the VPC Key Locker
       // with owner-bound workerToken auth (retrying once on 401 after HA failover evicts the cached token).
       const klRouter = express.Router();
@@ -1002,6 +1025,14 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   const keepAliveTimer = setInterval(() => {}, 60_000);
 
   const relayOrigin = (process.env.BRIAND_RELAY_ORIGIN || DEFAULT_RELAY_ORIGIN).replace(/\/+$/, '');
+  const siteOrigin = process.env.BRIAND_SITE_ORIGIN || 'https://private.briand.app';
+  const mcpOrigin = (process.env.BRIAND_MCP_ORIGIN || 'https://private-mcp.briand.app').replace(/\/+$/, '');
+  const mcpListenHost =
+    process.env.BRIAND_MCP_LISTEN_HOST?.trim() ||
+    (meta.internalIp && isPrivateIpv4(meta.internalIp) ? meta.internalIp : undefined);
+  const mcpListenPort = Number(process.env.BRIAND_MCP_LISTEN_PORT || 9443);
+  let mcpListenerStarted = false;
+
   const runtime = new ConfidentialWorkerRuntime({
     sessionId: meta.sessionId,
     instanceId: meta.instanceId,
@@ -1011,7 +1042,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     workDir,
     artifactRootDir,
     leaseDeadlineFilePath: process.env.BRIAND_LEASE_DEADLINE_FILE || '/run/briand-worker/lease-deadline',
-    siteOrigin: process.env.BRIAND_SITE_ORIGIN || 'https://private.briand.app',
+    siteOrigin,
     manifest,
     quoteProvider,
     keepAlive: true,
@@ -1030,6 +1061,58 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     semanticIndex,
     searchTools: () => [braveSearch.createTool()],
     dwnBackend,
+    onCredentialsActivated: async () => {
+      if (!mcpListenHost || mcpListenerStarted || runtime.isShuttingDown()) return;
+      const expectedTrustRootsSha256 = (
+        process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || manifest.payload.trustRootsSha256
+      ).toLowerCase();
+      const verifierBackend = createWasmTdxVerifierBackend(loadTdxVerifierWasmBytes());
+      const listener = new ConfidentialMcpTunnelListener({
+        host: mcpListenHost,
+        port: mcpListenPort,
+        sessionId: meta.sessionId,
+        siteOrigin,
+        mcpOrigin,
+        production: true,
+        getOwnerDid: () => runtime.getOwnerDid(),
+        getWorkerPublicKey: () => runtime.getWorkerPublicKey(),
+        getWorkerPrivateKey: () => runtime.getWorkerPrivateKey(),
+        buildWorkerEvidence: (challengeB, pkB) => runtime.buildWorkerEvidence(challengeB, pkB),
+        getConnectorStore: () => runtime.getConnectorStore(),
+        ensureConnectorsReady: () => runtime.ensureConnectorsReady(),
+        isUnattendedWake: () => runtime.isUnattendedWakeActive(),
+        getDwnBackend: () => runtime.getDwnBackend(),
+        getWorkspace: () => runtime.getWorkspace(),
+        getVersionSecret: () => {
+          const derived = runtime.getKUserDerivedSecret('briand-mcp-version-v1');
+          return derived ? Buffer.from(derived).toString('hex') : undefined;
+        },
+        getHandleSecret: () => runtime.getKUserDerivedSecret('briand-mcp-handles-v1'),
+        safety: {
+          check: async input => (await tinfoil.get()).safety.check(input),
+        },
+        semanticIndex,
+        verifyIngressAttestation: createWorkerIngressAttestationVerifier({
+          pinnedManifestKeys: resolvePinnedManifestKeys(),
+          pinnedRekorLogs: resolvePinnedRekorLogs(),
+          pinnedRekorLoggingKeys: resolvePinnedRekorLoggingKeys(),
+          expectedTrustRootsSha256,
+          verifierBackend,
+        }),
+        onMcpRequestStart: () => runtime.onMcpRequestStart(),
+        onMcpAuthenticatedActivity: () => runtime.onMcpAuthenticatedActivity(),
+        onMcpRequestEnd: () => runtime.onMcpRequestEnd(),
+      });
+      runtime.setMcpTunnelListener(listener);
+      try {
+        await listener.start();
+        mcpListenerStarted = true;
+      } catch (err) {
+        runtime.setMcpTunnelListener(undefined);
+        await listener.close().catch(() => {});
+        throw err;
+      }
+    },
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
       const nextBraveKey = ready.braveApiKey?.trim();

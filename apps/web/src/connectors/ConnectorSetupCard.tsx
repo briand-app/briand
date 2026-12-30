@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { ToolIcon, type SetupTarget } from './ToolIcon';
 import { Check, Copy, ExternalLink } from 'lucide-react';
-import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS } from './connector-helpers';
+import { type ConnectorConnectionBundle, presetKindForConnector, QUICK_CONNECT_PRESETS } from './connector-helpers';
 
 export function CopyLabel({ copiedKey, copyKey, idle }: { copiedKey: string | null; copyKey: string; idle: string }) {
   return copiedKey === copyKey ? (
@@ -229,17 +229,19 @@ export function ConnectorSetupCard({
     setup.current?.scrollIntoView({ block: 'start' });
   }, [connector]);
 
-  const client = connector.clientId.toLowerCase();
-  const isChatGpt = client.includes('chatgpt');
-  const isClaude = client.includes('claude');
-  const isCursor = client.includes('cursor');
+  const presetKind = presetKindForConnector(connector);
+  const client = presetKind ?? connector.clientId.toLowerCase();
+  const isChatGpt = presetKind === 'chatgpt' || (!presetKind && client.includes('chatgpt'));
+  const isClaude = presetKind === 'claude' || (!presetKind && client.includes('claude'));
+  const isCursor = presetKind === 'cursor' || (!presetKind && client.includes('cursor'));
   const mcpEndpoint = connection.mcpUrl;
   const openCodeCommand = connection.openCodeCommand || `opencode mcp add briand --url ${mcpEndpoint}`;
+  const matchedPreset = presetKind ? QUICK_CONNECT_PRESETS.find(preset => preset.kind === presetKind) : undefined;
   const webTargetUrl = isClaude
-    ? connection.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors'
+    ? connection.claudeWebSettingsUrl || matchedPreset?.webSettingsUrl || 'https://claude.ai/settings/connectors'
     : isChatGpt
-      ? connection.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
-      : QUICK_CONNECT_PRESETS.find(preset => preset.clientId === client)?.webSettingsUrl;
+      ? connection.chatGptWebSettingsUrl || matchedPreset?.webSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
+      : matchedPreset?.webSettingsUrl;
   const desktopJson = JSON.stringify({ mcpServers: { briand: { url: mcpEndpoint } } }, null, 2);
   const urlCopied = setupCopied || copiedKey === 'mcp-url' || copiedKey === `quick-${connector.clientId}`;
 

@@ -39,11 +39,18 @@ export interface UseWorkspaceSessionOptions {
   data: Pick<WorkspaceDataController, 'protocolRevision' | 'loadingData'>;
   nav: Pick<WorkspaceNavigationController, 'focusedJobId' | 'dataOpen'>;
   bridgeRef: RefObject<WorkspaceSessionBridge | null>;
+  hasPendingOAuthConsent?: boolean;
 }
 
 export type WorkspaceSessionController = ReturnType<typeof useWorkspaceSession>;
 
-export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspaceSessionOptions) {
+export function useWorkspaceSession({
+  invite,
+  data,
+  nav,
+  bridgeRef,
+  hasPendingOAuthConsent = false,
+}: UseWorkspaceSessionOptions) {
   const { protocolRevision, loadingData } = data;
   const { focusedJobId, dataOpen } = nav;
   const {
@@ -194,6 +201,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       !profileLoaded ||
       !userProfile?.isNewlyCreated ||
       focusedJobId ||
+      hasPendingOAuthConsent ||
       applyingInvite ||
       inviteApplyError ||
       loadingData ||
@@ -220,6 +228,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     profileLoaded,
     userProfile?.isNewlyCreated,
     focusedJobId,
+    hasPendingOAuthConsent,
     applyingInvite,
     inviteApplyError,
     loadingData,

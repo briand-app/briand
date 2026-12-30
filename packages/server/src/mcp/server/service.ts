@@ -13,6 +13,7 @@ import { JobExecutionError, JobWaitError } from '../../background-job-runner.js'
 import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError, FixedWindowRateLimiter } from '../../http-error.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
+import { UNATTENDED_WAKE_WRITE_MESSAGE } from '../../workspace/sessions.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
 import { recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath, OpaqueCursorStore } from '../record-cursor.js';
@@ -436,6 +437,9 @@ export class MemoryMcpServer {
     }
     const validatedArgs = validateMcpToolArguments(name, args);
     if (!validatedArgs.ok) throw new MemoryMcpError(validatedArgs.issue.message, 400, validatedArgs.issue.code);
+    if (this.options.isUnattendedWake?.() && (name === 'conversation_sync' || name === 'app_build')) {
+      throw new MemoryMcpError(UNATTENDED_WAKE_WRITE_MESSAGE, 403, 'UNATTENDED_WAKE_READ_ONLY');
+    }
     const isBatchMemoryPropose = name === 'memory_propose' && Array.isArray(args.items);
     if (
       !isBatchMemoryPropose &&

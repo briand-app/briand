@@ -215,23 +215,25 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
         </Modal>
       )}
 
-      {session.profileWizardMode && ownerDid && (
-        <Suspense fallback={null}>
-          <ProfileWizard
-            key={ownerDid}
-            ownerDid={ownerDid}
-            mode={session.profileWizardMode}
-            initialProfile={session.userProfile}
-            onSaved={saved => {
-              session.setUserProfile(saved);
-              session.setProfileWizardMode(null);
-              void data.refreshData().catch(() => {});
-              data.bumpProtocolRevision();
-            }}
-            onClose={session.closeProfileWizard}
-          />
-        </Suspense>
-      )}
+      {session.profileWizardMode &&
+        ownerDid &&
+        !(app.oauthConsent.pending && session.profileWizardMode === 'onboarding') && (
+          <Suspense fallback={null}>
+            <ProfileWizard
+              key={ownerDid}
+              ownerDid={ownerDid}
+              mode={session.profileWizardMode}
+              initialProfile={session.userProfile}
+              onSaved={saved => {
+                session.setUserProfile(saved);
+                session.setProfileWizardMode(null);
+                void data.refreshData().catch(() => {});
+                data.bumpProtocolRevision();
+              }}
+              onClose={session.closeProfileWizard}
+            />
+          </Suspense>
+        )}
     </>
   );
 }

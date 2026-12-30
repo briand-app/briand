@@ -299,6 +299,7 @@ jobs:
           node --import tsx --test
           packages/key-locker/src/key-locker.test.ts
           packages/server/src/key-locker-sdk.test.ts
+          packages/server/src/confidential-mcp.test.ts
           packages/mcp-ingress/src/mcp-ingress.test.ts
 
       - name: Run confidential and PWA web tests

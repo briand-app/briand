@@ -192,7 +192,7 @@ interface ConnectorCardProps {
   onCancelGrant: () => void;
   onGrantModule: (conn: ConnectorRegistrationEntry, moduleUri: string, access: 'read' | 'write') => void;
   onRevokeModule: (entryId: string, moduleUri: string) => void;
-  onOpenSetup: (conn: ConnectorRegistrationEntry) => void;
+  onOpenSetup?: (conn: ConnectorRegistrationEntry) => void;
   onRevoke: (entryId: string) => void;
 }
 
@@ -250,17 +250,19 @@ export function ConnectorCard({
       </div>
       {!revoked && (
         <div className="card-actions">
-          <button type="button" className="button secondary small" onClick={() => onOpenSetup(conn)}>
-            {isCopied ? (
-              <>
-                <Check size={14} /> Copied
-              </>
-            ) : (
-              <>
-                <Copy size={14} /> Setup link
-              </>
-            )}
-          </button>
+          {onOpenSetup && (
+            <button type="button" className="button secondary small" onClick={() => onOpenSetup(conn)}>
+              {isCopied ? (
+                <>
+                  <Check size={14} /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy size={14} /> Setup link
+                </>
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="button secondary small"

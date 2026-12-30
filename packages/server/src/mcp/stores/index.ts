@@ -10,9 +10,7 @@ export {
 
 export {
   isPermissionError,
-  queryMemoriesWithCoverageFromEnbox,
   queryProfileFromEnbox,
-  queryPurgedDigestsWithCoverageFromEnbox,
   querySessionsPageFromEnbox,
 } from './enbox-assistant-queries.js';
 
