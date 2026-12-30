@@ -245,19 +245,13 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
         </div>
       )}
 
-      {connected &&
-        ownerDid &&
-        !session.needsRenewal &&
-        !session.definitionOutdated &&
-        !session.tenantInactive && (
-          <BackgroundAccessTopbarBanner
-            ownerDid={ownerDid}
-            keyLockerReady={session.status?.keyLockerReady}
-            suppressed={
-              onboardingCardVisible || nav.workspaceView === 'connections' || nav.workspaceView === 'settings'
-            }
-          />
-        )}
+      {connected && ownerDid && !session.needsRenewal && !session.definitionOutdated && !session.tenantInactive && (
+        <BackgroundAccessTopbarBanner
+          ownerDid={ownerDid}
+          keyLockerReady={session.status?.keyLockerReady}
+          suppressed={onboardingCardVisible || nav.workspaceView === 'connections' || nav.workspaceView === 'settings'}
+        />
+      )}
 
       {nav.workspaceView !== 'chat' && session.error && (
         <div className="error-banner page-banner" role="alert">

@@ -122,10 +122,11 @@ export function ConnectorPanel({
   const mcpAvailable = mcpReady === true;
   const mcpUnavailable = mcpReady === false;
   const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
-  const { optOut: klOptOut, needsReenroll: klNeedsReenroll, status: klStatus } = useKeyLockerLiveStatus(
-    ownerDid,
-    keyLockerReady,
-  );
+  const {
+    optOut: klOptOut,
+    needsReenroll: klNeedsReenroll,
+    status: klStatus,
+  } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
   const keyLockerEnroll = useKeyLockerEnrollAction(ownerDid);
   const needsMcpWakeSetup =
     mcpAvailable &&
@@ -353,7 +354,11 @@ export function ConnectorPanel({
               disabled={keyLockerEnroll.busy}
               onClick={() => void keyLockerEnroll.enroll()}
             >
-              {keyLockerEnroll.busy ? 'Waiting for wallet…' : klNeedsReenroll ? 'Reconnect' : 'Enable background access'}
+              {keyLockerEnroll.busy
+                ? 'Waiting for wallet…'
+                : klNeedsReenroll
+                  ? 'Reconnect'
+                  : 'Enable background access'}
             </button>
           )}
           {keyLockerEnroll.error && (

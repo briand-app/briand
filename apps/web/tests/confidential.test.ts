@@ -21,10 +21,7 @@ import { REKOR_COOLING_OFF_SECONDS } from '@briand/shared/rekor-proof';
 import { createSyntheticRekorAuthority } from '@briand/shared/test-helpers/enclave-crypto-fixture';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { buildConfidentialSetupBundle, presetKindForConnector } from '../src/connectors/connector-helpers';
-import {
-  BackgroundAccessTopbarBanner,
-  KeyLockerSettingsSection,
-} from '../src/confidential/KeyLockerSettingsSection';
+import { BackgroundAccessTopbarBanner, KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import { OnboardingFlow } from '../src/shell/OnboardingFlow';
 import {
   enrollKeyLocker,
@@ -4495,7 +4492,10 @@ describe('private static build headers & manifest', () => {
     };
     const youngKlManifest = {
       ...klSign.manifest,
-      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - Math.max(1, REKOR_COOLING_OFF_SECONDS - 60)),
+      transparencyProof: await rekor.makeProof(
+        klSign.manifest.payload,
+        nowSec - Math.max(1, REKOR_COOLING_OFF_SECONDS - 60),
+      ),
     };
     const workerSign = await makeSignedManifest({
       role: 'worker',

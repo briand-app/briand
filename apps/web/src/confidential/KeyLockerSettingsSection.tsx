@@ -28,7 +28,9 @@ function notifyDismissListeners(): void {
 export function readBackgroundPromptDismissed(ownerDid?: string): boolean {
   if (!ownerDid) return false;
   try {
-    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(`${SESSION_DISMISS_PREFIX}${ownerDid}`) === '1';
+    return (
+      typeof sessionStorage !== 'undefined' && sessionStorage.getItem(`${SESSION_DISMISS_PREFIX}${ownerDid}`) === '1'
+    );
   } catch {
     return false;
   }
@@ -284,15 +286,9 @@ export function BackgroundAccessInlineNotice({
           {needsReenroll
             ? (resetCopy ??
               `Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume ${featureLabel} while Briand is closed.`)
-            : (setupCopy ??
-              `Enable background access so ${featureLabel} keep running while your browser is closed.`)}
+            : (setupCopy ?? `Enable background access so ${featureLabel} keep running while your browser is closed.`)}
         </span>
-        <button
-          type="button"
-          className="button secondary small"
-          disabled={busy}
-          onClick={() => void enroll()}
-        >
+        <button type="button" className="button secondary small" disabled={busy} onClick={() => void enroll()}>
           {busy ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
           {needsReenroll ? 'Reconnect' : 'Enable background access'}
         </button>
@@ -422,9 +418,7 @@ export function KeyLockerSettingsSection({
                   });
                 }}
               />
-              <span>
-                Pause background access while browser is closed (never store my permission in the Key Locker)
-              </span>
+              <span>Pause background access while browser is closed (never store my permission in the Key Locker)</span>
             </label>
             {notice && (
               <p className="inline-notice" role="status">
