@@ -2,19 +2,15 @@ import { randomBytes } from 'node:crypto';
 import {
   AttestationError,
   ConfigurationError,
-  EnclaveHTTPClient,
-  GatewayHTTPClient,
   NetworkError,
   RouterHTTPClient,
   SDK_VERSION,
   findTinfoilError,
   type AttestationFetcher,
   type Fetch,
-  type ModelPin,
   type OnVerificationAttempt,
   type Policy,
   type RouterAttestationFetcher,
-  type Trust,
   type VerificationAttempt,
   type VerificationReport,
   type VerifiedFacts,
@@ -136,15 +132,9 @@ export interface TinfoilEhbpTransportOptions {
   readonly workerProxyToken: string | (() => string | Promise<string>);
   /** Optional opaque session ID sent as `X-Briand-Session-Id` (required by `private-api.briand.app` blind proxy). */
   readonly sessionId?: string;
-  /** Routing mode: default `'router-ehbp'` (transitive router trust disclosed accurately). */
+  /** Routing mode (only `'router-ehbp'` is supported). */
   readonly mode?: TinfoilTransportMode;
-  /** Required when `mode === 'direct-enclave-ehbp'`. */
-  readonly enclaveHost?: string;
-  /** Required when `mode === 'direct-enclave-ehbp'`. */
-  readonly trust?: Trust;
-  /** Required when `mode === 'gateway-ehbp'` (every approved model must be pinned). */
-  readonly modelPins?: ReadonlyMap<string, ModelPin>;
-  /** Exact enclave hosts allowed in `X-Tinfoil-Enclave-Url` (default `['inference.tinfoil.sh']`). */
+  /** Exact enclave hosts allowed in `X-Tinfoil-Enclave-Url` (default `['inference.tinfoil.sh']` + `router-N.tinfoil.sh`). */
   readonly allowedEnclaveHosts?: readonly string[];
   /** Approved model allowlist (default `DEFAULT_TINFOIL_MODELS`). */
   readonly models?: Partial<TinfoilModelAllowlist>;
@@ -430,11 +420,8 @@ export class TinfoilEhbpTransport {
   readonly proxyHref: string;
   readonly allowedEnclaveHosts: ReadonlySet<string>;
   private readonly useDefaultRouterHostMatcher: boolean;
-  private readonly allowLoopbackProxyForTests: boolean;
-  private readonly resolveToken: () => Promise<string>;
   private readonly now: () => Date;
   private readonly pins?: TinfoilVerificationPins;
-  private readonly onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
   #sessionCacheSecret: string;
   private closed = false;
 
@@ -449,12 +436,9 @@ export class TinfoilEhbpTransport {
       proxyBasePath: string;
       allowedEnclaveHosts: ReadonlySet<string>;
       useDefaultRouterHostMatcher: boolean;
-      allowLoopbackProxyForTests: boolean;
-      resolveToken: () => Promise<string>;
       sessionCacheSecret: string;
       now: () => Date;
       pins?: TinfoilVerificationPins;
-      onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
     },
   ) {
     this.mode = config.mode;
@@ -466,32 +450,20 @@ export class TinfoilEhbpTransport {
     this.proxyBasePath = config.proxyBasePath;
     this.allowedEnclaveHosts = config.allowedEnclaveHosts;
     this.useDefaultRouterHostMatcher = config.useDefaultRouterHostMatcher;
-    this.allowLoopbackProxyForTests = config.allowLoopbackProxyForTests;
-    this.resolveToken = config.resolveToken;
     this.#sessionCacheSecret = config.sessionCacheSecret;
     this.now = config.now;
     this.pins = config.pins;
-    this.onTelemetry = config.onTelemetry;
-  }
-
-  private isEnclaveHostAllowed(host: string): boolean {
-    const lower = host.toLowerCase();
-    return (
-      this.allowedEnclaveHosts.has(lower) ||
-      (this.useDefaultRouterHostMatcher && isAllowedDefaultTinfoilRouterHost(lower))
-    );
   }
 
   get enclaveHost(): string {
     return this.client.enclave;
   }
 
-  /** Creates a verified transport backed strictly by the pinned `tinfoil@2.1.0` SDK. */
+  /** Creates a verified router-EHBP transport backed strictly by the pinned `tinfoil@2.1.0` SDK. */
   static async create(options: TinfoilEhbpTransportOptions): Promise<TinfoilEhbpTransport> {
     verifyPinnedSdkVersion();
     const prepared = prepareTransportConfig(options);
-    const getEnclaveHost = () =>
-      prepared.mode === 'gateway-ehbp' ? '' : activeClient?.enclave || options.enclaveHost || '';
+    let activeClient: TinfoilUnderlyingClient | undefined;
     const guardedFetch = createGuardedProxyFetch({
       proxyOrigin: prepared.proxyOrigin,
       proxyBasePath: prepared.proxyBasePath,
@@ -500,86 +472,32 @@ export class TinfoilEhbpTransport {
       allowLoopbackProxyForTests: prepared.allowLoopbackProxyForTests,
       resolveToken: prepared.resolveToken,
       sessionId: prepared.sessionId,
-      getEnclaveHost,
+      getEnclaveHost: () => activeClient?.enclave || '',
       baseFetch: options.fetch,
       onTelemetry: options.onTelemetry,
-      requireEnclaveHeader: prepared.mode !== 'gateway-ehbp',
     });
 
     const verificationCheck = async (facts: VerifiedFacts) => {
       await verifyTinfoilFacts(facts, options.pins, prepared.now);
     };
 
-    let activeClient: TinfoilUnderlyingClient | undefined;
     try {
-      if (prepared.mode === 'router-ehbp') {
-        activeClient = await RouterHTTPClient.create({
-          transport: { kind: 'ehbp', proxyURL: prepared.proxyHref, fetch: guardedFetch },
-          userCacheSecret: prepared.sessionCacheSecret,
-          policy: options.policy,
-          verificationCheck,
-          onVerificationAttempt: options.onVerificationAttempt,
-          fetchAttestation: options.fetchAttestation,
-          fetchRouterAttestation: options.fetchRouterAttestation,
-          signal: options.signal,
-        });
-      } else if (prepared.mode === 'direct-enclave-ehbp') {
-        if (!options.enclaveHost || !options.trust) {
-          throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
-        }
-        if (!isCanonicalEnclaveHost(options.enclaveHost.toLowerCase(), prepared.allowLoopbackProxyForTests)) {
-          throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 503, false);
-        }
-        if (!prepared.allowedEnclaveHosts.has(options.enclaveHost.toLowerCase())) {
-          throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 503, false);
-        }
-        activeClient = await EnclaveHTTPClient.create(options.enclaveHost, options.trust, {
-          transport: { kind: 'ehbp', proxyURL: prepared.proxyHref, fetch: guardedFetch },
-          policy: options.policy,
-          verificationCheck,
-          onVerificationAttempt: options.onVerificationAttempt,
-          fetchAttestation: options.fetchAttestation,
-          signal: options.signal,
-        });
-      } else {
-        if (!options.modelPins || options.modelPins.size === 0) {
-          throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
-        }
-        const modelSet = approvedModelSet(prepared.models);
-        for (const model of modelSet) {
-          if (!options.modelPins.has(model)) {
-            throw new TinfoilEhbpError('TINFOIL_MODEL_NOT_ALLOWED', 500, false);
-          }
-        }
-        // Pass the per-transport secret so GatewayHTTPClient never falls back to a process-global
-        // secret; `OUTBOUND_PROXY_ALLOWED_HEADER_SET` continues to strip `X-Tinfoil-Cache-Prefix`.
-        const gwClient = await GatewayHTTPClient.create({
-          url: prepared.proxyHref,
-          modelPins: options.modelPins,
-          userCacheSecret: prepared.sessionCacheSecret,
-          policy: options.policy,
-          verificationCheck,
-          onVerificationAttempt: options.onVerificationAttempt,
-          fetch: guardedFetch,
-          signal: options.signal,
-        });
-        activeClient = {
-          fetch: gwClient.fetch,
-          baseURL: gwClient.baseURL,
-          enclave: new URL(prepared.proxyHref).hostname,
-          ensureVerified: async callOpts => {
-            const firstModel = prepared.models.chat;
-            return gwClient.ensureVerified(firstModel, callOpts);
-          },
-          close: () => gwClient.close(),
-        };
-      }
+      activeClient = await RouterHTTPClient.create({
+        transport: { kind: 'ehbp', proxyURL: prepared.proxyHref, fetch: guardedFetch },
+        userCacheSecret: prepared.sessionCacheSecret,
+        policy: options.policy,
+        verificationCheck,
+        onVerificationAttempt: options.onVerificationAttempt,
+        fetchAttestation: options.fetchAttestation,
+        fetchRouterAttestation: options.fetchRouterAttestation,
+        signal: options.signal,
+      });
     } catch (error) {
       throw redactTinfoilError(error, options.signal);
     }
 
     // Fail closed if the discovered enclave is outside the pinned allowlist.
-    if (prepared.mode !== 'gateway-ehbp' && !isPreparedHostAllowed(prepared, activeClient.enclave)) {
+    if (!isPreparedHostAllowed(prepared, activeClient.enclave)) {
       await activeClient.close().catch(() => {});
       throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
     }
@@ -587,7 +505,6 @@ export class TinfoilEhbpTransport {
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
       pins: options.pins,
-      onTelemetry: options.onTelemetry,
     });
   }
 
@@ -619,10 +536,9 @@ export class TinfoilEhbpTransport {
       allowLoopbackProxyForTests: true,
       resolveToken: prepared.resolveToken,
       sessionId: prepared.sessionId,
-      getEnclaveHost: () => activeClient?.enclave || options.enclaveHost || '',
+      getEnclaveHost: () => activeClient?.enclave || '',
       baseFetch: options.fetch,
       onTelemetry: options.onTelemetry,
-      requireEnclaveHeader: prepared.mode !== 'gateway-ehbp',
     });
     const verificationCheck = async (facts: VerifiedFacts) => {
       await verifyTinfoilFacts(facts, options.pins, prepared.now);
@@ -632,7 +548,7 @@ export class TinfoilEhbpTransport {
       const report = await activeClient.ensureVerified({ signal: options.signal });
       if (!report.verifiedFacts) throw new AttestationError('missing verified facts');
       await verificationCheck(report.verifiedFacts);
-      if (prepared.mode !== 'gateway-ehbp' && !isPreparedHostAllowed(prepared, activeClient.enclave)) {
+      if (!isPreparedHostAllowed(prepared, activeClient.enclave)) {
         throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
       }
     } catch (error) {
@@ -642,7 +558,6 @@ export class TinfoilEhbpTransport {
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
       pins: options.pins,
-      onTelemetry: options.onTelemetry,
     });
   }
 
@@ -669,7 +584,15 @@ export class TinfoilEhbpTransport {
         throw new TinfoilEhbpError('TINFOIL_ATTESTATION_FAILED', 503, false);
       }
       await verifyTinfoilFacts(report.verifiedFacts, this.pins, this.now);
-      if (this.mode !== 'gateway-ehbp' && !this.isEnclaveHostAllowed(this.client.enclave)) {
+      if (
+        !isPreparedHostAllowed(
+          {
+            allowedEnclaveHosts: this.allowedEnclaveHosts,
+            useDefaultRouterHostMatcher: this.useDefaultRouterHostMatcher,
+          },
+          this.client.enclave,
+        )
+      ) {
         throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
       }
     } catch (error) {
@@ -786,8 +709,11 @@ function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
   } catch {
     throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 503, false);
   }
-  const mode: TinfoilTransportMode = options.mode ?? 'router-ehbp';
-  const useDefaultRouterHostMatcher = mode === 'router-ehbp' && options.allowedEnclaveHosts === undefined;
+  if (options.mode !== undefined && options.mode !== 'router-ehbp') {
+    throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 400, false);
+  }
+  const mode: TinfoilTransportMode = 'router-ehbp';
+  const useDefaultRouterHostMatcher = options.allowedEnclaveHosts === undefined;
   const rawAllowedHosts = options.allowedEnclaveHosts ?? DEFAULT_ALLOWED_ENCLAVE_HOSTS;
   if (!rawAllowedHosts.length) {
     throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
@@ -848,7 +774,6 @@ function createGuardedProxyFetch(config: {
   getEnclaveHost: () => string;
   baseFetch?: Fetch;
   onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
-  requireEnclaveHeader: boolean;
 }): Fetch {
   const send = config.baseFetch ?? ((input, init) => fetch(input, init));
   const emit = (event: TinfoilProxyTelemetryEvent) => {
@@ -920,24 +845,14 @@ function createGuardedProxyFetch(config: {
     let cleanHeaders: Headers;
     try {
       const token = await config.resolveToken();
-      if (config.requireEnclaveHeader) {
-        cleanHeaders = sanitizeProxyHeaders(
-          incomingHeaders,
-          token,
-          config.getEnclaveHost(),
-          config.allowedEnclaveHosts,
-          config.allowLoopbackProxyForTests,
-          config.useDefaultRouterHostMatcher,
-        );
-      } else {
-        cleanHeaders = new Headers();
-        for (const [k, v] of incomingHeaders.entries()) {
-          const lower = k.toLowerCase();
-          if (!OUTBOUND_PROXY_ALLOWED_HEADER_SET.has(lower) || lower === 'authorization') continue;
-          cleanHeaders.set(lower, v);
-        }
-        cleanHeaders.set('authorization', `Bearer ${token}`);
-      }
+      cleanHeaders = sanitizeProxyHeaders(
+        incomingHeaders,
+        token,
+        config.getEnclaveHost(),
+        config.allowedEnclaveHosts,
+        config.allowLoopbackProxyForTests,
+        config.useDefaultRouterHostMatcher,
+      );
       if (config.sessionId) {
         cleanHeaders.set('x-briand-session-id', config.sessionId);
       } else {

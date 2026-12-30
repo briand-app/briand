@@ -11,7 +11,6 @@ export const PINNED_TINFOIL_SDK_VERSION = '2.1.0';
 export const PINNED_TINFOIL_ORIGIN = 'https://inference.tinfoil.sh';
 export const PINNED_TINFOIL_ROUTER_HOST = 'inference.tinfoil.sh';
 export const PINNED_TINFOIL_ROUTER_PROJECT = 'tinfoilsh/confidential-model-router';
-export const PINNED_TINFOIL_GATEWAY_ORIGIN = 'https://inference-gateway.tinfoil.sh';
 export const DEFAULT_MAX_FRESHNESS_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
@@ -119,7 +118,7 @@ export function canonicalTinfoilRouterOrigin(host: string): string | null {
   return `https://router-${match[1]}.tinfoil.sh`;
 }
 
-export type TinfoilTransportMode = 'router-ehbp' | 'direct-enclave-ehbp' | 'gateway-ehbp';
+export type TinfoilTransportMode = 'router-ehbp';
 
 /**
  * Explicit gating record for live WebSocket streaming transcription (`/v1/realtime`).
@@ -138,11 +137,11 @@ export const TINFOIL_REALTIME_WS_GATE = Object.freeze({
 
 export interface TinfoilTrustDisclosure {
   readonly mode: TinfoilTransportMode;
-  /** True in default Inference Router mode, where the attested router decrypts requests and verifies downstream model enclaves transitively. */
-  readonly transitiveRouterTrust: boolean;
-  /** False unless direct GPU quote verification on pinned model replicas is proven; never claimed in router mode. */
-  readonly directGpuQuoteVerified: boolean;
-  readonly promptCaching: 'session-isolated' | 'enclave-dependent';
+  /** True in Inference Router mode, where the attested router decrypts requests and verifies downstream model enclaves transitively. */
+  readonly transitiveRouterTrust: true;
+  /** Direct GPU quote verification is not claimed in Inference Router mode. */
+  readonly directGpuQuoteVerified: false;
+  readonly promptCaching: 'session-isolated';
   readonly providerHostedToolsDisabled: true;
   readonly openRouterFallback: false;
   readonly pinnedSdkVersion: string;
@@ -151,28 +150,19 @@ export interface TinfoilTrustDisclosure {
   readonly disclosure: string;
 }
 
-export function buildTrustDisclosure(
-  mode: TinfoilTransportMode,
-  options?: { directGpuQuoteVerified?: boolean },
-): TinfoilTrustDisclosure {
-  const transitiveRouterTrust = mode === 'router-ehbp';
-  const directGpuQuoteVerified = mode === 'router-ehbp' ? false : Boolean(options?.directGpuQuoteVerified);
-  const disclosure = transitiveRouterTrust
-    ? 'Default Tinfoil Inference Router mode (EHBP via blind proxy): the attested router enclave can decrypt requests and transitively verifies downstream model enclaves. Direct GPU quote verification is not claimed.'
-    : mode === 'gateway-ehbp'
-      ? 'Tinfoil Gateway mode (EHBP via blind proxy): request bodies are sealed directly to pinned model replica enclaves; the gateway routes ciphertext and metadata only.'
-      : 'Direct Tinfoil enclave mode (EHBP via blind proxy): request bodies are sealed directly to the single pinned enclave verified under caller-supplied trust roots.';
+export function buildTrustDisclosure(mode: TinfoilTransportMode = 'router-ehbp'): TinfoilTrustDisclosure {
   return Object.freeze({
     mode,
-    transitiveRouterTrust,
-    directGpuQuoteVerified,
-    promptCaching: mode === 'direct-enclave-ehbp' ? ('enclave-dependent' as const) : ('session-isolated' as const),
+    transitiveRouterTrust: true as const,
+    directGpuQuoteVerified: false as const,
+    promptCaching: 'session-isolated' as const,
     providerHostedToolsDisabled: true as const,
     openRouterFallback: false as const,
     pinnedSdkVersion: PINNED_TINFOIL_SDK_VERSION,
     allowedPaths: APPROVED_BLIND_PROXY_PATHS,
     realtimeWebSocket: TINFOIL_REALTIME_WS_GATE,
-    disclosure,
+    disclosure:
+      'Default Tinfoil Inference Router mode (EHBP via blind proxy): the attested router enclave can decrypt requests and transitively verifies downstream model enclaves. Direct GPU quote verification is not claimed.',
   });
 }
 
