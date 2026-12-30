@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { join } from 'node:path';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
@@ -8,11 +8,17 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   DEFAULT_PINNED_MANIFEST_KEYS,
   PRODUCTION_MIN_MANIFEST_SIGNATURES,
-  verifySignedReleaseManifest,
   type PinnedManifestPublicKey,
   type ReleaseManifestPayload,
   type ReleaseManifestRole,
 } from '@briand/shared/confidential-attestation';
+import {
+  createHardwareTsmQuoteProvider,
+  DEFAULT_ENCLAVE_INSTANCE_METADATA_PATH,
+  DEFAULT_ENCLAVE_LOCAL_MANIFEST_PATH,
+  loadVerifiedReleaseManifest,
+  readEnclaveInstanceMetadata,
+} from '@briand/shared/enclave-bootstrap';
 import {
   DEFAULT_PINNED_REKOR_LOGGING_KEYS,
   DEFAULT_PINNED_REKOR_LOGS,
@@ -39,11 +45,7 @@ import {
   TinfoilEhbpSpeechTranscriber,
   type SpeechTranscriptionProvider,
 } from './speech-transcription.js';
-import {
-  ConfigfsTsmQuoteProvider,
-  UnixSocketTsmQuoteProvider,
-  type TdxQuoteProvider,
-} from './confidential-attestation-provider.js';
+import type { TdxQuoteProvider } from './confidential-attestation-provider.js';
 import {
   ConfidentialSecurityError,
   type AuditEvent,
@@ -76,9 +78,9 @@ import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embe
 import { GuardedInferenceProvider } from './policy.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
 
-const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
+const DEFAULT_INSTANCE_METADATA_PATH = DEFAULT_ENCLAVE_INSTANCE_METADATA_PATH;
 const DEFAULT_RELEASE_MANIFEST_URL = 'https://private.briand.app/.well-known/briand-release-manifest.json';
-const DEFAULT_LOCAL_MANIFEST_PATH = '/etc/briand/release-manifest.signed.json';
+const DEFAULT_LOCAL_MANIFEST_PATH = DEFAULT_ENCLAVE_LOCAL_MANIFEST_PATH;
 const DEFAULT_RELAY_ORIGIN = 'wss://private-api.briand.app';
 export const MAX_CONFIDENTIAL_BINARY_RPC_BYTES = Math.floor(((MAX_RPC_REASSEMBLED_BYTES - 16_384) * 3) / 4);
 
@@ -185,17 +187,8 @@ export interface GuestInstanceMetadata {
 }
 
 export function loadGuestInstanceMetadata(path = DEFAULT_INSTANCE_METADATA_PATH): GuestInstanceMetadata {
-  const raw = JSON.parse(readFileSync(path, 'utf8')) as {
-    sessionId?: string;
-    instanceId?: string;
-    instanceName?: string;
-    zone?: string;
-    projectNumber?: string;
-  };
-  const instanceId = String(raw.instanceId ?? raw.instanceName ?? '').trim();
-  const rawSession = String(raw.sessionId ?? '').trim();
-  const derivedSession = rawSession || (instanceId.startsWith('bw-') ? instanceId.slice(3) : instanceId);
-  if (!derivedSession || !instanceId || !raw.zone) {
+  const meta = readEnclaveInstanceMetadata(path, { deriveSessionIdFromBwPrefix: true });
+  if (!meta.sessionId || !meta.instanceId || !meta.zone) {
     throw new ConfidentialSecurityError(
       'Guest instance metadata missing required sessionId, instanceId, or zone.',
       'INVALID_INSTANCE_METADATA',
@@ -203,10 +196,10 @@ export function loadGuestInstanceMetadata(path = DEFAULT_INSTANCE_METADATA_PATH)
     );
   }
   return {
-    sessionId: derivedSession,
-    instanceId,
-    zone: String(raw.zone).trim(),
-    ...(raw.projectNumber ? { projectNumber: String(raw.projectNumber).trim() } : {}),
+    sessionId: meta.sessionId,
+    instanceId: meta.instanceId,
+    zone: meta.zone,
+    ...(meta.projectNumber ? { projectNumber: meta.projectNumber } : {}),
   };
 }
 
@@ -223,73 +216,23 @@ export async function loadSignedReleaseManifest(options: {
   nowSeconds?: number;
   expectedChannel?: ReleaseManifestPayload['channel'];
 }): Promise<SignedReleaseManifest> {
-  const url = options.manifestUrl ?? DEFAULT_RELEASE_MANIFEST_URL;
-  const localPath = options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH;
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const pinnedKeys = resolvePinnedManifestKeys(options.pinnedPublicKeys);
-  const pinnedRekorLogs = resolvePinnedRekorLogs(options.pinnedRekorLogs);
-  const pinnedRekorLoggingKeys = resolvePinnedRekorLoggingKeys(options.pinnedRekorLoggingKeys);
-  const expectedChannel = options.expectedChannel ?? 'private-experimental';
-  const expectedRole = options.expectedRole ?? 'worker';
-  const minSignatures =
-    options.minSignatures ?? (expectedChannel === 'private-experimental' ? PRODUCTION_MIN_MANIFEST_SIGNATURES : 1);
-  const verifyOpts = {
-    nowSeconds: options.nowSeconds,
-    expectedChannel,
-    expectedRole,
-    minSignatures,
-    pinnedRekorLogs,
-    pinnedRekorLoggingKeys,
-    requireRekorCoolingOff: false,
+  return loadVerifiedReleaseManifest({
+    manifestUrl: options.manifestUrl ?? DEFAULT_RELEASE_MANIFEST_URL,
+    localPath: options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH,
+    expectedRole: options.expectedRole ?? 'worker',
+    expectedChannel: options.expectedChannel ?? 'private-experimental',
     expectedTrustRootsSha256: process.env.BRIAND_EXPECTED_TRUST_ROOTS_SHA256?.trim() || undefined,
-  };
-  const baseDelayMs = Math.max(0, options.retryDelayMs ?? 500);
-  const maxAttempts = 5;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    let invalidSignature = false;
-    try {
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { Accept: 'application/json' },
-      });
-      if (res.ok) {
-        const candidate = (await res.json()) as SignedReleaseManifest;
-        const verified = await verifySignedReleaseManifest(candidate, pinnedKeys, verifyOpts);
-        if (verified.ok) {
-          return candidate;
-        }
-        invalidSignature = true;
-      } else {
-        await res.body?.cancel();
-      }
-    } catch {
-      /* transient error — retry below */
-    }
-    if (invalidSignature) break;
-    if (attempt < maxAttempts - 1) {
-      const waitMs = baseDelayMs * 2 ** attempt;
-      if (waitMs > 0) await new Promise<void>(resolve => setTimeout(resolve, waitMs));
-    }
-  }
-  if (existsSync(localPath)) {
-    const localCandidate = JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;
-    const verified = await verifySignedReleaseManifest(localCandidate, pinnedKeys, verifyOpts);
-    if (verified.ok) {
-      return localCandidate;
-    }
-    throw new ConfidentialSecurityError(
-      'Local signed release manifest failed signature or policy verification.',
-      verified.code,
-      403,
-    );
-  }
-  throw new ConfidentialSecurityError(
-    'Unable to load signed release manifest from private.briand.app or local disk.',
-    'RELEASE_MANIFEST_UNAVAILABLE',
-    503,
-  );
+    minSignatures: options.minSignatures,
+    pinnedPublicKeys: resolvePinnedManifestKeys(options.pinnedPublicKeys),
+    pinnedRekorLogs: resolvePinnedRekorLogs(options.pinnedRekorLogs),
+    pinnedRekorLoggingKeys: resolvePinnedRekorLoggingKeys(options.pinnedRekorLoggingKeys),
+    requireRekorCoolingOff: false,
+    nowSeconds: options.nowSeconds,
+    fetchImpl: options.fetchImpl,
+    retryDelayMs: options.retryDelayMs,
+    label: 'signed',
+    createError: (msg, code, status) => new ConfidentialSecurityError(msg, code, status),
+  });
 }
 
 /** Builds exact `TinfoilEhbpTransport.create` base options (no trailing `/v1` — SDK appends `/v1/*`). */
@@ -608,41 +551,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   const artifactRootDir = resolveConfidentialArtifactRootDir(meta.sessionId);
   mkdirSync(artifactRootDir, { recursive: true, mode: 0o700 });
 
-  const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
-  const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
-  const quoteSocketPath = process.env.BRIAND_TSM_QUOTE_SOCKET?.trim();
-  const quoteProvider: TdxQuoteProvider = quoteSocketPath
-    ? new UnixSocketTsmQuoteProvider({
-        socketPath: quoteSocketPath,
-        ...(ccelDataPath ? { ccelPath: ccelDataPath } : {}),
-        ...(ccelTablePath ? { ccelTablePath } : {}),
-        loadCollateral: async quote => (await fetchIntelPcsCollateralForQuote(quote)).collateral,
-      })
-    : {
-        isHardwareBacked: true,
-        async getQuote(reportData64: Uint8Array) {
-          // Read raw quote first from configfs-tsm (and readable /run/briand-ccel.* copies if staged by root),
-          // then fetch matching live Intel PCS v4 collateral.
-          const rawProvider = new ConfigfsTsmQuoteProvider({
-            ...(ccelDataPath ? { ccelDataPath } : {}),
-            ...(ccelTablePath ? { ccelTablePath } : {}),
-            loadCollateral: async () => ({
-              pckCrlIssuerChain: '',
-              rootCaCrl: '',
-              pckCrl: '',
-              tcbInfoIssuerChain: '',
-              tcbInfo: '{}',
-              tcbInfoSignature: '',
-              qeIdentityIssuerChain: '',
-              qeIdentity: '{}',
-              qeIdentitySignature: '',
-            }),
-          });
-          const raw = await rawProvider.getQuote(reportData64);
-          const { collateral } = await fetchIntelPcsCollateralForQuote(raw.quote);
-          return { ...raw, collateral };
-        },
-      };
+  const quoteProvider: TdxQuoteProvider = createHardwareTsmQuoteProvider({
+    loadCollateral: async quote => (await fetchIntelPcsCollateralForQuote(quote)).collateral,
+    createError: (msg, code, status) => new ConfidentialSecurityError(msg, code, status),
+  });
 
   if (process.env.BRIAND_MEASURE_ONLY === '1') {
     if (process.env.BRIAND_SMOKE_QUOTE === '1') {

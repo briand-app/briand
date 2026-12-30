@@ -1,0 +1,12 @@
+{
+  "name": "@briand/mcp-ingress",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "RAM-only Intel TDX MCP Front Door: TLS 1.3 ACME DNS-01 termination, OAuth 2.1 authorization server, mutually-attested worker tunnel, and 2-VM HA peer sync.",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts"
+  }
+}

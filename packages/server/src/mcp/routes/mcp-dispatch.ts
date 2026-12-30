@@ -1,32 +1,15 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import {
+  ALLOWED_MCP_RPC_METHODS,
+  buildMcpServerInfo,
+  MCP_APPS_EXTENSION,
+  SUPPORTED_MCP_VERSIONS,
+} from '@briand/shared/oauth-mcp';
 import { isRecord } from '@briand/shared/record-schema';
 import { resultText } from '../presentation.js';
 import { MCP_RESULT_META, MemoryMcpError, type MemoryMcpServer, UI_CARD_TOOLS } from '../server/index.js';
 
-export const SUPPORTED_MCP_VERSIONS: readonly string[] = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-export const MCP_APPS_EXTENSION = 'io.modelcontextprotocol/ui';
-
-export const ALLOWED_MCP_RPC_METHODS: ReadonlySet<string> = new Set([
-  'initialize',
-  'ping',
-  'tools/list',
-  'tools/call',
-  'prompts/list',
-  'prompts/get',
-  'resources/list',
-  'resources/templates/list',
-  'resources/read',
-]);
-
-export function buildMcpServerInfo(baseUrl: string) {
-  const cleanBase = baseUrl.replace(/\/+$/, '');
-  return {
-    name: 'briand',
-    title: 'Briand',
-    version: '2.0.0',
-    icons: [{ src: `${cleanBase}/favicon.svg`, mimeType: 'image/svg+xml' }],
-  };
-}
+export { ALLOWED_MCP_RPC_METHODS, buildMcpServerInfo, MCP_APPS_EXTENSION, SUPPORTED_MCP_VERSIONS };
 
 export function formatInsufficientScopeWwwAuthenticate(
   metaUrl: string,

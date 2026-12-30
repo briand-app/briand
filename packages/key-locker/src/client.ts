@@ -1,5 +1,6 @@
-import { isIP } from 'node:net';
 import type { SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
+import { validatePrivatePeerUrl } from '../../shared/src/enclave-ha-http.js';
+import { isLoopbackHost, isPrivateIpv4 } from '../../shared/src/oauth-mcp.js';
 import {
   KeyLockerError,
   type AttestationEvidence,
@@ -9,53 +10,23 @@ import {
   type WakeReason,
 } from './types.js';
 
+export { isLoopbackHost, isPrivateIpv4 };
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const WORKER_TOKEN_REFRESH_MARGIN_MS = 60_000;
-
-export function isPrivateIpv4(host: string): boolean {
-  if (isIP(host) !== 4) return false;
-  const octets = host.split('.').map(Number);
-  if (octets[0] === 10) return true;
-  if (octets[0] === 192 && octets[1] === 168) return true;
-  if (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) return true;
-  return false;
-}
-
-export function isLoopbackHost(host: string): boolean {
-  return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
-}
 
 /**
  * Validates that a Key Locker base URL targets an RFC1918 private VPC IP (or loopback when explicitly
  * enabled for tests) over plain VPC HTTP with no credentials, query string, or fragment.
  */
 export function validateKeyLockerBaseUrl(rawUrl: string, options: { allowLoopback?: boolean } = {}): string {
-  let url: URL;
-  try {
-    url = new URL(rawUrl.trim());
-  } catch {
-    throw new KeyLockerError('Invalid Key Locker base URL.', 'INVALID_KEY_LOCKER_URL', 400);
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new KeyLockerError('Key Locker URL must use http:// or https://.', 'INVALID_KEY_LOCKER_URL', 400);
-  }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new KeyLockerError(
-      'Key Locker URL must not contain credentials, query parameters, or fragments.',
-      'INVALID_KEY_LOCKER_URL',
-      400,
-    );
-  }
-  const host = url.hostname.toLowerCase();
-  const allowed = isPrivateIpv4(host) || (options.allowLoopback === true && isLoopbackHost(host));
-  if (!allowed) {
-    throw new KeyLockerError(
-      `Key Locker URL host "${host}" must be a private RFC1918 VPC address.`,
-      'INVALID_KEY_LOCKER_URL',
-      400,
-    );
-  }
-  return url.origin;
+  return validatePrivatePeerUrl(rawUrl, {
+    allowLoopback: options.allowLoopback,
+    label: 'Key Locker URL',
+    code: 'INVALID_KEY_LOCKER_URL',
+    status: 400,
+    createError: (msg, code, status) => new KeyLockerError(msg, code, status),
+  });
 }
 
 export interface KeyLockerClientOptions {

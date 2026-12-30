@@ -1,0 +1,64 @@
+#!/usr/bin/nft -f
+# Permanent in-guest block of GCP instance metadata server (169.254.169.254) for the
+# Briand Intel TDX MCP Front Door role (briand.role=mcp-ingress).
+# Permits ONLY:
+#   - Loopback & GCP DHCPv4 lease renewal
+#   - Inbound public HTTPS (:443 via External Passthrough NLB VIP)
+#   - Inbound GCP External Passthrough NLB health-check probes (:8445)
+#   - Inbound/outbound internal VPC (:9444 attested RAM-to-RAM peer handoff/replication)
+#   - Outbound internal VPC (:9443 mutually attested MCP tunnel to user workers)
+#   - Outbound HTTPS (:443), DNS (:53), and NTP (:123) over Cloud NAT (private-api, ACME, Intel PCS, CIMD)
+
+flush ruleset
+
+table inet briand_guest {
+  chain input {
+    type filter hook input priority 0; policy drop;
+
+    iifname "lo" accept
+    ip saddr 169.254.169.254 udp sport 67 udp dport 68 accept
+    ct state established,related accept
+
+    # Drop ALL traffic originating from metadata/link-local addresses.
+    ip saddr 169.254.169.254 counter drop
+    ip6 saddr fe80::/10 counter drop
+
+    # Allow public TLS 1.3 HTTPS traffic via External Passthrough NLB VIP on :443.
+    tcp dport 443 accept
+
+    # Allow GCP External Passthrough NLB health-check probes to reach :8445.
+    ip saddr { 130.211.0.0/22, 35.191.0.0/16, 209.85.152.0/22, 209.85.204.0/22 } tcp dport 8445 accept
+
+    # Allow peer MCP Front Door replica handoff/sync on :9444 within the confidential subnet.
+    ip saddr 10.42.0.0/20 tcp dport 9444 accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy drop;
+
+    oifname "lo" accept
+    ip daddr { 255.255.255.255, 169.254.169.254 } udp sport 68 udp dport 67 accept
+
+    # Hard-block GCP metadata server and link-local ranges.
+    ip daddr 169.254.169.254 counter reject with icmp type admin-prohibited
+    ip6 daddr { fe80::/10, fd00:ec2::254 } counter reject with icmpv6 type admin-prohibited
+    ip daddr 169.254.0.0/16 counter drop
+
+    # Permit replies to accepted inbound (:443, :8445, :9444) and outbound flows
+    # AFTER metadata/link-local hard-blocks so pre-existing boot metadata sockets remain blocked.
+    ct state established,related accept
+
+    # Allow MCP Front Door -> worker tunnel (:9443) and peer sync (:9444) within the confidential subnet.
+    ip daddr 10.42.0.0/20 tcp dport { 9443, 9444 } accept
+
+    # Block all other RFC1918 lateral egress.
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+
+    tcp dport { 443, 53 } accept
+    udp dport { 53, 123 } accept
+  }
+}

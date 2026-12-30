@@ -114,7 +114,6 @@ RUN set -euo pipefail \
       /opt/briand-worker/scripts \
       /opt/briand-worker/infra \
       /opt/briand-worker/.github \
-      /opt/briand-worker/packages/mcp-ingress \
       /opt/briand-worker/packages/tdx-verifier/target \
       /opt/briand-worker/packages/tdx-verifier/src/*.rs \
       /opt/briand-worker/packages/tdx-verifier/tests \
@@ -184,6 +183,7 @@ COPY infra/tdx-image/guest/briand-fetch-meta-and-lock /usr/local/bin/briand-fetc
 COPY infra/tdx-image/guest/briand-debug-proof /tmp/briand-debug-proof
 COPY infra/tdx-image/guest/metadata-block.nft /etc/nftables.d/metadata-block.nft
 COPY infra/tdx-image/guest/metadata-block-key-locker.nft /etc/nftables.d/metadata-block-key-locker.nft
+COPY infra/tdx-image/guest/metadata-block-mcp-ingress.nft /etc/nftables.d/metadata-block-mcp-ingress.nft
 COPY infra/tdx-image/guest/guest-sysctl.conf /etc/sysctl.d/99-briand-tdx.conf
 COPY infra/tdx-image/guest/10-gcp-gvnic.network /etc/systemd/network/10-gcp-gvnic.network
 COPY infra/tdx-image/guest/99-briand-timesyncd.conf /etc/systemd/timesyncd.conf.d/99-briand-timesyncd.conf

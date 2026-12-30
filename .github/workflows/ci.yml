@@ -270,10 +270,6 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: packages/mcp-ingress/go.mod
-
       - name: Cache Bun dependencies
         uses: actions/cache@v4
         with:
@@ -291,17 +287,19 @@ jobs:
           packages/shared/src/briand-private-protocol.test.ts
           packages/shared/src/confidential-attestation.test.ts
           packages/shared/src/confidential-channel.test.ts
+          packages/shared/src/confidential-mcp.test.ts
           packages/shared/src/rekor-proof.test.ts
           packages/shared/src/key-locker-scope.test.ts
 
       - name: Run TDX verifier WASM tests
         run: node --import tsx --test packages/tdx-verifier/src/wasm.test.ts
 
-      - name: Run Key Locker tests
+      - name: Run Key Locker & MCP Front Door tests
         run: >-
           node --import tsx --test
           packages/key-locker/src/key-locker.test.ts
           packages/server/src/key-locker-sdk.test.ts
+          packages/mcp-ingress/src/mcp-ingress.test.ts
 
       - name: Run confidential and PWA web tests
         run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts
@@ -325,6 +323,3 @@ jobs:
             echo "ERROR: Forbidden dev mock attestation code found in production web bundle" >&2
             exit 1
           fi
-
-      - name: Run Go mcp-ingress tests
-        run: (cd packages/mcp-ingress && go test ./...)

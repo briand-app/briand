@@ -59,6 +59,10 @@
       "name": "@briand/key-locker",
       "version": "0.1.0",
     },
+    "packages/mcp-ingress": {
+      "name": "@briand/mcp-ingress",
+      "version": "0.1.0",
+    },
     "packages/microapp-runtime": {
       "name": "@briand/microapp-runtime",
       "version": "0.1.0",
@@ -353,6 +357,8 @@
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.11", "", { "os": "win32", "cpu": "x64" }, "sha512-437Nx3EftvyX0c6HwOPmtehmgjLR5sROsNEilp7sb+6rUmYPTjItsC6AG+Cuhp/xbgi0deMQ9+lyo1CKvxwHJQ=="],
 
     "@briand/key-locker": ["@briand/key-locker@workspace:packages/key-locker"],
+
+    "@briand/mcp-ingress": ["@briand/mcp-ingress@workspace:packages/mcp-ingress"],
 
     "@briand/microapp-runtime": ["@briand/microapp-runtime@workspace:packages/microapp-runtime"],
 

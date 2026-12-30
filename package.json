@@ -23,6 +23,7 @@
     "packages/shared",
     "packages/tdx-verifier",
     "packages/key-locker",
+    "packages/mcp-ingress",
     "packages/microapp-runtime",
     "packages/server",
     "apps/web"

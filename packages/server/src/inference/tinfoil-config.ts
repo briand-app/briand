@@ -1,5 +1,9 @@
 import { randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
+import { isLoopbackHost, isPrivateOrReservedIp } from '@briand/shared/oauth-mcp';
 import type { ModelRouting } from './types.js';
+
+export { isLoopbackHost, isPrivateOrReservedIp };
 
 /** Exact reviewed version of the `tinfoil` (`tinfoil-js`) SDK pinned in `@briand/server`. */
 export const PINNED_TINFOIL_SDK_VERSION = '2.1.0';
@@ -178,39 +182,9 @@ export function isOpenRouterHost(hostname: string): boolean {
   return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
 }
 
-export function isLoopbackHost(hostname: string): boolean {
-  const bare = (hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname).toLowerCase();
-  if (bare === 'localhost' || bare === '::1') return true;
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare)) return true;
-  return /^(?:0*:)+0*1$/.test(bare);
-}
-
-/** Refuses IP literals in private, loopback, link-local, metadata, multicast, CGNAT, or unspecified ranges. */
-export function isPrivateOrReservedIp(hostname: string): boolean {
-  const bare = (hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname).toLowerCase();
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(bare)) {
-    const parts = bare.split('.').map(Number);
-    if (parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 198 && (b === 18 || b === 19)) ||
-      a >= 224
-    );
-  }
-  if (bare.includes(':')) {
-    if (bare === '::' || bare === '::1') return true;
-    if (bare.startsWith('::ffff:')) return true; // IPv4-mapped IPv6 refused unconditionally.
-    if (/^(?:fc|fd|fe8|fe9|fea|feb|ff)/i.test(bare)) return true;
-    return false;
-  }
-  return false;
+function isIpLiteralHost(hostname: string): boolean {
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  return bare.includes(':') || isIP(bare) !== 0;
 }
 
 /** Canonical lowercase hostname validation (rejects trailing dots, IP obfuscation, userinfo, whitespace). */
@@ -239,7 +213,7 @@ export function isCanonicalEnclaveHost(host: string, allowLoopbackForTests = fal
 
   if (hostname.endsWith('.')) return false;
   if (isLoopbackHost(hostname)) return allowLoopbackForTests;
-  if (isPrivateOrReservedIp(hostname)) return false;
+  if (isIpLiteralHost(hostname) && isPrivateOrReservedIp(hostname)) return false;
 
   const labels = hostname.split('.');
   if (labels.length < 2) return false;
@@ -274,7 +248,10 @@ export function normalizeProxyUrl(
   if (!isHttps && !isAllowedLoopbackHttp) {
     throw new Error('Proxy URL must use HTTPS.');
   }
-  if (!isLoopbackHost(parsed.hostname) && isPrivateOrReservedIp(parsed.hostname)) {
+  if (
+    !(allowLoopbackForTests && isLoopbackHost(parsed.hostname)) &&
+    (isLoopbackHost(parsed.hostname) || (isIpLiteralHost(parsed.hostname) && isPrivateOrReservedIp(parsed.hostname)))
+  ) {
     throw new Error('Proxy URL must not target private or reserved IP ranges.');
   }
   if (!parsed.pathname.endsWith('/')) parsed.pathname += '/';
