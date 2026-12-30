@@ -17,6 +17,7 @@ import { browserData } from '../src/enbox';
 import { errorText } from '../src/error-text';
 import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
+import { REKOR_COOLING_OFF_SECONDS } from '@briand/shared/rekor-proof';
 import { createSyntheticRekorAuthority } from '@briand/shared/test-helpers/enclave-crypto-fixture';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { buildConfidentialSetupBundle, presetKindForConnector } from '../src/connectors/connector-helpers';
@@ -4486,11 +4487,11 @@ describe('private static build headers & manifest', () => {
     const pinnedKeys = klSign.pinnedKeys;
     const klManifest = {
       ...klSign.manifest,
-      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - 175_000),
+      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - (REKOR_COOLING_OFF_SECONDS + 300)),
     };
     const youngKlManifest = {
       ...klSign.manifest,
-      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - 600),
+      transparencyProof: await rekor.makeProof(klSign.manifest.payload, nowSec - Math.max(1, REKOR_COOLING_OFF_SECONDS - 60)),
     };
     const workerSign = await makeSignedManifest({
       role: 'worker',
@@ -4499,7 +4500,7 @@ describe('private static build headers & manifest', () => {
     });
     const workerManifest = {
       ...workerSign.manifest,
-      transparencyProof: await rekor.makeProof(workerSign.manifest.payload, nowSec - 175_000),
+      transparencyProof: await rekor.makeProof(workerSign.manifest.payload, nowSec - (REKOR_COOLING_OFF_SECONDS + 300)),
     };
     const mrOwner = await computeGcpMrOwner({
       projectNumber: TEST_PROJECT_NUMBER,

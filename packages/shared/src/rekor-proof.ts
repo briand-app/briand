@@ -25,8 +25,11 @@
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/** Mandatory 48-hour public transparency-log cooling-off window (no configuration bypass). */
-export const REKOR_COOLING_OFF_SECONDS = 48 * 60 * 60;
+/**
+ * Mandatory public transparency-log cooling-off window (no configuration bypass).
+ * TODO(launch): restore to 48 * 60 * 60 (48h) and rebuild all 3 TDX images + web bundle before public launch.
+ */
+export const REKOR_COOLING_OFF_SECONDS = 10 * 60;
 /** Maximum tolerated forward clock drift on a Rekor integratedTime (5 minutes). */
 const REKOR_MAX_FUTURE_SKEW_SECONDS = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
@@ -693,7 +696,7 @@ export async function verifyRekorTransparencyProof(input: {
     };
   }
 
-  // 6. Enforce timestamp sanity & 48-hour cooling-off delay against the enclave reference clock.
+  // 6. Enforce timestamp sanity & mandatory cooling-off delay against the enclave reference clock.
   if (proof.integratedTime > input.referenceTimeSeconds + REKOR_MAX_FUTURE_SKEW_SECONDS) {
     return {
       ok: false,
@@ -703,10 +706,14 @@ export async function verifyRekorTransparencyProof(input: {
   }
   const ageSeconds = input.referenceTimeSeconds - proof.integratedTime;
   if (input.enforceCoolingOff !== false && ageSeconds < REKOR_COOLING_OFF_SECONDS) {
+    const windowLabel =
+      REKOR_COOLING_OFF_SECONDS % 3600 === 0
+        ? `${REKOR_COOLING_OFF_SECONDS / 3600}h`
+        : `${Math.ceil(REKOR_COOLING_OFF_SECONDS / 60)}m`;
     return {
       ok: false,
       code: 'COOLING_OFF_PERIOD_NOT_ELAPSED',
-      reason: `Release manifest transparency proof is only ${Math.max(0, Math.floor(ageSeconds))}s old; mandatory cooling-off period is ${REKOR_COOLING_OFF_SECONDS}s (48h).`,
+      reason: `Release manifest transparency proof is only ${Math.max(0, Math.floor(ageSeconds))}s old; mandatory cooling-off period is ${REKOR_COOLING_OFF_SECONDS}s (${windowLabel}).`,
     };
   }
 
