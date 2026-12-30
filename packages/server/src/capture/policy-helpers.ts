@@ -34,6 +34,7 @@ export async function assertCandidateSafety(
       source: candidate.evidence,
     },
     signal: exec.context.signal,
+    ...(exec.isMcpChannel ? { isolateCache: true } : {}),
   });
   if (!verdict.allowed) {
     throw new JobExecutionError(

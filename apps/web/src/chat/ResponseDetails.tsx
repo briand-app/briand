@@ -180,8 +180,13 @@ export default function ResponseDetails({
                   <div>
                     <dt>Tokens</dt>
                     <dd>
-                      {(usage.totalTokens ?? 0).toLocaleString()} ({(usage.promptTokens ?? 0).toLocaleString()} in /{' '}
-                      {(usage.completionTokens ?? 0).toLocaleString()} out)
+                      {(usage.totalTokens ?? 0).toLocaleString()} ({(usage.promptTokens ?? 0).toLocaleString()} in
+                      {typeof usage.cachedPromptTokens === 'number' &&
+                      Number.isFinite(usage.cachedPromptTokens) &&
+                      usage.cachedPromptTokens > 0
+                        ? `, ${usage.cachedPromptTokens.toLocaleString()} cached`
+                        : ''}{' '}
+                      / {(usage.completionTokens ?? 0).toLocaleString()} out)
                     </dd>
                   </div>
                 )}

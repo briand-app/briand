@@ -629,4 +629,21 @@ test('MCP protocol_list fails closed for unscreened or unsafe imported agentGuid
       ctx.close();
     }
   }
+
+  // Verify MCP-originated safety checks (protocol_list imported guidance & proposal screening) force `isolateCache: true`.
+  const observedIsolateFlags: Array<boolean | undefined> = [];
+  const spySafety = {
+    async check(input: Parameters<ReturnType<typeof createMockSafety>['check']>[0]) {
+      observedIsolateFlags.push(input.isolateCache);
+      return createMockSafety(() => false).check(input);
+    },
+  };
+  const spyCtx = await createInMemoryMcpTestContext({ ...baseOpts, safety: spySafety });
+  try {
+    await spyCtx.mcp.callTool('protocol_list', { module: importedUri });
+    await spyCtx.mcp.screenProposalSafety('Prefers herbal tea in the evening.');
+    assert.deepEqual(observedIsolateFlags, [true, true]);
+  } finally {
+    spyCtx.close();
+  }
 });

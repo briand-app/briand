@@ -13,11 +13,25 @@ export function usageOf(value: unknown): Usage {
   const promptTokens = finite(raw.prompt_tokens);
   const completionTokens = finite(raw.completion_tokens);
   const totalTokens = finite(raw.total_tokens) || promptTokens + completionTokens;
+  const promptDetails =
+    raw.prompt_tokens_details &&
+    typeof raw.prompt_tokens_details === 'object' &&
+    !Array.isArray(raw.prompt_tokens_details)
+      ? (raw.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+  const validNonNegInt = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
+  const cachedCandidates = [promptDetails?.cached_tokens, raw.cached_tokens, raw.prompt_cache_hit_tokens]
+    .map(validNonNegInt)
+    .filter((v): v is number => v !== undefined);
+  const rawCached = cachedCandidates.find(v => v > 0) ?? cachedCandidates[0];
+  const cachedPromptTokens = rawCached !== undefined ? Math.min(rawCached, Math.floor(promptTokens)) : undefined;
   const cost = typeof raw.cost === 'number' && Number.isFinite(raw.cost) && raw.cost >= 0 ? raw.cost : undefined;
   return {
     promptTokens,
     completionTokens,
     totalTokens,
+    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
     ...(cost !== undefined ? { cost } : {}),
   };
 }
@@ -27,6 +41,9 @@ export function addUsage(total: Usage, part: Usage): Usage {
     promptTokens: total.promptTokens + part.promptTokens,
     completionTokens: total.completionTokens + part.completionTokens,
     totalTokens: total.totalTokens + part.totalTokens,
+    ...(total.cachedPromptTokens !== undefined || part.cachedPromptTokens !== undefined
+      ? { cachedPromptTokens: (total.cachedPromptTokens ?? 0) + (part.cachedPromptTokens ?? 0) }
+      : {}),
     ...(total.cost !== undefined || part.cost !== undefined ? { cost: (total.cost ?? 0) + (part.cost ?? 0) } : {}),
   };
 }

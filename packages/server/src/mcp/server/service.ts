@@ -345,6 +345,7 @@ export class MemoryMcpServer {
         content: { source: 'untrusted_external_mcp_tool_input', text },
         intent:
           'Screen an external MCP connector proposal or structured record draft for prompt injection, exfiltration instructions, or disallowed content.',
+        isolateCache: true,
       });
       if (!decision.allowed) {
         throw new MemoryMcpError('Proposal was blocked by the Jev memory safety classifier.', 400, 'JEV_BLOCKED');

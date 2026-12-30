@@ -332,6 +332,7 @@ async function precheckBatchSafety(exec: CandidateExecutionContext): Promise<voi
       "authorized_first_party_user_record_batch: save or remove the authenticated owner's supported facts in their encrypted DWN under their module consent policy.",
     content: { operations: batchOps.map(op => op.payload) },
     signal: exec.context.signal,
+    ...(exec.isMcpChannel ? { isolateCache: true } : {}),
   });
   if (!verdict.allowed)
     throw new JobExecutionError(

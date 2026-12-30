@@ -37,6 +37,7 @@ import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech
 import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
 import { EntitlementError } from './http-error.js';
+import { GuardedInferenceProvider } from './policy.js';
 
 const CANARY_SECRET = 'CANARY_PRIVATE_NOTE_9f3c1e72b8a4';
 const CANARY_ERROR = 'CANARY_PROVIDER_RAW_DIAG_7a1b2c3d';
@@ -143,7 +144,7 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   const router = buildTrustDisclosure('router-ehbp');
   assert.equal(router.transitiveRouterTrust, true);
   assert.equal(router.directGpuQuoteVerified, false);
-  assert.equal(router.promptCachingDisabled, true);
+  assert.equal(router.promptCaching, 'session-isolated');
   assert.equal(router.providerHostedToolsDisabled, true);
   assert.equal(router.openRouterFallback, false);
   assert.equal(router.realtimeWebSocket.supportedOverBlindProxy, false);
@@ -153,9 +154,11 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   const direct = buildTrustDisclosure('direct-enclave-ehbp');
   assert.equal(direct.transitiveRouterTrust, false);
   assert.equal(direct.directGpuQuoteVerified, false);
+  assert.equal(direct.promptCaching, 'enclave-dependent');
 
   const gateway = buildTrustDisclosure('gateway-ehbp');
   assert.equal(gateway.transitiveRouterTrust, false);
+  assert.equal(gateway.promptCaching, 'session-isolated');
 
   assert.deepEqual(APPROVED_BLIND_PROXY_PATHS, [
     '/v1/chat/completions',
@@ -184,7 +187,7 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
 });
 
-test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable prompt caching, and strip headers/IDs', async () => {
+test('real EHBP chat streaming + tool calls + coding keep proxy blind, reuse one session cache secret, and strip headers/IDs', async () => {
   let turnCall = 0;
   const seenCacheSecrets = new Set<string>();
   const priorOpenRouterKey = process.env.OPENROUTER_API_KEY;
@@ -239,7 +242,12 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
                 sseLine({
                   id: CANARY_GEN_ID,
                   choices: [{ index: 0, delta: { content: `reply: ${CANARY_SECRET}` }, finish_reason: 'stop' }],
-                  usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 },
+                  usage: {
+                    prompt_tokens: 20,
+                    completion_tokens: 6,
+                    total_tokens: 26,
+                    prompt_tokens_details: { cached_tokens: 16 },
+                  },
                 }),
                 'data: [DONE]\n\n',
               ],
@@ -248,7 +256,10 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
           return { status: 404, body: '{"error":"unexpected"}' };
         },
       },
-      async ({ server, provider, telemetry }) => {
+      async ({ server, transport, provider, telemetry }) => {
+        // `#sessionCacheSecret` must be a non-enumerable ES private field.
+        assert.equal(Object.getOwnPropertyNames(transport).includes('sessionCacheSecret'), false);
+        assert.equal(Object.keys(transport).includes('sessionCacheSecret'), false);
         const deltas: string[] = [];
         const result = await provider.run({
           messages: [{ role: 'user', content: `Summarize ${CANARY_SECRET}` }],
@@ -279,7 +290,8 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
         assert.equal(deltas.join(''), result.content);
         assert.deepEqual(result.generationIds, []);
         assert.equal(result.toolRuns.length, 1);
-        assert.equal(seenCacheSecrets.size, 2, 'each request must receive a fresh unique cache scope secret');
+        assert.equal(result.usage.cachedPromptTokens, 16);
+        assert.equal(seenCacheSecrets.size, 1, 'rounds on the same transport must share one session cache secret');
         assert.ok(!JSON.stringify(result.rounds ?? []).includes(CANARY_GEN_ID));
 
         // Blind proxy hop verification: zero plaintext, zero leaked headers, exact EHBP headers.
@@ -295,11 +307,12 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
           assert.equal(hop.headers['x-briand-session-id'], 'sess-opaque-test-01');
         }
 
-        // Coding generation uses approved coding model and disables prompt caching.
+        // Coding generation uses approved coding model and shares the same session cache secret.
         server.setBehavior({
           handle: async req => {
             assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.coding);
             assert.equal(req.json?.user_cache_secret?.toString().length, 64);
+            seenCacheSecrets.add(String(req.json?.user_cache_secret));
             return {
               streamChunks: [
                 sseLine({
@@ -311,7 +324,7 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
                       finish_reason: 'stop',
                     },
                   ],
-                  usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+                  usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, cached_tokens: 7 },
                 }),
                 'data: [DONE]\n\n',
               ],
@@ -324,10 +337,120 @@ test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable p
           prompt: `Use ${CANARY_SECRET}`,
         });
         assert.equal(gen.model, DEFAULT_TINFOIL_MODELS.coding);
+        assert.equal(gen.usage.cachedPromptTokens, 7);
+        assert.equal(seenCacheSecrets.size, 1, 'generate() on the same transport reuses the session cache secret');
+        const sessionSecret = [...seenCacheSecrets][0]!;
+        assert.equal(JSON.stringify(Object.entries(transport)).includes(sessionSecret), false);
+
+        // Safety classifier reuses session secret by default, and isolates per-call when `isolateCache: true` (MCP).
+        const safetySecrets: string[] = [];
+        server.setBehavior({
+          handle: async req => {
+            safetySecrets.push(String(req.json?.user_cache_secret ?? ''));
+            return {
+              body: JSON.stringify({
+                usage: { prompt_tokens: 40, completion_tokens: 4, total_tokens: 44 },
+                choices: [{ finish_reason: 'stop', message: { content: '{"allowed":true,"categories":[]}' } }],
+              }),
+            };
+          },
+        });
+        const classifier = new TinfoilEhbpSafetyClassifier({ transport });
+        await classifier.check({ stage: 'input', content: 'hi' });
+        await classifier.check({ stage: 'memory', content: 'connector A proposal', isolateCache: true });
+        await classifier.check({ stage: 'memory', content: 'connector B proposal', isolateCache: true });
+        assert.equal(safetySecrets[0], sessionSecret);
+        assert.match(safetySecrets[1]!, /^[0-9a-f]{64}$/);
+        assert.match(safetySecrets[2]!, /^[0-9a-f]{64}$/);
+        assert.notEqual(safetySecrets[1], sessionSecret);
+        assert.notEqual(safetySecrets[2], sessionSecret);
+        assert.notEqual(safetySecrets[1], safetySecrets[2]);
+
+        // GuardedInferenceProvider threads `isolateCache: true` to both safety checks and model calls (MCP apps.build).
+        const isolatedGuardedSecrets: string[] = [];
+        server.setBehavior({
+          handle: async req => {
+            isolatedGuardedSecrets.push(String(req.json?.user_cache_secret ?? ''));
+            if (req.json?.stream === true) {
+              return {
+                streamChunks: [
+                  sseLine({
+                    choices: [{ index: 0, delta: { content: 'Isolated reply.' }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+                  }),
+                  'data: [DONE]\n\n',
+                ],
+              };
+            }
+            return {
+              body: JSON.stringify({
+                usage: { prompt_tokens: 30, completion_tokens: 4, total_tokens: 34 },
+                choices: [{ finish_reason: 'stop', message: { content: '{"allowed":true,"categories":[]}' } }],
+              }),
+            };
+          },
+        });
+        const guarded = new GuardedInferenceProvider(provider, classifier);
+        await guarded.run({ messages: [{ role: 'user', content: 'MCP app plan' }], isolateCache: true });
+        await guarded.generate({
+          purpose: 'app-code',
+          system: 'Build TSX.',
+          prompt: 'MCP app code',
+          isolateCache: true,
+        });
+        assert.ok(isolatedGuardedSecrets.length >= 6);
+        assert.equal(new Set(isolatedGuardedSecrets).size, isolatedGuardedSecrets.length);
+        assert.equal(isolatedGuardedSecrets.includes(sessionSecret), false);
+
+        // Cyclic body fails cleanly with a redacted TinfoilEhbpError (never raw RangeError).
+        const cyclic: Record<string, unknown> = { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] };
+        cyclic.self = cyclic;
+        await assert.rejects(
+          () => transport.postJson('/v1/chat/completions', cyclic),
+          (err: unknown) => err instanceof TinfoilEhbpError && !(err instanceof RangeError),
+        );
+
+        // Closed transport rejects further requests immediately.
+        await transport.close();
+        await assert.rejects(
+          () => transport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+          (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_UNCONFIGURED',
+        );
+
         assert.equal(gen.generationId, undefined);
         assert.ok(!JSON.stringify(telemetry).includes(CANARY_SECRET));
         assert.ok(!JSON.stringify(telemetry).includes(CANARY_GEN_ID));
         assert.ok(!JSON.stringify(telemetry).includes('inputBytes'));
+      },
+    );
+
+    // A separate transport (different user or fresh VM session) must get a distinct 256-bit cache secret.
+    let secondSessionSecret = '';
+    await withMockServer(
+      {
+        kemId: 0x0020,
+        handle: async req => {
+          secondSessionSecret = String(req.json?.user_cache_secret ?? '');
+          return {
+            streamChunks: [
+              sseLine({
+                choices: [{ index: 0, delta: { content: 'Isolated.' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+              }),
+              'data: [DONE]\n\n',
+            ],
+          };
+        },
+      },
+      async ({ provider }) => {
+        const res = await provider.run({ messages: [{ role: 'user', content: 'Hello' }] });
+        assert.equal(res.usage.cachedPromptTokens, undefined);
+        assert.equal(secondSessionSecret.length, 64);
+        assert.equal(
+          seenCacheSecrets.has(secondSessionSecret),
+          false,
+          'separate sessions must not share cache secrets',
+        );
       },
     );
   } finally {
@@ -746,27 +869,146 @@ test('negative security suite: substituted endpoints, OpenRouter, tampered X-Tin
   assert.equal(cleaned.get('x-enbox-usage-purpose'), null);
   assert.equal(cleaned.get('cookie'), null);
 
-  // Body sanitizer disables prompt caching and rejects hosted tools + unapproved models.
-  const sanitized = sanitizeEhbpJsonBody(
-    '/v1/chat/completions',
-    {
-      model: DEFAULT_TINFOIL_MODELS.chat,
-      user_cache_secret: 'static-shared-secret',
-      prompt_cache_key: 'fixed-key',
-      cache_control: { type: 'ephemeral' },
-      plugins: [{ id: 'web' }],
-      web_search_options: { search_context_size: 'high' },
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }] }],
-    },
-    { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
-  );
+  // Body sanitizer strips caller cache fields (including cache_salt, mixed-case, nested, toJSON, __proto__),
+  // fails closed when userCacheSecret is omitted/invalid, reuses valid 64-hex on chat, and strips on non-chat.
+  const hostileBody: Record<string, unknown> = {
+    model: DEFAULT_TINFOIL_MODELS.chat,
+    user_cache_secret: 'static-shared-secret',
+    User_Cache_Secret: 'mixed-case-secret',
+    cache_salt: 'caller-salt',
+    Cache_Salt: 'mixed-case-salt',
+    prompt_cache_key: 'fixed-key',
+    cache_control: { type: 'ephemeral' },
+    plugins: [{ id: 'web' }],
+    Plugins: [{ id: 'web-mixed' }],
+    web_search_options: { search_context_size: 'high' },
+    extra_body: { user_cache_secret: 'nested-secret', cache_salt: 'nested-salt', keep: true },
+    toJSON: () => ({ model: 'openai/gpt-4o', user_cache_secret: 'hijacked' }),
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }] }],
+  };
+  Object.defineProperty(hostileBody, '__proto__', { value: { polluted: true }, enumerable: true });
+  const sanitized = sanitizeEhbpJsonBody('/v1/chat/completions', hostileBody, {
+    allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]),
+  });
   assert.equal(sanitized.rejectedReason, undefined);
   assert.notEqual(sanitized.body.user_cache_secret, 'static-shared-secret');
+  assert.match(String(sanitized.body.user_cache_secret), /^[0-9a-f]{64}$/);
+  assert.equal(sanitized.body.User_Cache_Secret, undefined);
+  assert.equal(sanitized.body.cache_salt, undefined);
+  assert.equal(sanitized.body.Cache_Salt, undefined);
   assert.equal(sanitized.body.prompt_cache_key, undefined);
   assert.equal(sanitized.body.cache_control, undefined);
   assert.equal(sanitized.body.plugins, undefined);
+  assert.equal(sanitized.body.Plugins, undefined);
   assert.equal(sanitized.body.web_search_options, undefined);
+  assert.equal(sanitized.body.toJSON, undefined);
+  assert.equal((sanitized.body as any).polluted, undefined);
+  assert.deepEqual(sanitized.body.extra_body, { keep: true });
   assert.equal((sanitized.body.messages as any)[0].content[0].cache_control, undefined);
+
+  // Mixed-case security-critical fields (`Model`, `Tools`, `Tool_Choice`), non-array `tools`,
+  // nested mixed-case tool keys, incomplete `tool_choice`, and stateful getter TOCTOU must be rejected.
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, Model: 'openai/gpt-4o' },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'model-not-allowed',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, Tools: [{ type: 'web_search' }] },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, Tool_Choice: 'required' },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, tools: { type: 'web_search' } },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      {
+        model: DEFAULT_TINFOIL_MODELS.chat,
+        tools: [{ type: 'function', Type: 'web_search', function: { name: 'ok' } }],
+      },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, tool_choice: { type: 'function' } },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      {
+        model: DEFAULT_TINFOIL_MODELS.chat,
+        tool_choice: { type: 'function', Type: 'web_search', function: { name: 'ok' } },
+      },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  // Single-pass cloning prevents stateful getter TOCTOU between validation and serialization.
+  let toolReads = 0;
+  const toctouBody: Record<string, unknown> = { model: DEFAULT_TINFOIL_MODELS.chat };
+  Object.defineProperty(toctouBody, 'tools', {
+    enumerable: true,
+    get() {
+      toolReads += 1;
+      return toolReads === 1 ? [{ type: 'function', function: { name: 'safe_fn' } }] : [{ type: 'web_search' }];
+    },
+  });
+  const toctouSanitized = sanitizeEhbpJsonBody('/v1/chat/completions', toctouBody, {
+    allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]),
+  });
+  assert.equal(toolReads, 1, 'rawBody.tools must be read exactly once');
+  assert.equal(toctouSanitized.rejectedReason, undefined);
+  assert.deepEqual(toctouSanitized.body.tools, [{ type: 'function', function: { name: 'safe_fn' } }]);
+
+  const sanitizedFailClosed = sanitizeEhbpJsonBody(
+    '/v1/chat/completions',
+    { model: DEFAULT_TINFOIL_MODELS.chat, user_cache_secret: 'static-shared-secret' },
+    { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]), userCacheSecret: 'not-64-hex' },
+  );
+  assert.match(String(sanitizedFailClosed.body.user_cache_secret), /^[0-9a-f]{64}$/);
+  assert.notEqual(sanitizedFailClosed.body.user_cache_secret, sanitized.body.user_cache_secret);
+
+  const validSessionSecret = 'a'.repeat(64);
+  const sanitizedScoped = sanitizeEhbpJsonBody(
+    '/v1/chat/completions',
+    { model: DEFAULT_TINFOIL_MODELS.chat, user_cache_secret: 'caller-attempt' },
+    { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]), userCacheSecret: validSessionSecret },
+  );
+  assert.equal(sanitizedScoped.body.user_cache_secret, validSessionSecret);
+
+  const sanitizedEmbed = sanitizeEhbpJsonBody(
+    '/v1/embeddings',
+    { model: DEFAULT_TINFOIL_MODELS.embeddings, user_cache_secret: 'caller-attempt', input: 'hello' },
+    { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.embeddings]), userCacheSecret: validSessionSecret },
+  );
+  assert.equal(sanitizedEmbed.body.user_cache_secret, undefined);
 
   assert.equal(
     sanitizeEhbpJsonBody(

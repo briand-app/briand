@@ -28,6 +28,8 @@ export interface SafetyCheck {
   content: unknown;
   intent?: string;
   signal?: AbortSignal;
+  /** When true, forces a fresh ephemeral `user_cache_secret` (isolating untrusted external callers such as MCP connectors). */
+  isolateCache?: boolean;
 }
 export interface PolicyDecision {
   allowed: boolean;
@@ -163,8 +165,9 @@ export interface TinfoilEhbpSafetyClassifierOptions {
 
 /**
  * Policy-equivalent safety classifier running exclusively over a verified `TinfoilEhbpTransport`.
- * Strips `inputBytes` and `generationId` from telemetry and decisions, disables prompt caching,
- * keeps classifier tool-free, and strictly fails closed with zero OpenRouter fallback.
+ * Strips `inputBytes` and `generationId` from telemetry and decisions, scopes prompt caching
+ * to the transport's ephemeral session secret, keeps classifier tool-free, and strictly fails
+ * closed with zero OpenRouter fallback.
  */
 export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
   readonly model: string;
@@ -241,7 +244,7 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
               }
             : {}),
         },
-        { signal },
+        { signal, isolateCache: input.isolateCache },
       );
       if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
         httpStatus = response.status;

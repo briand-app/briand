@@ -9,6 +9,7 @@ import type {
   TraceErrorInfo,
   TracePolicyAudit,
   TraceToolRun,
+  TraceUsage,
   TurnPassTrace,
 } from '@briand/shared/traces';
 export interface ConversationDraftIds {
@@ -185,7 +186,7 @@ export interface Run {
   status?: string;
   finishReason?: string;
   generationIds?: string[];
-  usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number; cost?: number };
+  usage?: Partial<TraceUsage>;
   reasoningDetails?: Array<Record<string, unknown> & { text?: string; summary?: string }>;
   toolRuns?: TraceToolRun[];
   rounds?: InferenceRoundTrace[];
@@ -289,5 +290,5 @@ export interface SpeechTranscriptionResponse {
   text: string;
   model: string;
   durationSeconds?: number;
-  usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number; cost?: number };
+  usage?: Partial<TraceUsage>;
 }

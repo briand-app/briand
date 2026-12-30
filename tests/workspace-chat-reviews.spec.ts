@@ -709,7 +709,7 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
       status: 'completed',
       model: 'deepseek/deepseek-v4.1-flash-1017',
       durationMs: 1400,
-      usage: { promptTokens: 120, completionTokens: 60, totalTokens: 180 },
+      usage: { promptTokens: 120, completionTokens: 60, totalTokens: 180, cachedPromptTokens: 84 },
       recalledMemoryIds: ['mem-1'],
       recalledMemories: [{ id: 'mem-1', content: 'Prefers dark mode' }],
       systemPrompt: 'System prompt for testing.',
@@ -776,6 +776,9 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await page.getByRole('button', { name: 'Used 1 memory', exact: true }).click();
   const panel = page.getByRole('complementary', { name: 'Response details' });
   await expect(panel.getByText('Assistant turn', { exact: true })).toBeVisible();
+  await expect(panel.locator('.run-card dd').filter({ hasText: '84 cached' })).toHaveText(
+    '180 (120 in, 84 cached / 60 out)',
+  );
   await expect(panel.getByText('App build', { exact: true })).toBeVisible();
   const buildCard = panel.locator('.run-card').filter({ has: page.locator('summary', { hasText: 'App build' }) });
   await buildCard.locator('> summary').click();

@@ -1089,7 +1089,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         },
         getHandleSecret: () => runtime.getKUserDerivedSecret('briand-mcp-handles-v1'),
         safety: {
-          check: async input => (await tinfoil.get()).safety.check(input),
+          check: async input => (await tinfoil.get()).safety.check({ ...input, isolateCache: true }),
         },
         semanticIndex,
         verifyIngressAttestation: createWorkerIngressAttestationVerifier({

@@ -116,7 +116,7 @@ function makeWavBase64(): string {
 async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEhbpTransport, modeLabel: string) {
   const disclosure = buildTrustDisclosure(transport.mode);
   assert.equal(disclosure.openRouterFallback, false);
-  assert.equal(disclosure.promptCachingDisabled, true);
+  assert.equal(disclosure.promptCaching, 'session-isolated');
   assert.equal(disclosure.providerHostedToolsDisabled, true);
 
   const chatRes = await provider.run({
