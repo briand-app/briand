@@ -8,7 +8,13 @@ import {
   decodeBase64Url,
   verifyEnvelopeSenderAuth,
 } from '../../shared/src/confidential-channel.js';
-import { isLoopbackHost, isPrivateIpv4 } from './client.js';
+import {
+  assertPrivateBindHost as sharedAssertPrivateBindHost,
+  createEnclavePeerHttpServer,
+  listenEnclaveServer,
+  readJsonBody as sharedReadJsonBody,
+  sendJson,
+} from '../../shared/src/enclave-ha-http.js';
 import type { KeyLockerService } from './service.js';
 import {
   KeyLockerError,
@@ -73,7 +79,13 @@ export interface KeyLockerPeerServerOptions {
   }) => Promise<boolean | void>;
 }
 
+const createKlError = (message: string, code: string, status: number) => new KeyLockerError(message, code, status);
+
 function handleRouteError(res: ServerResponse, err: unknown, fallbackMessage: string): void {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   if (err instanceof KeyLockerError) {
     sendJson(
       res,
@@ -86,38 +98,8 @@ function handleRouteError(res: ServerResponse, err: unknown, fallbackMessage: st
   sendJson(res, 500, { ok: false, code: 'INTERNAL_ERROR', error: fallbackMessage });
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, options?: { closeConnection?: boolean }): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json',
-    'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(payload),
-    ...(options?.closeConnection ? { Connection: 'close' } : {}),
-  });
-  res.end(payload);
-}
-
-async function readJsonBody<T>(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<T> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new KeyLockerError('Request body too large.', 'PAYLOAD_TOO_LARGE', 413);
-    }
-    chunks.push(buf);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new KeyLockerError('Malformed JSON request body.', 'INVALID_JSON', 400);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new KeyLockerError('JSON request body must be an object.', 'INVALID_JSON', 400);
-  }
-  return parsed as T;
+function readJsonBody<T>(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<T> {
+  return sharedReadJsonBody<T>(req, maxBytes, createKlError);
 }
 
 function extractBearerToken(req: IncomingMessage): string | undefined {
@@ -132,13 +114,7 @@ function extractBearerToken(req: IncomingMessage): string | undefined {
  * (never `0.0.0.0`, `::`, or a public IP).
  */
 export function assertPrivateBindHost(host: string): string {
-  const h = host.trim().toLowerCase();
-  if (isLoopbackHost(h) || isPrivateIpv4(h)) return h;
-  throw new KeyLockerError(
-    `Key Locker must bind to a loopback or private RFC1918 address, got "${host}".`,
-    'INVALID_BIND_HOST',
-    500,
-  );
+  return sharedAssertPrivateBindHost(host, createKlError);
 }
 
 /**
@@ -484,132 +460,62 @@ export function createKeyLockerHttpServer(service: KeyLockerService, options: Ke
  * stateless wakeup hint that asks a backup node to immediately pull via `/kl/v1/peer/handoff`.
  */
 export function createKeyLockerPeerServer(service: KeyLockerService, options: KeyLockerPeerServerOptions): Server {
-  return createServer(async (req, res) => {
-    const method = (req.method ?? 'GET').toUpperCase();
-    const path = (req.url ?? '/').split('?')[0];
-    try {
-      if (method === 'GET' && path === '/healthz') {
-        const role = service.isServingActive() ? 'active' : 'backup';
-        sendJson(res, 200, {
-          ok: true,
-          zone: service.zone,
-          role,
-          clusterEpoch: service.getClusterEpoch(),
-          activeKeyVersion: service.getActiveKeyVersion(),
-          stateRevision: service.getStateRevision(),
-          pkKL: options.keyLockerPublicKeyBase64Url,
+  return createEnclavePeerHttpServer({
+    pathPrefix: '/kl/v1/peer',
+    maxAttestationBodyBytes: MAX_ATTESTATION_BODY_BYTES,
+    getHealth: () => ({
+      ok: true,
+      zone: service.zone,
+      role: service.isServingActive() ? 'active' : 'backup',
+      clusterEpoch: service.getClusterEpoch(),
+      activeKeyVersion: service.getActiveKeyVersion(),
+      stateRevision: service.getStateRevision(),
+      pkKL: options.keyLockerPublicKeyBase64Url,
+    }),
+    isServingActive: () => service.isServingActive(),
+    getNotifyState: () => ({
+      role: service.getRole(),
+      clusterEpoch: service.getClusterEpoch(),
+      stateRevision: service.getStateRevision(),
+    }),
+    issueChallenge: () => service.issueChallenge('peer_handoff'),
+    handleHandoff: async (body: {
+      challengeB: string;
+      replacementEvidence: AttestationEvidence;
+      senderChallengeB: string;
+    }) => {
+      let senderEvidence: AttestationEvidence | undefined;
+      const packet = await service.preparePeerHandoff(body.replacementEvidence, body.challengeB, async () => {
+        senderEvidence = await options.generateSelfPeerEvidence({
+          challengeB: body.senderChallengeB,
+          pkB: body.replacementEvidence.pkW,
         });
-        return;
-      }
-      if (method === 'POST' && path === '/kl/v1/peer/challenge') {
-        sendJson(res, 200, service.issueChallenge('peer_handoff'));
-        return;
-      }
-      if (method === 'POST' && path === '/kl/v1/peer/handoff') {
-        const body = await readJsonBody<{
-          challengeB: string;
-          replacementEvidence: AttestationEvidence;
-          senderChallengeB: string;
-        }>(req, MAX_ATTESTATION_BODY_BYTES);
-        try {
-          decodeBase64Url(body.senderChallengeB ?? '', 32);
-        } catch {
-          throw new KeyLockerError(
-            'POST /kl/v1/peer/handoff requires a 32-byte base64url senderChallengeB for mutual peer attestation.',
-            'INVALID_REQUEST',
-            400,
-          );
-        }
-        let senderEvidence: AttestationEvidence | undefined;
-        const packet = await service.preparePeerHandoff(body.replacementEvidence, body.challengeB, async () => {
-          senderEvidence = await options.generateSelfPeerEvidence({
-            challengeB: body.senderChallengeB,
-            pkB: body.replacementEvidence.pkW,
-          });
-          const senderQuoteB64 = senderEvidence.bundle?.quote ?? senderEvidence.quote;
-          const senderQuoteHash = createHash('sha256').update(Buffer.from(senderQuoteB64, 'base64url')).digest('hex');
-          return {
-            senderPrivateKey: options.keyLockerPrivateKey,
-            senderPublicKeyBase64Url: options.keyLockerPublicKeyBase64Url,
-            senderQuoteHash,
-            senderChallengeB: body.senderChallengeB,
-          };
-        });
-        sendJson(res, 200, { packet, senderEvidence });
-        return;
-      }
-      if (method === 'POST' && path === '/kl/v1/peer/notify') {
-        if (service.isServingActive()) {
-          sendJson(res, 409, {
-            ok: false,
-            code: 'PEER_ALREADY_ACTIVE',
-            clusterEpoch: service.getClusterEpoch(),
-            stateRevision: service.getStateRevision(),
-            error: 'Active Key Locker leader ignores incoming peer wakeup hints.',
-          });
-          return;
-        }
-        let mode: 'sync' | 'takeover' | undefined;
-        let expectedEpoch: number | undefined;
-        let expectedRevision: number | undefined;
-        try {
-          const body = await readJsonBody<{
-            mode?: unknown;
-            expectedEpoch?: unknown;
-            expectedRevision?: unknown;
-          }>(req);
-          if (body.mode === 'sync' || body.mode === 'takeover') {
-            mode = body.mode;
-          }
-          if (typeof body.expectedEpoch === 'number' && Number.isFinite(body.expectedEpoch)) {
-            expectedEpoch = body.expectedEpoch;
-          }
-          if (typeof body.expectedRevision === 'number' && Number.isFinite(body.expectedRevision)) {
-            expectedRevision = body.expectedRevision;
-          }
-        } catch {
-          // Empty body is valid for standard sync hints.
-        }
-        const ok = options.onPeerNotify ? await options.onPeerNotify({ mode, expectedEpoch, expectedRevision }) : true;
-        if (ok === false) {
-          sendJson(res, 503, {
-            ok: false,
-            code: 'PEER_HANDOFF_INCOMPLETE',
-            role: service.getRole(),
-            clusterEpoch: service.getClusterEpoch(),
-            stateRevision: service.getStateRevision(),
-            error: 'Backup Key Locker could not complete peer sync/handoff.',
-          });
-          return;
-        }
-        sendJson(res, 200, {
-          ok: true,
-          role: service.getRole(),
-          clusterEpoch: service.getClusterEpoch(),
-          stateRevision: service.getStateRevision(),
-        });
-        return;
-      }
-      sendJson(res, 404, { ok: false, error: 'Not found.' });
-    } catch (err) {
-      handleRouteError(res, err, 'Key Locker peer request failed.');
-    }
+        const senderQuoteB64 = senderEvidence.bundle?.quote ?? senderEvidence.quote;
+        const senderQuoteHash = createHash('sha256').update(Buffer.from(senderQuoteB64, 'base64url')).digest('hex');
+        return {
+          senderPrivateKey: options.keyLockerPrivateKey,
+          senderPublicKeyBase64Url: options.keyLockerPublicKeyBase64Url,
+          senderQuoteHash,
+          senderChallengeB: body.senderChallengeB,
+        };
+      });
+      return { packet, senderEvidence };
+    },
+    onPeerNotify: options.onPeerNotify,
+    isDomainError: (err): err is KeyLockerError => err instanceof KeyLockerError,
+    createError: createKlError,
+    fallbackErrorMessage: 'Key Locker peer request failed.',
   });
 }
 
-export async function listenKeyLockerServer(
+export function listenKeyLockerServer(
   server: Server,
   options: { host?: string; port?: number } = {},
 ): Promise<{ host: string; port: number }> {
-  const host = assertPrivateBindHost(options.host ?? DEFAULT_KEY_LOCKER_BIND_HOST);
-  const port = options.port ?? 0;
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => resolve());
+  return listenEnclaveServer(server, {
+    host: options.host ?? DEFAULT_KEY_LOCKER_BIND_HOST,
+    port: options.port ?? 0,
+    privateOnly: true,
+    createError: createKlError,
   });
-  const addr = server.address();
-  if (!addr || typeof addr === 'string') {
-    throw new KeyLockerError('Unexpected Key Locker listen address.', 'INTERNAL_ERROR', 500);
-  }
-  return { host, port: addr.port };
 }

@@ -10,8 +10,8 @@ export DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 BRIAND_ROLE="${BRIAND_ROLE:-worker}"
 DEBUG_SERIAL="${DEBUG_SERIAL:-0}"
 
-if [[ "$BRIAND_ROLE" != "worker" && "$BRIAND_ROLE" != "key-locker" ]]; then
-  echo "ERROR: unsupported BRIAND_ROLE '${BRIAND_ROLE}' (supported image roles: worker, key-locker)" >&2
+if [[ "$BRIAND_ROLE" != "worker" && "$BRIAND_ROLE" != "key-locker" && "$BRIAND_ROLE" != "mcp-ingress" ]]; then
+  echo "ERROR: unsupported BRIAND_ROLE '${BRIAND_ROLE}' (supported image roles: worker, key-locker, mcp-ingress)" >&2
   exit 1
 fi
 
@@ -37,8 +37,12 @@ fi
 
 if [[ "$BRIAND_ROLE" == "key-locker" ]]; then
   mv /etc/nftables.d/metadata-block-key-locker.nft /etc/nftables.d/metadata-block.nft
-else
+  rm -f /etc/nftables.d/metadata-block-mcp-ingress.nft
+elif [[ "$BRIAND_ROLE" == "mcp-ingress" ]]; then
+  mv /etc/nftables.d/metadata-block-mcp-ingress.nft /etc/nftables.d/metadata-block.nft
   rm -f /etc/nftables.d/metadata-block-key-locker.nft
+else
+  rm -f /etc/nftables.d/metadata-block-key-locker.nft /etc/nftables.d/metadata-block-mcp-ingress.nft
 fi
 
 chmod 0644 \
@@ -118,6 +122,12 @@ QUOTE_RESTART_BLOCK=$'Restart=no\nExecStopPost=+/usr/bin/systemctl poweroff --fo
 if [[ "$BRIAND_ROLE" == "key-locker" ]]; then
   WORKLOAD_SERVICE="briand-key-locker.service"
   BLOCK_BEFORE="briand-key-locker.service briand-tdx-quote.service"
+  META_ON_FAILURE="reboot.target"
+  QUOTE_UNIT_EXTRA="StartLimitIntervalSec=0"
+  QUOTE_RESTART_BLOCK=$'Restart=on-failure\nRestartSec=5'
+elif [[ "$BRIAND_ROLE" == "mcp-ingress" ]]; then
+  WORKLOAD_SERVICE="briand-mcp-ingress.service"
+  BLOCK_BEFORE="briand-mcp-ingress.service briand-tdx-quote.service"
   META_ON_FAILURE="reboot.target"
   QUOTE_UNIT_EXTRA="StartLimitIntervalSec=0"
   QUOTE_RESTART_BLOCK=$'Restart=on-failure\nRestartSec=5'
@@ -257,6 +267,48 @@ StandardError=${WORKER_STDIO}
 WantedBy=multi-user.target
 EOF
   ln -sf /etc/systemd/system/briand-key-locker.service /etc/systemd/system/multi-user.target.wants/briand-key-locker.service
+elif [[ "$BRIAND_ROLE" == "mcp-ingress" ]]; then
+cat > /etc/systemd/system/briand-mcp-ingress.service <<EOF
+[Unit]
+Description=Briand Confidential TDX MCP Front Door (RAM-only HA)
+After=network-online.target local-fs.target briand-block-metadata.service briand-tdx-quote.service
+Requires=briand-block-metadata.service
+Wants=network-online.target briand-tdx-quote.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=briand
+Group=briand
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RuntimeDirectory=briand-mcp-ingress
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/briand
+Environment=NODE_ENV=production
+Environment=TMPDIR=/tmp
+Environment=BRIAND_RAM_ONLY=1
+Environment=BRIAND_DISABLE_SERIAL=1
+Environment=BRIAND_TSM_QUOTE_SOCKET=/run/briand-tdx-quote.sock
+Environment=BRIAND_EXPECTED_TRUST_ROOTS_SHA256=1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6
+Environment=ENBOX_BUILD_SHA=${BRIAND_REF}
+Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
+ExecStart=/usr/bin/node --import /opt/briand-worker/node_modules/tsx/dist/loader.mjs /opt/briand-worker/packages/mcp-ingress/src/mcp-ingress-main.ts
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/briand /tmp /run
+LimitCORE=0
+LimitMEMLOCK=infinity
+StandardOutput=${WORKER_STDIO}
+StandardError=${WORKER_STDIO}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ln -sf /etc/systemd/system/briand-mcp-ingress.service /etc/systemd/system/multi-user.target.wants/briand-mcp-ingress.service
 else
 cat > /etc/systemd/system/briand-sandbox.service <<EOF
 [Unit]

@@ -9,7 +9,6 @@ import {
   type TdxVerifierBackend,
   computeGcpMrOwner,
   cosignReleaseManifest,
-  serializeReleaseManifestPayload,
 } from '../../shared/src/confidential-attestation.js';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
@@ -22,15 +21,8 @@ import {
   unsealWorkerCredentials,
 } from '../../shared/src/confidential-channel.js';
 import { buildKeyLockerPermissionScopes } from '../../shared/src/key-locker-scope.js';
-import {
-  REKOR_COOLING_OFF_SECONDS,
-  type PinnedRekorLogKey,
-  type PinnedRekorLoggingKey,
-  type RekorTransparencyProof,
-  computeC2spKeyHint,
-  encodeSpkiDerToRekorPemBase64,
-  serializeRekorSetPayload,
-} from '../../shared/src/rekor-proof.js';
+import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
+import { createSyntheticRekorAuthority } from '../../shared/src/test-helpers/enclave-crypto-fixture.js';
 import { KeyLockerClient, validateKeyLockerBaseUrl } from './client.js';
 import { resolveStartupHaMode } from './key-locker-main.js';
 import { generatePeerKeyPair, sealPeerHandoffState } from './peer-handoff.js';
@@ -1172,105 +1164,15 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     const [s1, s2, s3] = await Promise.all([makeSigner('cosign-1'), makeSigner('cosign-2'), makeSigner('cosign-3')]);
 
     // Test P-256 (ES256) Rekor log key matching production rekor.sigstore.dev cryptography.
-    const rekorPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-      'sign',
-      'verify',
-    ])) as CryptoKeyPair;
-    const rekorSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rekorPair.publicKey));
-    const rekorLogId = createHash('sha256').update(rekorSpki).digest('hex');
-    const origin = 'rekor.sigstore.dev - 1193050959916656506';
-    const pinnedRekor: PinnedRekorLogKey = {
-      logId: rekorLogId,
-      origin,
-      publicKeySpkiDerBase64: Buffer.from(rekorSpki).toString('base64'),
-      algorithm: 'ES256',
-    };
-
-    function p1363ToDer(raw: Uint8Array): Uint8Array {
-      const encInt = (b: Uint8Array) => {
-        let i = 0;
-        while (i < b.length - 1 && b[i] === 0) i += 1;
-        let sl = b.subarray(i);
-        if ((sl[0]! & 0x80) !== 0) sl = Buffer.concat([Buffer.from([0x00]), sl]);
-        return Buffer.concat([Buffer.from([0x02, sl.length]), sl]);
-      };
-      const body = Buffer.concat([encInt(raw.subarray(0, 32)), encInt(raw.subarray(32, 64))]);
-      return Buffer.concat([Buffer.from([0x30, body.length]), body]);
-    }
-
-    async function signRekor(msg: Uint8Array): Promise<Uint8Array> {
-      const p1363 = new Uint8Array(
-        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rekorPair.privateKey, msg as BufferSource),
-      );
-      return p1363ToDer(p1363);
-    }
-
-    const loggingPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-      'sign',
-      'verify',
-    ])) as CryptoKeyPair;
-    const loggingSpki = new Uint8Array(await crypto.subtle.exportKey('spki', loggingPair.publicKey));
-    const pinnedLoggingKey: PinnedRekorLoggingKey = {
-      keyId: 'rekor-p256-logger-1',
-      publicKeySpkiDerBase64: Buffer.from(loggingSpki).toString('base64'),
-      algorithm: 'ES256',
-    };
-
-    async function makeProof(payload: ReleaseManifestPayload, integratedTime: number): Promise<RekorTransparencyProof> {
-      const manifestBytes = serializeReleaseManifestPayload(payload);
-      const manifestHash = createHash('sha256').update(manifestBytes).digest('hex');
-      const entrySigP1363 = new Uint8Array(
-        await crypto.subtle.sign(
-          { name: 'ECDSA', hash: 'SHA-256' },
-          loggingPair.privateKey,
-          manifestBytes as BufferSource,
-        ),
-      );
-      const entrySigDer = p1363ToDer(entrySigP1363);
-      const entryBytes = Buffer.from(
-        JSON.stringify({
-          apiVersion: '0.0.1',
-          kind: 'hashedrekord',
-          spec: {
-            data: { hash: { algorithm: 'sha256', value: manifestHash } },
-            signature: {
-              content: Buffer.from(entrySigDer).toString('base64'),
-              publicKey: { content: encodeSpkiDerToRekorPemBase64(loggingSpki) },
-            },
-          },
-        }),
-        'utf8',
-      );
-      const entryBodyBase64 = entryBytes.toString('base64');
-      const leafHash = createHash('sha256')
-        .update(Buffer.concat([Buffer.from([0x00]), entryBytes]))
-        .digest();
-      const noteBody = `${origin}\n1\n${leafHash.toString('base64')}`;
-      const noteSig = await signRekor(Buffer.from(`${noteBody}\n`, 'utf8'));
-      const c2spKeyName = origin.split(/\s+/)[0]!;
-      const keyHint = await computeC2spKeyHint(rekorSpki);
-      const checkpoint = `${noteBody}\n\n\u2014 ${c2spKeyName} ${Buffer.concat([Buffer.from(keyHint), Buffer.from(noteSig)]).toString('base64')}\n`;
-      const globalLogIndex = 4_616_970_053;
-      const setPayload = serializeRekorSetPayload({
-        entryBodyBase64,
-        integratedTime,
-        logId: rekorLogId,
-        logIndex: globalLogIndex,
-      });
-      const setSig = await signRekor(setPayload);
-      return {
-        entryBodyBase64,
-        logId: rekorLogId,
-        logIndex: globalLogIndex,
-        inclusionLogIndex: 0,
-        treeSize: 1,
-        rootHash: leafHash.toString('hex'),
-        hashes: [],
-        checkpoint,
-        integratedTime,
-        signedEntryTimestamp: Buffer.from(setSig).toString('base64'),
-      };
-    }
+    const {
+      pinnedLog: pinnedRekor,
+      pinnedLoggingKey,
+      buildRekorProof: makeProof,
+    } = await createSyntheticRekorAuthority({
+      origin: 'rekor.sigstore.dev - 1193050959916656506',
+      logIndex: 4_616_970_053,
+      loggingKeyId: 'rekor-p256-logger-1',
+    });
 
     function makePayloadForRole(role: 'worker' | 'key-locker'): ReleaseManifestPayload {
       return {

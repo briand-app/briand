@@ -1,28 +1,27 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_PINNED_MANIFEST_KEYS,
-  PRODUCTION_MIN_MANIFEST_SIGNATURES,
   computeGcpMrOwner,
-  verifySignedReleaseManifest,
-  type AttestationEvidenceBundle,
   type SignedReleaseManifest,
 } from '../../shared/src/confidential-attestation.js';
+import { generateX25519RawKeyPair } from '../../shared/src/confidential-channel.js';
 import {
-  computeReportDataCommitment,
-  encodeBase64Url,
-  generateX25519RawKeyPair,
-} from '../../shared/src/confidential-channel.js';
+  DEFAULT_ENCLAVE_INSTANCE_METADATA_PATH,
+  DEFAULT_ENCLAVE_LOCAL_MANIFEST_PATH,
+  closeHttpServerWithTimeout,
+  createHardwareTsmQuoteProvider,
+  createSelfAttestationBundleGenerator,
+  loadTdxVerifierWasmBytes,
+  loadVerifiedReleaseManifest,
+  readEnclaveInstanceMetadata,
+  readKernelDmVerityRootHash,
+  startManifestRefreshLoop,
+} from '../../shared/src/enclave-bootstrap.js';
 import { DEFAULT_PINNED_REKOR_LOGGING_KEYS, DEFAULT_PINNED_REKOR_LOGS } from '../../shared/src/rekor-proof.js';
 import { createWasmTdxVerifierBackend } from '../../tdx-verifier/src/index.js';
-import {
-  UnixSocketTsmQuoteProvider,
-  enforceGuestHardeningChecks,
-  type TdxQuoteProvider,
-} from '../../server/src/confidential-attestation-provider.js';
+import { enforceGuestHardeningChecks } from '../../server/src/confidential-attestation-provider.js';
 import { fetchIntelPcsCollateralForQuote } from '../../server/src/confidential-pcs-collateral.js';
 import { createServerDidResolver, resolveOwnerDwnEndpoints } from '../../server/src/dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../server/src/dwn-rpc-client.js';
@@ -39,14 +38,14 @@ import { KeyLockerService } from './service.js';
 import { KeyLockerError, type AttestationEvidence, type KeyLockerRole } from './types.js';
 import { createInteractiveWorkerAttestationVerifier, createKeyLockerAttestationVerifier } from './verifier.js';
 
-const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
+const DEFAULT_INSTANCE_METADATA_PATH = DEFAULT_ENCLAVE_INSTANCE_METADATA_PATH;
 const DEFAULT_KEY_LOCKER_MANIFEST_URL =
   'https://private.briand.app/.well-known/briand-key-locker-release-manifest.json';
-const DEFAULT_LOCAL_MANIFEST_PATH = '/etc/briand/release-manifest.signed.json';
+const DEFAULT_LOCAL_MANIFEST_PATH = DEFAULT_ENCLAVE_LOCAL_MANIFEST_PATH;
 const DEFAULT_CONTROL_PORT = 8443;
 const DEFAULT_PEER_PORT = 8444;
-const MANIFEST_REFRESH_INTERVAL_MS = 6 * 60 * 60_000;
 const DWN_REVOCATION_TIMEOUT_MS = 5_000;
+const createKlError = (msg: string, code: string, status: number) => new KeyLockerError(msg, code, status);
 
 export type KeyLockerHaMode = 'standalone' | 'ha';
 
@@ -63,61 +62,30 @@ export interface KeyLockerInstanceMetadata {
 }
 
 export function loadKeyLockerInstanceMetadata(path = DEFAULT_INSTANCE_METADATA_PATH): KeyLockerInstanceMetadata {
-  const raw = JSON.parse(readFileSync(path, 'utf8')) as {
-    sessionId?: string;
-    instanceId?: string;
-    instanceName?: string;
-    zone?: string;
-    projectNumber?: string;
-    internalIp?: string;
-    forwardedIp?: string;
-    haMode?: string;
-    peerIp?: string;
-    refereeUrl?: string;
-  };
-  const trim = (v: unknown): string => String(v ?? '').trim();
-  const instanceId = trim(raw.instanceId ?? raw.instanceName);
-  const sessionId = trim(raw.sessionId) || instanceId;
-  const zone = trim(raw.zone);
-  const internalIp = trim(raw.internalIp ?? process.env.BRIAND_KEY_LOCKER_BIND_HOST);
-  const forwardedIp = trim(raw.forwardedIp) || undefined;
-  const rawHaMode = trim(raw.haMode);
-  const haMode: KeyLockerHaMode | undefined = rawHaMode === 'ha' || rawHaMode === 'standalone' ? rawHaMode : undefined;
-  const peerIp = trim(raw.peerIp) || undefined;
-  const refereeUrl = trim(raw.refereeUrl) || undefined;
-  const projectNumber = trim(raw.projectNumber) || undefined;
-  if (!sessionId || !instanceId || !zone || !internalIp) {
+  const meta = readEnclaveInstanceMetadata(path, {
+    defaultInternalIp: process.env.BRIAND_KEY_LOCKER_BIND_HOST,
+  });
+  if (!meta.sessionId || !meta.instanceId || !meta.zone || !meta.internalIp) {
     throw new KeyLockerError(
       'Key Locker instance metadata missing required instanceId, zone, or internalIp.',
       'INVALID_INSTANCE_METADATA',
       500,
     );
   }
-  assertPrivateBindHost(internalIp);
-  if (forwardedIp) assertPrivateBindHost(forwardedIp);
-  if (peerIp) assertPrivateBindHost(peerIp);
+  assertPrivateBindHost(meta.internalIp);
+  if (meta.forwardedIp) assertPrivateBindHost(meta.forwardedIp);
+  if (meta.peerIp) assertPrivateBindHost(meta.peerIp);
   return {
-    sessionId,
-    instanceId,
-    zone,
-    internalIp,
-    ...(projectNumber ? { projectNumber } : {}),
-    ...(forwardedIp && forwardedIp !== internalIp ? { forwardedIp } : {}),
-    ...(haMode ? { haMode } : {}),
-    ...(peerIp && peerIp !== internalIp ? { peerIp } : {}),
-    ...(refereeUrl ? { refereeUrl } : {}),
+    sessionId: meta.sessionId,
+    instanceId: meta.instanceId,
+    zone: meta.zone,
+    internalIp: meta.internalIp,
+    ...(meta.projectNumber ? { projectNumber: meta.projectNumber } : {}),
+    ...(meta.forwardedIp ? { forwardedIp: meta.forwardedIp } : {}),
+    ...(meta.haMode ? { haMode: meta.haMode } : {}),
+    ...(meta.peerIp ? { peerIp: meta.peerIp } : {}),
+    ...(meta.refereeUrl ? { refereeUrl: meta.refereeUrl } : {}),
   };
-}
-
-function readKernelDmVerityRootHash(): string | undefined {
-  if (!existsSync('/proc/cmdline')) return undefined;
-  try {
-    const cmdline = readFileSync('/proc/cmdline', 'utf8');
-    const match = /(?:^|\s)roothash=([a-fA-F0-9]{64})(?:\s|$)/.exec(cmdline);
-    return match?.[1]?.toLowerCase();
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -161,12 +129,6 @@ export function resolveStartupHaMode(input: {
   );
 }
 
-function loadWasmBytes(): Uint8Array {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const wasmPath = join(here, '..', '..', 'tdx-verifier', 'pkg', 'briand_tdx_verifier_bg.wasm');
-  return new Uint8Array(readFileSync(wasmPath));
-}
-
 export async function loadKeyLockerReleaseManifest(options: {
   manifestUrl?: string;
   localPath?: string;
@@ -177,60 +139,18 @@ export async function loadKeyLockerReleaseManifest(options: {
   fetchImpl?: typeof fetch;
   retryDelayMs?: number;
 }): Promise<SignedReleaseManifest> {
-  const url = options.manifestUrl ?? DEFAULT_KEY_LOCKER_MANIFEST_URL;
-  const localPath = options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH;
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const expectedRootHash = options.expectedDmVerityRootHash?.trim().toLowerCase();
-  const matchesGuestRootHash = (candidate: SignedReleaseManifest): boolean => {
-    if (!expectedRootHash) return true;
-    return candidate.payload.measurements.expectedDmVerityRootHash.toLowerCase() === expectedRootHash;
-  };
-  const verifyOpts = {
-    expectedChannel: 'private-experimental' as const,
-    expectedRole: 'key-locker' as const,
-    minSignatures: PRODUCTION_MIN_MANIFEST_SIGNATURES,
-    pinnedRekorLogs: DEFAULT_PINNED_REKOR_LOGS,
-    pinnedRekorLoggingKeys: DEFAULT_PINNED_REKOR_LOGGING_KEYS,
-    requireRekorCoolingOff: options.requireRekorCoolingOff === true,
+  return loadVerifiedReleaseManifest({
+    manifestUrl: options.manifestUrl ?? DEFAULT_KEY_LOCKER_MANIFEST_URL,
+    localPath: options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH,
+    expectedRole: 'key-locker',
     expectedTrustRootsSha256: options.expectedTrustRootsSha256,
-  };
-  const baseDelayMs = Math.max(0, options.retryDelayMs ?? 500);
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    let invalidSignature = false;
-    try {
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10_000),
-        headers: { Accept: 'application/json' },
-      });
-      if (res.ok) {
-        const candidate = (await res.json()) as SignedReleaseManifest;
-        const verified = await verifySignedReleaseManifest(candidate, DEFAULT_PINNED_MANIFEST_KEYS, verifyOpts);
-        if (verified.ok && matchesGuestRootHash(candidate)) return candidate;
-        invalidSignature = true;
-      } else {
-        await res.body?.cancel();
-      }
-    } catch {
-      /* transient error — retry below */
-    }
-    if (invalidSignature) break;
-    if (attempt < 4 && baseDelayMs > 0) {
-      await new Promise<void>(resolve => setTimeout(resolve, baseDelayMs * 2 ** attempt));
-    }
-  }
-  if (existsSync(localPath)) {
-    const localCandidate = JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;
-    const verified = await verifySignedReleaseManifest(localCandidate, DEFAULT_PINNED_MANIFEST_KEYS, verifyOpts);
-    if (verified.ok && matchesGuestRootHash(localCandidate)) return localCandidate;
-    throw new KeyLockerError(
-      'Local Key Locker release manifest failed verification or root-hash check.',
-      verified.ok ? 'ROOT_HASH_MISMATCH' : verified.code,
-      403,
-    );
-  }
-  throw new KeyLockerError('Unable to load verified Key Locker release manifest.', 'RELEASE_MANIFEST_UNAVAILABLE', 503);
+    expectedDmVerityRootHash: options.expectedDmVerityRootHash,
+    requireRekorCoolingOff: options.requireRekorCoolingOff,
+    fetchImpl: options.fetchImpl,
+    retryDelayMs: options.retryDelayMs,
+    label: 'Key Locker',
+    createError: createKlError,
+  });
 }
 
 async function main(): Promise<void> {
@@ -259,46 +179,27 @@ async function main(): Promise<void> {
     expectedDmVerityRootHash: guestRootHash,
   });
 
-  // Periodically refresh the signed manifest on long-lived 24/7 Key Locker VMs so renewed expiry timestamps
-  // take effect automatically while strictly refusing any manifest whose dm-verity root hash differs
-  // (and requiring 48h Rekor cooling-off whenever currentManifest is still unexpired so peer handoffs never break).
-  const manifestRefreshTimer = setInterval(() => {
-    const nowSec = Math.floor(Date.now() / 1000);
-    void loadKeyLockerReleaseManifest({
-      manifestUrl,
-      localPath: localManifestPath,
-      expectedTrustRootsSha256,
-      expectedDmVerityRootHash: guestRootHash ?? currentManifest.payload.measurements.expectedDmVerityRootHash,
-      requireRekorCoolingOff: nowSec < currentManifest.payload.expiresAtSeconds,
-      retryDelayMs: 0,
-    })
-      .then(refreshed => {
-        if (refreshed.payload.expiresAtSeconds >= currentManifest.payload.expiresAtSeconds) {
-          currentManifest = refreshed;
-        }
-      })
-      .catch(() => {
-        /* keep verified currentManifest on transient refresh failure */
-      });
-  }, MANIFEST_REFRESH_INTERVAL_MS);
-  manifestRefreshTimer.unref?.();
+  const manifestRefreshTimer = startManifestRefreshLoop({
+    guestRootHash,
+    getCurrentManifest: () => currentManifest,
+    onUpdate: refreshed => {
+      currentManifest = refreshed;
+    },
+    loadManifest: ({ expectedDmVerityRootHash, requireRekorCoolingOff }) =>
+      loadKeyLockerReleaseManifest({
+        manifestUrl,
+        localPath: localManifestPath,
+        expectedTrustRootsSha256,
+        expectedDmVerityRootHash,
+        requireRekorCoolingOff,
+        retryDelayMs: 0,
+      }),
+  });
 
-  const tsmSocketPath =
-    process.env.BRIAND_TSM_QUOTE_SOCKET || process.env.BRIAND_TSM_SOCKET_PATH || '/run/briand-tdx-quote.sock';
-  if (!existsSync(tsmSocketPath)) {
-    throw new KeyLockerError(
-      `Hardware TSM quote socket "${tsmSocketPath}" is unavailable; refusing to start Key Locker without hardware TDX.`,
-      'TSM_UNAVAILABLE',
-      503,
-    );
-  }
-  const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
-  const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
-  const quoteProvider: TdxQuoteProvider = new UnixSocketTsmQuoteProvider({
-    socketPath: tsmSocketPath,
-    ...(ccelDataPath ? { ccelPath: ccelDataPath } : {}),
-    ...(ccelTablePath ? { ccelTablePath } : {}),
+  const quoteProvider = createHardwareTsmQuoteProvider({
+    requireSocketExists: true,
     loadCollateral: async quote => (await fetchIntelPcsCollateralForQuote(quote)).collateral,
+    createError: createKlError,
   });
 
   const localKeyPair = await generateX25519RawKeyPair();
@@ -316,34 +217,13 @@ async function main(): Promise<void> {
       })
     : '';
 
-  const generateSelfBundle = async (input: {
-    challengeB: string;
-    pkB: string;
-    sessionId: string;
-  }): Promise<AttestationEvidenceBundle> => {
-    const reportData = await computeReportDataCommitment({
-      challengeB: input.challengeB,
-      pkW: pkKL,
-      pkB: input.pkB,
-      sessionId: input.sessionId,
-      role: 'key-locker',
-    });
-    const quoteRes = await quoteProvider.getQuote(reportData);
-    return {
-      schemaVersion: 1,
-      quote: encodeBase64Url(quoteRes.quote),
-      ...(quoteRes.ccel ? { ccel: encodeBase64Url(quoteRes.ccel) } : {}),
-      ...(quoteRes.ccelTable ? { ccelTable: encodeBase64Url(quoteRes.ccelTable) } : {}),
-      collateral: quoteRes.collateral,
-      guestTimeSeconds: Math.floor(Date.now() / 1000),
-      gcpPzid,
-      pkW: pkKL,
-      sessionId: input.sessionId,
-      role: 'key-locker',
-      manifest: currentManifest,
-      source: 'configfs-tsm',
-    };
-  };
+  const generateSelfBundle = createSelfAttestationBundleGenerator({
+    role: 'key-locker',
+    pkW: pkKL,
+    gcpPzid,
+    quoteProvider,
+    getManifest: () => currentManifest,
+  });
 
   const generateSelfPeerEvidence = async (input: { challengeB: string; pkB: string }): Promise<AttestationEvidence> => {
     const bundle = await generateSelfBundle({
@@ -365,7 +245,7 @@ async function main(): Promise<void> {
     };
   };
 
-  const verifierBackend = createWasmTdxVerifierBackend(loadWasmBytes());
+  const verifierBackend = createWasmTdxVerifierBackend(loadTdxVerifierWasmBytes());
   const verifierBaseConfig = {
     localPkB: pkKL,
     pinnedManifestKeys: DEFAULT_PINNED_MANIFEST_KEYS,
@@ -496,20 +376,6 @@ async function main(): Promise<void> {
     peerSync.start();
   }
 
-  const closeWithTimeout = (
-    server: { close: (cb: () => void) => void; closeIdleConnections?: () => void },
-    timeoutMs: number,
-  ): Promise<void> =>
-    new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-      server.closeIdleConnections?.();
-      server.close(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
@@ -519,7 +385,7 @@ async function main(): Promise<void> {
     // Mark draining immediately (stopping HA loop + rejecting control writes) so a backup cannot promote during server close.
     peerSync ? peerSync.beginDrain() : service.beginDrain();
     // Stop accepting new control-plane mutations BEFORE pushing final RAM snapshot & releasing Referee lease.
-    await Promise.all(controlServers.map(s => closeWithTimeout(s, 3_000)));
+    await Promise.all(controlServers.map(s => closeHttpServerWithTimeout(s, 3_000)));
     if (peerSync) {
       const drain = await peerSync.drainAndReleaseLease(15_000).catch(() => ({ synced: false, released: false }));
       if (!drain.synced) {
@@ -528,7 +394,7 @@ async function main(): Promise<void> {
         );
       }
     }
-    await Promise.all([closeWithTimeout(peerServer, 2_000), dwnRpc.close().catch(() => {})]);
+    await Promise.all([closeHttpServerWithTimeout(peerServer, 2_000), dwnRpc.close().catch(() => {})]);
     service.zeroize();
     process.exit(0);
   };

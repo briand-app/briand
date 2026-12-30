@@ -23,16 +23,16 @@ while [[ $# -gt 0 ]]; do
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --keep-runs) KEEP_RUNS=1; shift ;;
     *)
-      echo "Usage: $0 [--ref GIT_REF] [--role worker|key-locker] [--out-dir DIR] [--source-date-epoch EPOCH] [--debug-serial] [--allow-dirty] [--keep-runs]" >&2
+      echo "Usage: $0 [--ref GIT_REF] [--role worker|key-locker|mcp-ingress] [--out-dir DIR] [--source-date-epoch EPOCH] [--debug-serial] [--allow-dirty] [--keep-runs]" >&2
       exit 2
       ;;
   esac
 done
 
 case "$BRIAND_ROLE" in
-  worker|key-locker) ;;
+  worker|key-locker|mcp-ingress) ;;
   *)
-    echo "ERROR: invalid --role '$BRIAND_ROLE' (expected worker or key-locker)" >&2
+    echo "ERROR: invalid --role '$BRIAND_ROLE' (expected worker, key-locker, or mcp-ingress)" >&2
     exit 2
     ;;
 esac

@@ -48,6 +48,16 @@ is_private_ipv4() {
   }'
 }
 
+is_routable_ipv4() {
+  is_valid_ipv4 "$1" || return 1
+  awk -v ip="$1" 'BEGIN {
+    split(ip, o, ".")
+    a = o[1] + 0; b = o[2] + 0
+    if (a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224) exit 1
+    exit 0
+  }'
+}
+
 GUEST_ROLE="worker"
 if [ -r /etc/briand/role ]; then
   GUEST_ROLE="$(cat /etc/briand/role)"
@@ -62,6 +72,8 @@ FORWARDED_IP=""
 HA_MODE=""
 PEER_IP=""
 REFEREE_URL=""
+MCP_DOMAIN=""
+ACME_DIRECTORY=""
 if [ "$GUEST_ROLE" = "key-locker" ]; then
   FORWARDED_IP="$(fetch_optional_meta instance/network-interfaces/0/forwarded-ips/0 || true)"
   if [ -z "$FORWARDED_IP" ]; then
@@ -76,13 +88,32 @@ if [ "$GUEST_ROLE" = "key-locker" ]; then
     PEER_IP="$(fetch_meta instance/attributes/briand-key-locker-peer-ip || true)"
     REFEREE_URL="$(fetch_meta instance/attributes/briand-key-locker-referee-url || true)"
   fi
+elif [ "$GUEST_ROLE" = "mcp-ingress" ]; then
+  FORWARDED_IP="$(fetch_optional_meta instance/network-interfaces/0/forwarded-ips/0 || true)"
+  if [ -z "$FORWARDED_IP" ]; then
+    FORWARDED_IP="$(fetch_optional_meta instance/attributes/briand-mcp-ingress-lb-ip || true)"
+  fi
+  HA_MODE="$(fetch_meta instance/attributes/briand-mcp-ingress-ha-mode || true)"
+  REFEREE_URL="$(fetch_meta instance/attributes/briand-mcp-ingress-referee-url || true)"
+  if [ "$HA_MODE" = "ha" ]; then
+    PEER_IP="$(fetch_meta instance/attributes/briand-mcp-ingress-peer-ip || true)"
+  fi
+  MCP_DOMAIN="$(fetch_optional_meta instance/attributes/briand-mcp-domain || true)"
+  if [ -z "$MCP_DOMAIN" ]; then
+    MCP_DOMAIN="private-mcp.briand.app"
+  fi
+  ACME_DIRECTORY="$(fetch_optional_meta instance/attributes/briand-mcp-acme-directory || true)"
 fi
 INST_ZONE="${INST_ZONE_FULL##*/}"
-SESSION_ID="$INST_NAME"
-case "$SESSION_ID" in
-  bw-*) SESSION_ID="${SESSION_ID#bw-}" ;;
-  briand-wkr-*) SESSION_ID="${SESSION_ID#briand-wkr-}" ;;
-esac
+if [ "$GUEST_ROLE" = "mcp-ingress" ]; then
+  SESSION_ID="$INST_ID"
+else
+  SESSION_ID="$INST_NAME"
+  case "$SESSION_ID" in
+    bw-*) SESSION_ID="${SESSION_ID#bw-}" ;;
+    briand-wkr-*) SESSION_ID="${SESSION_ID#briand-wkr-}" ;;
+  esac
+fi
 
 # When attached behind a GCP Internal/External Passthrough NLB (Key Locker or MCP Front Door),
 # configure the local host route for the forwarded VIP since google-guest-agent is not installed.
@@ -90,7 +121,7 @@ FORWARDED_IP_VALID=0
 if [ -n "$FORWARDED_IP" ]; then
   if [ "$GUEST_ROLE" = "key-locker" ]; then
     if is_private_ipv4 "$FORWARDED_IP"; then FORWARDED_IP_VALID=1; fi
-  elif is_valid_ipv4 "$FORWARDED_IP"; then
+  elif is_routable_ipv4 "$FORWARDED_IP"; then
     FORWARDED_IP_VALID=1
   fi
 fi
@@ -98,8 +129,10 @@ if [ "$FORWARDED_IP_VALID" -eq 1 ]; then
   DEFAULT_DEV="$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
   if [ -n "$DEFAULT_DEV" ] && ip route replace local "${FORWARDED_IP}/32" dev "$DEFAULT_DEV" 2>/dev/null; then
     :
+  elif [ "$GUEST_ROLE" = "key-locker" ] || [ "$GUEST_ROLE" = "mcp-ingress" ]; then
+    echo "ERROR: failed to install local NLB VIP route for ${FORWARDED_IP}/32" >&2
+    exit 1
   else
-    # Only emit forwardedIp if local route installation succeeded so key-locker-main never crashes EADDRNOTAVAIL.
     FORWARDED_IP=""
   fi
 else
@@ -117,6 +150,15 @@ case "$REFEREE_URL" in
   https://*) ;;
   *) REFEREE_URL="" ;;
 esac
+case "$ACME_DIRECTORY" in
+  https://*) ;;
+  *) ACME_DIRECTORY="" ;;
+esac
+if [ -n "$MCP_DOMAIN" ]; then
+  case "$MCP_DOMAIN" in
+    *[!a-zA-Z0-9.-]*) MCP_DOMAIN="" ;;
+  esac
+fi
 
 jq -n \
   --arg sessionId "$SESSION_ID" \
@@ -124,12 +166,15 @@ jq -n \
   --arg instanceId "$INST_ID" \
   --arg zone "$INST_ZONE" \
   --arg projectNumber "$PROJ_NUM" \
+  --arg role "$GUEST_ROLE" \
   --arg internalIp "$INTERNAL_IP" \
   --arg forwardedIp "$FORWARDED_IP" \
   --arg haMode "$HA_MODE" \
   --arg peerIp "$PEER_IP" \
   --arg refereeUrl "$REFEREE_URL" \
-  '{sessionId:$sessionId,instanceName:$instanceName,instanceId:$instanceId,zone:$zone,projectNumber:$projectNumber,internalIp:$internalIp} + (if $forwardedIp != "" then {forwardedIp:$forwardedIp} else {} end) + (if $haMode != "" then {haMode:$haMode} else {} end) + (if $peerIp != "" then {peerIp:$peerIp} else {} end) + (if $refereeUrl != "" then {refereeUrl:$refereeUrl} else {} end)' \
+  --arg mcpDomain "$MCP_DOMAIN" \
+  --arg acmeDirectory "$ACME_DIRECTORY" \
+  '{sessionId:$sessionId,instanceName:$instanceName,instanceId:$instanceId,zone:$zone,projectNumber:$projectNumber,role:$role,internalIp:$internalIp} + (if $forwardedIp != "" then {forwardedIp:$forwardedIp} else {} end) + (if $haMode != "" then {haMode:$haMode} else {} end) + (if $peerIp != "" then {peerIp:$peerIp} else {} end) + (if $refereeUrl != "" then {refereeUrl:$refereeUrl} else {} end) + (if $mcpDomain != "" then {mcpDomain:$mcpDomain} else {} end) + (if $acmeDirectory != "" then {acmeDirectory:$acmeDirectory} else {} end)' \
   > /run/briand-instance.json.tmp
 chmod 0644 /run/briand-instance.json.tmp
 mv /run/briand-instance.json.tmp /run/briand-instance.json
@@ -170,8 +215,10 @@ systemctl try-restart --no-block systemd-timesyncd.service 2>/dev/null || true
 
 # Non-fatal bounded Cloud NAT/DNS warmup before the role service starts.
 WARMUP_MANIFEST="https://private.briand.app/.well-known/briand-release-manifest.json"
-if [ -r /etc/briand/role ] && [ "$(cat /etc/briand/role)" = "key-locker" ]; then
+if [ "$GUEST_ROLE" = "key-locker" ]; then
   WARMUP_MANIFEST="https://private.briand.app/.well-known/briand-key-locker-release-manifest.json"
+elif [ "$GUEST_ROLE" = "mcp-ingress" ]; then
+  WARMUP_MANIFEST="https://private.briand.app/.well-known/briand-mcp-ingress-release-manifest.json"
 fi
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   curl -fsS --max-time 3 "$WARMUP_MANIFEST" >/dev/null 2>&1 && break

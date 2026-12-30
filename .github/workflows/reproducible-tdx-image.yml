@@ -6,6 +6,7 @@ on:
       - "infra/tdx-image/**"
       - "package.json"
       - "packages/key-locker/**"
+      - "packages/mcp-ingress/**"
       - "packages/microapp-runtime/**"
       - "packages/modules/**"
       - "packages/server/**"
@@ -19,6 +20,7 @@ on:
       - "infra/tdx-image/**"
       - "package.json"
       - "packages/key-locker/**"
+      - "packages/mcp-ingress/**"
       - "packages/microapp-runtime/**"
       - "packages/modules/**"
       - "packages/server/**"
@@ -39,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        role: [worker, key-locker]
+        role: [worker, key-locker, mcp-ingress]
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
-import { createConnection } from 'node:net';
 import { join } from 'node:path';
+import {
+  createHardwareTsmQuoteProvider,
+  trimTdxQuoteZeroPadding as sharedTrimTdxQuoteZeroPadding,
+} from '@briand/shared/enclave-bootstrap';
 import { computeReportDataCommitment, encodeBase64Url, generateChallengeB, sha256Hex } from './confidential-channel.js';
 import {
   ConfidentialSecurityError,
@@ -27,47 +30,15 @@ export interface TdxQuoteProvider {
   getQuote(reportData64: Uint8Array): Promise<TdxQuoteResult>;
 }
 
+const createConfidentialError = (message: string, code: string, status: number) =>
+  new ConfidentialSecurityError(message, code, status);
+
 /**
  * Trims trailing all-zero `configfs-tsm` buffer padding (e.g. GCP C3 pads `outblob` to 8000 B)
  * on Intel TDX Quote v4 and v5 buffers. Fails closed if any non-zero byte follows the signed quote.
  */
 export function trimTdxQuoteZeroPadding(raw: Uint8Array): Uint8Array {
-  if (raw.byteLength < 636) return raw;
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const version = view.getUint16(0, true);
-  const teeType = view.getUint32(4, true);
-  if (teeType !== 0x81) return raw;
-
-  let sigLenOffset: number;
-  if (version === 4) {
-    // 48 B header + 584 B TD10 body
-    sigLenOffset = 48 + 584;
-  } else if (version === 5) {
-    // 48 B header + 2 B body_type + 4 B body_size + body_size bytes
-    const bodySize = view.getUint32(50, true);
-    sigLenOffset = 48 + 6 + bodySize;
-  } else {
-    return raw;
-  }
-  if (sigLenOffset + 4 > raw.byteLength) {
-    throw new ConfidentialSecurityError('TDX quote header/body truncated.', 'INVALID_QUOTE_PADDING', 400);
-  }
-  const sigLen = view.getUint32(sigLenOffset, true);
-  const end = sigLenOffset + 4 + sigLen;
-  if (end > raw.byteLength) {
-    throw new ConfidentialSecurityError('TDX quote signature length exceeds buffer.', 'INVALID_QUOTE_PADDING', 400);
-  }
-  if (end === raw.byteLength) return raw;
-  for (let i = end; i < raw.byteLength; i++) {
-    if (raw[i] !== 0) {
-      throw new ConfidentialSecurityError(
-        'Non-zero trailing bytes detected past TDX quote signature.',
-        'INVALID_QUOTE_PADDING',
-        400,
-      );
-    }
-  }
-  return raw.subarray(0, end);
+  return sharedTrimTdxQuoteZeroPadding(raw, createConfidentialError);
 }
 
 export interface ConfigfsTsmQuoteProviderOptions {
@@ -176,134 +147,31 @@ export interface UnixSocketTsmQuoteProviderOptions {
   maxQuoteBytes?: number;
 }
 
-const MIN_TDX_QUOTE_BYTES = 636;
-const EMPTY_COLLATERAL_BUNDLE: TdxQuoteCollateralBundle = {
-  pckCrlIssuerChain: '',
-  rootCaCrl: '',
-  pckCrl: '',
-  tcbInfoIssuerChain: '',
-  tcbInfo: '{}',
-  tcbInfoSignature: '',
-  qeIdentityIssuerChain: '',
-  qeIdentity: '{}',
-  qeIdentitySignature: '',
-};
-
 /**
  * Hardware-backed Unix-socket `configfs-tsm` quote provider for unprivileged (`UID 1000`) guest workers.
- * Sends exact 64-byte `reportData` and half-closes, reads bounded raw quote bytes (<= 64 KiB, 10 s timeout),
- * trims trailing all-zero padding, reads optional staged CCEL files, and loads PCS collateral.
- * Strictly fails closed with `TSM_QUOTE_FAILED` — never falls back to fake or empty quotes.
+ * Delegates to shared `createHardwareTsmQuoteProvider` with `ConfidentialSecurityError`.
  */
 export class UnixSocketTsmQuoteProvider implements TdxQuoteProvider {
   readonly isHardwareBacked = true;
-  private readonly socketPath: string;
-  private readonly ccelPath?: string;
-  private readonly ccelTablePath?: string;
-  private readonly loadCollateral?: (quote: Uint8Array) => Promise<TdxQuoteCollateralBundle>;
-  private readonly timeoutMs: number;
-  private readonly maxQuoteBytes: number;
+  private readonly inner: TdxQuoteProvider;
 
   constructor(options: UnixSocketTsmQuoteProviderOptions) {
     if (!options.socketPath || typeof options.socketPath !== 'string') {
       throw new ConfidentialSecurityError('UnixSocketTsmQuoteProvider requires socketPath.', 'TSM_QUOTE_FAILED', 503);
     }
-    this.socketPath = options.socketPath;
-    this.ccelPath = options.ccelPath;
-    this.ccelTablePath = options.ccelTablePath;
-    this.loadCollateral = options.loadCollateral;
-    this.timeoutMs = Math.max(50, options.timeoutMs ?? 10_000);
-    this.maxQuoteBytes = Math.max(MIN_TDX_QUOTE_BYTES, options.maxQuoteBytes ?? 65_536);
+    this.inner = createHardwareTsmQuoteProvider({
+      socketPath: options.socketPath,
+      ccelPath: options.ccelPath ?? '',
+      ccelTablePath: options.ccelTablePath ?? '',
+      loadCollateral: options.loadCollateral,
+      timeoutMs: options.timeoutMs,
+      maxQuoteBytes: options.maxQuoteBytes,
+      createError: createConfidentialError,
+    });
   }
 
-  async getQuote(reportData64: Uint8Array): Promise<TdxQuoteResult> {
-    if (!(reportData64 instanceof Uint8Array) || reportData64.byteLength !== 64) {
-      throw new ConfidentialSecurityError('TDX reportData must be exactly 64 bytes.', 'INVALID_REPORT_DATA', 400);
-    }
-
-    const rawQuote = await new Promise<Uint8Array>((resolveQuote, rejectQuote) => {
-      let settled = false;
-      const chunks: Buffer[] = [];
-      let total = 0;
-
-      const socket = createConnection(this.socketPath);
-      const timer = setTimeout(() => {
-        fail(new ConfidentialSecurityError('TDX quote socket timed out.', 'TSM_QUOTE_FAILED', 503));
-      }, this.timeoutMs);
-
-      const fail = (err: ConfidentialSecurityError) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.destroy();
-        rejectQuote(err);
-      };
-
-      socket.on('error', () => {
-        fail(new ConfidentialSecurityError('TDX quote helper socket failed.', 'TSM_QUOTE_FAILED', 503));
-      });
-
-      socket.on('connect', () => {
-        socket.end(Buffer.from(reportData64.buffer, reportData64.byteOffset, reportData64.byteLength));
-      });
-
-      socket.on('data', (chunk: Buffer | string) => {
-        if (settled) return;
-        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-        total += buf.byteLength;
-        if (total > this.maxQuoteBytes) {
-          fail(new ConfidentialSecurityError('TDX quote helper response exceeded size cap.', 'TSM_QUOTE_FAILED', 503));
-          return;
-        }
-        chunks.push(buf);
-      });
-
-      socket.on('end', () => {
-        if (settled) return;
-        if (total < MIN_TDX_QUOTE_BYTES) {
-          fail(
-            new ConfidentialSecurityError('TDX quote helper returned empty or short quote.', 'TSM_QUOTE_FAILED', 503),
-          );
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolveQuote(new Uint8Array(Buffer.concat(chunks, total)));
-      });
-
-      socket.on('close', hadError => {
-        if (settled || hadError) return;
-        if (total < MIN_TDX_QUOTE_BYTES) {
-          fail(
-            new ConfidentialSecurityError('TDX quote helper closed before returning quote.', 'TSM_QUOTE_FAILED', 503),
-          );
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolveQuote(new Uint8Array(Buffer.concat(chunks, total)));
-      });
-    });
-
-    const quote = trimTdxQuoteZeroPadding(rawQuote);
-    if (quote.byteLength < MIN_TDX_QUOTE_BYTES) {
-      throw new ConfidentialSecurityError('Trimmed TDX quote is too short.', 'TSM_QUOTE_FAILED', 503);
-    }
-
-    const ccel = this.ccelPath && existsSync(this.ccelPath) ? new Uint8Array(readFileSync(this.ccelPath)) : undefined;
-    const ccelTable =
-      this.ccelTablePath && existsSync(this.ccelTablePath)
-        ? new Uint8Array(readFileSync(this.ccelTablePath))
-        : undefined;
-    const collateral = this.loadCollateral ? await this.loadCollateral(quote) : EMPTY_COLLATERAL_BUNDLE;
-    return {
-      quote,
-      ...(ccel ? { ccel } : {}),
-      ...(ccelTable ? { ccelTable } : {}),
-      collateral,
-      source: 'configfs-tsm',
-      isHardwareBacked: true,
-    };
+  getQuote(reportData64: Uint8Array): Promise<TdxQuoteResult> {
+    return this.inner.getQuote(reportData64);
   }
 }
 
