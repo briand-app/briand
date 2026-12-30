@@ -517,9 +517,7 @@ export function OnboardingFlow({
     );
   }
 
-  const showBackgroundSetupStep = Boolean(
-    justConnected && ownerDid && keyLockerNeedsEnroll && !backgroundDismissed,
-  );
+  const showBackgroundSetupStep = Boolean(justConnected && ownerDid && keyLockerNeedsEnroll && !backgroundDismissed);
 
   return (
     <>
@@ -535,9 +533,7 @@ export function OnboardingFlow({
             </span>
             <div>
               <h3>
-                {keyLockerNeedsReenroll
-                  ? 'Reconnect background access'
-                  : 'One last step: enable background access'}
+                {keyLockerNeedsReenroll ? 'Reconnect background access' : 'One last step: enable background access'}
               </h3>
               <p>
                 Approve a narrower background permission in Enbox Wallet so scheduled routines, Memory cleanup, push
