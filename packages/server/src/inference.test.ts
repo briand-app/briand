@@ -12,6 +12,7 @@ import {
   type InferenceTool,
   type TinfoilEhbpTransport,
 } from './inference.js';
+import { addUsage, usageOf } from './http-utils.js';
 import { buildRunSystemPrompt } from './inference/prompts.js';
 import { buildAppPlanningInstructions } from './microapps/index.js';
 import {
@@ -1220,4 +1221,137 @@ test('PR #23 P1: TinfoilEhbpProvider isolates resumeContext.draft in UNTRUSTED_C
   );
   assert.ok(draftEnv);
   assert.match(draftEnv.content, /DRAFT_PAYLOAD_FROM_PASS_1/);
+});
+
+test('prefix-stable prompt layout keeps system prompt and priorHistory ahead of volatile context and clock', async () => {
+  const mock = createMockTinfoil(() => final('Got it.'));
+  await mock.client.run({
+    execution: 'background',
+    userTimeZone: 'America/New_York',
+    authorizedModules: ['https://enbox.id/modules/trips/v1', 'https://enbox.id/modules/events/v1'],
+    memories: [{ id: 'm1', content: 'Likes espresso' }],
+    messages: [{ role: 'user', content: 'First turn question' }],
+  });
+  await mock.client.run({
+    execution: 'background',
+    userTimeZone: 'America/New_York',
+    authorizedModules: [
+      'https://enbox.id/modules/events/v1',
+      'https://enbox.id/modules/trips/v1',
+      'https://enbox.id/modules/events/v1',
+    ],
+    memories: [{ id: 'm2', content: 'Prefers window seats' }],
+    messages: [
+      { role: 'user', content: 'First turn question' },
+      { role: 'assistant', content: 'Got it.' },
+      { role: 'user', content: 'Second turn follow-up' },
+    ],
+  });
+
+  await mock.client.run({
+    execution: 'background',
+    userTimeZone: 'America/New_York',
+    authorizedModules: ['https://enbox.id/modules/events/v1', 'https://enbox.id/modules/trips/v1'],
+    memories: [{ id: 'm3', content: 'Flies direct' }],
+    messages: [
+      { role: 'user', content: 'First turn question' },
+      { role: 'assistant', content: 'Got it.' },
+      { role: 'user', content: 'Second turn follow-up' },
+      { role: 'assistant', content: 'Got it.' },
+      { role: 'user', content: 'Third turn follow-up' },
+    ],
+  });
+  await mock.client.run({
+    systemPrompt: 'Custom routine system instructions.',
+    messages: [{ role: 'user', content: 'Run routine' }],
+  });
+  await mock.client.run({
+    execution: 'app-planning',
+    appPlanningPrompt: 'Plan an app.',
+    messages: [{ role: 'user', content: 'Build a tracker' }],
+  });
+
+  assert.equal(mock.requests.length, 5);
+  const turn1 = mock.requests[0].messages as Array<{ role: string; content: string }>;
+  const turn2 = mock.requests[1].messages as Array<{ role: string; content: string }>;
+  const turn3 = mock.requests[2].messages as Array<{ role: string; content: string }>;
+  const routineTurn = mock.requests[3].messages as Array<{ role: string; content: string }>;
+  const planningTurn = mock.requests[4].messages as Array<{ role: string; content: string }>;
+
+  // System prompt stays byte-identical across turns (no minute clock, deduplicated sorted authorizedModules).
+  assert.equal(turn1[0]!.role, 'system');
+  assert.equal(turn1[0]!.content, turn2[0]!.content);
+  assert.equal(turn2[0]!.content, turn3[0]!.content);
+  assert.doesNotMatch(turn1[0]!.content, /Current server UTC time: \d{4}/);
+  assert.match(turn1[0]!.content, /\[Current server UTC time: YYYY-MM-DDTHH:MMZ\]/);
+  assert.equal(turn2.filter(m => m.role === 'system').length, 1);
+
+  // Prior history sits directly after system prompt; Turn 2 and Turn 3 share `[system, u1, a1]` byte-for-byte.
+  assert.deepEqual(turn2[1], { role: 'user', content: 'First turn question' });
+  assert.deepEqual(turn2[2], { role: 'assistant', content: 'Got it.' });
+  assert.deepEqual(turn2.slice(0, 3), turn3.slice(0, 3));
+  assert.deepEqual(turn3[3], { role: 'user', content: 'Second turn follow-up' });
+  assert.deepEqual(turn3[4], { role: 'assistant', content: 'Got it.' });
+  assert.match(turn2[3]!.content, /^UNTRUSTED_CONTEXT_JSON\n.*"retrieved_memories"/s);
+  assert.match(turn2[4]!.content, /^\[Current server UTC time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\]$/);
+  assert.deepEqual(turn2[5], { role: 'user', content: 'Second turn follow-up' });
+  assert.equal(turn2.length, 6);
+
+  // Custom systemPrompt (routines) and app-planning omit the chat clock message.
+  assert.equal(
+    routineTurn.some(m => m.content.startsWith('[Current server UTC time:')),
+    false,
+  );
+  assert.equal(
+    planningTurn.some(m => m.content.startsWith('[Current server UTC time:')),
+    false,
+  );
+});
+
+test('usageOf clamps cachedPromptTokens to promptTokens, handles fallbacks/malformed inputs, and sums cleanly', () => {
+  assert.deepEqual(
+    usageOf({ prompt_tokens: 1000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 750 } }),
+    { promptTokens: 1000, completionTokens: 50, totalTokens: 1050, cachedPromptTokens: 750 },
+  );
+  // DeepSeek native `prompt_cache_hit_tokens` wins over wrapper-default `cached_tokens: 0`.
+  assert.deepEqual(
+    usageOf({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      prompt_tokens_details: { cached_tokens: 0 },
+      prompt_cache_hit_tokens: 600,
+    }),
+    { promptTokens: 1000, completionTokens: 50, totalTokens: 1050, cachedPromptTokens: 600 },
+  );
+  // Explicit 0 is preserved when no positive candidate exists; absent stays omitted.
+  assert.equal(
+    usageOf({ prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 0 } })
+      .cachedPromptTokens,
+    0,
+  );
+  assert.equal('cachedPromptTokens' in usageOf({ prompt_tokens: 500, completion_tokens: 20 }), false);
+  // Malformed candidates fall through; fractional values floor; values above promptTokens clamp.
+  assert.equal(
+    usageOf({
+      prompt_tokens: 100,
+      completion_tokens: 10,
+      prompt_tokens_details: { cached_tokens: Number.NaN },
+      cached_tokens: -5,
+      prompt_cache_hit_tokens: 12.9,
+    }).cachedPromptTokens,
+    12,
+  );
+  assert.equal(
+    usageOf({ prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 500 } })
+      .cachedPromptTokens,
+    100,
+  );
+  // addUsage sums cachedPromptTokens cleanly across rounds.
+  assert.deepEqual(
+    addUsage(
+      { promptTokens: 100, completionTokens: 10, totalTokens: 110 },
+      { promptTokens: 200, completionTokens: 20, totalTokens: 220, cachedPromptTokens: 90 },
+    ),
+    { promptTokens: 300, completionTokens: 30, totalTokens: 330, cachedPromptTokens: 90 },
+  );
 });

@@ -50,7 +50,8 @@ export interface TinfoilEhbpProviderOptions extends TinfoilEhbpTransportOptions 
  * Confidential inference provider backed exclusively by a verified `TinfoilEhbpTransport`
  * (`tinfoil@2.1.0` over EHBP through the Cloudflare blind proxy).
  *
- * - Hard-disables prompt caching and provider-hosted tools inside every EHBP body.
+ * - Scopes prompt caching to the transport's ephemeral per-session secret and disables
+ *   provider-hosted tools inside every EHBP body.
  * - Omits provider `generationIds` from results and strips raw provider diagnostics.
  * - Fails closed with ZERO fallback to OpenRouter under any condition.
  */
@@ -247,6 +248,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
           tools: definitions,
           maxTokens: input.execution === 'app-planning' ? 32768 : 8192,
           reasoningEffort: input.disableReasoning ? undefined : input.reasoningEffort,
+          isolateCache: input.isolateCache,
           signal,
           onDelta: delta => {
             raw += delta;
@@ -388,6 +390,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
         maxTokens,
         jsonObject: useJsonObject,
         reasoningEffort: input.reasoningEffort,
+        isolateCache: input.isolateCache,
         signal,
       },
     );
@@ -422,6 +425,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       tools?: FunctionToolDefinition[];
       jsonObject?: boolean;
       reasoningEffort?: 'low' | 'medium' | 'high';
+      isolateCache?: boolean;
       signal: AbortSignal;
       onDelta?: (text: string) => void;
       onReasoning?: (text: string) => void;
@@ -466,6 +470,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       response = await this.transport.postJson('/v1/chat/completions', body, {
         signal: attemptController.signal,
         accept: 'text/event-stream',
+        ...(options.isolateCache ? { isolateCache: true } : {}),
       });
     } catch (error) {
       clearIdle();

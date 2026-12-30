@@ -142,7 +142,7 @@ export interface TinfoilTrustDisclosure {
   readonly transitiveRouterTrust: boolean;
   /** False unless direct GPU quote verification on pinned model replicas is proven; never claimed in router mode. */
   readonly directGpuQuoteVerified: boolean;
-  readonly promptCachingDisabled: true;
+  readonly promptCaching: 'session-isolated' | 'enclave-dependent';
   readonly providerHostedToolsDisabled: true;
   readonly openRouterFallback: false;
   readonly pinnedSdkVersion: string;
@@ -166,7 +166,7 @@ export function buildTrustDisclosure(
     mode,
     transitiveRouterTrust,
     directGpuQuoteVerified,
-    promptCachingDisabled: true as const,
+    promptCaching: mode === 'direct-enclave-ehbp' ? ('enclave-dependent' as const) : ('session-isolated' as const),
     providerHostedToolsDisabled: true as const,
     openRouterFallback: false as const,
     pinnedSdkVersion: PINNED_TINFOIL_SDK_VERSION,
@@ -300,11 +300,8 @@ export function approvedModelSet(models: Readonly<TinfoilModelAllowlist>): Set<s
   return set;
 }
 
-/** Fields specific to OpenRouter or prompt caching that must never enter an EHBP body. */
+/** Top-level fields specific to OpenRouter or provider metadata that must never enter an EHBP body. */
 const STRIPPED_TOP_LEVEL_FIELDS = [
-  'prompt_cache_key',
-  'prompt_cache',
-  'cache_control',
   'plugins',
   'web_search_options',
   'provider',
@@ -315,19 +312,53 @@ const STRIPPED_TOP_LEVEL_FIELDS = [
   'metadata',
   'store',
 ] as const;
+const STRIPPED_TOP_LEVEL_FIELD_SET: ReadonlySet<string> = new Set(STRIPPED_TOP_LEVEL_FIELDS);
 
-const CACHE_CONTROL_RECURSIVE_KEYS = new Set(['cache_control', 'prompt_cache_key', 'prompt_cache']);
+const VALID_CACHE_SECRET_PATTERN = /^[0-9a-f]{64}$/i;
 
-function stripCacheControlDeep(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripCacheControlDeep);
-  if (!value || typeof value !== 'object') return value;
-  const src = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (CACHE_CONTROL_RECURSIVE_KEYS.has(k)) continue;
-    out[k] = stripCacheControlDeep(v);
+/** Cache-control and cache-isolation fields stripped recursively at every depth (case-insensitive). */
+const CACHE_CONTROL_RECURSIVE_KEYS = new Set([
+  'cache_control',
+  'prompt_cache_key',
+  'prompt_cache',
+  'user_cache_secret',
+  'cache_salt',
+]);
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasMixedCaseAlias(obj: Record<string, unknown>, exactLowerNames: ReadonlySet<string>): boolean {
+  for (const k of Object.keys(obj)) {
+    const lower = k.toLowerCase();
+    if (exactLowerNames.has(lower) && k !== lower) return true;
   }
-  return out;
+  return false;
+}
+
+function stripCacheControlDeep(value: unknown, seen = new WeakSet<object>(), isTopLevel = false): unknown {
+  if (typeof value === 'function') return undefined;
+  if (!value || typeof value !== 'object') return value;
+  if (value instanceof Date) return value.toISOString();
+  if (seen.has(value)) {
+    throw new Error('Circular reference in EHBP request body.');
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => stripCacheControlDeep(item, seen, false));
+    }
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v === 'function' || FORBIDDEN_PROTO_KEYS.has(k)) continue;
+      const lower = k.toLowerCase();
+      if (CACHE_CONTROL_RECURSIVE_KEYS.has(lower)) continue;
+      if (isTopLevel && STRIPPED_TOP_LEVEL_FIELD_SET.has(lower)) continue;
+      out[k] = stripCacheControlDeep(v, seen, false);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 export interface SanitizeBodyResult {
@@ -335,70 +366,83 @@ export interface SanitizeBodyResult {
   rejectedReason?: 'model-not-allowed' | 'hosted-tool-forbidden';
 }
 
+const TOOL_OBJECT_KEYS = new Set(['type', 'function']);
+const TOOL_FN_KEYS = new Set(['name']);
+
+function isValidFunctionTool(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (hasMixedCaseAlias(obj, TOOL_OBJECT_KEYS) || obj.type !== 'function') return false;
+  const fn = obj.function;
+  if (!fn || typeof fn !== 'object' || Array.isArray(fn)) return false;
+  return (
+    !hasMixedCaseAlias(fn as Record<string, unknown>, TOOL_FN_KEYS) &&
+    typeof (fn as { name?: unknown }).name === 'string' &&
+    Boolean((fn as { name: string }).name.trim())
+  );
+}
+
 /**
- * Enforces model policy, hard-disables prompt caching, and disables provider-hosted tools
- * inside the JSON body BEFORE EHBP encryption.
+ * Enforces model policy, scopes prompt caching to an isolated 256-bit secret, and disables
+ * provider-hosted tools inside the JSON body BEFORE EHBP encryption.
  *
- * For `/v1/chat/completions`, injects a fresh 256-bit random `user_cache_secret` on every
- * single request (overwriting any caller-supplied/static value) so neither Tinfoil's router
- * nor `tinfoil`'s process-lifetime `withCacheSecret` can share cached prefixes across calls.
+ * Clones into a clean plain snapshot first (single-pass read, eliminating getter TOCTOU),
+ * strips caller-supplied `user_cache_secret`, `cache_salt`, and cache-control fields
+ * case-insensitively at every depth, then validates `model`, `tools`, and `tool_choice`.
+ * For `/v1/chat/completions`, injects `options.userCacheSecret` (a RAM-only per-transport
+ * 256-bit hex secret) or fails closed to a fresh ephemeral 256-bit secret when omitted/invalid.
  */
 export function sanitizeEhbpJsonBody(
   path: ApprovedBlindProxyPath,
   rawBody: Record<string, unknown>,
   options: {
     allowedModels: ReadonlySet<string>;
-    injectPerRequestCacheSecret?: boolean;
+    userCacheSecret?: string;
   },
 ): SanitizeBodyResult {
-  const model = typeof rawBody.model === 'string' ? rawBody.model.trim() : '';
-  if (!model || !options.allowedModels.has(model)) {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
     return { body: {}, rejectedReason: 'model-not-allowed' };
   }
+  const cleaned = stripCacheControlDeep(rawBody, new WeakSet(), true) as Record<string, unknown>;
 
-  // Reject any provider-hosted tool before stripping so callers cannot silently degrade security.
-  if (Array.isArray(rawBody.tools)) {
-    for (const tool of rawBody.tools) {
-      if (!tool || typeof tool !== 'object' || (tool as { type?: unknown }).type !== 'function') {
-        return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
-      }
-      const fn = (tool as { function?: unknown }).function;
-      if (!fn || typeof fn !== 'object' || typeof (fn as { name?: unknown }).name !== 'string') {
-        return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
-      }
+  // Reject mixed-case aliases of security-critical fields so case-insensitive JSON decoders
+  // (such as Go `encoding/json`) can never bind an unvalidated `Model`, `Tools`, or `Tool_Choice`.
+  for (const k of Object.keys(cleaned)) {
+    const lower = k.toLowerCase();
+    if (lower === 'model' && k !== 'model') {
+      return { body: {}, rejectedReason: 'model-not-allowed' };
     }
-  }
-  if (rawBody.tool_choice !== undefined) {
-    const tc = rawBody.tool_choice;
-    if (typeof tc === 'string') {
-      if (tc !== 'none' && tc !== 'auto' && tc !== 'required') {
-        return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
-      }
-    } else if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
-      if ((tc as { type?: unknown }).type !== 'function') {
-        return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
-      }
-    } else {
+    if ((lower === 'tools' && k !== 'tools') || (lower === 'tool_choice' && k !== 'tool_choice')) {
       return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
     }
   }
 
-  const cleaned = stripCacheControlDeep(rawBody) as Record<string, unknown>;
-  for (const field of STRIPPED_TOP_LEVEL_FIELDS) {
-    delete cleaned[field];
+  const model = typeof cleaned.model === 'string' ? cleaned.model.trim() : '';
+  if (!model || !options.allowedModels.has(model)) {
+    return { body: {}, rejectedReason: 'model-not-allowed' };
   }
+
+  // Reject any non-array `tools` or provider-hosted tool so callers cannot silently degrade security.
+  if (cleaned.tools !== undefined) {
+    if (!Array.isArray(cleaned.tools) || cleaned.tools.some(tool => !isValidFunctionTool(tool))) {
+      return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
+    }
+  }
+  if (cleaned.tool_choice !== undefined) {
+    const tc = cleaned.tool_choice;
+    const validString = typeof tc === 'string' && (tc === 'none' || tc === 'auto' || tc === 'required');
+    if (!validString && !isValidFunctionTool(tc)) {
+      return { body: {}, rejectedReason: 'hosted-tool-forbidden' };
+    }
+  }
+
   cleaned.model = model;
 
   if (path === '/v1/chat/completions') {
-    if (options.injectPerRequestCacheSecret !== false) {
-      // Unique ephemeral value per call defeats shared prefix caching AND prevents
-      // `tinfoil`'s `withCacheSecret` from injecting a static process-wide secret.
-      cleaned.user_cache_secret = randomBytes(32).toString('hex');
-    } else {
-      delete cleaned.user_cache_secret;
-    }
-  } else {
-    delete cleaned.user_cache_secret;
+    cleaned.user_cache_secret =
+      typeof options.userCacheSecret === 'string' && VALID_CACHE_SECRET_PATTERN.test(options.userCacheSecret)
+        ? options.userCacheSecret
+        : randomBytes(32).toString('hex');
   }
 
   return { body: cleaned };

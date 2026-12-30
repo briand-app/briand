@@ -1,6 +1,6 @@
 import type { TurnPlanPreview } from '@briand/shared/background-jobs';
 import type { WebSource } from '@briand/shared/web-sources';
-import type { InferenceRoundTrace } from '@briand/shared/traces';
+import type { InferenceRoundTrace, TraceUsage } from '@briand/shared/traces';
 import { addUsage } from '../http-utils.js';
 
 export { addUsage };
@@ -47,12 +47,7 @@ export interface AttachmentContext {
   coverage?: string;
 }
 
-export interface Usage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  cost?: number;
-}
+export type Usage = TraceUsage;
 
 export interface FunctionToolDefinition {
   type: 'function';
@@ -174,6 +169,8 @@ export interface InferenceRequest {
    * Keeps the original user request as the final user message (preserving policy intent).
    */
   resumeContext?: { draft?: string; settlementSummary: string };
+  /** When true, forces a fresh ephemeral cache secret per request (isolating external MCP triggers). */
+  isolateCache?: boolean;
   messages: ChatMessage[];
   memories?: MemoryContext[];
   attachments?: AttachmentContext[];
@@ -203,6 +200,8 @@ export interface GenerationRequest {
   system: string;
   /** Untrusted source material supplied as a user message, never a privileged role. */
   prompt: string;
+  /** When true, forces a fresh ephemeral cache secret per request (isolating external MCP triggers). */
+  isolateCache?: boolean;
   signal?: AbortSignal;
   maxTokens?: number;
 }

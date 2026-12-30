@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   AttestationError,
   ConfigurationError,
@@ -434,6 +435,7 @@ export class TinfoilEhbpTransport {
   private readonly now: () => Date;
   private readonly pins?: TinfoilVerificationPins;
   private readonly onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
+  #sessionCacheSecret: string;
   private closed = false;
 
   private constructor(
@@ -449,6 +451,7 @@ export class TinfoilEhbpTransport {
       useDefaultRouterHostMatcher: boolean;
       allowLoopbackProxyForTests: boolean;
       resolveToken: () => Promise<string>;
+      sessionCacheSecret: string;
       now: () => Date;
       pins?: TinfoilVerificationPins;
       onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
@@ -465,6 +468,7 @@ export class TinfoilEhbpTransport {
     this.useDefaultRouterHostMatcher = config.useDefaultRouterHostMatcher;
     this.allowLoopbackProxyForTests = config.allowLoopbackProxyForTests;
     this.resolveToken = config.resolveToken;
+    this.#sessionCacheSecret = config.sessionCacheSecret;
     this.now = config.now;
     this.pins = config.pins;
     this.onTelemetry = config.onTelemetry;
@@ -511,6 +515,7 @@ export class TinfoilEhbpTransport {
       if (prepared.mode === 'router-ehbp') {
         activeClient = await RouterHTTPClient.create({
           transport: { kind: 'ehbp', proxyURL: prepared.proxyHref, fetch: guardedFetch },
+          userCacheSecret: prepared.sessionCacheSecret,
           policy: options.policy,
           verificationCheck,
           onVerificationAttempt: options.onVerificationAttempt,
@@ -546,9 +551,12 @@ export class TinfoilEhbpTransport {
             throw new TinfoilEhbpError('TINFOIL_MODEL_NOT_ALLOWED', 500, false);
           }
         }
+        // Pass the per-transport secret so GatewayHTTPClient never falls back to a process-global
+        // secret; `OUTBOUND_PROXY_ALLOWED_HEADER_SET` continues to strip `X-Tinfoil-Cache-Prefix`.
         const gwClient = await GatewayHTTPClient.create({
           url: prepared.proxyHref,
           modelPins: options.modelPins,
+          userCacheSecret: prepared.sessionCacheSecret,
           policy: options.policy,
           verificationCheck,
           onVerificationAttempt: options.onVerificationAttempt,
@@ -673,19 +681,27 @@ export class TinfoilEhbpTransport {
   async postJson(
     path: ApprovedBlindProxyPath,
     body: Record<string, unknown>,
-    options: { signal?: AbortSignal; accept?: string } = {},
+    options: { signal?: AbortSignal; accept?: string; isolateCache?: boolean } = {},
   ): Promise<Response> {
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     await this.ensureVerified(options.signal);
-    const sanitized = sanitizeEhbpJsonBody(path, body, {
-      allowedModels: this.allowedModels,
-      injectPerRequestCacheSecret: path === '/v1/chat/completions',
-    });
-    if (sanitized.rejectedReason === 'model-not-allowed') {
-      throw new TinfoilEhbpError('TINFOIL_MODEL_NOT_ALLOWED', 400, false);
-    }
-    if (sanitized.rejectedReason === 'hosted-tool-forbidden') {
-      throw new TinfoilEhbpError('TINFOIL_HOSTED_TOOL_FORBIDDEN', 400, false);
+    if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
+    let serializedBody: string;
+    try {
+      const sanitized = sanitizeEhbpJsonBody(path, body, {
+        allowedModels: this.allowedModels,
+        userCacheSecret: options.isolateCache ? undefined : this.#sessionCacheSecret,
+      });
+      if (sanitized.rejectedReason === 'model-not-allowed') {
+        throw new TinfoilEhbpError('TINFOIL_MODEL_NOT_ALLOWED', 400, false);
+      }
+      if (sanitized.rejectedReason === 'hosted-tool-forbidden') {
+        throw new TinfoilEhbpError('TINFOIL_HOSTED_TOOL_FORBIDDEN', 400, false);
+      }
+      serializedBody = JSON.stringify(sanitized.body);
+    } catch (error) {
+      if (error instanceof TinfoilEhbpError) throw error;
+      throw redactTinfoilError(error, options.signal);
     }
     const url = new URL(path.replace(/^\//, ''), this.proxyHref);
     const headers = new Headers({
@@ -696,7 +712,7 @@ export class TinfoilEhbpTransport {
       const response = await this.client.fetch(url.href, {
         method: 'POST',
         headers,
-        body: JSON.stringify(sanitized.body),
+        body: serializedBody,
         redirect: 'manual',
         signal: options.signal,
       });
@@ -723,6 +739,7 @@ export class TinfoilEhbpTransport {
       throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 400, false);
     }
     await this.ensureVerified(options.signal);
+    if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     const url = new URL(path.replace(/^\//, ''), this.proxyHref);
     try {
       const response = await this.client.fetch(url.href, {
@@ -745,6 +762,7 @@ export class TinfoilEhbpTransport {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.#sessionCacheSecret = '';
     await this.client.close();
   }
 }
@@ -800,6 +818,7 @@ function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
     throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 400, false);
   }
   const now = options.now ?? (() => new Date());
+  const sessionCacheSecret = randomBytes(32).toString('hex');
   const trustDisclosure = buildTrustDisclosure(mode);
   return {
     mode,
@@ -813,6 +832,7 @@ function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
     allowLoopbackProxyForTests,
     resolveToken,
     sessionId,
+    sessionCacheSecret,
     now,
   };
 }

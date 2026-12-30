@@ -6,6 +6,7 @@ export interface TraceUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedPromptTokens?: number;
   cost?: number;
 }
 

@@ -266,6 +266,7 @@ async function generateAppCodeAttempt(
         repairSource: ctx.state.repairSource,
         ...(errors ? { repairDiagnostics: errors } : {}),
       }),
+      ...(ctx.context.lease.job.origin?.channel === 'mcp' ? { isolateCache: true } : {}),
       signal: ctx.context.signal,
       maxTokens,
     });

@@ -98,7 +98,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
       : this.staticProtectedValues;
     return containsProtectedSecret(value, activeSecrets);
   }
-  private session(signal?: AbortSignal) {
+  private session(signal?: AbortSignal, isolateCache?: boolean) {
     const audit: Audit = { version: SAFETY_POLICY_VERSION, model: '', decisions: [], usage: zeroUsage() };
     let unavailable: unknown;
     const check = async (stage: Stage, content: unknown, intent?: string, checkSignal?: AbortSignal) => {
@@ -110,7 +110,13 @@ export class GuardedInferenceProvider implements InferenceProvider {
         return false;
       }
       try {
-        const verdict = await this.classifier.check({ stage, content, intent, signal: effectiveSignal });
+        const verdict = await this.classifier.check({
+          stage,
+          content,
+          intent,
+          signal: effectiveSignal,
+          ...(isolateCache ? { isolateCache: true } : {}),
+        });
         audit.version = verdict.version;
         audit.model = verdict.model;
         audit.usage = addUsage(audit.usage, verdict.usage);
@@ -178,7 +184,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
       .slice(0, 12)
       .map(projectMemoryContext);
     let attachments = projectAttachmentContexts(input.attachments);
-    const state = this.session(input.signal);
+    const state = this.session(input.signal, input.isolateCache);
     const emit = input.onEvent ?? (() => {});
     const progress = (stage: Stage, status: 'running' | 'completed' | 'blocked', message: string) =>
       emit({ type: 'policy', stage, status, message });
@@ -459,7 +465,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
   async generate(input: GenerationRequest): Promise<GenerationResult> {
     // Used for memory extraction: source data and resulting memories both pass
     // the guard; trusted application instructions are never supplied by a client.
-    const state = this.session(input.signal);
+    const state = this.session(input.signal, input.isolateCache);
     let generated: GenerationResult | undefined;
     try {
       if (!(await state.check('context', input.prompt))) {

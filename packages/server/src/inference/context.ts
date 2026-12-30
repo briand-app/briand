@@ -200,13 +200,24 @@ export function buildInitialMessages(input: InferenceRequest, fullSystemPrompt: 
     history.unshift({ role: message.role, content: message.content });
     characters += message.content.length;
   }
+  const hasTrailingUser = history.length > 0 && history[history.length - 1]!.role === 'user';
+  const priorHistory = hasTrailingUser ? history.slice(0, -1) : history;
+  const latestUser = hasTrailingUser ? [history[history.length - 1]!] : [];
+  const clockMessages: ProviderMessage[] =
+    !input.systemPrompt && input.execution !== 'app-planning'
+      ? [{ role: 'user', content: `[Current server UTC time: ${new Date().toISOString().slice(0, 16)}Z]` }]
+      : [];
+  // Keep `fullSystemPrompt` and `priorHistory` as a stable prefix across turns; place per-turn
+  // volatile context (drafts, recalled memories, attachments, clock) right before the latest user message.
   return [
     { role: 'system', content: fullSystemPrompt },
     ...recordMessages,
     ...resumeMessages,
+    ...priorHistory,
     ...draftMessages,
     ...memoryMessages,
     ...attachmentMessages,
-    ...history,
+    ...clockMessages,
+    ...latestUser,
   ];
 }

@@ -665,6 +665,7 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
             }),
             messages: attemptState.messages!,
             tools: buildPlanningTools(ctx, planningModules),
+            ...(ctx.context.lease.job.origin?.channel === 'mcp' ? { isolateCache: true } : {}),
             signal: ctx.context.signal,
           });
       const rawDescription = approvedPlan ?? parseGeneratedJson(attemptState.response!.content);
