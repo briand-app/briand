@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clearAllOwnerDrafts } from '../chat/draft-storage';
 import { type ChatAttachmentsBridge, useChatAttachments } from '../chat/useChatAttachments';
 import { type ChatTurnBridge, useChatTurn } from '../chat/useChatTurn';
+import {
+  captureExternalOAuthConsentLaunch,
+  clearPendingConfidentialOAuthConsent,
+  hasOAuthConsentLocationParams,
+  parseConfidentialOAuthConsentParams,
+  type PendingConfidentialOAuthConsent,
+} from '../confidential/oauth-consent-state';
 import {
   consumeLaunchShortcut,
   normalizeLaunchUrl,
@@ -17,13 +24,26 @@ import { useWorkspaceSession, type WorkspaceSessionBridge } from './useWorkspace
 
 /** Composes the 7 workspace/chat/voice hooks and connects their cross-slice event bridges. */
 export function useWorkspaceApp() {
+  const [pendingOAuthConsent, setPendingOAuthConsent] = useState<PendingConfidentialOAuthConsent | null>(() =>
+    parseConfidentialOAuthConsentParams(),
+  );
+  const dismissOAuthConsent = useCallback(() => {
+    clearPendingConfidentialOAuthConsent();
+    setPendingOAuthConsent(null);
+  }, []);
   const invite = useOnboardingInvite();
   const dataBridgeRef = useRef<WorkspaceDataBridge | null>(null);
   const data = useWorkspaceData(dataBridgeRef);
   const navBridgeRef = useRef<WorkspaceNavigationBridge | null>(null);
   const nav = useWorkspaceNavigation({ jobs: data.backgroundWork.jobs, bridgeRef: navBridgeRef });
   const sessionBridgeRef = useRef<WorkspaceSessionBridge | null>(null);
-  const session = useWorkspaceSession({ invite, data, nav, bridgeRef: sessionBridgeRef });
+  const session = useWorkspaceSession({
+    invite,
+    data,
+    nav,
+    bridgeRef: sessionBridgeRef,
+    hasPendingOAuthConsent: Boolean(pendingOAuthConsent),
+  });
   const attachmentsBridgeRef = useRef<ChatAttachmentsBridge | null>(null);
   const attachments = useChatAttachments({ session, onRefreshData: data.refreshData, bridgeRef: attachmentsBridgeRef });
   const chatBridgeRef = useRef<ChatTurnBridge | null>(null);
@@ -55,7 +75,10 @@ export function useWorkspaceApp() {
     },
     onOwnerChange: previousOwner => {
       const hadPrevious = Boolean(previousOwner);
-      if (previousOwner) clearAllOwnerDrafts(previousOwner);
+      if (previousOwner) {
+        clearAllOwnerDrafts(previousOwner);
+        dismissOAuthConsent();
+      }
       chat.resetForOwnerSwitch(hadPrevious);
       voice.resetVoice();
       data.resetForOwnerSwitch(hadPrevious);
@@ -67,6 +90,7 @@ export function useWorkspaceApp() {
       data.bumpDataGeneration();
     },
     onDisconnectCleanup: () => {
+      dismissOAuthConsent();
       data.resetForOwnerSwitch(true);
       nav.clearOnDisconnect();
       chat.clearOnDisconnect();
@@ -129,6 +153,23 @@ export function useWorkspaceApp() {
     };
 
     const applyExternalTargetUrl = (target: URL, fromLaunchQueue: boolean) => {
+      if (
+        captureExternalOAuthConsentLaunch(target, {
+          currentLocation: window.location,
+          replaceHistory: cleanUrl => {
+            if (hasOAuthConsentLocationParams(window.location)) {
+              window.history.replaceState(null, '', cleanUrl);
+            }
+          },
+          onCaptured: captured =>
+            setPendingOAuthConsent(prev =>
+              prev && prev.txId === captured.txId && prev.consentToken === captured.consentToken ? prev : captured,
+            ),
+        })
+      ) {
+        skippedInitialLaunch = true;
+        return;
+      }
       const currentRelative = window.location.pathname + window.location.search + window.location.hash;
       const resolved = resolveExternalLaunchAction(target, {
         fromLaunchQueue,
@@ -242,7 +283,17 @@ export function useWorkspaceApp() {
     attachments.enablingAttachments ||
     !!attachments.removingAttachment;
 
-  return { invite, data, nav, session, attachments, chat, voice, updateBlocked };
+  return {
+    invite,
+    data,
+    nav,
+    session,
+    attachments,
+    chat,
+    voice,
+    updateBlocked,
+    oauthConsent: { pending: pendingOAuthConsent, dismiss: dismissOAuthConsent },
+  };
 }
 
 export type WorkspaceAppState = ReturnType<typeof useWorkspaceApp>;

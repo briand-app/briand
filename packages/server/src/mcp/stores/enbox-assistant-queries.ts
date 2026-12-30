@@ -1,7 +1,6 @@
 import type { Enbox } from '@enbox/api';
 import { DateSort } from '@enbox/dwn-sdk-js';
-import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
-import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   isPlaceholderDisplayName,
   normalizeSafeHttpUrl,
@@ -10,8 +9,6 @@ import {
 } from '@briand/shared/profile-identity';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
-import { iterateRecordPage } from '@briand/shared/typed-module';
-import { suppressedDigestsFromPurgeRows } from '../../memory.js';
 import {
   MemoryMcpError,
   type McpSearchCoverage,
@@ -81,7 +78,7 @@ function cleanProfileString(raw: unknown, maxLen: number): string | undefined {
   return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen).trimEnd();
 }
 
-function projectConnectedProfile(
+export function projectConnectedProfile(
   ownerDid: string,
   profileData: unknown,
   linkRows: ReadonlyArray<{ data: unknown; contextId?: string }>,
@@ -171,44 +168,6 @@ export async function queryProfileFromEnbox(enbox: Enbox): Promise<McpConnectedP
   });
 }
 
-export async function queryMemoriesWithCoverageFromEnbox(
-  enbox: Enbox,
-): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
-  const collected: MemoryRecord[] = [];
-  const page = await enbox
-    .using(BriandProtocol)
-    .records.query('memory', { from: enbox.connectedDid, pagination: { limit: 100 } });
-  let complete = true;
-  for await (const record of iterateRecordPage(page)) {
-    if (collected.length >= 1000) {
-      complete = false;
-      break;
-    }
-    const val = (await record.value()) as Omit<MemoryRecord, 'id'>;
-    collected.push(normalizeMemoryRecord({ ...val, id: record.id }));
-  }
-  return { memories: collected, complete };
-}
-
-export async function queryPurgedDigestsWithCoverageFromEnbox(
-  enbox: Enbox,
-): Promise<{ digests: string[]; complete: boolean }> {
-  const rows: Array<{ data: Record<string, unknown> }> = [];
-  const page = await enbox
-    .using(BriandProtocol)
-    .records.query('purge', { from: enbox.connectedDid, pagination: { limit: 100 } });
-  let complete = true;
-  for await (const record of iterateRecordPage(page)) {
-    if (rows.length >= 5000) {
-      complete = false;
-      break;
-    }
-    const tombstone = await record.value();
-    if (isRecord(tombstone)) rows.push({ data: tombstone as unknown as Record<string, unknown> });
-  }
-  return { digests: [...suppressedDigestsFromPurgeRows(rows)], complete };
-}
-
 function toRawConversationRow(
   id: string,
   data: Record<string, unknown> | undefined,
@@ -233,8 +192,10 @@ export async function querySessionsPageFromEnbox(
     state?: McpSessionsPageState;
     maxConversations?: number;
     signal?: AbortSignal;
+    protocolUri?: string;
   } = {},
 ): Promise<McpSessionsPageResult> {
+  const protocolUri = options.protocolUri ?? BRIAND_PROTOCOL_URI;
   const maxConversations = Math.max(1, Math.min(options.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
   const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
 
@@ -265,7 +226,7 @@ export async function querySessionsPageFromEnbox(
   if (options.conversationId) {
     const readRes = await enbox.dwn.records.read({
       from: enbox.connectedDid,
-      filter: { recordId: options.conversationId, module: BRIAND_PROTOCOL_URI, modulePath: 'conversation' },
+      filter: { recordId: options.conversationId, module: protocolUri, modulePath: 'conversation' },
     });
     if (readRes.status.code !== 404) {
       assertDwnReadStatus(readRes.status, 'The DWN could not confirm this conversation read.');
@@ -285,7 +246,7 @@ export async function querySessionsPageFromEnbox(
       }
       const page = await enbox.dwn.records.query({
         from: enbox.connectedDid,
-        filter: { module: BRIAND_PROTOCOL_URI, modulePath: 'conversation' },
+        filter: { module: protocolUri, modulePath: 'conversation' },
         dateSort: DateSort.CreatedDescending,
         pagination: {
           limit: Math.min(50, maxConversations - rawConvs.length),
@@ -343,7 +304,7 @@ export async function querySessionsPageFromEnbox(
       }
       const msgPage = await enbox.dwn.records.query({
         from: enbox.connectedDid,
-        filter: { module: BRIAND_PROTOCOL_URI, modulePath: 'message' },
+        filter: { module: protocolUri, modulePath: 'message' },
         dateSort: DateSort.CreatedAscending,
         pagination: { limit: 100, ...(msgCursor ? { cursor: msgCursor as any } : {}) },
       });

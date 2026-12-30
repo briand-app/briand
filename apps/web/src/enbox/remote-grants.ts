@@ -559,7 +559,7 @@ export async function mintDedicatedKeyLockerSessionForClient(
     BRIAND_PRIVATE_PROTOCOL_URI,
     stripModuleAgentGuidance(BriandPrivateProtocol.definition as unknown as Record<string, unknown>),
   );
-  for (const bundle of bundles) {
+  for (const bundle of [...baseIdentityBundles(), ...bundles]) {
     const normalized = bundle.definition.module ? normalizeModuleUri(bundle.definition.module) : undefined;
     if (normalized && !byModuleUri.has(normalized)) {
       byModuleUri.set(normalized, stripModuleAgentGuidance(bundle.definition as unknown as Record<string, unknown>));
@@ -597,7 +597,7 @@ export async function mintDedicatedKeyLockerSessionForClient(
     added: [...scopesByModule.keys()],
     reason: {
       purpose:
-        'Issue a dedicated background permission (read-only access to your collections and limited writes to Briand’s private vault) so Private Briand can run scheduled routines, Memory Dream, and push alerts while your browser is closed.',
+        'Issue a dedicated background permission (read-only access to your collections and profile plus limited writes to Briand’s private vault) so Private Briand can run scheduled routines, Memory Dream, push alerts, and connected MCP tools while your browser is closed.',
     },
   });
   if (!result || !result.delegatePortableDid || !result.delegateGrants?.length) {

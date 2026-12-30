@@ -14,6 +14,7 @@ import { InferenceError } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
 import type { BackgroundWorkspace } from './service.js';
+import { UNATTENDED_WAKE_WRITE_MESSAGE } from './sessions.js';
 import { requestedModule } from './types.js';
 
 export function registerWrappedJobHandler(
@@ -40,6 +41,9 @@ export function registerWrappedJobHandler(
       if (error instanceof JobWaitError || error instanceof JobExecutionError) throw error;
       if (error instanceof EntitlementError) throw new JobExecutionError(error.code, error.message, false);
       const code = (error as { code?: string })?.code;
+      if (code === 'UNATTENDED_WRITE_FORBIDDEN') {
+        throw new JobExecutionError('UNATTENDED_WAKE_READ_ONLY', UNATTENDED_WAKE_WRITE_MESSAGE, false);
+      }
       if (code === 'DWN_STORAGE_FULL' || code === 'DWN_PAYLOAD_TOO_LARGE') {
         throw new JobExecutionError(
           code,

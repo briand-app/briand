@@ -9,7 +9,7 @@ import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
+import { JobExecutionError, JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
 import { EntitlementError } from '../http-error.js';
 import { BackgroundJobError } from '../jobs/index.js';
 import type { BackgroundWorkspace } from './service.js';
@@ -17,6 +17,8 @@ import type { WorkspaceAccess } from './types.js';
 
 /** Wallet operations this slow are logged, so a slow spell names its cause. */
 const SLOW_DATA_MS = 2000;
+export const UNATTENDED_WAKE_WRITE_MESSAGE =
+  'This action requires your browser wallet session. Open private.briand.app to sync conversations, build apps, or approve direct writes.';
 
 export async function executeWorkspaceData(
   host: BackgroundWorkspace,
@@ -75,6 +77,10 @@ export async function executeWorkspaceData(
     );
   } catch (error) {
     if (error instanceof EntitlementError) throw error;
+    if ((error as { code?: unknown })?.code === 'UNATTENDED_WRITE_FORBIDDEN') {
+      if (context) throw new JobExecutionError('UNATTENDED_WAKE_READ_ONLY', UNATTENDED_WAKE_WRITE_MESSAGE, false);
+      throw new BackgroundJobError(UNATTENDED_WAKE_WRITE_MESSAGE, 'UNATTENDED_WAKE_READ_ONLY', 403);
+    }
     if (context && effectiveModule && [401, 403].includes((error as { status?: number }).status ?? 0)) {
       let module = effectiveModule;
       const appStorage = effectiveModule === APPS_PROTOCOL_URI && context.lease.job.kind.startsWith('apps.');
@@ -196,11 +202,11 @@ export async function authorizeWorkspaceJob(
         const readModules = modules.filter(uri => currentMap[uri] === 'read');
         const writeModules = modules.filter(uri => currentMap[uri] === 'write');
         if (readModules.length)
-          host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, readModules, 'read');
+          await host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, readModules, 'read');
         if (writeModules.length)
-          host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, writeModules, 'write');
+          await host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, writeModules, 'write');
       } else {
-        host.connectorAccess!.approveConnectorModules(
+        await host.connectorAccess!.approveConnectorModules(
           owner,
           origin.actorId,
           lineage,

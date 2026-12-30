@@ -54,7 +54,7 @@ export interface ConnectorAccess {
     generation: number,
     modules: string[],
     access: WorkspaceAccess,
-  ): void;
+  ): void | Promise<void>;
 }
 
 export interface ReviewFileAttachmentChoice {

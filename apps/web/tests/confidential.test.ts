@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -19,10 +19,12 @@ import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { createSyntheticRekorAuthority } from '@briand/shared/test-helpers/enclave-crypto-fixture';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
-import { buildConfidentialSetupBundle } from '../src/connectors/connector-helpers';
+import { buildConfidentialSetupBundle, presetKindForConnector } from '../src/connectors/connector-helpers';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import {
+  enrollKeyLocker,
   getCachedKeyLockerStatus,
+  needsKeyLockerMcpWake,
   normalizeActionStatus,
   purgeKeyLockerBundle,
   readKeyLockerWasEnrolled,
@@ -32,9 +34,21 @@ import {
   setKeyLockerOptOutSealed,
   writeKeyLockerWasEnrolled,
 } from '../src/confidential/key-locker-client';
+import {
+  captureExternalOAuthConsentLaunch,
+  clearPendingConfidentialOAuthConsent,
+  isSafeOAuthRedirectUrl,
+  parseConfidentialOAuthConsentParams,
+} from '../src/confidential/oauth-consent-state';
 import { RoutinesPanel } from '../src/inbox/RoutinesPanel';
 import { MemoryDreamingSection } from '../src/settings/MemoryDreamingSection';
-import { verifyRemoteKeyLockerDelegateGrants } from '../src/enbox/remote-grants';
+import {
+  mintDedicatedKeyLockerSessionForClient,
+  verifyRemoteKeyLockerDelegateGrants,
+} from '../src/enbox/remote-grants';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import { buildKeyLockerPermissionScopes } from '@briand/shared/key-locker-scope';
+import * as walletApprovalDialog from '../src/wallet/WalletApprovalDialog';
 import { DidJwk } from '@enbox/dids';
 import { verifyEnvelopeSenderAuth } from '../src/confidential/contracts';
 import { PausedCheckpointsBanner, describePausedCheckpoints } from '../src/confidential/PausedCheckpointsBanner';
@@ -49,9 +63,12 @@ import {
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
+  getConfidentialMcpOrigin,
+  getConfidentialMcpUrl,
   getExpectedReleaseChannel,
   isConfidentialRequestAllowed,
   setConfidentialApiOriginForTesting,
+  setConfidentialMcpOriginForTesting,
   setExpectedReleaseChannelForTesting,
   setExpectedTrustRootsSha256ForTesting,
   setImageBuildTimeForTesting,
@@ -4245,7 +4262,7 @@ describe('private static build headers & manifest', () => {
   });
 
   it('builds confidential MCP setup bundle rewriting all commands and deep-links to private-mcp.briand.app', () => {
-    const bundle = buildConfidentialSetupBundle(undefined, {
+    const bundle = buildConfidentialSetupBundle({
       mcpUrl: 'https://api.briand.app/mcp',
       claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
       codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
@@ -5018,6 +5035,588 @@ describe('private static build headers & manifest', () => {
   });
 
   afterAll(() => {
+    setConfidentialMcpOriginForTesting(undefined);
     setExpectedTrustRootsSha256ForTesting(undefined);
+  });
+});
+
+describe('confidential MCP web UI helpers, OAuth consent parsing, and Key Locker MCP enrollment', () => {
+  afterEach(() => {
+    setConfidentialMcpOriginForTesting(undefined);
+    resetKeyLockerStatusCacheForTesting();
+  });
+
+  it('derives getConfidentialMcpOrigin() and rewrites all setup bundle commands/deep-links consistently', () => {
+    expect(getConfidentialMcpOrigin()).toBe('https://private-mcp.briand.app');
+    expect(getConfidentialMcpUrl()).toBe('https://private-mcp.briand.app/mcp');
+
+    setConfidentialMcpOriginForTesting('https://custom-mcp.briand.app/');
+    expect(getConfidentialMcpOrigin()).toBe('https://custom-mcp.briand.app');
+    expect(getConfidentialMcpUrl()).toBe('https://custom-mcp.briand.app/mcp');
+
+    const bundle = buildConfidentialSetupBundle(
+      {
+        mcpUrl: 'https://api.briand.app/mcp',
+        claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
+      },
+      'https://private-mcp.briand.app/mcp',
+    );
+    expect(bundle.mcpUrl).toBe('https://private-mcp.briand.app/mcp');
+    expect(bundle.claudeCodeCommand).toBe('claude mcp add --transport http briand https://private-mcp.briand.app/mcp');
+    expect(bundle.codexCommand).toBe('codex mcp add briand --url https://private-mcp.briand.app/mcp');
+    expect(bundle.openCodeCommand).toBe('opencode mcp add briand --url https://private-mcp.briand.app/mcp');
+    expect(bundle.cursorDeepLink).not.toContain('api.briand.app');
+    expect(bundle.vscodeDeepLink).toContain(encodeURIComponent('https://private-mcp.briand.app/mcp'));
+    expect(bundle.vscodeDeepLink).not.toContain('api.briand.app');
+  });
+
+  it('parses /?oauth_tx=...#consent=..., strips fragment immediately, persists across sign-in, and validates callback redirects', () => {
+    const storeMap = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storeMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storeMap.delete(k);
+      },
+    } as unknown as Storage;
+    const replacedUrls: string[] = [];
+
+    const parsed = parseConfidentialOAuthConsentParams(
+      { pathname: '/', search: '?oauth_tx=tx_abc123&view=chat', hash: '#consent=ct1_secret_token_99' },
+      { replaceHistory: url => replacedUrls.push(url), storage: fakeStorage },
+    );
+    expect(parsed).toEqual({ txId: 'tx_abc123', consentToken: 'ct1_secret_token_99' });
+    expect(replacedUrls).toEqual(['/?view=chat']);
+
+    // Survives reload / sign-in redirect via sessionStorage without exposing URL fragment again.
+    const recovered = parseConfidentialOAuthConsentParams(
+      { pathname: '/', search: '', hash: '' },
+      { replaceHistory: url => replacedUrls.push(url), storage: fakeStorage },
+    );
+    expect(recovered).toEqual({ txId: 'tx_abc123', consentToken: 'ct1_secret_token_99' });
+
+    clearPendingConfidentialOAuthConsent(fakeStorage);
+    expect(
+      parseConfidentialOAuthConsentParams({ pathname: '/', search: '', hash: '' }, { storage: fakeStorage }),
+    ).toBeNull();
+
+    // Installed PWA focus-existing / launchQueue OAuth consent capture:
+    // scrubs #consent via replaceState, updates consent state, and never hijacks non-OAuth URLs.
+    const pwaReplaced: string[] = [];
+    const pwaCaptured: Array<{ txId: string; consentToken: string }> = [];
+    expect(
+      captureExternalOAuthConsentLaunch(
+        new URL('https://private.briand.app/?oauth_tx=tx_pwa_01&view=connections#consent=ct1_pwa_secret'),
+        {
+          replaceHistory: url => pwaReplaced.push(url),
+          onCaptured: pending => pwaCaptured.push(pending),
+          storage: fakeStorage,
+        },
+      ),
+    ).toBe(true);
+    expect(pwaCaptured).toEqual([{ txId: 'tx_pwa_01', consentToken: 'ct1_pwa_secret' }]);
+    expect(pwaReplaced).toEqual(['/?view=connections']);
+
+    // Non-OAuth external URL MUST NOT be hijacked by existing sessionStorage consent.
+    expect(
+      captureExternalOAuthConsentLaunch(new URL('https://private.briand.app/?view=activity'), {
+        replaceHistory: url => pwaReplaced.push(url),
+        onCaptured: pending => pwaCaptured.push(pending),
+        storage: fakeStorage,
+      }),
+    ).toBe(false);
+    expect(pwaCaptured).toHaveLength(1);
+    expect(pwaReplaced).toHaveLength(1);
+    clearPendingConfidentialOAuthConsent(fakeStorage);
+
+    // PWA focus-existing MUST NOT overwrite active route URLs (/connections, /chat/<id>) when
+    // window.location itself has no oauth_tx/consent parameters, while still scrubbing when present.
+    const focusReplaced: string[] = [];
+    const focusCaptured: Array<{ txId: string; consentToken: string }> = [];
+    expect(
+      captureExternalOAuthConsentLaunch(
+        new URL('https://private.briand.app/?oauth_tx=tx_focus_1#consent=ct1_focus_1'),
+        {
+          currentLocation: { pathname: '/connections', search: '', hash: '' },
+          replaceHistory: url => focusReplaced.push(url),
+          onCaptured: pending => focusCaptured.push(pending),
+          storage: fakeStorage,
+        },
+      ),
+    ).toBe(true);
+    expect(focusCaptured).toEqual([{ txId: 'tx_focus_1', consentToken: 'ct1_focus_1' }]);
+    expect(focusReplaced).toEqual([]);
+
+    expect(
+      captureExternalOAuthConsentLaunch(
+        new URL('https://private.briand.app/?oauth_tx=tx_focus_2#consent=ct1_focus_2'),
+        {
+          currentLocation: { pathname: '/chat/conv-42', search: '?draft=1', hash: '' },
+          replaceHistory: url => focusReplaced.push(url),
+          onCaptured: pending => focusCaptured.push(pending),
+          storage: fakeStorage,
+        },
+      ),
+    ).toBe(true);
+    expect(focusCaptured).toHaveLength(2);
+    expect(focusReplaced).toEqual([]);
+
+    expect(
+      captureExternalOAuthConsentLaunch(
+        new URL('https://private.briand.app/?oauth_tx=tx_focus_3#consent=ct1_focus_3'),
+        {
+          currentLocation: {
+            pathname: '/chat/conv-42',
+            search: '?oauth_tx=tx_focus_3&tab=1',
+            hash: '#consent=ct1_focus_3',
+          },
+          replaceHistory: url => focusReplaced.push(url),
+          onCaptured: pending => focusCaptured.push(pending),
+          storage: fakeStorage,
+        },
+      ),
+    ).toBe(true);
+    expect(focusReplaced).toEqual(['/chat/conv-42?tab=1']);
+    clearPendingConfidentialOAuthConsent(fakeStorage);
+
+    // Safe OAuth redirect URL checks (including exact loopback port enforcement!)
+    expect(isSafeOAuthRedirectUrl('https://claude.ai/cb?code=mc1_1&state=ok', 'https://claude.ai/cb')).toBe(true);
+    expect(isSafeOAuthRedirectUrl('http://127.0.0.1:4321/cb?code=mc1_1', 'http://127.0.0.1:4321/cb')).toBe(true);
+    expect(isSafeOAuthRedirectUrl('http://127.0.0.1:51234/cb?code=mc1_1', 'http://127.0.0.1:4321/cb')).toBe(false);
+    expect(isSafeOAuthRedirectUrl('http://localhost:9999/cb?code=mc1_1', 'http://localhost:4321/cb')).toBe(false);
+    expect(isSafeOAuthRedirectUrl('cursor://callback?code=mc1_1', 'cursor://callback')).toBe(true);
+    expect(isSafeOAuthRedirectUrl('https://evil.example/cb?code=mc1_1', 'https://claude.ai/cb')).toBe(false);
+    expect(isSafeOAuthRedirectUrl('javascript:alert(1)', 'https://claude.ai/cb')).toBe(false);
+    expect(isSafeOAuthRedirectUrl('https://claude.ai/cb?code=mc1_1#frag', 'https://claude.ai/cb')).toBe(false);
+
+    // Shared needsKeyLockerMcpWake gating (no false positives when disabled or still loading)
+    expect(needsKeyLockerMcpWake({ keyLockerEnabled: false, optOut: false, status: null })).toBe(false);
+    expect(needsKeyLockerMcpWake({ keyLockerEnabled: true, optOut: false, status: null })).toBe(false);
+    expect(
+      needsKeyLockerMcpWake({
+        keyLockerEnabled: true,
+        optOut: false,
+        status: { available: false, enrolled: false, zeroStorageOptOut: false },
+      }),
+    ).toBe(false);
+    expect(needsKeyLockerMcpWake({ keyLockerEnabled: true, optOut: true, status: null })).toBe(true);
+    expect(
+      needsKeyLockerMcpWake({
+        keyLockerEnabled: true,
+        optOut: false,
+        status: { available: true, enrolled: false, zeroStorageOptOut: false },
+      }),
+    ).toBe(true);
+    expect(
+      needsKeyLockerMcpWake({
+        keyLockerEnabled: true,
+        optOut: false,
+        status: {
+          available: true,
+          enrolled: true,
+          zeroStorageOptOut: false,
+          permittedWakeReasons: ['routine', 'push'],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      needsKeyLockerMcpWake({
+        keyLockerEnabled: true,
+        optOut: false,
+        status: {
+          available: true,
+          enrolled: true,
+          zeroStorageOptOut: false,
+          permittedWakeReasons: ['routine', 'memory.dream', 'push', 'mcp'],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it('includes mcp in enrollKeyLocker default permittedWakeReasons and includes read-only PROFILE_PROTOCOL_URI in mintDedicatedKeyLockerSessionForClient', async () => {
+    const ownerDid = 'did:dht:alice-kl-mcp-enroll';
+    const interactiveDelegateDid = 'did:jwk:interactive-alice';
+    const dedicatedDid = await DidJwk.create();
+    const dedicatedPortable = await dedicatedDid.export();
+
+    const capturedPermissionModules: string[] = [];
+    const approvalSpy = spyOn(walletApprovalDialog, 'requestWalletApproval').mockImplementation(async req => {
+      for (const item of req.permissionRequests) {
+        const modUri = String((item.moduleDefinition as { module?: string }).module ?? '');
+        capturedPermissionModules.push(modUri);
+      }
+      const grants = buildKeyLockerPermissionScopes(capturedPermissionModules).map((scope, i) => ({
+        recordId: `kl-grant-${i}`,
+        encodedData: Buffer.from(
+          JSON.stringify({
+            dateExpires: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+            scope,
+          }),
+          'utf8',
+        ).toString('base64url'),
+      }));
+      return {
+        connectedDid: ownerDid,
+        delegatePortableDid: dedicatedPortable,
+        delegateGrants: grants,
+        sessionRevocations: [],
+      } as any;
+    });
+
+    const fakeEnbox = {
+      connectedDid: ownerDid,
+      delegateDid: interactiveDelegateDid,
+      agent: {
+        dwn: { getRemoteDwnEndpointUrls: async () => ['https://dwn.example'] },
+        rpc: {
+          sendDwnRequest: async () => ({
+            status: { code: 200 },
+            entries: buildKeyLockerPermissionScopes([BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI]).map(
+              (scope, i) => ({
+                recordId: `remote-grant-${i}`,
+                encodedData: Buffer.from(
+                  JSON.stringify({
+                    dateExpires: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+                    scope,
+                  }),
+                  'utf8',
+                ).toString('base64url'),
+              }),
+            ),
+          }),
+        },
+      },
+    } as any;
+
+    const fakeClient = {
+      enbox: fakeEnbox,
+      snapshot: { did: ownerDid, phase: 'connected' },
+      access: async () => fakeEnbox,
+      approvedBundles: async () => [],
+    } as any;
+
+    const prevLocation = (globalThis as { location?: Location }).location;
+    (globalThis as { location?: Location }).location = new URL('https://private.briand.app/') as unknown as Location;
+    try {
+      const minted = await mintDedicatedKeyLockerSessionForClient(fakeClient, ownerDid);
+      expect(capturedPermissionModules).toContain(BRIAND_PRIVATE_PROTOCOL_URI);
+      expect(capturedPermissionModules).toContain(PROFILE_PROTOCOL_URI);
+      expect(minted.allowedProtocols).toContain(PROFILE_PROTOCOL_URI);
+    } finally {
+      if (prevLocation === undefined) delete (globalThis as { location?: Location }).location;
+      else (globalThis as { location?: Location }).location = prevLocation;
+      approvalSpy.mockRestore();
+    }
+
+    // Verify enrollKeyLocker defaults permittedWakeReasons to include 'mcp'!
+    const klKp = await generateX25519RawKeyPair();
+    const { manifest, pinnedKeys } = await makeSignedManifest({ role: 'key-locker' });
+    setPinnedManifestKeysForTesting(pinnedKeys);
+    setExpectedTrustRootsSha256ForTesting(manifest.payload.trustRootsSha256);
+    const prevKey = await generateWorkspaceUserKey();
+    setCachedWorkspaceUserKeyForTesting(ownerDid, prevKey.record);
+    const klSessionId = 'kl-sess-mcp-reason';
+    let lastChallengeB = '';
+    let lastPkB = '';
+    let unsealedPayload: Record<string, unknown> | undefined;
+
+    const rekor = await getTestRekorAuthority();
+    const mrOwnerExpected = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const agedPair1 = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const agedPair2 = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const jwk1 = (await crypto.subtle.exportKey('jwk', agedPair1.publicKey)) as {
+      kty: 'OKP';
+      crv: 'Ed25519';
+      x: string;
+    };
+    const jwk2 = (await crypto.subtle.exportKey('jwk', agedPair2.publicKey)) as {
+      kty: 'OKP';
+      crv: 'Ed25519';
+      x: string;
+    };
+    const liveNowSec = Math.floor(Date.now() / 1000);
+    const agedPayload: ReleaseManifestPayload = {
+      ...manifest.payload,
+      expiresAtSeconds: liveNowSec + 86_400,
+      measurements: {
+        ...manifest.payload.measurements,
+        expectedCmdline: `console=ttyS0 root=/dev/dm-0 ro roothash=${'dd'.repeat(32)} briand.role=key-locker`,
+        allowedMrOwners: [mrOwnerExpected],
+      },
+    };
+    const agedProof = await rekor.makeProof(agedPayload, liveNowSec - 49 * 3600);
+    const signedAgedKlManifest = await cosignReleaseManifest(
+      agedPayload,
+      [
+        { keyId: 'kl-c1', privateKey: agedPair1.privateKey },
+        { keyId: 'kl-c2', privateKey: agedPair2.privateKey },
+      ],
+      { transparencyProof: agedProof },
+    );
+    setPinnedManifestKeysForTesting([
+      { keyId: 'kl-c1', publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk1.x } },
+      { keyId: 'kl-c2', publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk2.x } },
+    ]);
+    setTdxVerifierBackendForTesting({
+      verify() {
+        return {
+          ok: true,
+          tcbStatus: 'UpToDate',
+          advisoryIds: [],
+          mrTd: agedPayload.measurements.mrTd,
+          mrOwner: mrOwnerExpected,
+          rtMrs: {
+            rtMr0: agedPayload.measurements.rtMr0!,
+            rtMr1: agedPayload.measurements.rtMr1!,
+            rtMr2: agedPayload.measurements.rtMr2!,
+            rtMr3: agedPayload.measurements.rtMr3!,
+          },
+          quoteVersion: 4,
+          ccelVerified: true,
+        };
+      },
+    });
+
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    const sessIdSpy = spyOn(confidentialTransport, 'getActiveSessionId').mockReturnValue('sess-enroll-mcp');
+    const accessSpy = spyOn(browserData, 'access').mockResolvedValue(fakeEnbox);
+    const mintSpy = spyOn(browserData, 'mintDedicatedKeyLockerSession').mockResolvedValue({
+      ownerDid,
+      interactiveDelegateDid,
+      delegatedDwnSession: {
+        delegatePortableDid: dedicatedPortable,
+        delegateGrants: [],
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
+      },
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
+      expiresAt: Date.now() + 86_400_000,
+    });
+    const fetchSpy = spyOn(confidentialTransport, 'encryptedFetch').mockImplementation(async (path, init) => {
+      if (path === '/confidential/key-locker/status') {
+        return Response.json({ available: true, enrolled: false, zeroStorageOptOut: false, nextGrantGeneration: 1 });
+      }
+      if (path === '/confidential/key-locker/attestation') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { challengeB: string; pkB: string };
+        lastChallengeB = body.challengeB;
+        lastPkB = body.pkB;
+        const evidence: AttestationEvidenceBundle = {
+          schemaVersion: 1,
+          quote: toBase64Url(new Uint8Array(64).fill(7)),
+          ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+          collateral: dummyCollateral,
+          guestTimeSeconds: Math.floor(Date.now() / 1000),
+          gcpPzid: { projectNumber: TEST_PROJECT_NUMBER, zone: TEST_ZONE, instanceId: TEST_INSTANCE_ID },
+          pkW: klKp.publicKeyBase64Url,
+          sessionId: klSessionId,
+          role: 'key-locker',
+          manifest: signedAgedKlManifest,
+          source: 'configfs-tsm',
+        };
+        return Response.json({
+          sessionId: klSessionId,
+          challengeB: body.challengeB,
+          pkKL: klKp.publicKeyBase64Url,
+          evidence,
+        });
+      }
+      if (path === '/confidential/key-locker/action') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { sealedAction: any };
+        const quoteHash = await sha256Hex(new Uint8Array(64).fill(7));
+        const binding: ConfidentialChannelBinding = {
+          version: CONFIDENTIAL_CHANNEL_VERSION,
+          sessionId: klSessionId,
+          quoteHash,
+          challengeB: lastChallengeB,
+          pkB: lastPkB,
+          pkW: klKp.publicKeyBase64Url,
+          role: 'browser',
+          peerRole: 'key-locker',
+        };
+        unsealedPayload = await unsealWorkerCredentials<Record<string, unknown>>(
+          body.sealedAction,
+          klKp.privateKey,
+          binding,
+        );
+        return Response.json({
+          stored: true,
+          status: {
+            enrolled: true,
+            zeroStorageOptOut: false,
+            grantGeneration: 1,
+            permittedWakeReasons: ['routine', 'memory.dream', 'push', 'mcp'],
+          },
+        });
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    });
+
+    try {
+      await enrollKeyLocker(ownerDid);
+      expect(unsealedPayload?.action).toBe('put_bundle');
+      const bundle = unsealedPayload?.bundle as { permittedWakeReasons?: string[] };
+      expect(bundle.permittedWakeReasons).toEqual(['routine', 'memory.dream', 'push', 'mcp']);
+    } finally {
+      fetchSpy.mockRestore();
+      mintSpy.mockRestore();
+      accessSpy.mockRestore();
+      sessIdSpy.mockRestore();
+      openSpy.mockRestore();
+      clearCachedWorkspaceUserKey(ownerDid);
+      setTdxVerifierBackendForTesting(undefined);
+      setPinnedManifestKeysForTesting(undefined);
+      setExpectedTrustRootsSha256ForTesting(undefined);
+      setPinnedRekorLogsForTesting(undefined);
+      setPinnedRekorLoggingKeysForTesting(undefined);
+    }
+  });
+
+  it('gates ConnectorPanel setup links and wake claims on mcpReady while keeping existing connector revocation available', async () => {
+    // Bun's test runner intermittently drops default exports on Vite `.svg` asset imports in ToolIcon.tsx.
+    mock.module('../src/connectors/ToolIcon', () => ({ ToolIcon: () => null }));
+    const [{ ConnectorPanel }, { ConnectorCard }] = await Promise.all([
+      import('../src/connectors/ConnectorPanel'),
+      import('../src/connectors/ConnectorCard'),
+    ]);
+    const ownerDid = 'did:dht:alice-mcp-ready-ui';
+    resetKeyLockerStatusCacheForTesting();
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    const fetchSpy = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(
+      Response.json({ available: true, enrolled: false, zeroStorageOptOut: false, nextGrantGeneration: 1 }),
+    );
+    try {
+      await refreshKeyLockerStatus(ownerDid);
+      const baseProps = {
+        ownerDid,
+        connected: true,
+        memories: [],
+        keyLockerReady: true,
+        onConnect: () => {},
+        onConfirmMemory: () => {},
+        onDismissMemory: () => {},
+      };
+
+      const loadingStatusHtml = renderToStaticMarkup(
+        createElement(ConnectorPanel, { ...baseProps, mcpReady: undefined }),
+      );
+      expect(loadingStatusHtml).not.toContain('mcp-unavailable-notice');
+      expect(loadingStatusHtml).not.toContain('quick-connect-claude');
+      expect(loadingStatusHtml).not.toContain('public-oauth-setup-bar');
+      expect(loadingStatusHtml).not.toContain('confidential-mcp-wake-notice');
+
+      const unavailableHtml = renderToStaticMarkup(createElement(ConnectorPanel, { ...baseProps, mcpReady: false }));
+      expect(unavailableHtml).toContain('mcp-unavailable-notice');
+      expect(unavailableHtml).not.toContain('quick-connect-claude');
+      expect(unavailableHtml).not.toContain('public-oauth-setup-bar');
+      expect(unavailableHtml).not.toContain('confidential-mcp-wake-notice');
+
+      const readyHtml = renderToStaticMarkup(createElement(ConnectorPanel, { ...baseProps, mcpReady: true }));
+      expect(readyHtml).not.toContain('mcp-unavailable-notice');
+      expect(readyHtml).toContain('quick-connect-claude');
+      expect(readyHtml).toContain('public-oauth-setup-bar');
+      expect(readyHtml).toContain('confidential-mcp-wake-notice');
+
+      const cardProps = {
+        conn: {
+          entryId: 'conn-1',
+          ownerDid,
+          clientId: 'dcr1_claude',
+          displayName: 'Claude',
+          spiffeId: 'spiffe://briand.app/connector/claude',
+          grantGeneration: 1,
+          allowedMemoryScopes: ['fact' as const],
+          allowedProtocols: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        isRevoking: false,
+        revokingModuleKey: null,
+        isGranting: false,
+        isGrantBusy: false,
+        isCopied: false,
+        onStartGrant: () => {},
+        onCancelGrant: () => {},
+        onGrantModule: () => {},
+        onRevokeModule: () => {},
+        onRevoke: () => {},
+      };
+      const cardNoSetupHtml = renderToStaticMarkup(createElement(ConnectorCard, cardProps));
+      expect(cardNoSetupHtml).not.toContain('Setup link');
+      expect(cardNoSetupHtml).toContain('Revoke access');
+      const cardWithSetupHtml = renderToStaticMarkup(
+        createElement(ConnectorCard, { ...cardProps, onOpenSetup: () => {} }),
+      );
+      expect(cardWithSetupHtml).toContain('Setup link');
+      expect(cardWithSetupHtml).toContain('Revoke access');
+
+      // CIMD connector matching by verifiedOrigin shows as "Connected" on Quick-Connect preset cards and resolves webSettingsUrl.
+      const [{ ConnectorQuickConnect }, { ConnectorSetupCard }] = await Promise.all([
+        import('../src/connectors/ConnectorQuickConnect'),
+        import('../src/connectors/ConnectorSetupCard'),
+      ]);
+      const cimdClaude = {
+        entryId: 'conn-cimd-claude',
+        ownerDid,
+        clientId: 'https://claude.ai/oauth/client.json',
+        displayName: 'Claude',
+        verifiedOrigin: 'https://claude.ai',
+        spiffeId: 'spiffe://briand.app/connector/cimd-claude',
+        grantGeneration: 1,
+        allowedMemoryScopes: ['fact' as const],
+        allowedProtocols: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      const spoofClaude = {
+        ...cimdClaude,
+        entryId: 'conn-spoof-claude',
+        clientId: 'dcr1_spoof_claude',
+        verifiedOrigin: undefined,
+      };
+      expect(presetKindForConnector(cimdClaude)).toBe('claude');
+      expect(presetKindForConnector(spoofClaude)).toBeUndefined();
+      expect(
+        presetKindForConnector({ clientId: 'https://vscode.dev/client.json', verifiedOrigin: 'https://vscode.dev' }),
+      ).toBe('cursor');
+
+      const publicSetup = buildConfidentialSetupBundle(undefined, 'https://private-mcp.briand.app/mcp');
+      const quickHtml = renderToStaticMarkup(
+        createElement(ConnectorQuickConnect, {
+          publicSetup,
+          activeConnectors: [cimdClaude],
+          copiedKey: null,
+          onCopy: () => {},
+          onOpenConnectionSetup: () => {},
+        }),
+      );
+      const claudeCardIdx = quickHtml.indexOf('quick-connect-claude');
+      const chatGptCardIdx = quickHtml.indexOf('quick-connect-chatgpt');
+      expect(claudeCardIdx).toBeGreaterThan(-1);
+      expect(chatGptCardIdx).toBeGreaterThan(claudeCardIdx);
+      expect(quickHtml.slice(claudeCardIdx, chatGptCardIdx)).toContain('Connected');
+      expect(quickHtml.slice(chatGptCardIdx)).toContain('Connect ChatGPT');
+
+      const setupCardHtml = renderToStaticMarkup(
+        createElement(ConnectorSetupCard, {
+          connector: cimdClaude,
+          connection: publicSetup,
+          setupCopied: false,
+          copiedKey: null,
+          onCopy: () => {},
+          onDismiss: () => {},
+        }),
+      );
+      expect(setupCardHtml).toContain('https://claude.ai/settings/connectors');
+      expect(setupCardHtml).toContain('Open Claude');
+    } finally {
+      fetchSpy.mockRestore();
+      openSpy.mockRestore();
+      resetKeyLockerStatusCacheForTesting();
+    }
   });
 });

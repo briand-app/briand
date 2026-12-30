@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -72,10 +73,14 @@ import {
   type WorkerStatusState,
 } from './confidential-contracts.js';
 import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
-import { ConfidentialDwnStateSync } from './confidential-dwn-state.js';
+import { ConfidentialDwnStateSync, type ConfidentialStateDomain } from './confidential-dwn-state.js';
+import {
+  ConfidentialConnectorStore,
+  deriveConfidentialWorkspaceId,
+  type ConfidentialMcpTunnelListener,
+} from './confidential-mcp/index.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
-import { EntitlementError } from './http-error.js';
-import type { LedgerStateDomain } from './background-jobs.js';
+import { EntitlementError, TurnError } from './http-error.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
@@ -296,6 +301,10 @@ export interface ConfidentialWorkerRuntimeOptions {
   tabsClosedDrainMs?: number;
   /** Drain timer after unattended 24/7 wake finishes (15–30 s, default 20 s). */
   unattendedWakeDrainMs?: number;
+  /** Drain timer after unattended MCP wake or MCP traffic (default 120 s / 2 min). */
+  mcpWakeDrainMs?: number;
+  /** Optional hook invoked right after credentials activate and DWN state hydrates. */
+  onCredentialsActivated?: () => Promise<void> | void;
   /** Maximum guest uptime watchdog even if the relay disappears. */
   maxGuestLifetimeMs?: number;
   /** Continuous relay disconnect watchdog before self-poweroff. */
@@ -324,12 +333,15 @@ export interface ConfidentialWorkerRuntimeOptions {
   stateSyncHydrateRetryDelaysMs?: readonly number[];
 }
 
-const STATE_SYNC_RPC_PATH_RE =
-  /^\/(?:api\/)?background\/(routines|briefings|memory\/dream|push\/(?:preferences|config|subscribe|subscriptions|test))(?:\/|\?|$)/i;
+const DEFAULT_MCP_WAKE_DRAIN_MS = 120_000;
 
-function stateSyncDomainForRpcPath(path: string): LedgerStateDomain | undefined {
+const STATE_SYNC_RPC_PATH_RE =
+  /^\/(?:api\/)?(?:background\/(routines|briefings|memory\/dream|push\/(?:preferences|config|subscribe|subscriptions|test))|(connectors))(?:\/|\?|$)/i;
+
+function stateSyncDomainForRpcPath(path: string): ConfidentialStateDomain | undefined {
   const match = STATE_SYNC_RPC_PATH_RE.exec(path);
   if (!match) return undefined;
+  if (match[2]) return 'connectors';
   const segment = match[1]!.toLowerCase();
   if (segment === 'routines') return 'routines';
   if (segment === 'briefings') return 'briefings';
@@ -570,6 +582,7 @@ export class ConfidentialWorkerRuntime {
   private readonly openTabIdleMs: number;
   private readonly tabsClosedDrainMs: number;
   private readonly unattendedWakeDrainMs: number;
+  private readonly mcpWakeDrainMs: number;
   private readonly maxGuestLifetimeMs: number;
   private readonly leaseSafetyMarginMs: number;
   private readonly leaseRenewIntervalMs: number;
@@ -605,6 +618,9 @@ export class ConfidentialWorkerRuntime {
   private currentGrantGen = 0;
   private currentModules = new Set<string>();
   private isUnattendedWake = false;
+  private unattendedWakeReason?: WakeReason;
+  private inFlightMcpCalls = 0;
+  private servedMcpInWake = false;
   private openDevices = 0;
   private leaseId?: string;
   private leaseExpiresAtMs?: number;
@@ -627,6 +643,8 @@ export class ConfidentialWorkerRuntime {
   private workspace?: BackgroundWorkspace;
   private dwnBackend?: ConfidentialDwnBackend;
   private stateSync?: ConfidentialDwnStateSync;
+  private connectorStore?: ConfidentialConnectorStore;
+  private mcpTunnelListener?: ConfidentialMcpTunnelListener;
   private readonly publishedTerminalJobs = new Set<string>();
   private readonly forgottenJobIds = new Set<string>();
   private unsubscribeJobChanges?: () => void;
@@ -663,6 +681,7 @@ export class ConfidentialWorkerRuntime {
       UNATTENDED_WAKE_DRAIN_MIN_MS,
       UNATTENDED_WAKE_DRAIN_MAX_MS,
     );
+    this.mcpWakeDrainMs = Math.max(50, options.mcpWakeDrainMs ?? DEFAULT_MCP_WAKE_DRAIN_MS);
     this.maxGuestLifetimeMs = Math.max(500, options.maxGuestLifetimeMs ?? DEFAULT_MAX_GUEST_LIFETIME_MS);
     this.leaseSafetyMarginMs = Math.max(100, options.leaseSafetyMarginMs ?? DEFAULT_LEASE_SAFETY_MARGIN_MS);
     this.leaseRenewIntervalMs = Math.max(100, options.leaseRenewIntervalMs ?? 15_000);
@@ -681,7 +700,7 @@ export class ConfidentialWorkerRuntime {
     return this.options.leaseClient ?? this.keyLockerClient;
   }
 
-  private buildWorkerEvidence(challengeB: string, pkB: string, guestTimeSeconds = Math.floor(this.nowMs() / 1000)) {
+  buildWorkerEvidence(challengeB: string, pkB: string, guestTimeSeconds = Math.floor(this.nowMs() / 1000)) {
     if (!this.workerKeys) {
       throw new ConfidentialSecurityError('Worker keys not initialized.', 'NOT_READY', 503);
     }
@@ -843,8 +862,56 @@ export class ConfidentialWorkerRuntime {
     this.audit('worker_started');
   }
 
+  getWorkerPublicKey(): string | undefined {
+    return this.workerKeys?.publicKeyBase64Url;
+  }
+
+  getWorkerPrivateKey(): CryptoKey | undefined {
+    return this.workerKeys?.privateKey;
+  }
   getOwnerDid(): string | undefined {
     return this.ownerDid;
+  }
+
+  getConnectorStore(): ConfidentialConnectorStore | undefined {
+    return this.connectorStore;
+  }
+
+  getDwnBackend(): ConfidentialDwnBackend | undefined {
+    return this.dwnBackend;
+  }
+
+  async ensureConnectorsReady(): Promise<boolean> {
+    if (this.shuttingDown || !this.stateSync) return false;
+    const hydrated = await this.stateSync.ensureHydrated();
+    return hydrated && !this.stateSync.isDomainBlocked('connectors');
+  }
+
+  isUnattendedWakeActive(): boolean {
+    return this.isUnattendedWake;
+  }
+
+  getKUserDerivedSecret(domain: string): Uint8Array | undefined {
+    if (!this.kUserBytes) return undefined;
+    return new Uint8Array(createHmac('sha256', this.kUserBytes).update(domain, 'utf8').digest());
+  }
+
+  setMcpTunnelListener(listener: ConfidentialMcpTunnelListener | undefined): void {
+    this.mcpTunnelListener = listener;
+  }
+
+  onMcpRequestStart(): void {
+    this.inFlightMcpCalls += 1;
+    this.clearIdleTimer();
+  }
+
+  onMcpAuthenticatedActivity(): void {
+    this.servedMcpInWake = true;
+  }
+
+  onMcpRequestEnd(): void {
+    this.inFlightMcpCalls = Math.max(0, this.inFlightMcpCalls - 1);
+    this.rescheduleIdleTimer();
   }
 
   getWorkspaceId(): string | undefined {
@@ -1524,6 +1591,8 @@ export class ConfidentialWorkerRuntime {
           }
           if (upgradingFromUnattended) {
             this.isUnattendedWake = false;
+            this.unattendedWakeReason = undefined;
+            this.servedMcpInWake = false;
             // Interactive browser delegate now owns this VM: release the Key Locker wake lease cleanly
             // so purging/opting-out Key Locker in Settings never kills this active interactive session.
             await this.releaseKeyLockerLeaseOnInteractiveTakeover();
@@ -1707,6 +1776,8 @@ export class ConfidentialWorkerRuntime {
           modules = [...refreshed.modules];
           if (upgradingFromUnattended) {
             this.isUnattendedWake = false;
+            this.unattendedWakeReason = undefined;
+            this.servedMcpInWake = false;
             await this.releaseKeyLockerLeaseOnInteractiveTakeover();
           }
         } catch (err) {
@@ -1803,6 +1874,8 @@ export class ConfidentialWorkerRuntime {
         this.currentModules = new Set(refreshed.modules);
         this.isUnattendedWake = false;
         if (wasUnattended) {
+          this.unattendedWakeReason = undefined;
+          this.servedMcpInWake = false;
           await this.releaseKeyLockerLeaseOnInteractiveTakeover();
         }
         dev.delegateDid = auth.delegateDid;
@@ -2361,12 +2434,14 @@ export class ConfidentialWorkerRuntime {
     this.opaqueWorkspaceId =
       credentials.workspaceId && /^[a-zA-Z0-9_-]{8,96}$/.test(credentials.workspaceId)
         ? credentials.workspaceId
-        : `ws_${sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${credentials.ownerDid}`)).slice(0, 32)}`;
+        : deriveConfidentialWorkspaceId(credentials.ownerDid);
     this.kUserBytes = kUser;
     this.keyId = derivedKeyId;
     this.currentGrantGen = credentials.grantGeneration;
     this.currentModules = new Set(credentials.allowedProtocols);
     this.isUnattendedWake = unattended;
+    this.unattendedWakeReason = unattended ? (credentials.wake?.reason ?? this.pendingWake?.wakeReason) : undefined;
+    this.servedMcpInWake = false;
     if (unattended) {
       this.keyLockerEnrolled = true;
       this.keyLockerEnrollmentEpoch += 1;
@@ -2433,10 +2508,41 @@ export class ConfidentialWorkerRuntime {
       },
     });
 
+    const boundOwnerDid = this.ownerDid;
+    this.connectorStore = new ConfidentialConnectorStore({
+      ownerDid: boundOwnerDid,
+      now: this.nowMs,
+      onCommitDraft: computeNext => {
+        if (!this.stateSync) {
+          return Promise.reject(new TurnError(503, 'Encrypted connector storage is unavailable.'));
+        }
+        return this.stateSync.commitConnectorsDraft(computeNext, 5_000);
+      },
+      onChange: () => {
+        void this.emitEncryptedEvent('connectors');
+      },
+      onInvalidated: (entry, { reason }) => {
+        if (reason === 'revoked' || reason === 'lineage_replaced') {
+          if (this.coordinator && this.ownerDid === entry.ownerDid) {
+            for (const jobId of this.coordinator.jobs.actorJobs(entry.ownerDid, entry.spiffeId)) {
+              this.coordinator.jobRunner.cancel(entry.ownerDid, jobId);
+            }
+          }
+          this.options.semanticIndex?.evictOwner(entry.ownerDid);
+        }
+        this.mcpTunnelListener?.evictConnector(entry.entryId);
+      },
+    });
+
     this.stateSync = new ConfidentialDwnStateSync({
       ownerDid: this.ownerDid,
       dwnBackend: this.dwnBackend,
       ledger: this.coordinator.jobs,
+      connectors: {
+        list: () => this.connectorStore?.list() ?? [],
+        replaceAll: entries => this.connectorStore?.replaceAll(entries),
+      },
+      getKUser: () => this.kUserBytes,
       nowMs: this.nowMs,
       ...(this.options.stateSyncHydrateRetryDelaysMs
         ? { hydrateRetryDelaysMs: this.options.stateSyncHydrateRetryDelaysMs }
@@ -2458,6 +2564,7 @@ export class ConfidentialWorkerRuntime {
     this.getWebPush();
     const webFetchTool = this.options.webFetchTool ?? (() => createWebFetchTool());
     this.workspace = new BackgroundWorkspace(this.coordinator, {
+      connectorAccess: this.connectorStore,
       inference,
       ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
       ...(this.options.safety ? { safety: this.options.safety } : {}),
@@ -2568,6 +2675,18 @@ export class ConfidentialWorkerRuntime {
       } else {
         void this.syncWakeScheduleToRelay();
       }
+    }
+    try {
+      await this.options.onCredentialsActivated?.();
+    } catch (err) {
+      await this.initiateShutdown('fatal_security_error');
+      throw err instanceof ConfidentialSecurityError
+        ? err
+        : new ConfidentialSecurityError(
+            err instanceof Error ? err.message : 'Worker activation hook failed.',
+            'ACTIVATION_FAILED',
+            503,
+          );
     }
 
     this.audit('credentials_unsealed');
@@ -2974,6 +3093,7 @@ export class ConfidentialWorkerRuntime {
     return (
       Boolean(this.coordinator?.hasActiveJobs()) ||
       this.inFlightRpcs.size > 0 ||
+      this.inFlightMcpCalls > 0 ||
       this.bindingInFlight ||
       (this.isUnattendedWake && this.devices.size > 0)
     );
@@ -2992,7 +3112,8 @@ export class ConfidentialWorkerRuntime {
     let delayMs: number;
     let reason: ShutdownReason;
     if (this.isUnattendedWake) {
-      delayMs = this.unattendedWakeDrainMs;
+      delayMs =
+        this.unattendedWakeReason === 'mcp' || this.servedMcpInWake ? this.mcpWakeDrainMs : this.unattendedWakeDrainMs;
       reason = 'unattended_wake_drained';
     } else if (this.openDevices === 0) {
       delayMs = this.tabsClosedDrainMs;
@@ -3047,6 +3168,14 @@ export class ConfidentialWorkerRuntime {
 
     this.emitStatus('draining');
 
+    const leaseFenceActive = reason === 'lease_expiring' || reason === 'lease_renew_failed';
+    const fencedShutdown = reason === 'owner_purge' || leaseFenceActive;
+
+    if (this.mcpTunnelListener) {
+      await this.mcpTunnelListener.close({ drainTimeoutMs: fencedShutdown ? 0 : 5_000 }).catch(() => {});
+      this.mcpTunnelListener = undefined;
+    }
+
     for (const dev of this.devices.values()) {
       dev.zeroized = true;
       dev.channel.zeroize();
@@ -3070,8 +3199,6 @@ export class ConfidentialWorkerRuntime {
     if (this.coordinator) {
       await this.coordinator.stopRunner().catch(() => {});
     }
-    const leaseFenceActive = reason === 'lease_expiring' || reason === 'lease_renew_failed';
-    const fencedShutdown = reason === 'owner_purge' || leaseFenceActive;
     if (fencedShutdown) {
       this.wakeSyncDirty = false;
       this.wakeSyncFinalFlush = false;
@@ -3148,6 +3275,10 @@ export class ConfidentialWorkerRuntime {
     this.keyLockerClient = undefined;
     this.pendingWake = undefined;
     this.workerKeys = undefined;
+    this.connectorStore = undefined;
+    this.inFlightMcpCalls = 0;
+    this.servedMcpInWake = false;
+    this.unattendedWakeReason = undefined;
     this.currentModules.clear();
     this.currentGrantGen = 0;
     this.relayClient?.send({

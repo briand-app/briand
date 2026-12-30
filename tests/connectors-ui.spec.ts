@@ -7,7 +7,7 @@ const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.mod
 
 const ts = '2026-11-10T12:00:00.000Z';
 
-async function setupConnectorsMock(page: Page) {
+async function setupConnectorsMock(page: Page, options?: { mcpReady?: boolean }) {
   await mockBrowserData(page, { connected: true, bitemporal: true });
 
   const records: Record<string, any[]> = {
@@ -70,6 +70,7 @@ async function setupConnectorsMock(page: Page) {
   const grantedCalls: Array<{ entryId: string; module: string; access: string }> = [];
 
   await mockStandardApiRoutes(page, records, {
+    ...(options?.mcpReady !== undefined ? { status: { mcpReady: options.mcpReady } } : {}),
     background: { modules: [EVENTS_URI] },
     connectors: {
       connectors,
@@ -180,6 +181,7 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
     )
     .toBe(true);
   await expect(panel.getByTestId('quick-connect-cursor').locator('.tool-icon img')).toHaveCount(2);
+  await expect(panel.getByTestId('quick-connect-claude')).toContainText('Connected');
 
   // Public OAuth setup bar surfaces credential-free public /mcp endpoint without personal bearer tokens
   const setupBar = panel.getByTestId('public-oauth-setup-bar');
@@ -300,4 +302,30 @@ test('Connected tools panel falls back cleanly to static confidential MCP setup 
   await expect(setupBar.getByLabel('Codex CLI command')).toHaveValue(
     'codex mcp add briand --url https://private-mcp.briand.app/mcp',
   );
+});
+
+test('Connected tools panel shows unavailable notice and hides MCP setup when mcpReady is false while keeping connector revocation working', async ({
+  page,
+}) => {
+  const mock = await setupConnectorsMock(page, { mcpReady: false });
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Connected tools' }).click();
+
+  const panel = page.getByRole('region', { name: 'Connected tools' });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByTestId('mcp-unavailable-notice')).toBeVisible();
+  await expect(panel.getByTestId('quick-connect-claude')).toHaveCount(0);
+  await expect(panel.getByTestId('quick-connect-chatgpt')).toHaveCount(0);
+  await expect(panel.getByTestId('public-oauth-setup-bar')).toHaveCount(0);
+  await expect(panel.getByTestId('connector-default-instructions-card')).toHaveCount(0);
+
+  const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
+  await expect(verifiedCard).toBeVisible();
+  await expect(verifiedCard.getByRole('button', { name: 'Setup link' })).toHaveCount(0);
+
+  const unverifiedCard = panel.getByTestId('connector-card-dcr-9988776655443322');
+  await unverifiedCard.getByRole('button', { name: 'Revoke access' }).click();
+  await expect(unverifiedCard).toContainText('Access revoked');
+  expect(mock.revokedEntryIds).toEqual(['conn-dcr-spoof']);
 });

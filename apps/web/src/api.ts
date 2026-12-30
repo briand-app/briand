@@ -98,6 +98,7 @@ export interface Status {
   ttsDefaultVoice?: string;
   ttsVoices?: SpeechVoiceOption[];
   keyLockerReady?: boolean;
+  mcpReady?: boolean;
   version?: string;
   authenticated?: boolean;
   principal?: string;

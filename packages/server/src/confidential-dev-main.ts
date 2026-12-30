@@ -618,6 +618,7 @@ export async function startConfidentialDevServer(options?: {
       ok: true,
       inferenceReady: true,
       speechReady: Boolean(env.TINFOIL_API_KEY?.trim()),
+      mcpReady: false,
       authenticated: true,
       devMockAttestation: true,
       ...(session

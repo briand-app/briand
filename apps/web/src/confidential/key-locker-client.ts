@@ -484,7 +484,7 @@ export async function enrollKeyLocker(
       grantGeneration: nextGen,
       issuedAt: now,
       expiresAt: minted.expiresAt,
-      permittedWakeReasons: options?.permittedWakeReasons ?? ['routine', 'memory.dream', 'push'],
+      permittedWakeReasons: options?.permittedWakeReasons ?? ['routine', 'memory.dream', 'push', 'mcp'],
     },
   });
   if (res.stored !== true) {
@@ -544,4 +544,19 @@ export async function purgeKeyLockerBundle(ownerDid: string): Promise<KeyLockerO
   const status = normalizeActionStatus(res.status, { enrolled: false, zeroStorageOptOut: false });
   applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, status, { clearWasEnrolled: true });
   return status;
+}
+
+/** Returns true when Key Locker wakes are enabled and not yet configured for `'mcp'`. */
+export function needsKeyLockerMcpWake(opts: {
+  keyLockerEnabled: boolean;
+  optOut: boolean;
+  status: KeyLockerOwnerStatus | null;
+}): boolean {
+  if (!opts.keyLockerEnabled) return false;
+  if (opts.optOut) return true;
+  if (!opts.status || !opts.status.available) return false;
+  return (
+    !opts.status.enrolled ||
+    (opts.status.permittedWakeReasons !== undefined && !opts.status.permittedWakeReasons.includes('mcp'))
+  );
 }

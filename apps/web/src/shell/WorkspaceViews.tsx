@@ -150,7 +150,10 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             ownerDid={ownerDid}
             connected={connected}
             memories={data.memories}
+            keyLockerReady={session.status?.keyLockerReady}
+            mcpReady={session.status?.mcpReady}
             onConnect={onConnect}
+            onOpenSettings={() => nav.navigate('settings')}
             onConfirmMemory={memory => void data.confirmMemory(memory)}
             onDismissMemory={memory => void data.hideMemory(memory)}
           />

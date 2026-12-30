@@ -157,6 +157,7 @@ export class MemoryMcpError extends Error {
 export interface MemoryMcpServerOptions {
   siteOrigin?: string;
   background?: BackgroundWorkspace;
+  isUnattendedWake?: () => boolean;
   ownerDid: string;
   connectorEntry: ConnectorRegistrationEntry | (() => ConnectorRegistrationEntry | undefined);
   store: MemoryMcpDataStore;

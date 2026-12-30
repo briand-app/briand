@@ -5,8 +5,16 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { ChevronDown, Copy, Download, LoaderCircle, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import { ApiError, type Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
-import { browserBackground } from '../background-client';
+import {
+  browserBackground,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from '../background-client';
 import { watchChanges } from '../change-stream';
+import { getConfidentialMcpUrl, isKeyLockerEnabled } from '../confidential/config';
+import { needsKeyLockerMcpWake } from '../confidential/key-locker-client';
+import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
 import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
@@ -17,9 +25,9 @@ import { ConnectorQuickConnect } from './ConnectorQuickConnect';
 import type { SetupTarget } from './ToolIcon';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
-  buildConfidentialSetupBundle,
   type ConnectorConnectionBundle,
   type ConnectorsApiResponse,
+  buildConfidentialSetupBundle,
   copyTextToClipboard,
   downloadMarkdownFile,
   formatProtocolLabel,
@@ -92,7 +100,10 @@ export interface ConnectorPanelProps {
   ownerDid?: string;
   connected: boolean;
   memories: Memory[];
+  keyLockerReady?: boolean;
+  mcpReady?: boolean;
   onConnect: () => void;
+  onOpenSettings?: () => void;
   onConfirmMemory: (memory: Memory) => void;
   onDismissMemory: (memory: Memory) => void;
 }
@@ -101,10 +112,22 @@ export function ConnectorPanel({
   ownerDid,
   connected,
   memories,
+  keyLockerReady,
+  mcpReady,
   onConnect,
+  onOpenSettings,
   onConfirmMemory,
   onDismissMemory,
 }: ConnectorPanelProps) {
+  const mcpAvailable = mcpReady === true;
+  const mcpUnavailable = mcpReady === false;
+  const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
+  const { optOut: klOptOut, status: klStatus } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const needsMcpWakeSetup =
+    mcpAvailable &&
+    connected &&
+    Boolean(ownerDid) &&
+    needsKeyLockerMcpWake({ keyLockerEnabled, optOut: klOptOut, status: klStatus });
   const [connectors, setConnectors] = useState<ConnectorRegistrationEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -112,7 +135,7 @@ export function ConnectorPanel({
   const [grantingEntryId, setGrantingEntryId] = useState<string | null>(null);
   const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
   const [error, setError] = useState('');
-  const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
+  const publicSetup = mcpAvailable ? buildConfidentialSetupBundle(undefined, getConfidentialMcpUrl()) : null;
   const setupTrigger = useRef<HTMLElement | null>(null);
   const [activeConnection, setActiveConnection] = useState<{
     connector: SetupTarget;
@@ -145,7 +168,6 @@ export function ConnectorPanel({
   useEffect(() => {
     if (!connected || !ownerDid) {
       setConnectors([]);
-      setPublicSetup(null);
       setActiveConnection(null);
       setLoading(false);
       return;
@@ -155,18 +177,21 @@ export function ConnectorPanel({
     const load = async () => {
       const currentGen = ++gen;
       const isCurrent = () => active && gen === currentGen && browserData.getSnapshot().did === ownerDid;
+      if (isConfidentialWorkspaceStopped(ownerDid)) {
+        setError(WORKSPACE_STOPPED_MESSAGE);
+        setLoading(false);
+        return;
+      }
       setLoading(true);
       setError('');
       try {
         const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, ownerDid);
         if (!isCurrent()) return;
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
-        setPublicSetup(buildConfidentialSetupBundle(undefined, data.setup));
       } catch (err) {
         if (!isCurrent()) return;
         if (err instanceof ApiError && err.status === 404) {
           setConnectors([]);
-          setPublicSetup(buildConfidentialSetupBundle());
           setError('');
         } else {
           setError(errorText(err));
@@ -177,9 +202,11 @@ export function ConnectorPanel({
     };
     void load();
     const unwatch = watchChanges(ownerDid, 'connectors', () => void load());
+    const unwatchBg = subscribeWorkspaceReady(ownerDid, () => void load());
     return () => {
       active = false;
       unwatch();
+      unwatchBg();
     };
   }, [connected, ownerDid]);
 
@@ -277,7 +304,7 @@ export function ConnectorPanel({
         onCancelGrant={() => setGrantingEntryId(null)}
         onGrantModule={(target, moduleUri, access) => void handleGrantModule(target, moduleUri, access)}
         onRevokeModule={(entryId, moduleUri) => void handleRevokeModule(entryId, moduleUri)}
-        onOpenSetup={target => void handleOpenConnectionSetup(target)}
+        onOpenSetup={mcpAvailable ? target => void handleOpenConnectionSetup(target) : undefined}
         onRevoke={entryId => void handleRevoke(entryId)}
       />
     );
@@ -294,6 +321,20 @@ export function ConnectorPanel({
         <p className="inline-error page-error" role="alert">
           {error}
         </p>
+      )}
+      {needsMcpWakeSetup && (
+        <div className="notice-banner page-banner" role="status" data-testid="confidential-mcp-wake-notice">
+          <span>
+            {klOptOut
+              ? 'Background wakes are turned off — connected tools can reach Private Briand while this tab is open.'
+              : 'Connected tools work while Private Briand is open. Enable 24/7 background wakes in Settings so tools can wake your workspace while your browser is closed.'}
+          </span>
+          {onOpenSettings && (
+            <button type="button" className="button secondary small" onClick={onOpenSettings}>
+              Open Settings
+            </button>
+          )}
+        </div>
       )}
       {!connected ? (
         <EmptyState
@@ -335,28 +376,37 @@ export function ConnectorPanel({
               </div>
             </section>
           )}
-          <ConnectorQuickConnect
-            publicSetup={publicSetup}
-            activeConnectors={activeConnectors}
-            copiedKey={copiedKey}
-            onCopy={(key, text) => void copyValue(key, text)}
-            onOpenConnectionSetup={(target, opts) => void handleOpenConnectionSetup(target, opts)}
-          >
-            {activeConnection && (
-              <ConnectorSetupCard
-                connector={activeConnection.connector}
-                connection={activeConnection.connection}
-                setupCopied={setupCopied}
-                copiedKey={copiedKey}
-                onCopy={(key, text) => void copyValue(key, text)}
-                onDismiss={() => {
-                  setupTrigger.current?.focus();
-                  setActiveConnection(null);
-                  setSetupCopied(false);
-                }}
-              />
-            )}
-          </ConnectorQuickConnect>
+          {mcpAvailable ? (
+            <ConnectorQuickConnect
+              publicSetup={publicSetup}
+              activeConnectors={activeConnectors}
+              copiedKey={copiedKey}
+              onCopy={(key, text) => void copyValue(key, text)}
+              onOpenConnectionSetup={(target, opts) => void handleOpenConnectionSetup(target, opts)}
+            >
+              {activeConnection && (
+                <ConnectorSetupCard
+                  connector={activeConnection.connector}
+                  connection={activeConnection.connection}
+                  setupCopied={setupCopied}
+                  copiedKey={copiedKey}
+                  onCopy={(key, text) => void copyValue(key, text)}
+                  onDismiss={() => {
+                    setupTrigger.current?.focus();
+                    setActiveConnection(null);
+                    setSetupCopied(false);
+                  }}
+                />
+              )}
+            </ConnectorQuickConnect>
+          ) : mcpUnavailable ? (
+            <div className="notice-banner page-banner" role="status" data-testid="mcp-unavailable-notice">
+              <span>
+                External tool connections (MCP) are not available yet. You can still review or disconnect any previously
+                connected tools below.
+              </span>
+            </div>
+          ) : null}
           {connectors.length > 0 && (
             <section className="page-section" aria-labelledby="connected-heading">
               <div className="section-heading">
@@ -382,12 +432,14 @@ export function ConnectorPanel({
               )}
             </section>
           )}
-          <section className="page-section" aria-labelledby="more-heading">
-            <div className="section-heading">
-              <h2 id="more-heading">More options</h2>
-            </div>
-            <AgentSkillCard copiedKey={copiedKey} onCopy={(key, text) => void copyValue(key, text)} />
-          </section>
+          {mcpAvailable && (
+            <section className="page-section" aria-labelledby="more-heading">
+              <div className="section-heading">
+                <h2 id="more-heading">More options</h2>
+              </div>
+              <AgentSkillCard copiedKey={copiedKey} onCopy={(key, text) => void copyValue(key, text)} />
+            </section>
+          )}
           <p className="page-footnote">
             <ShieldCheck size={14} /> Connected tools only read collections you approve, never receive your wallet keys,
             and their suggestions wait for your review.

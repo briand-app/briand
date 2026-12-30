@@ -1,5 +1,6 @@
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
+import type { DateSort } from '@enbox/dwn-sdk-js';
 import type {
   BackgroundDataOperation,
   BackgroundDataRecord,
@@ -238,6 +239,7 @@ export async function handleModuleOperation(
         ...(op.recordId ? { recordId: op.recordId } : {}),
         ...(op.tags ? { tags: op.tags } : {}),
       },
+      ...(op.dateSort ? { dateSort: op.dateSort as DateSort } : {}),
       pagination: { limit, ...(op.cursor ? { cursor: op.cursor as any } : {}) },
     });
     if (result.status.code !== 200) throw remoteError(result.status.code);
