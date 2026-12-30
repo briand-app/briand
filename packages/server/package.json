@@ -17,14 +17,12 @@
     "@enbox/auth": "0.6.109",
     "@enbox/common": "0.1.11",
     "@enbox/connect": "0.1.36",
-    "@enbox/crypto": "0.1.15",
     "@enbox/dids": "0.1.18",
     "@enbox/dwn-clients": "0.4.47",
     "@enbox/dwn-sdk-js": "0.5.3",
     "@enbox/modules": "0.2.133",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
-    "dotenv": "^17.2.3",
     "express": "^5.1.0",
     "playwright-core": "^1.56.1",
     "tinfoil": "2.1.0"
@@ -34,12 +32,13 @@
     "@briand/web": "workspace:*",
     "@cloudflare/blindrsa-ts": "^0.4.6",
     "@enbox/crdt": "0.3.1",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@types/express": "^5.0.5"
+    "@types/express": "^5.0.5",
+    "@types/ws": "^8.18.1",
+    "ws": "^8.23.1"
   },
   "scripts": {
-    "dev": "node --watch --import tsx src/index.ts",
-    "start": "node --import tsx src/index.ts",
+    "dev": "node --watch --import tsx src/confidential-dev-main.ts",
+    "start": "node --import tsx src/confidential-worker-main.ts",
     "check": "tsc --noEmit",
     "test": "node --import tsx --test src/*.test.ts",
     "test:bucket": "node scripts/run-tests.mjs"

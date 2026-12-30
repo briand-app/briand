@@ -28,7 +28,6 @@ import { createBackgroundDwnHarness } from './test-support/background-dwn-harnes
 import { ConnectDefinition, PreferencesDefinition, ProfileDefinition } from '@enbox/modules';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { chatModuleDirectory } from './chat/index.js';
-import { buildReadOnlyPermissionRequest } from './wallet-oauth/wallet-transactions.js';
 
 test('chat sees the complete catalog in one call within the inference tool budget and requests schemas by path', () => {
   const directory = moduleDirectory();
@@ -344,8 +343,8 @@ test('module metadata helpers sanitize untrusted inputs, wire detail guidance wi
   assert.match(String(importedDetail.agentGuidance), /vintage/);
 
   // Connect permission builders strip agentGuidance while preserving title and description.
-  const readOnlyReq = buildReadOnlyPermissionRequest(importedBundle.definition);
-  assert.deepEqual(readOnlyReq.moduleDefinition.metadata, {
+  const strippedDef = stripModuleAgentGuidance(importedBundle.definition);
+  assert.deepEqual(strippedDef.metadata, {
     title: 'Wine Cellar',
     description: 'Cellar bottles and tasting notes.',
   });

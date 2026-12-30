@@ -2,25 +2,23 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
+import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
 import { createYjs1Doc } from '@enbox/crdt/yjs1';
 import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { sealDelegatedSessionForMachine, sha256Hex } from '@briand/shared/capability-contract';
+import { sha256Hex } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } from '@briand/shared/notebook-crdt';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { readNotebookPage } from './background-dwn/notebook.js';
 import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundSyncService } from './background-sync.js';
 import { authorizeWorkspaceJob, disableWorkspace } from './workspace/sessions.js';
-import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { TINY_PNG } from './test-support/background-workspace-harness.js';
-import { BrowserDataClient } from '@briand/web/enbox-client';
 
 const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
   new Proxy(target, {
@@ -37,27 +35,6 @@ function queryOutboxRow<T>(outboxPath: string, sql: string, ...params: Array<str
   } finally {
     db.close();
   }
-}
-
-async function sealAndStore(
-  runtime: WorkerMachineRuntime,
-  ownerDid: string,
-  grantGeneration: number,
-  sessionPayload: Parameters<typeof sealDelegatedSessionForMachine>[0]['sessionPayload'],
-  allowedProtocols: string[],
-  contextId = BACKGROUND_CONTEXT_ID,
-) {
-  const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-  const envelope = await sealDelegatedSessionForMachine({
-    ownerDid,
-    machineId: runtime.machineId,
-    contextId,
-    grantGeneration,
-    sessionPayload,
-    machinePublicKeyJwk: key,
-  });
-  const result = await runtime.storeDelegatedReadSession({ contextId, grantGeneration, allowedProtocols, envelope });
-  return { envelope, result };
 }
 
 test('nothing is asked of the DWN before a request: a lost permission is learned from the DWN refusing it', async () => {
@@ -253,274 +230,6 @@ test('background writes use real encrypted DWN records and reconcile a lost ackn
     );
   } finally {
     store.close();
-    await f.close();
-  }
-});
-
-test('the approved browser delegate is sealed to the worker without another wallet approval', async () => {
-  const f = await createBackgroundDwnHarness();
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: f.owner.did.uri,
-    machineId: 'one-approval-machine',
-    dataDir: join(f.dir, 'one-approval-worker'),
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  const { enbox } = await f.acquire();
-  let walletCalls = 0;
-  const auth = {
-    session: { did: enbox.connectedDid, delegateDid: enbox.delegateDid, agent: enbox.agent },
-    agent: enbox.agent,
-    getConnectionStatus: async () => ({ state: 'active' }),
-    connect: async () => {
-      walletCalls++;
-      throw new Error('Unexpected second approval');
-    },
-    refresh: async () => {
-      walletCalls++;
-      throw new Error('Unexpected second approval');
-    },
-  };
-  const client = new BrowserDataClient({ createAuth: async () => auth as any });
-  (client as any).enbox = enbox;
-  (client as any).snapshot = {
-    phase: 'connected',
-    did: enbox.connectedDid,
-    delegateDid: enbox.delegateDid,
-    connection: 'active',
-  };
-  (client as any).initialized = Promise.resolve(client.getSnapshot());
-  try {
-    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-    const sealed = await client.sealWorkspaceSession(runtime.machineId, key, 1);
-    assert.equal(walletCalls, 0);
-    assert.equal(
-      JSON.stringify(sealed).includes('privateKeys'),
-      false,
-      'Only ciphertext can be sent through the gateway.',
-    );
-    await runtime.storeDelegatedReadSession({ contextId: BACKGROUND_CONTEXT_ID, ...sealed });
-    assert.equal((await runtime.executeBackgroundData({ operation: 'status' }, Date.now() + 30000)).ready, true);
-    // The time spent validating the wallet session is reported apart from the operation, for the gateway's logs.
-    const timing: { sessionMs?: number } = {};
-    await runtime.executeBackgroundData({ operation: 'status' }, Date.now() + 30000, timing);
-    assert.ok(Number.isFinite(timing.sessionMs) && timing.sessionMs! >= 0);
-    assert.equal(
-      (
-        await runtime.executeBackgroundData(
-          { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'read' },
-          Date.now() + 30000,
-        )
-      ).ready,
-      true,
-    );
-    await assert.rejects(
-      runtime.executeBackgroundData(
-        { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'delete' },
-        Date.now() + 30000,
-      ),
-      /permission|access/i,
-    );
-    assert.equal(
-      (
-        await runtime.executeBackgroundData(
-          {
-            operation: 'commit',
-            module: CANONICAL_STOCKS_PROTOCOL_URI,
-            path: 'watchlist',
-            operationId: 'single-approval-save',
-            data: { name: 'ONE' },
-          },
-          Date.now() + 30000,
-        )
-      ).committed,
-      true,
-    );
-    const saved = await runtime.executeBackgroundData(
-      { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
-      Date.now() + 30000,
-    );
-    assert.deepEqual(
-      saved.records?.map(record => record.data),
-      [{ name: 'ONE' }],
-      'The exported browser signer must also decrypt the encrypted records it writes.',
-    );
-    const legacyPayload = {
-      ...f.sessionPayload,
-      delegatePortableDid: {
-        ...f.sessionPayload.delegatePortableDid,
-        privateKeys: f.sessionPayload.delegatePortableDid.privateKeys?.filter(key => key.crv !== 'X25519'),
-      },
-    };
-    await sealAndStore(runtime, f.owner.did.uri, 2, legacyPayload, f.allowedModules);
-    assert.deepEqual(
-      (
-        await runtime.executeBackgroundData(
-          { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
-          Date.now() + 30000,
-        )
-      ).records?.map(record => record.data),
-      [{ name: 'ONE' }],
-      'Already-enrolled signing-only exports recover without another approval.',
-    );
-    assert.equal(walletCalls, 0);
-  } finally {
-    await runtime.close();
-    await f.close();
-  }
-});
-
-test('a new browser connection keeps earlier module grants and stopping work clears every retained delegate', async () => {
-  const f = await createBackgroundDwnHarness();
-  const options = {
-    ownerDid: f.owner.did.uri,
-    machineId: 'shared-briand-connection',
-    dataDir: join(f.dir, 'shared-connection'),
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  };
-  let runtime = new WorkerMachineRuntime(options);
-  try {
-    const old = f.sessionPayload;
-    await sealAndStore(runtime, f.owner.did.uri, 1, old, f.allowedModules);
-    await f.renew();
-    const scopes = f.allowedModules.filter(uri => uri !== CANONICAL_STOCKS_PROTOCOL_URI);
-    const next = {
-      ...f.sessionPayload,
-      scopeProtocols: scopes,
-      delegateGrants: f.sessionPayload.delegateGrants.filter(message => {
-        const grant = DwnPermissionGrant.parse(message);
-        return !('module' in grant.scope) || grant.scope.module !== CANONICAL_STOCKS_PROTOCOL_URI;
-      }),
-    };
-    await sealAndStore(runtime, f.owner.did.uri, 2, next, scopes);
-    await runtime.close();
-    runtime = new WorkerMachineRuntime(options);
-    assert.ok(
-      (await runtime.executeBackgroundData({ operation: 'status' }, Date.now() + 30000)).modules?.includes(
-        CANONICAL_STOCKS_PROTOCOL_URI,
-      ),
-    );
-    assert.equal(
-      (
-        await runtime.executeBackgroundData(
-          {
-            operation: 'commit',
-            module: CANONICAL_STOCKS_PROTOCOL_URI,
-            path: 'watchlist',
-            operationId: 'preserved-approval',
-            data: { name: 'KEPT' },
-          },
-          Date.now() + 30000,
-        )
-      ).committed,
-      true,
-    );
-    const grant = old.delegateGrants
-      .map(message => DwnPermissionGrant.parse(message))
-      .find(
-        grant =>
-          grant.scope.interface === 'Records' &&
-          grant.scope.method === 'Write' &&
-          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
-      )!;
-    await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
-    await assert.rejects(
-      runtime.executeBackgroundData(
-        {
-          operation: 'commit',
-          module: CANONICAL_STOCKS_PROTOCOL_URI,
-          path: 'watchlist',
-          operationId: 'revoked-previous-approval',
-          data: { name: 'BLOCKED' },
-        },
-        Date.now() + 30000,
-      ),
-      /permission|grant|access/i,
-    );
-    // Reads are not checked in advance at all: the owner's DWN itself refuses one whose permission was revoked.
-    assert.ok(
-      (
-        await runtime.executeBackgroundData(
-          { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
-          Date.now() + 30000,
-        )
-      ).records!.length >= 1,
-    );
-    for (const read of old.delegateGrants
-      .map(message => DwnPermissionGrant.parse(message))
-      .filter(
-        grant =>
-          grant.scope.interface === 'Records' &&
-          ['Query', 'Read'].includes(grant.scope.method) &&
-          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
-      )) {
-      await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant: read, store: true });
-    }
-    await assert.rejects(
-      runtime.executeBackgroundData(
-        { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
-        Date.now() + 30000,
-      ),
-      // This wording is the store's report of the DWN's own refusal, not of a check made beforehand.
-      (error: Error & { code?: string }) =>
-        error.code === 'BACKGROUND_PERMISSION_REQUIRED' && /expired or was revoked/.test(error.message),
-    );
-    await runtime.evictDelegatedReadSession(BACKGROUND_CONTEXT_ID);
-    await assert.rejects(
-      runtime.executeBackgroundData({ operation: 'status' }, Date.now() + 30000),
-      /revoked|connect|missing/i,
-    );
-  } finally {
-    await runtime.close();
-    await f.close();
-  }
-});
-
-test('an account worker restores its sealed background delegate after restart without any worker slots or browser', async () => {
-  const f = await createBackgroundDwnHarness();
-  const options = {
-    ownerDid: f.owner.did.uri,
-    machineId: 'background-machine',
-    dataDir: join(f.dir, 'machine'),
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  };
-  let runtime = new WorkerMachineRuntime(options);
-  try {
-    const { envelope } = await sealAndStore(runtime, f.owner.did.uri, 1, f.sessionPayload, f.allowedModules);
-    await sealAndStore(runtime, f.owner.did.uri, 1, f.sessionPayload, f.allowedModules);
-    await runtime.close();
-    runtime = new WorkerMachineRuntime(options);
-    const result = await runtime.executeBackgroundData(
-      {
-        operation: 'commit',
-        module: CANONICAL_STOCKS_PROTOCOL_URI,
-        path: 'watchlist',
-        operationId: 'after-worker-restart',
-        data: { name: 'RESTART' },
-      },
-      Date.now() + 30_000,
-    );
-    assert.equal(result.committed, true);
-    await runtime.evictDelegatedReadSession(BACKGROUND_CONTEXT_ID);
-    await runtime.close();
-    runtime = new WorkerMachineRuntime(options);
-    await assert.rejects(
-      runtime.storeDelegatedReadSession({
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: 1,
-        allowedProtocols: f.allowedModules,
-        envelope,
-      }),
-      /revoked/,
-    );
-    await assert.rejects(
-      runtime.executeBackgroundData(
-        { operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' },
-        Date.now() + 30_000,
-      ),
-      /missing or superseded|revoked or replaced/,
-    );
-  } finally {
-    await runtime.close();
     await f.close();
   }
 });
@@ -1466,57 +1175,6 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
   }
 });
 
-test('WorkerMachineRuntime fails over from revoked primary delegate to standing archived delegate on BriandProtocol query', async () => {
-  const f = await createBackgroundDwnHarness();
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: f.owner.did.uri,
-    machineId: 'briand-query-failover',
-    dataDir: join(f.dir, 'briand-query-worker'),
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  try {
-    const standingPayload = f.sessionPayload;
-    await sealAndStore(runtime, f.owner.did.uri, 1, standingPayload, f.allowedModules);
-
-    // Replace primary session with a second delegate, archiving the first.
-    await f.renew();
-    const newerPayload = f.sessionPayload;
-    await sealAndStore(runtime, f.owner.did.uri, 2, newerPayload, f.allowedModules);
-
-    // Revoke BriandProtocol read grants on the NEWER (primary) delegate ONLY.
-    for (const grant of newerPayload.delegateGrants
-      .map(message => DwnPermissionGrant.parse(message))
-      .filter(
-        g =>
-          g.scope.interface === 'Records' &&
-          ['Query', 'Read'].includes(g.scope.method) &&
-          g.scope.module === BRIAND_PROTOCOL_URI,
-      )) {
-      await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
-    }
-
-    // query must detect the 403 refusal on the primary delegate, verify candidates for
-    // BRIAND_PROTOCOL_URI, mark primary refused, and succeed via the standing archived delegate!
-    const res = await runtime.executeBackgroundData(
-      { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' },
-      Date.now() + 30_000,
-    );
-    assert.deepEqual(res.records, []);
-
-    // Identical re-seal at same generation is idempotent; any protocol change at same generation fails with 409.
-    const [mA, mB, mC] = ['goals', 'tasks', 'notes'].map(m => `https://enbox.id/modules/${m}/v1`);
-    const store = async (allowedProtocols: string[]) =>
-      (await sealAndStore(runtime, f.owner.did.uri, 1, standingPayload, allowedProtocols, 'conn-1')).result;
-    await store([mA, mB]);
-    assert.deepEqual(await store([mB, mA]), { ok: true, contextId: 'conn-1', grantGeneration: 1 });
-    for (const bad of [[mA], [mA, mC]])
-      await assert.rejects(store(bad), (e: any) => e.status === 409 && e.code === 'STALE_DELEGATION_GENERATION');
-  } finally {
-    await runtime.close();
-    await f.close();
-  }
-});
-
 test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/purge, and authorizeWorkspaceJob', async () => {
   const mk = (text: string) => {
     const p = planNotebookEdit([], { mode: 'create', text });
@@ -1590,11 +1248,11 @@ test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/p
   const pr = { modules: [mR, mW], access: 'write', moduleAccess: modAccess };
   const origin = { channel: 'mcp' as const, actorId: 'c1', grantGeneration: 1 };
   const job = { id: 'j1', kind: 'apps.build', status: 'waiting_permission', origin, result: { permissionRequest: pr } };
-  const [noop, asyncNoop] = [() => {}, async () => undefined];
+  const noop = () => {};
   const conn = () => ({ name: 'C', read: true, write: true });
   const jApi = { get: () => job, resume: () => ({ ...job, status: 'queued' }), disableSchedules: noop, list: () => [] };
   const jr = { tick: noop, cancel: noop };
-  const coord = { jobs: jApi, jobRunner: jr, evictMachineDelegatedSession: asyncNoop, suspendMachine: asyncNoop };
+  const coord = { jobs: jApi, jobRunner: jr };
   const data = async (_: string, op: any) => (checked.push(op.module, op.access), { ready: true });
   const [cap, semanticIndex] = [{ invalidateListing: noop }, { evictOwner: (o: string) => evicted.push(o) }];
   const approve = (_o: any, _a: any, _g: any, ms: readonly string[], ax: string) => void approved.push([...ms], ax);

@@ -4,11 +4,8 @@ import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/bac
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
-import { requireExactFields as exact } from './app/types.js';
+import { requireExactFields as exact, TurnError, type OwnerAuth } from './http-error.js';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
-import type { ChangeFeed } from './change-feed.js';
-import type { InferenceAuth } from './inference-auth.js';
-import { TurnError } from './http-error.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
@@ -34,9 +31,8 @@ const string = (value: unknown, label: string, max = 240): string => {
   return value.trim();
 };
 export function createBackgroundRouter(options: {
-  auth: InferenceAuth;
+  auth: OwnerAuth;
   workspace: BackgroundWorkspace;
-  changes?: ChangeFeed;
   webPush?: WebPushService | (() => WebPushService | undefined);
 }): Router {
   const router = Router();
@@ -59,22 +55,6 @@ export function createBackgroundRouter(options: {
       next(error);
     }
   });
-  router.get('/machine/status', async (req, res) => {
-    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
-      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
-    }
-    res.json({ machine: await workspace.coordinator.getMachineStatus(owner(req)) });
-  });
-  router.post('/machine/wake', async (req, res) => {
-    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
-      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
-    }
-    exact(req.body ?? {}, []);
-    const accountId = owner(req);
-    const machine = await workspace.coordinator.wakeMachine(accountId);
-    const row = workspace.coordinator.fleetLedger.getMachine(accountId);
-    res.json({ machine: workspace.coordinator.toPublicMachineStatus(machine, row) });
-  });
   router.post('/forget', async (req, res) => {
     exact(req.body, ['recordIds', 'conversationIds']);
     const idList = (value: unknown, label: string, maxItems = 200): string[] => {
@@ -96,14 +76,6 @@ export function createBackgroundRouter(options: {
       id = owner(req);
     const cursor = jobs.latestEventSequence(id);
     res.json({ events: req.query.after === undefined ? [] : jobs.events(id, Number(req.query.after)), cursor });
-  });
-  // One long-lived stream per tab announcing which topics changed (see ChangeFeed).
-  router.get('/stream', (req, res) => {
-    const id = owner(req);
-    if (res.closed || res.destroyed || res.writableEnded) return;
-    const stillAuthorized = async () => (await options.auth.requireManagement(req)) === id;
-    if (!options.changes?.open(id, res, stillAuthorized))
-      throw new TurnError(503, 'Live updates are unavailable. Reload to retry.');
   });
   router.get('/jobs/:id', (req, res) =>
     res.json({ job: workspace.coordinator.jobs.get(owner(req), string(req.params.id, 'job ID')) }),
@@ -185,14 +157,6 @@ export function createBackgroundRouter(options: {
       job: await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), req.body as any),
     });
   });
-  router.post('/session', async (req, res) => {
-    exact(req.body, ['grantGeneration', 'allowedProtocols', 'envelope']);
-    const id = owner(req);
-    const result = await workspace.registerSession(id, req.body as any);
-    options.changes?.notify(id, 'reviews');
-    options.changes?.notify(id, 'records');
-    res.json(result);
-  });
   router.get('/session', async (req, res) => {
     const id = owner(req);
     try {
@@ -219,7 +183,6 @@ export function createBackgroundRouter(options: {
   });
   router.delete('/session', async (req, res) => {
     await workspace.disable(owner(req));
-    options.changes?.notify(owner(req), 'records');
     res.json({ stopped: true });
   });
   router.get('/access', async (req, res) => {
@@ -261,7 +224,7 @@ export function createBackgroundRouter(options: {
     });
   });
   router.get('/policies', async (req, res) => res.json({ policies: await workspace.capture.policies(owner(req)) }));
-  registerLibraryRoutes(router, workspace, owner, options.changes);
+  registerLibraryRoutes(router, workspace, owner);
   router.post('/policies', async (req, res) => {
     exact(req.body, ['module', 'mode', 'requestId']);
     res.json({

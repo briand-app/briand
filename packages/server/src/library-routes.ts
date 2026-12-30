@@ -1,10 +1,8 @@
 import type { Request, Router } from 'express';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { canonicalJson } from '@briand/shared/record-schema';
-import { requireExactFields } from './app/types.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
-import type { ChangeFeed } from './change-feed.js';
-import { TurnError } from './http-error.js';
+import { requireExactFields, TurnError } from './http-error.js';
 import { cursorBindingDigest, OpaqueCursorStore } from './mcp/record-cursor.js';
 
 const tasks = 'https://enbox.id/modules/tasks/v1';
@@ -24,7 +22,6 @@ export function registerLibraryRoutes(
   router: Router,
   workspace: Pick<BackgroundWorkspace, 'data'>,
   owner: (req: Request) => string,
-  changes?: ChangeFeed,
 ) {
   const cursors = new OpaqueCursorStore<unknown>({ prefix: 'rc_', maxPerOwner: 128 });
   router.get('/records', async (req, res) => {
@@ -82,8 +79,6 @@ export function registerLibraryRoutes(
     if (canonicalJson(data) !== canonicalJson(record.data)) {
       const saved = await workspace.data(id, { operation: 'commit', ...target, operationId, expectedDataCid, data });
       if (!saved.committed) throw new TurnError(502, 'Could not confirm the task update.');
-      changes?.notify(id, 'records');
-      changes?.notify(id, 'directory');
     }
     res.json({ saved: true });
   });
@@ -128,8 +123,6 @@ export function registerLibraryRoutes(
       expectedTextHash,
     });
     if (!saved.committed) throw new TurnError(502, 'Could not confirm the page update.');
-    changes?.notify(id, 'records');
-    changes?.notify(id, 'directory');
     res.json({ saved: true });
   });
 }

@@ -2,10 +2,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isRecord } from '@briand/shared/record-schema';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 import { addUsage, maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport, type Usage } from './inference.js';
-import { abortable, postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
-import { containsProtectedSecret, expandProtectedSecrets } from './policy.js';
+import { abortable, readBoundedJson, usageOf, zeroUsage } from './http-utils.js';
 import {
   SAFETY_CATEGORIES,
   SAFETY_RULES,
@@ -21,7 +20,6 @@ import {
   WorkerSandboxSecurityError,
 } from './worker-sandbox.js';
 
-export const DEFAULT_MEDIA_MODEL = 'google/gemini-3.1-flash-lite';
 export const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_PDF_PAGES = 8;
 const MAX_PDF_PAGES_HARD_CAP = 12;
@@ -162,138 +160,9 @@ function parseVerdict(value: unknown): { allowed: boolean; categories: string[];
   return value as ReturnType<typeof parseVerdict>;
 }
 
-export interface AttachmentAnalyzerOptions {
-  apiKey: string;
-  model?: string;
-  fetch?: typeof fetch;
-  safety: SafetyChecker;
-  timeoutMs?: number;
-}
-
-/** Transient inference only. Never stores files, opens URLs, reads DWN records,
- * or receives conversation/history beyond the current question. */
-export class AttachmentAnalyzer {
+export interface AttachmentAnalyzer {
   readonly model: string;
-  private readonly protectedValues: string[];
-
-  constructor(private readonly options: AttachmentAnalyzerOptions) {
-    this.model = options.model || DEFAULT_MEDIA_MODEL;
-    this.protectedValues = expandProtectedSecrets([options.apiKey]);
-  }
-
-  async analyze(
-    input: AttachmentAnalysisInput,
-    { signal: userSignal }: { signal: AbortSignal },
-  ): Promise<AttachmentAnalysisResult> {
-    let usage = zeroUsage();
-    const blocked = (): AttachmentAnalysisResult => ({
-      status: 'blocked',
-      text: '',
-      coverage: 'This attachment analysis was blocked by the hosted safety policy.',
-      model: this.model,
-      usage,
-    });
-    if (userSignal.aborted) throw new AttachmentAnalysisError('cancelled');
-    const bytes = validateInput(input);
-    const { mimeType, data } = input;
-    const question = input.question.trim() || 'Describe the attachment’s observable contents.';
-    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]);
-    if (
-      containsProtectedSecret(question, this.protectedValues) ||
-      this.protectedValues.some(secret => bytes.includes(Buffer.from(secret)))
-    )
-      return blocked();
-
-    const check = async (stage: SafetyStage, content: unknown) => {
-      try {
-        const decision = await abortable(
-          this.options.safety.check({ stage, content, intent: question, signal }),
-          signal,
-        );
-        usage = addUsage(usage, decision.usage);
-        return decision.allowed === true;
-      } catch (error) {
-        if (error instanceof SafetyClassifierError) usage = addUsage(usage, error.usage);
-        throw error;
-      }
-    };
-
-    try {
-      if (!(await check('input', { request: question, mediaType: mimeType }))) return blocked();
-      if (!this.options.apiKey) throw new Error('No provider configured');
-      signal.throwIfAborted();
-      const url = `data:${mimeType};base64,${data}`;
-      const mediaPart =
-        mimeType === 'application/pdf'
-          ? { type: 'file', file: { filename: 'attachment.pdf', file_data: url } }
-          : mimeType.startsWith('video/')
-            ? { type: 'video_url', video_url: { url } }
-            : { type: 'image_url', image_url: { url } };
-
-      const response = await postOpenRouter({
-        apiKey: this.options.apiKey,
-        title: 'Briand attachment inspection',
-        purpose: 'media',
-        signal,
-        fetch: this.options.fetch,
-        body: {
-          model: this.model,
-          stream: false,
-          temperature: 0,
-          max_tokens: 4096,
-          reasoning: { effort: 'low', exclude: true },
-          messages: [
-            { role: 'system', content: INSPECTION_POLICY },
-            {
-              role: 'user',
-              content: [{ type: 'text', text: JSON.stringify({ currentUserIntent: question }) }, mediaPart],
-            },
-          ],
-          ...(mimeType === 'application/pdf' ? { plugins: [{ id: 'file-parser', pdf: { engine: 'native' } }] } : {}),
-          response_format: {
-            type: 'json_schema',
-            json_schema: { name: 'enbox_attachment_inspection', strict: true, schema: VERDICT_SCHEMA },
-          },
-        },
-      });
-      const body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
-      usage = addUsage(usage, usageOf(body?.usage));
-      signal.throwIfAborted();
-      const choice = body?.choices?.[0];
-      if (
-        !response.ok ||
-        body?.error ||
-        choice?.finish_reason !== 'stop' ||
-        typeof choice.message?.content !== 'string' ||
-        choice.message.refusal ||
-        choice.message.tool_calls?.length
-      )
-        throw new Error('Invalid inspection response');
-      const verdict = parseVerdict(JSON.parse(choice.message.content));
-      if (!verdict.allowed || containsProtectedSecret(verdict.text + verdict.coverage, this.protectedValues))
-        return blocked();
-      const result = {
-        status: 'ready' as const,
-        text: verdict.text,
-        coverage: COVERAGE_NOTICE + verdict.coverage,
-        model: this.model,
-      };
-      if (
-        !(await check('context', {
-          source: 'authorized_first_party_user_attachment',
-          observations: result.text,
-          coverage: result.coverage,
-          mediaType: mimeType,
-        }))
-      )
-        return blocked();
-      signal.throwIfAborted();
-      return { ...result, usage };
-    } catch (error) {
-      if (error instanceof EntitlementError) throw error;
-      throw new AttachmentAnalysisError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
-    }
-  }
+  analyze(input: AttachmentAnalysisInput, options: { signal: AbortSignal }): Promise<AttachmentAnalysisResult>;
 }
 
 export interface RenderedPdfPages {
@@ -516,7 +385,7 @@ export interface TinfoilEhbpAttachmentAnalyzerOptions {
  * Never enables OpenRouter's hosted `file-parser` plugin: PDFs are rendered to page images
  * locally inside the hardened `pdftoppm` sandbox before sending page images over EHBP.
  */
-export class TinfoilEhbpAttachmentAnalyzer {
+export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
   readonly model: string;
   private readonly maxPdfPages: number;
   private readonly pdfRenderer: SandboxPdfRenderer;

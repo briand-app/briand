@@ -2,9 +2,13 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Share2, Trash2, X } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
-import { backgroundApi } from '../background-client';
+import {
+  backgroundApi,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from '../background-client';
 import { watchChanges } from '../change-stream';
-import { isConfidentialMode } from '../confidential/config';
 import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { copyTextToClipboard } from '../format';
@@ -80,14 +84,20 @@ export function RoutinesPanel({
   const {
     optOut: keyLockerOptOut,
     needsReenroll: keyLockerNeedsReenroll,
-    sessionReady: confidentialSessionOpen,
+    sessionReady: confidentialSessionReady,
   } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
-  const confidentialSessionReady = !isConfidentialMode() || confidentialSessionOpen;
 
   const isCurrentOwner = () => Boolean(ownerDid && browserData.getSnapshot().did === ownerDid);
 
   const load = useCallback(async () => {
     if (!connected || !ownerDid) return;
+    if (isConfidentialWorkspaceStopped(ownerDid)) {
+      if (browserData.getSnapshot().did === ownerDid) {
+        setError(WORKSPACE_STOPPED_MESSAGE);
+        setLoading(false);
+      }
+      return;
+    }
     try {
       const res = await backgroundApi<{
         routines: RoutineDefinition[];
@@ -117,9 +127,13 @@ export function RoutinesPanel({
     const unwatch = watchChanges(ownerDid, 'routines', () => {
       if (active) void load();
     });
+    const unwatchBg = subscribeWorkspaceReady(ownerDid, () => {
+      if (active) void load();
+    });
     return () => {
       active = false;
       unwatch();
+      unwatchBg();
     };
   }, [connected, ownerDid, load]);
 

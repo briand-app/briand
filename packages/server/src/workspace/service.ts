@@ -1,8 +1,6 @@
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob, BackgroundJobKind, TurnPlanStep } from '@briand/shared/background-jobs';
-import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
 import type { PersonalApp } from '@briand/shared/personal-apps';
-import { isRecord } from '@briand/shared/record-schema';
 import {
   APPS_PROTOCOL_URI,
   WORKSPACE_PROTOCOL_URI,
@@ -19,18 +17,16 @@ import { BackgroundSyncService } from '../background-sync.js';
 import { CaptureService, validateCaptureInput } from '../capture/index.js';
 import { OwnerChangeListeners } from '../change-feed.js';
 import { BackgroundChatService, validateBackgroundChat } from '../chat/index.js';
-import type { CloudCoordinator } from '../cloud-coordinator.js';
 import { MemoryDreamService } from '../dream/index.js';
 import type { InferenceProvider } from '../inference.js';
 import { BackgroundJobError } from '../jobs/index.js';
 import { validateSteeringText, validateTurnPlanDecision } from '../jobs/decisions.js';
 import { OpaqueCursorStore } from '../mcp/record-cursor.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
-import { MicroAppService, validateAppBuild, validateAppPublish } from '../microapps/index.js';
+import { MicroAppService, validateAppBuild } from '../microapps/index.js';
 import { isGuardedInference } from '../policy.js';
 import { RoutineService } from '../routine-service.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-import { currentUsageScope } from '../usage-meter.js';
 import * as workspaceApps from './apps.js';
 import { readConnectorRecords, type ReadConnectorRecordsOptions } from './connector-records.js';
 import { registerWorkspaceHandlers, registerWrappedJobHandler } from './handlers.js';
@@ -42,6 +38,7 @@ import type {
   RecordCursorState,
   ReviewDecision,
   WorkspaceAccess,
+  WorkspaceCoordinator,
   WorkspaceOrigin,
 } from './types.js';
 
@@ -64,7 +61,7 @@ export class BackgroundWorkspace {
   /** @internal */ readonly deciding = new Map<string, number>();
 
   constructor(
-    readonly coordinator: CloudCoordinator,
+    readonly coordinator: WorkspaceCoordinator,
     options: BackgroundWorkspaceOptions = {},
   ) {
     this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: options.now, ttlMs: options.cursorTtlMs });
@@ -72,28 +69,14 @@ export class BackgroundWorkspace {
     this.safety = options.safety;
     this.semanticIndex = options.semanticIndex;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
-    const attributed = () => {
-      if (!currentUsageScope())
-        throw new JobExecutionError(
-          'MISSING_USAGE_SCOPE',
-          'Background inference requires an account usage scope.',
-          false,
-        );
-    };
     const provider = options.inference;
     this.inference = provider
       ? {
           model: provider.model,
           ...(provider.models ? { models: provider.models } : {}),
           ...(isGuardedInference(provider) ? { guarded: true } : {}),
-          run: input => {
-            attributed();
-            return provider.run(input);
-          },
-          generate: input => {
-            attributed();
-            return provider.generate(input);
-          },
+          run: input => provider.run(input),
+          generate: input => provider.generate(input),
         }
       : undefined;
     this.capture = new CaptureService({
@@ -106,46 +89,21 @@ export class BackgroundWorkspace {
           return this.requireConnectorAccess(context.lease.ownerDid, context.lease.job.origin, module, access);
       },
     });
-    const searchTools = options.searchTools
-      ? () =>
-          options.searchTools!().map(tool => ({
-            ...tool,
-            execute: (args: Record<string, unknown>, context: Parameters<typeof tool.execute>[1]) => {
-              attributed();
-              return tool.execute(args, context);
-            },
-          }))
-      : undefined;
+    const searchTools = options.searchTools;
     this.microapps = new MicroAppService(this, { ...options, searchTools });
-    this.memoryDream = new MemoryDreamService(this, { safety: options.safety, canRunDream: options.canRunDream });
+    this.memoryDream = new MemoryDreamService(this, { safety: options.safety });
     this.routines = new RoutineService(this, {
       safety: options.safety,
       webPush: options.webPush,
       searchTools,
       webFetchTool: options.webFetchTool,
-      canRunRoutine: options.canRunRoutine,
       now: options.now,
     });
     const chat = new BackgroundChatService(this, {
       safety: options.safety,
       semanticIndex: options.semanticIndex,
-      attachmentAnalyzer: options.attachmentAnalyzer
-        ? {
-            analyze: (input, context) => {
-              attributed();
-              return options.attachmentAnalyzer!.analyze(input, context);
-            },
-          }
-        : undefined,
-      imageGenerator: options.imageGenerator
-        ? {
-            model: options.imageGenerator.model,
-            generate: (input, context) => {
-              attributed();
-              return options.imageGenerator!.generate(input, context);
-            },
-          }
-        : undefined,
+      attachmentAnalyzer: options.attachmentAnalyzer,
+      imageGenerator: options.imageGenerator,
       codeSandbox: options.codeSandbox,
       webFetchTool: options.webFetchTool,
       searchTools,
@@ -259,29 +217,17 @@ export class BackgroundWorkspace {
       input = validateAppBuild(input);
     }
     if (kind === 'apps.publish') {
-      const publication = validateAppPublish(input);
-      if (publication.context?.buildJobId) {
-        const build = this.coordinator.jobs.get(owner, publication.context.buildJobId);
-        const result = build.result;
-        if (
-          build.kind !== 'apps.build' ||
-          build.status !== 'succeeded' ||
-          !isRecord(result) ||
-          result.app?.appId !== publication.appId ||
-          result.versionId !== publication.versionId
-        ) {
-          throw new JobExecutionError('APP_BUILD_MISMATCH', 'Choose the finished build for this app version.', false);
-        }
-        parentId = build.id;
-      }
-      input = publication;
+      throw new JobExecutionError(
+        'APP_PUBLISH_UNAVAILABLE',
+        'Public app hosting has been removed. Export your app source ZIP instead.',
+        false,
+      );
     }
-    const titles: Record<BackgroundJobKind, string> = {
+    const titles: Record<Exclude<BackgroundJobKind, 'apps.publish'>, string> = {
       'assistant.turn': 'Continue conversation',
       'capture.records': 'Organize conversation data',
       'capture.undo': 'Undo captured save',
       'apps.build': 'Build your app',
-      'apps.publish': 'Publish your app',
       'module.access': 'Allow module access',
       'conversation.sync': 'Sync connected conversation',
       'memory.propose': 'Save memory proposal',
@@ -299,15 +245,6 @@ export class BackgroundWorkspace {
     });
     this.coordinator.jobRunner.tick();
     return job;
-  }
-
-  registerSession(
-    owner: string,
-    input: { grantGeneration: number; allowedProtocols: string[]; envelope: SealedMachineDelegatedSessionEnvelope },
-  ) {
-    return workspaceSessions.registerWorkspaceSession(this, owner, input, id =>
-      this.memoryDream.ensureDefaultSchedule(id),
-    );
   }
 
   authorizeJob(

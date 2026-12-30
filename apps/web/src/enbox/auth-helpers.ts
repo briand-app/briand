@@ -2,7 +2,6 @@ import { BrowserConnectHandler, DEFAULT_WALLETS, type Enbox, defineApplicationMa
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
-import { isConfidentialMode } from '../confidential/config';
 import {
   getActiveBriandApplication,
   getActiveBriandProtocolUri,
@@ -35,7 +34,7 @@ function browserRedirectUri(): string | undefined {
 /** The first connect uses the SDK's standard modal; every later wallet request uses Briand's approval dialog. */
 export function walletConnectHandler() {
   const wallet = {
-    appName: isConfidentialMode() ? 'Private Briand' : 'Briand',
+    appName: 'Private Briand',
     appIcon: new URL('/favicon.svg', location.origin).href,
     walletUrl: DEFAULT_WALLET_URL,
     relayWalletPath: '/connect/app',

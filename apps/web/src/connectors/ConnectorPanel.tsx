@@ -3,11 +3,10 @@ import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { ChevronDown, Copy, Download, LoaderCircle, Plug, ShieldCheck, Sparkles } from 'lucide-react';
-import type { Memory } from '../api.js';
+import { ApiError, type Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { getConfidentialMcpUrl, isConfidentialMode } from '../confidential/config';
 import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
 import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
@@ -18,6 +17,7 @@ import { ConnectorQuickConnect } from './ConnectorQuickConnect';
 import type { SetupTarget } from './ToolIcon';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
+  buildConfidentialSetupBundle,
   type ConnectorConnectionBundle,
   type ConnectorsApiResponse,
   copyTextToClipboard,
@@ -161,13 +161,16 @@ export function ConnectorPanel({
         const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, ownerDid);
         if (!isCurrent()) return;
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
-        setPublicSetup(
-          data.setup && isConfidentialMode()
-            ? { ...data.setup, mcpUrl: getConfidentialMcpUrl() }
-            : (data.setup ?? null),
-        );
+        setPublicSetup(buildConfidentialSetupBundle(undefined, data.setup));
       } catch (err) {
-        if (isCurrent()) setError(errorText(err));
+        if (!isCurrent()) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setConnectors([]);
+          setPublicSetup(buildConfidentialSetupBundle());
+          setError('');
+        } else {
+          setError(errorText(err));
+        }
       } finally {
         if (isCurrent()) setLoading(false);
       }

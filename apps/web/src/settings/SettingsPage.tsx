@@ -1,24 +1,21 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
-import { isConfidentialMode } from '../confidential/config';
 import { KeyLockerSettingsSection } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
-import { CopyButton, PageHeader, PanelFallback, errorText } from '../shared/ui';
+import { CopyButton, PageHeader, errorText } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { AssistantSettingsSection } from './AssistantSettingsSection';
 import { MemoryDreamingSection } from './MemoryDreamingSection';
 import { NotificationsSection } from './NotificationsSection';
 import { PlanAndCreditsSection } from './PlanAndCreditsSection';
 import { NodeStorageSection, WorkspaceSection } from './WorkspaceAndStorageSections';
-
-const UsagePanel = lazy(() => import('./UsagePanel'));
 
 export default function SettingsPage({
   connected,
@@ -319,7 +316,7 @@ export default function SettingsPage({
             keyLockerReady={keyLockerReady}
           />
         )}
-        {isConfidentialMode() && <KeyLockerSettingsSection ownerDid={ownerDid} keyLockerReady={keyLockerReady} />}
+        <KeyLockerSettingsSection ownerDid={ownerDid} keyLockerReady={keyLockerReady} />
       </div>
       {hasPlan && (
         <div className="settings-group" ref={plan} tabIndex={-1} role="group" aria-label="Plan and storage">
@@ -355,13 +352,6 @@ export default function SettingsPage({
       {connected && !needsRenewal && (
         <div className="settings-group" ref={activity} tabIndex={-1} role="group" aria-label="Activity">
           <WorkspaceSection workspace={overview?.workspace} onStopped={reloadOverview} />
-          {ownerDid && (
-            <div className="settings-section">
-              <Suspense fallback={<PanelFallback label="Loading usage…" />}>
-                <UsagePanel key={ownerDid} ownerDid={ownerDid} />
-              </Suspense>
-            </div>
-          )}
         </div>
       )}
     </section>

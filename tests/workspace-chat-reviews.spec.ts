@@ -784,28 +784,28 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await expect(buildCard.locator('pre.trace-pre')).toContainText('codeAttempts');
   await panel.getByRole('button', { name: 'Close panel' }).click();
 
-  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active + Attach diagnostics toggle.
+  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active + Attach diagnostics toggle and exports locally with zero server upload.
   await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Share conversation & traces' });
+  const dialog = page.getByRole('dialog', { name: 'Export diagnostics JSON' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
   await expect(dialog.getByRole('checkbox', { name: /Attach diagnostics/ })).toBeChecked();
   await expect(dialog).toContainText('2 messages · 2 traces');
 
-  await dialog.getByLabel('What happened or what did you expect?').fill('Clicking a field hid the form.');
-  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
-  await expect(page.getByRole('dialog', { name: 'Feedback sent' })).toBeVisible();
-
-  const fbPost = mock.requests.find(r => r.path === '/api/feedback' && r.method === 'POST');
-  expect(fbPost).toBeTruthy();
-  expect(fbPost!.body.rating).toBe('down');
-  expect(fbPost!.body.note).toBe('Clicking a field hid the form.');
-  expect(fbPost!.body.traces).toHaveLength(2);
-  expect(mock.records.feedback).toHaveLength(1);
-  expect(mock.records.feedback[0].serverSubmissionId).toBe('fb-srv-1');
-
-  await page.getByRole('button', { name: 'Done', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Thumbs down', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await dialog.getByLabel('Optional note to include in export').fill('Clicking a field hid the form.');
+  const downloadPromise = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  const download = await downloadPromise;
+  const stream = await download.createReadStream();
+  let jsonText = '';
+  for await (const chunk of stream!) jsonText += chunk.toString();
+  const exported = JSON.parse(jsonText);
+  expect(exported.rating).toBe('down');
+  expect(exported.note).toBe('Clicking a field hid the form.');
+  expect(exported.traces).toHaveLength(2);
+  expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+  await expect(dialog).toContainText('Diagnostics JSON downloaded to your device.');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });
 
 test('failed chat turns and failed background jobs offer Report issue with failure metadata, traces, and notes', async ({
@@ -900,7 +900,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(turnAlert.getByRole('button', { name: 'Retry' })).toBeVisible();
   await turnAlert.getByRole('button', { name: 'Report issue' }).click();
 
-  const dialog = page.getByRole('dialog', { name: 'Report an issue' });
+  const dialog = page.getByRole('dialog', { name: 'Export issue diagnostics' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText('EXECUTION_FAILED', { exact: true })).toBeVisible();
   await expect(dialog.getByText(/Attempt 3 of 3/)).toBeVisible();
@@ -909,21 +909,23 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(dialog).toContainText('1 traces');
 
   await dialog
-    .getByLabel('What happened or what did you expect?')
+    .getByLabel('Optional note to include in export')
     .fill('Spun while saving itinerary items, failed twice.');
-  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
-  await expect(page.getByRole('dialog', { name: 'Feedback sent' })).toBeVisible();
-  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  const firstDownloadPromise = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  const firstDownload = await firstDownloadPromise;
+  let firstJson = '';
+  for await (const chunk of (await firstDownload.createReadStream())!) firstJson += chunk.toString();
+  const firstExport = JSON.parse(firstJson);
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 
-  const firstPost = mock.requests.find(r => r.path === '/api/feedback' && r.method === 'POST');
-  expect(firstPost).toBeTruthy();
-  expect(firstPost!.body.rating).toBe('down');
-  expect(firstPost!.body.targetTraceId).toBe(failedTurnJobId);
-  expect(firstPost!.body.note).toBe('Spun while saving itinerary items, failed twice.');
-  expect(firstPost!.body.failure?.errorCode).toBe('EXECUTION_FAILED');
-  expect(firstPost!.body.failure?.source).toBe('chat-job');
-  expect(firstPost!.body.jobs.map((j: { id: string }) => j.id)).toContain(failedTurnJobId);
-  expect(firstPost!.body.traces.map((t: { traceId: string }) => t.traceId)).toContain(failedTurnJobId);
+  expect(firstExport.rating).toBe('down');
+  expect(firstExport.targetTraceId).toBe(failedTurnJobId);
+  expect(firstExport.note).toBe('Spun while saving itinerary items, failed twice.');
+  expect(firstExport.failure?.errorCode).toBe('EXECUTION_FAILED');
+  expect(firstExport.failure?.source).toBe('chat-job');
+  expect(firstExport.jobs.map((j: { id: string }) => j.id)).toContain(failedTurnJobId);
+  expect(firstExport.traces.map((t: { traceId: string }) => t.traceId)).toContain(failedTurnJobId);
 
   // 2. Failed standalone background job in Inbox also offers Report issue.
   await page.goto('/?view=activity');
@@ -931,17 +933,20 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(jobCard).toBeVisible();
   await jobCard.getByRole('button', { name: 'Report issue' }).click();
 
-  const standaloneDialog = page.getByRole('dialog', { name: 'Report an issue' });
+  const standaloneDialog = page.getByRole('dialog', { name: 'Export issue diagnostics' });
   await expect(standaloneDialog).toBeVisible();
   await expect(standaloneDialog.getByText('BUILD_SANDBOX_FAILED', { exact: true })).toBeVisible();
   await expect(standaloneDialog).toContainText('1 traces');
-  await standaloneDialog.getByLabel('What happened or what did you expect?').fill('App build failed cleanly.');
-  await standaloneDialog.getByRole('button', { name: 'Send to Briand' }).click();
-  await expect(page.getByRole('dialog', { name: 'Feedback sent' })).toBeVisible();
+  await standaloneDialog.getByLabel('Optional note to include in export').fill('App build failed cleanly.');
+  const secondDownloadPromise = page.waitForEvent('download');
+  await standaloneDialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  const secondDownload = await secondDownloadPromise;
+  let secondJson = '';
+  for await (const chunk of (await secondDownload.createReadStream())!) secondJson += chunk.toString();
+  const secondExport = JSON.parse(secondJson);
 
-  const feedbackPosts = mock.requests.filter(r => r.path === '/api/feedback' && r.method === 'POST');
-  expect(feedbackPosts).toHaveLength(2);
-  expect(feedbackPosts[1]!.body.failure?.source).toBe('background-job');
-  expect(feedbackPosts[1]!.body.failure?.jobId).toBe(standaloneJobId);
-  expect(feedbackPosts[1]!.body.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
+  expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+  expect(secondExport.failure?.source).toBe('background-job');
+  expect(secondExport.failure?.jobId).toBe(standaloneJobId);
+  expect(secondExport.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
 });

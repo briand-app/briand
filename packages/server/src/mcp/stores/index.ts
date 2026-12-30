@@ -1,10 +1,11 @@
-export { PersistentMcpStagingStore } from './staging-store.js';
-
 export {
   DelegatedDwnSessionPool,
   type CachedDelegateHandle,
   type DelegatedDwnSessionPoolOptions,
   type DirectDelegatedSessionInput,
+  type EnboxConnectGrant,
+  type SealedDelegatedSessionPayload,
+  type SessionRevocationEntry,
 } from './session-pool.js';
 
 export {
@@ -20,11 +21,3 @@ export {
   paginateModuleRecords,
   resolveCatalogBundleFromEnbox,
 } from './enbox-module-queries.js';
-
-export {
-  DelegatedConnectorMcpStore,
-  type DelegatedConnectorMcpStoreOptions,
-  type EnclaveDelegatedReadExecutor,
-  type MachineDelegatedReadOperation,
-  type MachineDelegatedReadResult,
-} from './connector-store.js';

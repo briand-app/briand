@@ -14,8 +14,7 @@ import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
 import { until } from './test-support/background-workspace-harness.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import { createMcpBackgroundHarness } from './test-support/mcp-http-harness.js';
+import { createMcpBackgroundHarness, InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const STOCKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'stock-watchlists')!.definition.module;
@@ -58,8 +57,7 @@ test('Plan 14 & 15 + parity: guarded record edits, removeFields, atomic parent c
     allowedProtocols: [BRIAND_PROTOCOL_URI],
     versionSecret,
   });
-  const { f, owner, dwn, ledger, issuer, workspace, entry } = h;
-  const grants = issuer.connectController;
+  const { f, owner, dwn, ledger, grants, workspace, entry } = h;
   const makeMcp = () =>
     new MemoryMcpServer({
       ownerDid: owner,
@@ -391,8 +389,7 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     startWorkspace: false,
     pollMs: 50,
   });
-  const { owner, ledger, runner, issuer, workspace, entry: entryA, mcp: mcpA } = h;
-  const grants = issuer.connectController;
+  const { owner, ledger, runner, grants, workspace, entry: entryA, mcp: mcpA } = h;
 
   try {
     const entryB = await grants.upsertConnectorEntry({
@@ -556,8 +553,7 @@ test('Plan 17 & Item 10: raw file bytes rejected, MIME safety, field-only save r
     grantedScopes: ['module:prepare', 'module:read', 'memory:read'],
     siteOrigin: 'https://briand.app',
   });
-  const { f, owner, dwn, ledger, issuer, workspace, entry, mcp } = h;
-  const grants = issuer.connectController;
+  const { f, owner, dwn, ledger, grants, workspace, entry, mcp } = h;
 
   try {
     await f.approveModule(BILLS_BUNDLE, 'write');
@@ -710,7 +706,7 @@ test('Plan 17 & Item 10: raw file bytes rejected, MIME safety, field-only save r
   }
 });
 
-test('Plan 18 & 20: single-query app_list (zero N+1), schemaUpdates, degraded version history, stale expectedPublishedVersion, and schedule coalescing', async () => {
+test('Plan 18 & 20: single-query app_list (zero N+1), schemaUpdates, degraded version history, and schedule coalescing', async () => {
   let appVersionQueries = 0;
   let failVersionQuery = false;
   const h = await createMcpBackgroundHarness({
@@ -718,16 +714,7 @@ test('Plan 18 & 20: single-query app_list (zero N+1), schemaUpdates, degraded ve
     clientId: 'p18-client',
     displayName: 'Apps Client',
     allowedProtocols: [BRIAND_PROTOCOL_URI],
-    grantedScopes: ['apps:manage', 'apps:publish', 'module:read'],
-    publisher: {
-      configured: true,
-      publish: async (_owner, artifact) => ({
-        url: 'https://maple-brook.on.briand.app',
-        deploymentId: `dep-${artifact.versionId.slice(0, 8)}`,
-        publishedAt: new Date().toISOString(),
-        generation: 1,
-      }),
-    },
+    grantedScopes: ['apps:manage', 'module:read'],
     executeBackgroundDataWrapper: async (req, next) => {
       if (req.operation === 'query' && req.module === APPS_PROTOCOL_URI && req.path === 'appVersion') {
         appVersionQueries += 1;
@@ -736,7 +723,7 @@ test('Plan 18 & 20: single-query app_list (zero N+1), schemaUpdates, degraded ve
       return next();
     },
   });
-  const { f, owner, ledger, workspace, entry, mcp } = h;
+  const { f, owner, workspace, entry, mcp } = h;
 
   try {
     const baseCustomUri = 'https://private.enbox.id/modules/custom-tracker/v1';
@@ -922,18 +909,7 @@ test('Plan 18 & 20: single-query app_list (zero N+1), schemaUpdates, degraded ve
       ['unavailable', 'unavailable', undefined],
     );
 
-    // 3. Stale expectedPublishedVersion fails safely
-    const stalePub = (await mcp.callTool('app_publish', {
-      appId: appAlpha.appId,
-      versionId: v2,
-      expectedPublishedVersion: `v-${'9'.repeat(40)}`,
-      idempotencyKey: 'pub-stale-1',
-    })) as { jobId: string };
-    await waitJob(ledger, owner, stalePub.jobId, 'failed');
-    const staleErr = ledger.get(owner, stalePub.jobId).error;
-    assert.deepEqual([staleErr?.code, staleErr?.retryable], ['STALE_PUBLISHED_VERSION', false]);
-
-    // 4. Missed wake / repeated tick yields ONE due schedule execution
+    // 3. Missed wake / repeated tick yields ONE due schedule execution
     let schedNow = Date.now();
     const dueLedger = new BackgroundJobLedger({
       path: join(f.dir, 'p20-sched.sqlite'),

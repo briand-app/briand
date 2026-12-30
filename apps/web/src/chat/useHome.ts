@@ -1,8 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isRecord } from '@briand/shared/record-schema';
 import { EVENTS_MODULE_URI, TASKS_MODULE_URI } from '../app-ideas';
-import { backgroundApi } from '../background-client';
-import { isConfidentialMode } from '../confidential/config';
 import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { observeRecords, readCollection } from '../data/library-reader';
 import type { LibraryRow } from '../data/LibraryViews';
@@ -77,13 +75,7 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
       try {
         // A session can still list a revoked grant. Never start an authorization
         // flow, or use the previous results as a fallback on access loss.
-        const ready = isConfidentialMode()
-          ? await browserData.isAuthorized(module, 'read')
-          : (
-              await backgroundApi<{ ready: boolean }>(`/access?${new URLSearchParams({ module, access: 'read' })}`, {
-                signal,
-              })
-            ).ready;
+        const ready = await browserData.isAuthorized(module, 'read');
         if (signal.aborted || browserData.getSnapshot().did !== owner) return;
         if (!ready) {
           setResult({ owner, entries: [], denied: true });
@@ -189,7 +181,7 @@ export function useHome(app: WorkspaceAppState, active: boolean) {
   const apps =
     library.loaded && !library.error && !library.accessRequired
       ? library.apps
-          .filter(a => a.currentVersion && (a.status === 'preview' || a.status === 'published'))
+          .filter(a => a.currentVersion && a.status === 'preview')
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
           .slice(0, 3)
       : [];

@@ -2,8 +2,8 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import { detectCredentialLeak, hasSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import { MAX_WEB_SOURCES, sanitizeWebSources, webSourceIdentity, type WebSource } from '@briand/shared/web-sources';
-import { EntitlementError } from '../entitlement-ledger.js';
-import { addUsage } from '../openrouter-http.js';
+import { EntitlementError } from '../http-error.js';
+import { addUsage } from '../http-utils.js';
 import {
   ACT_CALL_RESERVE,
   InferenceError,

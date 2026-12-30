@@ -1,34 +1,103 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import type { MemoryRecord } from '@briand/shared/memory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import express from 'express';
+import { createBackgroundRouter } from './background-routes.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
-import { MemoryMcpServer } from './mcp/server/index.js';
+import { TurnError, type OwnerAuth } from './http-error.js';
+import { executeMcpJsonRpcBody } from './mcp/routes/mcp-dispatch.js';
+import { MemoryMcpServer, type MemoryMcpDataStore } from './mcp/server/index.js';
 import { until } from './test-support/background-workspace-harness.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createInMemoryMcpTestContext,
+  createMcpBackgroundHarness,
   createMockSafety,
-  DEFAULT_TEST_ORIGIN,
-  issueTestAccessToken,
-  signInOwnerManagement,
-  startMcpHttpTestServer,
-} from './test-support/mcp-http-harness.js';
+} from './test-support/in-memory-mcp-store.js';
+
+const DEFAULT_TEST_ORIGIN = 'http://127.0.0.1:5173';
 
 test('wallet-approved MCP saves and live reads share the site’s DWN, preserve connector scope and resume over HTTP', async () => {
-  const srv = await startMcpHttpTestServer({
-    withBackgroundDwn: { prefix: 'bg-mcp', startWithoutStock: true, withDelegatedRead: true },
+  const h = await createMcpBackgroundHarness({
+    prefix: 'bg-mcp',
+    startWithoutStock: true,
+    clientId: 'mcp-background-test',
+    displayName: 'mcp-background-test',
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
+    siteOrigin: DEFAULT_TEST_ORIGIN,
   });
-  const f = srv.f!;
-  const owner = srv.owner!;
-  const dwn = srv.dwn!;
-  const ledger = srv.ledger!;
-  const runner = srv.runner!;
-  const grants = srv.grants;
-  const workspace = srv.workspace;
+  const { f, owner, dwn, ledger, runner, coordinator, grants, workspace, entry } = h;
   const taskBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
   const STOCKS_PROTOCOL_URI = f.stockBundle.definition.module;
   const TASKS_PROTOCOL_URI = taskBundle.definition.module;
+
+  const liveStore: MemoryMcpDataStore = {
+    listMemoriesWithCoverage: async () => {
+      const rows = await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory');
+      return {
+        memories: rows.map(row => ({ ...(row.data as unknown as MemoryRecord), id: row.id })),
+        complete: true,
+      };
+    },
+    listPurgedDigestsWithCoverage: async () => ({
+      digests: new Set<string>(),
+      complete: true,
+      dataAuthorized: true,
+    }),
+  };
+
+  const makeMcp = (connector: typeof entry) =>
+    new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => grants.getConnectorById(connector.entryId),
+      store: liveStore,
+      background: workspace,
+      siteOrigin: DEFAULT_TEST_ORIGIN,
+    });
+  const mcp = makeMcp(entry);
+  const sibling = await grants.upsertConnectorEntry({
+    ownerDid: owner,
+    clientId: 'other-connector',
+    displayName: 'other-connector',
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
+    allowedMemoryScopes: ['*'],
+  });
+  const other = makeMcp(sibling);
+  const enroll = (clientId: string) =>
+    grants.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId,
+      displayName: clientId,
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+    });
+
+  const validToken = 'owner-mgmt-test-token';
+  const auth: OwnerAuth = {
+    account: req => (req.header('authorization') === `Bearer ${validToken}` ? owner : undefined),
+    principal: req => (req.header('authorization') === `Bearer ${validToken}` ? owner : undefined),
+    requireManagement: async req => {
+      if (req.header('authorization') !== `Bearer ${validToken}`) throw new TurnError(401, 'Unauthorized');
+      return owner;
+    },
+  };
+  const app = express();
+  app.use(express.json());
+  app.use('/api/background', createBackgroundRouter({ auth, workspace }));
+  app.use(
+    (
+      err: { status?: number; message?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      res.status(err.status ?? 500).json({ error: err.message ?? 'error' });
+    },
+  );
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
   const jsonPost = (url: string, body: unknown, token?: string, extraHeaders?: Record<string, string>) =>
     fetch(url, {
@@ -41,15 +110,27 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       },
       body: JSON.stringify(body),
     });
-  const enroll = (clientId: string) =>
-    grants.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId,
-      displayName: clientId,
-      allowedProtocols: [BRIAND_PROTOCOL_URI],
-      allowedMemoryScopes: ['*'],
-      session: f.sessionPayload,
+  const callToolDispatch = async (name: string, args: Record<string, unknown>, protocolVersionHeader?: string) =>
+    executeMcpJsonRpcBody({
+      mcpServer: mcp,
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+      baseUrl,
+      grantedScopes: [
+        'memory:read',
+        'memory:propose',
+        'module:read',
+        'module:prepare',
+        'session:read',
+        'conversation:sync',
+      ],
+      connectorEntry: entry,
+      ...(protocolVersionHeader ? { protocolVersionHeader } : {}),
     });
+  const rpcCall = async (name: string, args: Record<string, unknown>) => {
+    const res = await callToolDispatch(name, args);
+    assert.equal(res.status, 200);
+    return ((res.body?.result as Record<string, unknown>)?.structuredContent ?? {}) as Record<string, any>;
+  };
   const waitStatus = async (id: string, status: string) => {
     await until(
       () => ledger.get(owner, id).status === status,
@@ -59,33 +140,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
   };
 
   try {
-    const entry = await enroll('mcp-background-test');
-    const sibling = await enroll('other-connector');
-    const makeMcp = (connector: typeof entry) =>
-      new MemoryMcpServer({
-        ownerDid: owner,
-        connectorEntry: () => grants.getConnectorById(connector.entryId),
-        store: new InMemoryMcpStore(),
-        background: workspace,
-      });
-    const mcp = makeMcp(entry);
-    const other = makeMcp(sibling);
-
-    const token = await signInOwnerManagement(srv.baseUrl, f);
-    const bundleResponse = await fetch(`${srv.baseUrl}/api/connectors?connections=1`, {
-      headers: { Origin: DEFAULT_TEST_ORIGIN, Authorization: `Bearer ${token}` },
-    });
-    assert.equal(bundleResponse.status, 200);
-    const { setup: connection } = (await bundleResponse.json()) as { setup: { mcpUrl: string; token?: string } };
-    assert.equal(connection.mcpUrl, `${srv.baseUrl}/mcp`);
-    assert.equal(connection.token, undefined);
-
-    const mcpToken = (await issueTestAccessToken(srv.issuer, { entry, resource: `${srv.baseUrl}/mcp` })).access_token;
-    const rpcCall = async (name: string, args: Record<string, unknown>) => {
-      const res = await srv.callTool(mcpToken, name, args);
-      assert.equal(res.status, 200);
-      return res.body.result!.structuredContent as Record<string, any>;
-    };
+    const token = validToken;
 
     // Directory search notes + app_build private/child-only rejections
     const dir = await mcp.callTool('protocol_list', { query: 'watchlist' });
@@ -157,7 +212,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
 
     await f.approveModule(f.stockBundle);
     assert.equal(await installed(STOCKS_PROTOCOL_URI), 1);
-    const authorizeUrl = `${srv.baseUrl}/api/background/jobs/${id}/authorize`;
+    const authorizeUrl = `${baseUrl}/api/background/jobs/${id}/authorize`;
     assert.equal((await jsonPost(authorizeUrl, { modules: [STOCKS_PROTOCOL_URI], access: 'write' })).status, 401);
     assert.equal((await jsonPost(authorizeUrl, { modules: [TASKS_PROTOCOL_URI], access: 'write' }, token)).status, 409);
     assert.equal(
@@ -396,7 +451,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const recall = async () =>
       (await rpcCall('memory_recall', { query: 'personal dashboard' })).memories as Array<{ content: string }>;
     assert.deepEqual(await recall(), []);
-    await srv.coordinator!.executeBackgroundData(owner, {
+    await coordinator.executeBackgroundData(owner, {
       operation: 'commit',
       module: BRIAND_PROTOCOL_URI,
       path: 'memory',
@@ -449,23 +504,24 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
         data: { name: 'Food', repeats: 'monthly', currency: 'USD', limit: { amount: '1200', currency: 'USD' } },
       },
     ];
-    const bad = await srv.callTool(mcpToken, 'record_prepare', {
+    const bad = await callToolDispatch('record_prepare', {
       items: [{ ...items[0], data: { ...items[0]!.data, state: 'overdue' } }],
       sourceText: expenses,
       idempotencyKey: 'bad-bill',
     });
-    assert.equal(bad.body.result?.isError, true);
+    const badResult = bad.body?.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
+    assert.equal(badResult?.isError, true);
     assert.match(
-      bad.body.result?.content?.[0]?.text ?? '',
+      badResult?.content?.[0]?.text ?? '',
       /Nothing was saved.*state must be one of due, partially-paid, paid/,
     );
 
-    const submitted = await srv.callTool(mcpToken, 'record_prepare', {
+    const submitted = await callToolDispatch('record_prepare', {
       items,
       sourceText: expenses,
       idempotencyKey: 'monthly-expenses',
     });
-    const mixed = submitted.body.result!.structuredContent as {
+    const mixed = ((submitted.body?.result as Record<string, unknown>)?.structuredContent ?? {}) as {
       jobId: string;
       headline: string;
       items: Array<{ title: string; facts: string[] }>;
@@ -478,32 +534,38 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     assert.ok(mixed.items[0]!.facts.includes('$3,350.00'));
     await waitStatus(mixed.jobId, 'waiting_permission');
 
-    const waiting = (await srv.callTool(mcpToken, 'job_status', { jobId: mixed.jobId, waitSeconds: 1 })).body.result!;
-    const waitingContent = waiting.structuredContent as {
-      permissionRequest: { modules: string[] };
-      approvalUrl: string;
-      job?: unknown;
+    const waiting = (await callToolDispatch('job_status', { jobId: mixed.jobId, waitSeconds: 1 })).body?.result as {
+      structuredContent: {
+        permissionRequest: { modules: string[] };
+        approvalUrl: string;
+        job?: unknown;
+      };
+      content: Array<{ text: string }>;
     };
+    const waitingContent = waiting.structuredContent;
     assert.deepEqual(waitingContent.permissionRequest.modules.sort(), [bills, budgets].sort());
     assert.equal(waitingContent.job, undefined);
-    assert.doesNotMatch(waiting.content![0]!.text, /"approvalUrl"/);
-    assert.match(waiting.content![0]!.text, /^Save 2 bills and a budget: Rent, \$3,350\.00/);
+    assert.doesNotMatch(waiting.content[0]!.text, /"approvalUrl"/);
+    assert.match(waiting.content[0]!.text, /^Save 2 bills and a budget: Rent, \$3,350\.00/);
     assert.match(
-      waiting.content![0]!.text,
+      waiting.content[0]!.text,
       /Waiting for the user to let Briand use (Bills and Budgets|Budgets and Bills) in their Enbox wallet\.\nGive the user this link to approve in Briand: http/,
     );
 
-    const asked = await srv.callTool(
-      mcpToken,
+    const asked = await callToolDispatch(
       'record_prepare',
       { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' },
-      { headers: { 'MCP-Protocol-Version': '2025-11-25' } },
+      '2025-11-25',
     );
-    assert.equal(asked.body.result?.structuredContent?.jobId, mixed.jobId);
-    assert.equal(asked.body.result?.structuredContent?.status, 'waiting_permission');
-    assert.equal(asked.body.result?.structuredContent?.approvalUrl, waitingContent.approvalUrl);
+    const askedStructured = (asked.body?.result as { structuredContent?: Record<string, unknown> } | undefined)
+      ?.structuredContent;
+    assert.equal(askedStructured?.jobId, mixed.jobId);
+    assert.equal(askedStructured?.status, 'waiting_permission');
+    assert.equal(askedStructured?.approvalUrl, waitingContent.approvalUrl);
   } finally {
-    await srv.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await h.close();
   }
 });
 

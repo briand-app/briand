@@ -2,18 +2,22 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import test from 'node:test';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { captureDescriptors, moduleFingerprintSource, rankModules } from '@briand/shared/module-directory';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
-import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
+import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { CaptureService } from './capture/index.js';
+import {
+  DelegatedDwnSessionPool,
+  resolveCatalogBundleFromEnbox,
+  type SealedDelegatedSessionPayload,
+} from './mcp/stores/index.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 
 const MODEL_URI = 'https://briand.app/modules/examples/open-weight-models/v1';
 const str = { type: 'string', minLength: 1, maxLength: 512 };
@@ -268,11 +272,36 @@ const fixture: Record<string, Row[]> = {
 test('a private model catalog survives import, delegated capture, comparison and a correction by release ID', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
+  const sessionPool = new DelegatedDwnSessionPool({
+    didResolver: f.harness.agent.did,
+    rpcClient: f.rpc,
+    backgroundWrites: true,
+    tempRootDir: join(f.dir, 'models-pool'),
+  });
+  let currentSession: SealedDelegatedSessionPayload | undefined;
+  const dwn = new BackgroundDwnStore({
     ownerDid: owner,
-    machineId: 'models-machine',
-    dataDir: join(f.dir, 'models-worker'),
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
+    path: join(f.dir, 'models-outbox.sqlite'),
+    acquire: async (_op, verify = false) => {
+      const handle = await sessionPool.acquireHandle(
+        {
+          ownerDid: owner,
+          contextId: BACKGROUND_CONTEXT_ID,
+          grantGeneration: 1,
+          allowedProtocols: f.allowedModules,
+          session: currentSession!,
+          backgroundWrites: true,
+        },
+        { verify, retain: true },
+      );
+      return {
+        enbox: handle.enbox,
+        allowedModules: f.allowedModules,
+        release: () => sessionPool.releaseHandle(handle),
+      };
+    },
+    resolveBundle: async (mod, enbox) =>
+      internalWorkspaceBundle(mod) ?? resolveCatalogBundleFromEnbox(enbox, mod, true),
   });
   const ledger = new BackgroundJobLedger({
     path: join(f.dir, 'jobs.sqlite'),
@@ -304,25 +333,14 @@ test('a private model catalog survives import, delegated capture, comparison and
 
     await checkPreview(f.dir, bundle);
     await f.approveModule(bundle);
-    // Like the browser, include the private definition in the sealed request. It isn't in the worker's static directory.
-    const moduleRequests = [BriandProtocol.definition, bundle.definition].map(module => ({
-      module,
+    // Like the browser, include the private definition in the delegated session. It isn't in the worker's static directory.
+    const moduleRequests = [BriandProtocol.definition, bundle.definition].map(mod => ({
+      module: mod,
       permissions: ['read', 'write'],
-    }));
-    const session = {
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      machineId: runtime.machineId,
-    };
-    const envelope = await sealDelegatedSessionForMachine({
-      ...session,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload: { ...f.sessionPayload, moduleRequests },
-    });
-    await runtime.storeDelegatedReadSession({ ...session, allowedProtocols: f.allowedModules, envelope });
+    })) as SealedDelegatedSessionPayload['moduleRequests'];
+    currentSession = { ...f.sessionPayload, moduleRequests };
     const capture = new CaptureService({
-      data: (_owner, op, context) => runtime.executeBackgroundData(op, context?.lease.expiresAt ?? Date.now() + 30_000),
+      data: (_owner, op, context) => dwn.execute(op, context?.assertActive),
     });
     const directory = await capture.directory(owner);
     assert.equal(
@@ -403,7 +421,8 @@ test('a private model catalog survives import, delegated capture, comparison and
     assert.deepEqual(releases.find(row => row.data.releaseId === second.releaseId)?.data, second);
   } finally {
     ledger.close();
-    await runtime.close();
+    dwn.close();
+    await sessionPool.close();
     await f.close();
   }
 });

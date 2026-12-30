@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { AppDataSource, AppDataSourceResult } from '@briand/shared/app-data-sources';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
@@ -9,7 +9,7 @@ import {
   type DnsLookupAllFn,
   type DnsResolvedAddress,
 } from './egress-guard.js';
-import { readBoundedBody } from './openrouter-http.js';
+import { readBoundedBody } from './http-utils.js';
 
 export class AppSourceError extends Error {
   constructor(
@@ -81,7 +81,6 @@ export function expandAppSource(source: AppDataSource, params: Record<string, un
 }
 
 interface AppDataSourcesOptions {
-  secret: string | Uint8Array;
   dnsLookup?: DnsLookupAllFn;
   /** Test seam: returns the response after the same URL and DNS validation. */
   transport?: (url: URL, signal?: AbortSignal) => Promise<{ body: string; contentType: string; corsDirect?: boolean }>;
@@ -135,11 +134,9 @@ export async function coalesceAbortable<T>(
   }
 }
 
-/** General public-data capability, not a finance integration. The agent chooses
- * sources, probes them, and binds explicit public lookup fields. Browser apps
- * receive a signed capability for those exact sources, never arbitrary URLs. */
+/** Build-time public-data prober and reader. The agent chooses public HTTPS
+ * sources, probes CORS/response shape, and records them in the app manifest. */
 export class AppDataSources {
-  private readonly secret: Buffer;
   private readonly now: () => number;
   private readonly cache = new Map<string, { result: AppDataSourceResult; expiresAt: number }>();
   private readonly pending = new Map<string, CoalescedEntry<AppDataSourceResult>>();
@@ -148,9 +145,7 @@ export class AppDataSources {
   private windowStart = 0;
   private windowRequests = 0;
 
-  constructor(private readonly options: AppDataSourcesOptions) {
-    this.secret = Buffer.from(options.secret);
-    if (this.secret.length < 32) throw new Error('App source capabilities require a stable secret.');
+  constructor(private readonly options: AppDataSourcesOptions = {}) {
     this.now = options.now ?? Date.now;
   }
 
@@ -185,47 +180,6 @@ export class AppDataSources {
     const next = this.queue.shift();
     if (next) next.resolve();
     else this.active--;
-  }
-
-  issue(appId: string, sources: AppDataSource[]): string {
-    if (sources.length > 6) throw new AppSourceError('Apps support at most six external data sources.');
-    const clean = sources.map(({ sampleData: _sample, ...source }) => source);
-    for (const source of clean)
-      expandAppSource(
-        source,
-        Object.fromEntries(Object.entries(source.parameters ?? {}).map(([key, binding]) => [key, binding.sample])),
-      );
-    const body = Buffer.from(JSON.stringify({ version: 1, appId, sources: clean })).toString('base64url');
-    if (body.length > 32_000) throw new AppSourceError('Data-source capability is too large.');
-    return `${body}.${createHmac('sha256', this.secret).update(body).digest('base64url')}`;
-  }
-
-  async readCapability(
-    token: string,
-    sourceId: string,
-    parameters: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<AppDataSourceResult> {
-    if (typeof token !== 'string' || token.length > 33_000)
-      throw new AppSourceError('Invalid data-source capability.', 403);
-    const [body, signature, extra] = token.split('.');
-    const expected = createHmac('sha256', this.secret)
-      .update(body ?? '')
-      .digest();
-    const actual = Buffer.from(signature ?? '', 'base64url');
-    if (extra || actual.length !== expected.length || !timingSafeEqual(actual, expected))
-      throw new AppSourceError('Invalid data-source capability.', 403);
-    let payload: any;
-    try {
-      payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    } catch {
-      throw new AppSourceError('Invalid data-source capability.', 403);
-    }
-    if (payload.version !== 1 || !Array.isArray(payload.sources))
-      throw new AppSourceError('Invalid data-source capability.', 403);
-    const source = payload.sources.find((item: AppDataSource) => item.id === sourceId);
-    if (!source) throw new AppSourceError('This data source is not authorized for the app.', 403);
-    return this.read(source, parameters, signal);
   }
 
   async probe(url: string, format: 'json' | 'text', signal?: AbortSignal): Promise<AppDataSourceResult> {

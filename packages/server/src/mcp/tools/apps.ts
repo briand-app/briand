@@ -1,20 +1,7 @@
 import { appModuleSelectionIssue } from '@briand/shared/personal-apps';
-import {
-  formatInsufficientScopeMessage,
-  type McpScopeRequirement,
-  requiredScopeHeaderValue,
-  scopeAllowsRequirement,
-} from '../mcp-prompts.js';
 import { appLinks, presentJobOutcome } from '../server/jobs.js';
 import { assertAppAccess, directoryBundles } from '../server/profile.js';
-import {
-  type McpServerContext,
-  type McpToolCallContext,
-  type McpToolHandler,
-  MemoryMcpError,
-} from '../server/types.js';
-
-type AppMutationTool = 'app_build' | 'app_publish';
+import { type McpToolHandler, MemoryMcpError } from '../server/types.js';
 
 export const handleAppList: McpToolHandler = async (ctx, call) => {
   const workspace = ctx.options.background;
@@ -47,8 +34,6 @@ export const handleAppList: McpToolHandler = async (ctx, call) => {
               versionId: v.versionId,
               createdAt: v.createdAt,
               ...(v.verification ? { verification: v.verification, verificationStatus: v.verification.status } : {}),
-              ...(app.publishedVersion === v.versionId ? { published: true } : {}),
-              ...(v.deployment?.publishedAt ? { publishedAt: v.deployment.publishedAt } : {}),
             })),
           }
         : {}),
@@ -57,38 +42,18 @@ export const handleAppList: McpToolHandler = async (ctx, call) => {
   return { versionHistoryStatus, apps: list };
 };
 
-async function submitAppMutation(
-  ctx: McpServerContext,
-  call: McpToolCallContext,
-  name: AppMutationTool,
-  args: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
+export const handleAppBuild: McpToolHandler = async (ctx, call, args) => {
   const workspace = ctx.options.background;
   if (!workspace) throw new MemoryMcpError('Background apps are unavailable.', 503);
   const { entry, effectiveScopes } = call;
-  if (name === 'app_build' && args.publish === true && effectiveScopes !== undefined) {
-    const publishReq: McpScopeRequirement = { allOf: ['apps:manage', 'apps:publish'] };
-    if (!scopeAllowsRequirement(effectiveScopes, publishReq)) {
-      const challengeScope = requiredScopeHeaderValue(publishReq);
-      throw new MemoryMcpError(
-        formatInsufficientScopeMessage(challengeScope, effectiveScopes, 'Publishing an app'),
-        403,
-        'INSUFFICIENT_SCOPE',
-        challengeScope,
-      );
-    }
-  }
   const key = ctx.backgroundKey(entry, String(args.idempotencyKey ?? ''));
   // Message/build linkage originates inside Briand. Do not accept that
   // navigation metadata or stored clarification answers from an MCP host.
-  const fields =
-    name === 'app_build'
-      ? ['request', 'modules', 'appId', 'writeModules', 'publish']
-      : ['appId', 'versionId', 'expectedPublishedVersion'];
+  const fields = ['request', 'modules', 'appId', 'writeModules'];
   const input = Object.fromEntries(
     fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]),
   );
-  if (name === 'app_build' && Array.isArray(input.modules)) {
+  if (Array.isArray(input.modules)) {
     const requested = input.modules;
     const directory = await directoryBundles(ctx, entry);
     if (requested.some(uri => !directory.some(bundle => bundle.definition.module === uri))) {
@@ -104,10 +69,6 @@ async function submitAppMutation(
   }
   if (typeof input.appId === 'string') await assertAppAccess(ctx, entry, input.appId);
   await ctx.screenProposalSafety(JSON.stringify(input));
-  const jobKind = name === 'app_build' ? 'apps.build' : 'apps.publish';
-  const job = workspace.submit(entry.ownerDid, jobKind, input, key, ctx.origin(entry, effectiveScopes));
+  const job = workspace.submit(entry.ownerDid, 'apps.build', input, key, ctx.origin(entry, effectiveScopes));
   return presentJobOutcome(ctx, job);
-}
-
-export const handleAppBuild: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_build', args);
-export const handleAppPublish: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_publish', args);
+};

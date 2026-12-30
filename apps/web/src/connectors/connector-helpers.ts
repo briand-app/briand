@@ -1,6 +1,7 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { getConfidentialMcpUrl } from '../confidential/config';
 import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
 import { downloadBlob } from '../shared/browser-utils';
 
@@ -15,6 +16,34 @@ export interface ConnectorConnectionBundle {
   chatGptWebSettingsUrl?: string;
   cursorDeepLink?: string;
   vscodeDeepLink?: string;
+}
+
+function encodeBase64Utf8(value: string): string {
+  if (typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(value);
+    let binary = '';
+    for (const b of bytes) binary += String.fromCharCode(b);
+    return btoa(binary);
+  }
+  return Buffer.from(value, 'utf8').toString('base64');
+}
+
+export function buildConfidentialSetupBundle(
+  mcpUrl = getConfidentialMcpUrl(),
+  existing?: Partial<ConnectorConnectionBundle>,
+): ConnectorConnectionBundle {
+  const cursorConfigBase64 = encodeBase64Utf8(JSON.stringify({ url: mcpUrl }));
+  const vscodePayload = encodeURIComponent(JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }));
+  return {
+    mcpUrl,
+    claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
+    codexCommand: `codex mcp add briand --url ${mcpUrl}`,
+    openCodeCommand: `opencode mcp add briand --url ${mcpUrl}`,
+    claudeWebSettingsUrl: existing?.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors',
+    chatGptWebSettingsUrl: existing?.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors',
+    cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
+    vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
+  };
 }
 
 export interface QuickConnectPreset {
@@ -88,7 +117,6 @@ export const CONNECTOR_CAPABILITY_OPTIONS: ReadonlyArray<{ scope: string; label:
   { scope: 'module:read', label: 'Read approved collections' },
   { scope: 'module:prepare', label: 'Prepare saves for review' },
   { scope: 'apps:manage', label: 'Build private apps' },
-  { scope: 'apps:publish', label: 'Publish apps to the web' },
   { scope: 'offline_access', label: 'Keep connected (refresh access)' },
 ];
 

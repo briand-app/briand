@@ -17,7 +17,6 @@ import type { MemoryDreamActionRecord, TraceUsage } from '@briand/shared/traces'
 import type { JobExecutionContext } from '../background-job-runner.js';
 import { parseGeneratedJson } from '../capture/index.js';
 import { InferenceError, type InferenceProvider } from '../inference.js';
-import { withUsageScope } from '../usage-meter.js';
 
 export const MAX_PROMPT_BYTES = 60_000;
 const MAX_ACTIVE_MEMORIES_IN_PROMPT = 120;
@@ -534,17 +533,13 @@ export async function runReconciliation(
   let modelUsed: string | undefined;
   let parsedB: Record<string, unknown> = {};
   try {
-    const res = await withUsageScope(
-      { accountId: dream.owner, operationId: `${dream.traceId}:reconcile`, purpose: 'memory' },
-      () =>
-        dream.inference.generate({
-          purpose: 'memory',
-          system: PASS_B_SYSTEM,
-          maxTokens: 2048,
-          signal: dream.jobContext.signal,
-          prompt,
-        }),
-    );
+    const res = await dream.inference.generate({
+      purpose: 'memory',
+      system: PASS_B_SYSTEM,
+      maxTokens: 2048,
+      signal: dream.jobContext.signal,
+      prompt,
+    });
     usage = res.usage;
     modelUsed = res.model ?? dream.inference.model;
     const parsed = parseGeneratedJson(res.content);

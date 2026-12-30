@@ -135,54 +135,6 @@ export type CheckpointReconcileOutcome =
     }
   | { state: 'paused_unreachable'; operationId: string; recordId: string; jobId?: string; code: string };
 
-/**
- * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract.
- * Zero OpenRouter fallback: failing or missing provider strictly fails closed.
- */
-export interface ConfidentialInferenceAdapter {
-  readonly providerId: 'tinfoil-ehbp';
-  readonly routerTransitiveTrust: boolean;
-  readonly model: string;
-  readonly models?: Record<string, string>;
-  verifyReady(): Promise<void>;
-  runChat(input: {
-    messages: Array<{ role: 'system' | 'user' | 'assistant' | 'tool'; content: string; toolCallId?: string }>;
-    tools?: readonly unknown[];
-    signal?: AbortSignal;
-    onDelta?: (delta: string) => void;
-  }): Promise<{
-    content: string;
-    model: string;
-    finishReason: string;
-    usage: { promptTokens: number; completionTokens: number; totalTokens: number; cost?: number };
-    toolCalls?: Array<{ id: string; name: string; arguments: string }>;
-  }>;
-  classifySafety?(input: { stage: string; content: string; signal?: AbortSignal }): Promise<{
-    allowed: boolean;
-    categories: string[];
-  }>;
-  embed?(input: { texts: string[]; signal?: AbortSignal }): Promise<number[][]>;
-  analyzeMedia?(input: {
-    filename: string;
-    mimeType: string;
-    dataBase64: string;
-    question: string;
-    signal?: AbortSignal;
-  }): Promise<{ status: 'ready' | 'blocked'; text: string; coverage: string; model: string }>;
-  transcribeAudio?(input: {
-    mimeType: string;
-    dataBase64: string;
-    language?: string;
-    signal?: AbortSignal;
-  }): Promise<{ text: string; model: string }>;
-  synthesizeSpeech?(input: {
-    text: string;
-    voice?: string;
-    format?: 'mp3' | 'wav' | 'opus';
-    signal?: AbortSignal;
-  }): Promise<{ dataBase64: string; mimeType: string; model: string }>;
-}
-
 export type WorkerStatusState = 'booting' | 'attesting' | 'active' | 'draining' | 'shutting_down';
 
 /**

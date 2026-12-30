@@ -1,8 +1,8 @@
 # Briand Claude Code Plugin & Opt-In Memory Hooks (`@briand/hooks`)
 
-Connects Claude Code to [Briand](https://briand.app) on Enbox with:
+Connects Claude Code to [Briand](https://private.briand.app) on Enbox with:
 
-- **Remote MCP server (`.mcp.json`)** pointing to `https://api.briand.app/mcp`.
+- **Remote MCP server (`.mcp.json`)** pointing to `https://private-mcp.briand.app/mcp`.
 - **Agent Skill (`skills/briand/SKILL.md`)** teaching Claude when to recall memories, propose durable context, save structured records via `protocol_list` -> `record_prepare`, and follow `approvalUrl` links.
 - **Opt-in automatic memory hooks (`hooks/hooks.json`)** for `SessionStart`, `UserPromptSubmit`, `Stop`, `PreCompact`, and `SessionEnd` (user-authored text only).
 
@@ -24,7 +24,7 @@ claude --plugin-dir ./plugins/claude-code
 
 ### Avoiding Duplicate MCP Servers
 
-This plugin registers `https://api.briand.app/mcp` via `.mcp.json` under the server name `briand`. If you previously added `https://api.briand.app/mcp` manually (for example with `claude mcp add`), remove the duplicate manual entry (`claude mcp remove briand`) so tools are not advertised twice.
+This plugin registers `https://private-mcp.briand.app/mcp` via `.mcp.json` under the server name `briand`. If you previously added `https://private-mcp.briand.app/mcp` manually (for example with `claude mcp add`), remove the duplicate manual entry (`claude mcp remove briand`) so tools are not advertised twice.
 
 ## Sign In & Enable (Opt-In)
 

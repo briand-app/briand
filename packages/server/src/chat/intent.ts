@@ -225,27 +225,6 @@ export const isExplicitUpdateRequest = (text: string): boolean =>
 export const isExplicitDeleteRequest = (text: string): boolean =>
   !SELF_ADVICE_RE.test(text) && !DELETE_QUESTION_RE.test(text) && EXPLICIT_DELETE_CLAUSE_RE.test(text);
 
-export function requestedPublication(text: string): boolean {
-  const words = text.replace(/["“][^"”]*["”]|`[^`]*`/g, '').trim();
-  if (
-    /\b(?:don['’]t|do not|never|without|avoid|no need to)\s+(?:\w+\s+){0,3}(?:publish\w*|deploy\w*|go live)\b/i.test(
-      words,
-    ) ||
-    /\b(?:preview only|only (?:a )?preview|keep (?:it|this) private|until I (?:say|approve|confirm))\b/i.test(words)
-  )
-    return false;
-  return words.split(/[.!?;,\n]|\b(?:and then|then|and)\b/i).some(part => {
-    const command = stripIntentPrefix(part.trim());
-    if (/\b(?:later|eventually|if|after I|once I)\b/i.test(command)) return false;
-    return (
-      /^(?:put (?:it|this|the app) online|make (?:it|this|the app) (?:public|live))\b/i.test(command) ||
-      /^(?:publish|deploy)(?:$|\s+(?:it|this|that)(?:\s|$)|\s+(?:(?:a|an|the|my|our)\s+)?(?:[\w-]+\s+){0,6}(?:app|micro-dapp|dapp|dashboard|tracker|viewer|frontend|preview|version)(?:\s|$))/i.test(
-        command,
-      )
-    );
-  });
-}
-
 export function requestedAppChange(text: string, revising: boolean, hasAppContext: boolean): boolean {
   const request = text.trim().replace(/^(?:yes|sure|okay|ok)[,!.]?\s+/i, '');
   if (NEGATED_APP_BUILD_RE.test(request)) return false;

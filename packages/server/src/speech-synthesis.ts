@@ -1,15 +1,14 @@
 import { isRecord } from '@briand/shared/record-schema';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
+import { boundedStream } from './http-utils.js';
 import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
-import { boundedStream, postOpenRouter } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
-export const DEFAULT_TTS_MODEL = 'mistralai/voxtral-mini-tts-3-0';
-export const DEFAULT_TTS_VOICE = 'en_paul_neutral';
+export const DEFAULT_TTS_MODEL = 'voxtral-tts';
+export const DEFAULT_TTS_VOICE = 'neutral_female';
 export const MAX_TTS_CHARS = 4_000;
 export const MAX_TTS_AUDIO_BYTES = 12 * 1024 * 1024;
 
-const ENDPOINT = 'https://openrouter.ai/api/v1/audio/speech';
 const FORMATS = new Set(['mp3', 'pcm', 'wav'] as const);
 const VOICE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_AUDIO_CONTENT_TYPE =
@@ -202,106 +201,6 @@ export function validateSpeechSynthesisInput(
   }
 
   return { text: redacted, voice, format, ...(speed !== undefined ? { speed } : {}) };
-}
-
-export interface OpenRouterSpeechSynthesizerOptions {
-  apiKey: string;
-  model?: string;
-  defaultVoice?: string;
-  fetch?: typeof fetch;
-  timeoutMs?: number;
-  protectedValues?: readonly string[];
-  endpoint?: string;
-}
-
-/** Transient text-to-speech via OpenRouter's /api/v1/audio/speech.
- * Streams audio bytes straight through RAM without logging or persistence. */
-export class OpenRouterSpeechSynthesizer implements SpeechSynthesisProvider {
-  readonly model: string;
-  readonly defaultVoice: string;
-  readonly voices: readonly SpeechVoiceOption[];
-  private readonly allowedVoices?: ReadonlySet<string>;
-  private readonly endpoint: string;
-  private readonly expandedSecrets: string[];
-
-  constructor(private readonly options: OpenRouterSpeechSynthesizerOptions) {
-    this.model = options.model?.trim() || DEFAULT_TTS_MODEL;
-    const catalog = resolveTtsVoiceCatalog(this.model, options.defaultVoice);
-    this.voices = catalog.voices;
-    this.defaultVoice = catalog.defaultVoice;
-    this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
-    this.endpoint = options.endpoint || ENDPOINT;
-    this.expandedSecrets = expandProtectedSecrets([options.apiKey, ...(options.protectedValues ?? [])]);
-  }
-
-  async synthesize(
-    input: SpeechSynthesisInput,
-    { signal: userSignal }: { signal: AbortSignal },
-  ): Promise<SpeechSynthesisResult> {
-    if (userSignal.aborted) throw new SpeechSynthesisError('cancelled');
-    const validated = validateSpeechSynthesisInput(input, {
-      defaultVoice: this.defaultVoice,
-      allowedVoices: this.allowedVoices,
-      expandedSecrets: this.expandedSecrets,
-    });
-    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
-
-    try {
-      if (!this.options.apiKey) throw new Error('No speech synthesis provider configured');
-      signal.throwIfAborted();
-
-      const response = await postOpenRouter({
-        endpoint: this.endpoint,
-        apiKey: this.options.apiKey,
-        title: 'Briand voice assistant',
-        purpose: 'speech',
-        signal,
-        fetch: this.options.fetch,
-        body: {
-          model: this.model,
-          input: validated.text,
-          voice: validated.voice,
-          response_format: validated.format,
-          ...(validated.speed !== undefined && !this.model.toLowerCase().includes('voxtral')
-            ? { speed: validated.speed }
-            : {}),
-        },
-      });
-
-      const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
-      const declaredLength = Number(response.headers.get('content-length'));
-      if (
-        !response.ok ||
-        !response.body ||
-        !contentType.startsWith('audio/') ||
-        (Number.isFinite(declaredLength) && declaredLength > MAX_TTS_AUDIO_BYTES)
-      ) {
-        void response.body?.cancel().catch(() => {});
-        throw new Error('Speech synthesis provider failed');
-      }
-
-      const rawContentType = response.headers.get('content-type')?.trim() ?? '';
-      const fullContentType =
-        rawContentType.length <= 128 && SAFE_AUDIO_CONTENT_TYPE.test(rawContentType)
-          ? rawContentType
-          : validated.format === 'pcm'
-            ? 'audio/pcm'
-            : 'audio/mpeg';
-      const toSpeechError = (error: unknown) =>
-        error instanceof SpeechSynthesisError
-          ? error
-          : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
-      return {
-        audio: boundedStream(response.body, signal, MAX_TTS_AUDIO_BYTES, toSpeechError),
-        contentType: fullContentType,
-        model: this.model,
-        voice: validated.voice,
-      };
-    } catch (error) {
-      if (error instanceof EntitlementError || error instanceof SpeechSynthesisError) throw error;
-      throw new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
-    }
-  }
 }
 
 export interface TinfoilEhbpSpeechSynthesizerOptions {

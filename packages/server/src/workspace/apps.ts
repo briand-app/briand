@@ -4,7 +4,7 @@ import type { PersonalApp, PersonalAppSchemaUpdate } from '@briand/shared/person
 import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import type { BackgroundWorkspace } from './service.js';
 import { hashText } from './types.js';
 
@@ -102,7 +102,7 @@ export async function deleteOwnerApp(
       }
     }
     for (const job of activeJobs) {
-      if (!['apps.build', 'apps.publish'].includes(job.kind)) continue;
+      if (job.kind !== 'apps.build') continue;
       const input = (() => {
         try {
           return host.coordinator.jobs.input(owner, job.id);
@@ -117,21 +117,10 @@ export async function deleteOwnerApp(
           : isRecord(job.result) && typeof job.result.appId === 'string'
             ? job.result.appId
             : undefined;
-      const contextBuildJobId =
-        job.kind === 'apps.publish' && typeof job.appContext?.buildJobId === 'string'
-          ? job.appContext.buildJobId
-          : undefined;
-      if (
-        linkedBuildJobIds.has(job.id) ||
-        inputAppId === appId ||
-        resultAppId === appId ||
-        (contextBuildJobId !== undefined && linkedBuildJobIds.has(contextBuildJobId))
-      ) {
+      if (linkedBuildJobIds.has(job.id) || inputAppId === appId || resultAppId === appId) {
         host.coordinator.jobRunner.cancel(owner, job.id);
       }
     }
-
-    await host.microapps.unpublish(owner, appId);
 
     for (const { module, path, row } of targets) {
       try {

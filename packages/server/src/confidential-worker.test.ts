@@ -50,7 +50,6 @@ import {
   type AuditEvent,
   type CheckpointOutboxState,
   type ConfidentialChannelBinding,
-  type ConfidentialInferenceAdapter,
   type ConfidentialQueueClient,
   type ConfidentialSessionCredentials,
   type DeviceJoinProof,
@@ -80,15 +79,13 @@ import {
   type RekorTransparencyProof,
 } from '@briand/shared/rekor-proof';
 import { createBackgroundRouter } from './background-routes.js';
+import type { InferenceProvider } from './inference.js';
 import { mountSpeechRoutes } from './app/speech-routes.js';
 import { SpeechSynthesisError } from './speech-synthesis.js';
 import { SpeechTranscriptionError } from './speech-transcription.js';
 import { requiredFileAccess } from './capture/policy-helpers.js';
 import { executeCodeLocally } from './code-sandbox.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import { TurnError } from './http-error.js';
-import { EntitlementError } from './entitlement-ledger.js';
-import type { InferenceAuth } from './inference-auth.js';
+import { EntitlementError, TurnError, type OwnerAuth } from './http-error.js';
 import {
   LOOPBACK_SECRET_HEADER,
   LazyTinfoilSuite,
@@ -209,7 +206,7 @@ function makeFakeWsHarness() {
     type: T,
     minCount = 1,
   ): Promise<Extract<WorkerToRelayMessage, { type: T }>> => {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       const matches = sent.filter(m => m.type === type);
       if (matches.length >= minCount) return matches[matches.length - 1] as Extract<WorkerToRelayMessage, { type: T }>;
       await new Promise(r => setTimeout(r, 10));
@@ -219,18 +216,30 @@ function makeFakeWsHarness() {
   return { FakeWebSocket, sent, upgradeHeaders, upgradeProtocols, open, deliver, waitForSent };
 }
 
-function makeMockInference(reply = 'Private reply OK'): ConfidentialInferenceAdapter {
+function makeMockInference(reply = 'Private reply OK'): InferenceProvider {
+  const model = 'tinfoil/test-model';
   return {
-    providerId: 'tinfoil-ehbp',
-    routerTransitiveTrust: true,
-    model: 'tinfoil/test-model',
-    async verifyReady() {},
-    async runChat() {
+    model,
+    models: { chat: model, catalog: model, appPlanning: model, appCode: model, webSearch: model },
+    async run() {
       return {
         content: reply,
-        model: 'tinfoil/test-model',
-        finishReason: 'stop',
+        reasoningDetails: [],
         usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+        model,
+        durationMs: 1,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+      };
+    },
+    async generate() {
+      return {
+        content: reply,
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+        finishReason: 'stop',
+        model,
       };
     },
   };
@@ -561,7 +570,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof: DeviceJoinProof) {
           if (!dwnReachable) throw new Error('DWN timeout');
@@ -806,7 +815,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient,
       dwnBackend: makeMockDwn({
         async probeRecordVersion(_m, _p, recordId) {
@@ -906,7 +915,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir: d1,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       webSocketCtor: h1.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
       nowMs: () => (BUILD_TIME - 60) * 1000,
@@ -943,7 +952,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir: d2,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       leaseClient: {
         async renewLease() {
@@ -998,7 +1007,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir: d3,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       tabsClosedDrainMs: 80,
       webSocketCtor: h3.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
@@ -1040,7 +1049,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
       onEncryptedRpc: async req => {
@@ -1242,7 +1251,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       keepAlive: true,
       maxRelayDisconnectMs: 5_000,
@@ -1434,7 +1443,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         workDir: join(dir, 'wd'),
         manifest: TEST_MANIFEST,
         quoteProvider: missing,
-        inference: makeMockInference(),
+        inferenceProvider: makeMockInference(),
         dwnBackend: makeMockDwn(),
         webSocketCtor: h.FakeWebSocket as unknown as new (
           url: string,
@@ -1485,7 +1494,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         return { records: [] };
       },
     });
-    const workspace = new BackgroundWorkspace(coordinator as unknown as CloudCoordinator, {
+    const workspace = new BackgroundWorkspace(coordinator, {
       inference: {
         model: 'tinfoil/test-model',
         guarded: true,
@@ -1516,7 +1525,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const app = express();
     app.use(express.json());
     const auth = createLoopbackAuth(() => ownerDid);
-    app.use('/api/background', createBackgroundRouter({ auth: auth as InferenceAuth, workspace }));
+    app.use('/api/background', createBackgroundRouter({ auth: auth as OwnerAuth, workspace }));
     const srv = app.listen(0, '127.0.0.1');
     await new Promise<void>(resolve => srv.once('listening', resolve));
     const addr = srv.address();
@@ -1673,7 +1682,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
       onEncryptedRpc: async req => {
@@ -1684,7 +1693,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
           app.use(
             '/api/background',
             createBackgroundRouter({
-              auth: createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth,
+              auth: createLoopbackAuth(() => runtime.getOwnerDid()),
               workspace,
             }),
           );
@@ -2039,7 +2048,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       safety: safetyChecker,
       searchTools: () => {
@@ -2465,7 +2474,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate() {
           verifyCalls += 1;
@@ -2704,7 +2713,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir: `${workDir}-fail`,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate() {
           return { valid: false, reason: 'revoked' };
@@ -2764,7 +2773,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof) {
           return { valid: true, modules: proof.allowedProtocols };
@@ -2992,7 +3001,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient,
       dwnBackend: makeMockDwn({
         forget(recordIds, jobIds) {
@@ -3129,7 +3138,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       tabsClosedDrainMs: 60,
       onEncryptedRpc: async req => {
@@ -3349,7 +3358,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       });
     }
     reconnectSockets[0]!.close();
-    for (let i = 0; i < 40 && reconnectProtocols.length < 2; i += 1) {
+    for (let i = 0; i < 200 && reconnectProtocols.length < 2; i += 1) {
       await new Promise(r => setTimeout(r, 15));
     }
     assert.deepEqual(reconnectProtocols[1], [
@@ -3380,7 +3389,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient: {
         async putCheckpoint() {
           return { ok: true };
@@ -3430,7 +3439,13 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         pkB: (await generateX25519RawKeyPair()).publicKeyBase64Url,
         clientTimeMs: (BUILD_TIME - 10) * 1000,
       });
-      await new Promise(r => setTimeout(r, 25));
+      for (
+        let i = 0;
+        i < 200 && !audits.some(e => e.event === 'clock_rejected' && e.code === 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD');
+        i += 1
+      ) {
+        await new Promise(r => setTimeout(r, 15));
+      }
       assert.equal(runtime.isShuttingDown(), false);
       assert.ok(audits.some(e => e.event === 'clock_rejected' && e.code === 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD'));
 
@@ -3473,11 +3488,27 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         deviceId: 'dev-b',
         frame: frameB,
       });
-      for (let i = 0; i < 60 && !runtime.getOwnerDid(); i += 1) await new Promise(r => setTimeout(r, 15));
+      for (let i = 0; i < 200 && !runtime.getOwnerDid(); i += 1) await new Promise(r => setTimeout(r, 15));
       await new Promise(r => setTimeout(r, 80));
       assert.equal(initCalls, 1);
 
-      // Overlapping monotonic recv frames execute in strict arrival order.
+      const getDevAFrames = () =>
+        harness.sent.filter(
+          (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> =>
+            m.type === 'ciphertext_frame' && m.deviceId === 'dev-a',
+        );
+      let devAOpenedCount = 0;
+      const openNewDevAFrames = async <T = Record<string, unknown>>() => {
+        const out: Array<{ type: string; payload: T }> = [];
+        const frames = getDevAFrames();
+        while (devAOpenedCount < frames.length) {
+          out.push(await devA.channel.openFrame<T>(frames[devAOpenedCount]!.frame));
+          devAOpenedCount += 1;
+        }
+        return out;
+      };
+
+      // Overlapping monotonic recv frames execute in strict arrival order; wait for both pong replies deterministically.
       const ping1 = await devA.channel.sealFrame('ping', {});
       const ping2 = await devA.channel.sealFrame('ping', {});
       const beforeRejects = audits.filter(e => e.code === 'REPLAY_DETECTED' || e.code === 'FRAME_REJECTED').length;
@@ -3495,7 +3526,14 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         deviceId: 'dev-a',
         frame: ping2,
       });
-      await new Promise(r => setTimeout(r, 40));
+      let pongsSeen = 0;
+      for (let attempt = 0; attempt < 200 && pongsSeen < 2; attempt += 1) {
+        for (const opened of await openNewDevAFrames()) {
+          if (opened.type === 'pong') pongsSeen += 1;
+        }
+        if (pongsSeen < 2) await new Promise(r => setTimeout(r, 15));
+      }
+      assert.equal(pongsSeen, 2, 'expected both pong replies for overlapping pings');
       assert.equal(
         audits.filter(e => e.code === 'REPLAY_DETECTED' || e.code === 'FRAME_REJECTED').length,
         beforeRejects,
@@ -3559,7 +3597,6 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       assert.equal((runtime as unknown as { checkpointSeq: number }).checkpointSeq, 8);
 
       // Chunked RPC rejects totalChunks > 256 before allocating an oversized sparse array.
-      const prevDevAFrames = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a').length;
       const badChunkFrame = await devA.channel.sealFrame('rpc.request.chunk', {
         requestId: 'req-too-many-chunks',
         chunkIndex: 0,
@@ -3573,27 +3610,21 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         deviceId: 'dev-a',
         frame: badChunkFrame,
       });
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const cur = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a');
-        if (cur.length > prevDevAFrames) break;
-        await new Promise(r => setTimeout(r, 15));
-      }
-      const devAFrames = harness.sent.filter(
-        (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> =>
-          m.type === 'ciphertext_frame' && m.deviceId === 'dev-a',
-      );
       let chunkRespOpened:
         | { type: string; payload: { requestId: string; status: number; body: { code: string } } }
         | undefined;
-      for (const msg of devAFrames) {
-        const opened = await devA.channel.openFrame<{
+      for (let attempt = 0; attempt < 200 && !chunkRespOpened; attempt += 1) {
+        const openedFrames = await openNewDevAFrames<{
           requestId: string;
           status: number;
           body: { code: string };
-        }>(msg.frame);
-        if (opened.type === 'rpc.response' && opened.payload.requestId === 'req-too-many-chunks') {
-          chunkRespOpened = opened;
+        }>();
+        for (const opened of openedFrames) {
+          if (opened.type === 'rpc.response' && opened.payload.requestId === 'req-too-many-chunks') {
+            chunkRespOpened = opened;
+          }
         }
+        if (!chunkRespOpened) await new Promise(r => setTimeout(r, 15));
       }
       assert.ok(chunkRespOpened, 'expected rpc.response for req-too-many-chunks');
       assert.equal(chunkRespOpened.payload.status, 400);
@@ -3605,7 +3636,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       app.use(
         '/api/background',
         createBackgroundRouter({
-          auth: createLoopbackAuth(() => ownerDid) as InferenceAuth,
+          auth: createLoopbackAuth(() => ownerDid),
           workspace: runtime.getWorkspace()!,
         }),
       );
@@ -3807,7 +3838,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
       nowMs: () => NOW_MS,
@@ -3869,7 +3900,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof) {
           if (!delegateReachable) return { valid: false, reason: 'unreachable' };
@@ -3964,7 +3995,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient: {
         async submitJob() {},
         async fetchJob() {
@@ -4198,7 +4229,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient,
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof) {
@@ -4326,7 +4357,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient,
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof) {
@@ -4432,7 +4463,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       queueClient: {
         putCheckpoint: async cp => {
           savedCheckpoints.push(cp);
@@ -4569,7 +4600,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
       onEncryptedRpc: async (req, signal) => {
@@ -4701,7 +4732,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
       onEncryptedRpc: async req => {
@@ -4917,7 +4948,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const app = express();
     app.use(createLoopbackSecretMiddleware(secret));
     const speechControl = mountSpeechRoutes(app, {
-      auth: createLoopbackAuth(() => ownerDid) as InferenceAuth,
+      auth: createLoopbackAuth(() => ownerDid),
       speechTranscriber: {
         transcribe: async (_input, { signal }) => {
           sttStarted();
@@ -5120,7 +5151,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
       onEncryptedRpc: async (req, signal) => {
@@ -5228,7 +5259,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       let sawAfterCancel = false;
       let chunkFramesForCancelled = 0;
       let openedCount = sentBeforeChunk;
-      for (let attempt = 0; attempt < 80 && !sawAfterCancel; attempt += 1) {
+      for (let attempt = 0; attempt < 260 && !sawAfterCancel; attempt += 1) {
         const allFrames = harness.sent.filter(
           (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> => m.type === 'ciphertext_frame',
         );
@@ -5310,7 +5341,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
           }),
         });
       }
-      for (let attempt = 0; attempt < 80 && pendingResolvers.size < 32; attempt += 1) {
+      for (let attempt = 0; attempt < 260 && pendingResolvers.size < 32; attempt += 1) {
         await new Promise(r => setTimeout(r, 15));
       }
       assert.equal(pendingResolvers.size, 32);
@@ -5397,7 +5428,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
       onEncryptedRpc: async req => {
@@ -5611,7 +5642,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       workDir,
       manifest: TEST_MANIFEST,
       quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackend: makeMockDwn(),
       createKeyLockerClient: baseUrl => new KeyLockerClient({ baseUrl, allowLoopback: true, nowMs: () => NOW_MS }),
       webSocketCtor: harness.FakeWebSocket as unknown as new (

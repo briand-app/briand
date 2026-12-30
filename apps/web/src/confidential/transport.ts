@@ -3,7 +3,6 @@ import {
   assertConfidentialUrlAllowed,
   getConfidentialApiOrigin,
   getExpectedReleaseChannel,
-  isConfidentialMode,
   isPrivateRelayHttpPath,
 } from './config';
 import {
@@ -14,7 +13,6 @@ import {
   RPC_CHUNK_PLAINTEXT_BYTES,
   createConfidentialChannel,
   decryptQueueEnvelope,
-  encryptQueueEnvelope,
   generateX25519RawKeyPair,
   sealWorkerCredentials,
   type AttestationEvidenceBundle,
@@ -25,7 +23,6 @@ import {
   type SealedWorkerCredentialsEnvelope,
   type WorkspaceUserKeyRecord,
 } from './contracts';
-import { markCollectionSharedWithStandard, setKnownStandardGrantedModules } from './vault';
 import { verificationStore, verifyWorkerAttestation } from './verifier';
 
 export interface EncryptedRpcResponse {
@@ -39,7 +36,6 @@ export interface EncryptedRpcResponse {
 export interface ConfidentialSessionInitResult {
   ready: boolean;
   modules: string[];
-  standardSharedModules?: string[];
   keyLockerOptOut?: boolean;
 }
 
@@ -778,9 +774,6 @@ export class ConfidentialTransport {
     if (Array.isArray(reply.modules)) {
       this.authorizedModules = [...reply.modules];
     }
-    if (Array.isArray(reply.standardSharedModules)) {
-      setKnownStandardGrantedModules(reply.standardSharedModules);
-    }
     if (typeof reply.keyLockerOptOut === 'boolean') {
       writeStoredKeyLockerOptOut(ownerDid, reply.keyLockerOptOut);
     }
@@ -1365,9 +1358,6 @@ export class ConfidentialTransport {
         if (Array.isArray(initReply.modules)) {
           this.authorizedModules = [...initReply.modules];
         }
-        if (Array.isArray(initReply.standardSharedModules)) {
-          setKnownStandardGrantedModules(initReply.standardSharedModules);
-        }
         if (typeof initReply.keyLockerOptOut === 'boolean') {
           writeStoredKeyLockerOptOut(ownerDid, initReply.keyLockerOptOut);
         }
@@ -1607,15 +1597,6 @@ export class ConfidentialTransport {
                 } catch {
                   /* Isolate listener errors so active TDX session stays healthy. */
                 }
-              }
-            }
-          } else if (opened.type === 'shared.collection') {
-            const mod = String(payload.module ?? '');
-            if (mod) {
-              try {
-                markCollectionSharedWithStandard(mod, payload.shared === true);
-              } catch {
-                /* Isolate listener errors so active TDX session stays healthy. */
               }
             }
           }
@@ -1860,34 +1841,6 @@ export class ConfidentialTransport {
           ? rpcResponse.body
           : JSON.stringify(rpcResponse.body);
     return new Response(serialized, { status: rpcResponse.status, headers: responseHeaders });
-  }
-
-  /** Submits a `K_user`-encrypted job envelope to `AccountQueueDO` (zero plaintext fields on Cloudflare). */
-  async submitEncryptedQueueJob(params: {
-    workspace: string;
-    jobId: string;
-    userKey: WorkspaceUserKeyRecord;
-    payload: unknown;
-  }): Promise<EncryptedQueueEnvelope> {
-    const opaqueWorkspace = await resolveOpaqueWorkspaceId(params.workspace, this.authHeadersProvider());
-    const rawKey = fromBase64Url(params.userKey.kUser);
-    try {
-      const envelope = await encryptQueueEnvelope(
-        rawKey,
-        {
-          workspace: opaqueWorkspace,
-          jobId: params.jobId,
-          keyId: params.userKey.keyId,
-          field: 'submission',
-          direction: 'browser_to_worker',
-        },
-        params.payload,
-      );
-      await this.relayJson('/v1/queue/jobs', { method: 'POST', body: JSON.stringify({ envelope }) }, params.workspace);
-      return envelope;
-    } finally {
-      rawKey.fill(0);
-    }
   }
 
   /**
@@ -2401,23 +2354,5 @@ function waitForWsMessage<T>(
 }
 
 export const confidentialTransport = new ConfidentialTransport();
-
-/**
- * Installs a defense-in-depth `window.fetch` guard in confidential mode so no
- * accidental library or caller can ever transmit plaintext API content or
- * `/share-target` POST bodies to Cloudflare.
- */
-let egressGuardInstalled = false;
-export function installConfidentialEgressGuard(): void {
-  if (!isConfidentialMode() || egressGuardInstalled || typeof window === 'undefined') return;
-  const originalFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
-    assertConfidentialUrlAllowed(rawUrl, method);
-    return originalFetch(input, init);
-  };
-  egressGuardInstalled = true;
-}
 
 export { isPrivateRelayHttpPath };

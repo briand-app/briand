@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,6 @@ import {
   readSavedDraft,
   writeSavedDraft,
 } from '../src/chat/draft-storage';
-import { setConfidentialModeForTesting } from '../src/confidential/config';
 import {
   canNativeShare,
   computeMobileViewportState,
@@ -32,14 +31,16 @@ import { resolveNotificationClickMode, resolveNotificationClickUrl } from '../sr
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
 
 describe('PWA manifest, assets, and helpers', () => {
-  it('ships valid icons, maskable icon, and shortcuts in manifest.webmanifest and scopes focus-existing to private builds', async () => {
+  it('ships valid icons, maskable icon, shortcuts, and confidential focus-existing manifest.webmanifest', async () => {
     const manifest = JSON.parse(readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8')) as {
       launch_handler?: { client_mode?: string };
+      share_target?: unknown;
       icons: Array<{ src: string; sizes: string; purpose?: string }>;
       shortcuts: Array<{ name: string; url: string; icons?: Array<{ src: string }> }>;
     };
 
-    expect(manifest.launch_handler).toBeUndefined();
+    expect(manifest.launch_handler?.client_mode).toBe('focus-existing');
+    expect('share_target' in manifest).toBe(false);
     expect(manifest.icons.some(i => i.sizes === '192x192' && i.purpose === 'any')).toBe(true);
     expect(manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'any')).toBe(true);
     expect(manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'maskable')).toBe(true);
@@ -54,10 +55,18 @@ describe('PWA manifest, assets, and helpers', () => {
 
     const dir = mkdtempSync(join(tmpdir(), 'briand-pwa-priv-'));
     const origPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
+    const origNodeEnv = process.env.NODE_ENV;
     try {
+      process.env.NODE_ENV = 'production';
+      writeFileSync(join(dir, '_headers'), readFileSync(resolve(publicDir, '_headers'), 'utf8'));
       writeFileSync(
         join(dir, 'manifest.webmanifest'),
         readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8'),
+      );
+      mkdirSync(join(dir, '.well-known'), { recursive: true });
+      writeFileSync(
+        join(dir, '.well-known', 'enbox-app'),
+        readFileSync(resolve(publicDir, '.well-known', 'enbox-app'), 'utf8'),
       );
       process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
         '1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6';
@@ -82,6 +91,8 @@ describe('PWA manifest, assets, and helpers', () => {
     } finally {
       if (origPin === undefined) delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
       else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -265,9 +276,7 @@ describe('PWA manifest, assets, and helpers', () => {
     expect(resolveNotificationClickUrl('https://evil.example/steal', origin)).toBe(`${origin}/?view=activity`);
     expect(resolveNotificationClickUrl(undefined, origin)).toBe(`${origin}/?view=activity`);
 
-    expect(resolveNotificationClickMode({ isConfidential: true, clientSupportsNavigate: true })).toBe('postMessage');
-    expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: true })).toBe('navigate');
-    expect(resolveNotificationClickMode({ isConfidential: false, clientSupportsNavigate: false })).toBe('focusOnly');
+    expect(resolveNotificationClickMode()).toBe('postMessage');
   });
 
   it('declares categories and valid narrow/wide PNG screenshots in manifest.webmanifest', () => {
@@ -797,18 +806,11 @@ describe('PWA manifest, assets, and helpers', () => {
       value: { sessionStorage: sess, localStorage: loc },
     });
     try {
-      setConfidentialModeForTesting(true);
       writeSavedDraft(owner, 'priv', 'secret draft');
       expect(sess.length).toBe(1);
       expect(loc.length).toBe(0);
       expect(readSavedDraft(owner, 'priv')).toBe('secret draft');
-
-      setConfidentialModeForTesting(false);
-      writeSavedDraft(owner, 'std', 'std draft');
-      expect(loc.length).toBe(1);
-      expect(readSavedDraft(owner, 'std')).toBe('std draft');
     } finally {
-      setConfidentialModeForTesting(undefined);
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
     }
   });

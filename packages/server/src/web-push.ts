@@ -384,14 +384,10 @@ export function notifyJobPushTransition(
         tag: `job-${job.id}`,
       })
       .catch(() => {});
-  } else if (
-    (job.kind === 'apps.build' || job.kind === 'apps.publish') &&
-    job.status === 'succeeded' &&
-    shouldNotify(dedupeKey)
-  ) {
+  } else if (job.kind === 'apps.build' && job.status === 'succeeded' && shouldNotify(dedupeKey)) {
     void webPush
       .notifyOwner(ownerDid, 'app_ready', {
-        title: job.kind === 'apps.publish' ? 'Your app is live' : 'Your app is ready',
+        title: 'Your app is ready',
         body: `${job.title || 'Personal app'} finished in Briand.`,
         url: '/?view=apps',
         tag: `app-${job.id}`,

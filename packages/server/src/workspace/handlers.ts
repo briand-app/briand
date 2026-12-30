@@ -9,7 +9,7 @@ import {
   type JobOutcome,
 } from '../background-job-runner.js';
 import { validateCaptureInput } from '../capture/index.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import { InferenceError } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
@@ -155,13 +155,6 @@ export function registerWorkspaceHandlers(
         );
       }
       const validated = validateAppBuild(input, true);
-      if (validated.publish && !host.connectorHasScope(ownerDid, origin, 'apps:publish', { requireExplicit: true })) {
-        throw new JobExecutionError(
-          'INSUFFICIENT_SCOPE',
-          'Publishing requires explicit apps:publish consent. Renew access or publish in Briand.',
-          false,
-        );
-      }
       eligibleWriteModules = [];
       for (const module of validated.modules) {
         host.requireConnectorAccess(ownerDid, origin, module, 'read');
@@ -171,30 +164,6 @@ export function registerWorkspaceHandlers(
     }
     await host.data(ownerDid, { operation: 'check-access', module: APPS_PROTOCOL_URI, access: 'write' }, context);
     return host.microapps.build(input, context, eligibleWriteModules);
-  });
-
-  register('apps.publish', async (input, context) => {
-    if (context.lease.job.origin?.channel === 'mcp') {
-      const hasManage = host.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'apps:manage', {
-        requireExplicit: true,
-      });
-      const hasPublish = host.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'apps:publish', {
-        requireExplicit: true,
-      });
-      if (!hasManage || !hasPublish) {
-        throw new JobExecutionError(
-          'INSUFFICIENT_SCOPE',
-          'Publishing requires renewed apps:manage and apps:publish consent.',
-          false,
-        );
-      }
-    }
-    await host.data(
-      context.lease.ownerDid,
-      { operation: 'check-access', module: APPS_PROTOCOL_URI, access: 'write' },
-      context,
-    );
-    return host.microapps.publish(input, context);
   });
 
   register('conversation.sync', deps.syncConversation);

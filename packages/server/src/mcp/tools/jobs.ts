@@ -4,13 +4,7 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
-import {
-  getJobForConnector,
-  presentAppJob,
-  presentJobOutcome,
-  requiredScopeForJob,
-  waitForJob,
-} from '../server/jobs.js';
+import { getJobForConnector, presentJobOutcome, requiredScopeForJob, waitForJob } from '../server/jobs.js';
 import {
   type McpServerContext,
   type McpToolCallContext,
@@ -44,10 +38,8 @@ function retryFailedJob(
 ): Record<string, unknown> {
   const expectedAttempt = args.expectedAttempt as number;
   const retryKey = String(args.idempotencyKey).trim();
-  const presented = presentAppJob(ctx, job);
-  const target = presented.status !== 'failed' && presented.publicationJob ? presented.publicationJob : job;
-  assertTargetJobScope(call, target, 'Retrying');
-  const { replayed } = workspace.coordinator.jobs.retryFailed(call.entry.ownerDid, target.id, {
+  assertTargetJobScope(call, job, 'Retrying');
+  const { replayed } = workspace.coordinator.jobs.retryFailed(call.entry.ownerDid, job.id, {
     expectedAttempt,
     idempotencyKey: ctx.backgroundKey(call.entry, `retry:${retryKey}`),
   });
@@ -163,9 +155,8 @@ function makeJobToolHandler(name: JobToolName): McpToolHandler {
     if (respondAction === 'retry') return retryFailedJob(ctx, workspace, call, job, args);
     if (respondAction === 'answer') return answerJobQuestion(ctx, workspace, call, job, args);
     if (respondAction === 'cancel') {
-      const target = presentAppJob(ctx, job).publicationJob ?? job;
-      assertTargetJobScope(call, target, 'Cancelling');
-      workspace.coordinator.jobRunner.cancel(call.entry.ownerDid, target.id);
+      assertTargetJobScope(call, job, 'Cancelling');
+      workspace.coordinator.jobRunner.cancel(call.entry.ownerDid, job.id);
       return presentJobOutcome(ctx, workspace.coordinator.jobs.get(call.entry.ownerDid, job.id));
     }
     return inspectJobStatus(ctx, workspace, call, job, args);

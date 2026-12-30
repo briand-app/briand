@@ -37,7 +37,6 @@ export interface DeferredAppBuild {
   explicitModules?: string[];
   writeModules?: string[];
   appId?: string;
-  publish: boolean;
   idempotencyKey: string;
 }
 
@@ -61,7 +60,7 @@ export interface ChatSaveEntry {
 
 export interface QueuedAppEntry {
   jobId: string;
-  kind?: 'apps.build' | 'apps.publish';
+  kind?: 'apps.build';
   buildJobId?: string;
   appId?: string;
   modules?: string[];

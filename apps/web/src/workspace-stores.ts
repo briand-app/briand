@@ -312,9 +312,7 @@ const appsStore = createOwnerResourceStore<AppsPayload>({
         triggerRefresh();
         return;
       }
-      if (
-        pushed.some(job => (job.kind === 'apps.build' || job.kind === 'apps.publish') && job.status === 'succeeded')
-      ) {
+      if (pushed.some(job => job.kind === 'apps.build' && job.status === 'succeeded')) {
         triggerRefresh();
       }
     });

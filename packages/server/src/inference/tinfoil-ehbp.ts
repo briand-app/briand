@@ -18,7 +18,7 @@ import {
   type VerificationReport,
   type VerifiedFacts,
 } from 'tinfoil';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import {
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
   DEFAULT_MAX_FRESHNESS_AGE_MS,

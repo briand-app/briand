@@ -1,14 +1,8 @@
-import express, { type Response } from 'express';
-import { randomUUID } from 'node:crypto';
+import express from 'express';
 import { isRecord as object } from '@briand/shared/record-schema';
-import { EntitlementError, type EntitlementLedger } from '../entitlement-ledger.js';
-import { TurnError } from '../http-error.js';
-import type { InferenceAuth } from '../inference-auth.js';
+import { requireExactFields, requireText, TurnError, type OwnerAuth } from '../http-error.js';
 import { SpeechSynthesisError, type SpeechOutputFormat, type SpeechSynthesisProvider } from '../speech-synthesis.js';
 import type { SpeechAudioFormat, SpeechTranscriptionProvider } from '../speech-transcription.js';
-import type { UsageLedger } from '../usage-ledger.js';
-import { withUsageScope } from '../usage-meter.js';
-import { requireExactFields, requireText } from './types.js';
 
 export interface SpeechRouteControl {
   activeInFlightCount: () => number;
@@ -19,14 +13,12 @@ export interface SpeechRouteControl {
 export function mountSpeechRoutes(
   app: express.Express,
   deps: {
-    auth: InferenceAuth;
-    entitlementLedger?: EntitlementLedger;
-    usageLedger?: UsageLedger;
+    auth: OwnerAuth;
     speechTranscriber?: Pick<SpeechTranscriptionProvider, 'transcribe'>;
     speechSynthesizer?: Pick<SpeechSynthesisProvider, 'model' | 'defaultVoice' | 'voices' | 'synthesize'>;
   },
 ): SpeechRouteControl {
-  const { auth, entitlementLedger, usageLedger, speechTranscriber, speechSynthesizer } = deps;
+  const { auth, speechTranscriber, speechSynthesizer } = deps;
   const speechPending = new Map<string, Set<AbortController>>();
   const ttsPending = new Map<string, Set<AbortController>>();
   const activeByRpcKey = new Map<string, () => void>();
@@ -37,21 +29,6 @@ export function mountSpeechRoutes(
     return total;
   };
   const activeInFlightCount = () => mapPendingCount(speechPending) + mapPendingCount(ttsPending);
-
-  const checkLlmEntitlement = (ownerId: string | null | undefined, res: Response): boolean => {
-    if (!entitlementLedger || !ownerId) return true;
-    const spentMicros = usageLedger?.accountSpentMicros(ownerId) ?? 0;
-    try {
-      entitlementLedger.assertLlmAllowed(ownerId, spentMicros);
-      return true;
-    } catch (err) {
-      if (err instanceof EntitlementError) {
-        res.status(err.status).json({ error: err.message, code: err.code });
-        return false;
-      }
-      throw err;
-    }
-  };
 
   const admitInFlight = (options: {
     pendingMap: Map<string, Set<AbortController>>;
@@ -72,11 +49,6 @@ export function mountSpeechRoutes(
       const owner = auth.account(req);
       if (!owner) return next(new TurnError(401, options.unauthMessage));
       if (!options.isConfigured()) return next(new TurnError(503, options.unconfiguredMessage));
-      try {
-        if (!checkLlmEntitlement(owner, res)) return;
-      } catch (err) {
-        return next(err);
-      }
       const existing = options.pendingMap.get(owner);
       if ((existing?.size ?? 0) >= options.maxPerAccount) {
         if (options.allowReplace && req.query.replace === '1' && existing) {
@@ -148,10 +120,7 @@ export function mountSpeechRoutes(
         ...(language ? { language } : {}),
       };
       const controller = res.locals.speechController as AbortController;
-      const result = await withUsageScope(
-        { accountId: res.locals.speechOwner as string, operationId: randomUUID(), purpose: 'speech' },
-        () => speechTranscriber!.transcribe(input, { signal: controller.signal }),
-      );
+      const result = await speechTranscriber!.transcribe(input, { signal: controller.signal });
       res.json(result);
     },
   );
@@ -198,18 +167,14 @@ export function mountSpeechRoutes(
         speed = req.body.speed;
       }
       const controller = res.locals.ttsController as AbortController;
-      const result = await withUsageScope(
-        { accountId: res.locals.ttsOwner as string, operationId: randomUUID(), purpose: 'speech' },
-        () =>
-          speechSynthesizer!.synthesize(
-            {
-              text: spokenText,
-              ...(voice ? { voice } : {}),
-              ...(format ? { format } : {}),
-              ...(speed !== undefined ? { speed } : {}),
-            },
-            { signal: controller.signal },
-          ),
+      const result = await speechSynthesizer!.synthesize(
+        {
+          text: spokenText,
+          ...(voice ? { voice } : {}),
+          ...(format ? { format } : {}),
+          ...(speed !== undefined ? { speed } : {}),
+        },
+        { signal: controller.signal },
       );
       const reader = result.audio.getReader();
       let wroteAudio = false;

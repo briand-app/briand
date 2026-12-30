@@ -14,7 +14,7 @@ import { applyAttachmentProgress } from './AttachmentComposer';
 import { browserAttachments } from '../attachment-store';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
-import { consumePendingShare, extractUrlShareParams, formatSharedDraftText } from '../share-target';
+import { extractUrlShareParams, formatSharedDraftText } from '../share-target';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { withApprovalReason } from '../wallet-approval';
 import type { DraftAttachment } from './types';
@@ -97,47 +97,19 @@ export function useChatAttachments({ session, onRefreshData, bridgeRef }: UseCha
     [bridgeRef, removingAttachment, setDraftAttachments, setError],
   );
 
-  const addFilesRef = useRef(addFiles);
-  addFilesRef.current = addFiles;
-
-  // Consume incoming PWA Share Target payloads (from Service Worker IndexedDB or URL query params)
-  // into the composer as a staged draft with 1-click Quick Capture — never silently sending.
+  // Consume incoming URL share query params into the composer as a staged draft — never silently sending.
   useEffect(() => {
     const url = new URL(window.location.href);
-    const shareId = url.searchParams.get('share');
-    const shareRetry = url.searchParams.get('share_retry');
     const urlShare = extractUrlShareParams(url.searchParams);
-    if (!shareId && !shareRetry && !urlShare) return;
-    for (const key of ['share', 'share_retry', 'share_title', 'share_text', 'share_url', 'title']) {
+    if (!urlShare) return;
+    for (const key of ['share_title', 'share_text', 'share_url', 'title']) {
       url.searchParams.delete(key);
     }
     window.history.replaceState(null, '', url);
-    if (shareRetry) {
-      setShareBanner('Briand just finished installing offline support — share that item again to open it right here.');
-      return;
-    }
-    if (shareId) {
-      void consumePendingShare(shareId)
-        .then(payload => {
-          if (!payload) return;
-          const formatted = formatSharedDraftText(payload);
-          if (formatted) bridgeRef.current?.onAppendSharedText(formatted);
-          if (payload.files.length) addFilesRef.current(payload.files);
-          setShareBanner(
-            payload.files.length
-              ? `Shared ${payload.files.length === 1 ? payload.files[0]!.name : `${payload.files.length} files`} — click Quick capture or Send when ready.`
-              : 'Shared note ready — press Send when ready.',
-          );
-        })
-        .catch(() => {});
-      return;
-    }
-    if (urlShare) {
-      const formatted = formatSharedDraftText(urlShare);
-      if (formatted) {
-        bridgeRef.current?.onAppendSharedText(formatted);
-        setShareBanner('Shared link ready — press Send when ready.');
-      }
+    const formatted = formatSharedDraftText(urlShare);
+    if (formatted) {
+      bridgeRef.current?.onAppendSharedText(formatted);
+      setShareBanner('Shared link ready — press Send when ready.');
     }
   }, [bridgeRef]);
 

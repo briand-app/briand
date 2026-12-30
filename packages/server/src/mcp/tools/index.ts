@@ -1,5 +1,5 @@
 import { type McpToolDispatcher, type McpToolHandler, MemoryMcpError } from '../server/types.js';
-import { handleAppBuild, handleAppList, handleAppPublish } from './apps.js';
+import { handleAppBuild, handleAppList } from './apps.js';
 import { handleFetch } from './fetch.js';
 import { handleJobRespond, handleJobStatus } from './jobs.js';
 import { handleMemoryPropose, handleMemoryRecall } from './memory.js';
@@ -14,7 +14,6 @@ const TOOL_HANDLERS: Readonly<Record<string, McpToolHandler>> = {
   job_respond: handleJobRespond,
   app_list: handleAppList,
   app_build: handleAppBuild,
-  app_publish: handleAppPublish,
   memory_recall: handleMemoryRecall,
   memory_propose: handleMemoryPropose,
   conversation_sync: handleConversationSync,

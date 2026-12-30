@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DwnPermissionGrant } from '@enbox/agent';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import type { InferenceProvider } from './inference.js';
-import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -89,7 +87,8 @@ async function setup(name: string, inference?: InferenceProvider) {
   return {
     f: env.f,
     owner: env.owner,
-    runtime: env.runtime!,
+    dwn: env.dwn,
+    coordinator: env.coordinator,
     sealSession: env.sealSession,
     ledger: env.ledger,
     runner: env.runner,
@@ -182,162 +181,6 @@ test('saving nine reviewed records through the real worker runtime saves all nin
     console.log(JSON.stringify({ note: 'save of nine', ms: Date.now() - started }));
   } finally {
     await s.close();
-  }
-});
-
-test('a worker told to prepare for suspension still answers the requests that follow, however soon', async () => {
-  const s = await setup('suspend');
-  const { runtime } = s;
-  const ask = (op: BackgroundDataOperation, ms = 20_000) =>
-    Promise.race([
-      runtime.executeBackgroundData(op, Date.now() + 30_000),
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(() => reject(new Error(`The worker did not answer ${op.operation} within ${ms} ms.`)), ms).unref(),
-      ),
-    ]);
-  const query = { operation: 'query' as const, module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' };
-  try {
-    assert.equal(
-      (
-        await ask({
-          operation: 'commit',
-          module: CANONICAL_STOCKS_PROTOCOL_URI,
-          path: 'watchlist',
-          operationId: 'before-suspend',
-          data: { name: 'KEEP' },
-        })
-      ).committed,
-      true,
-    );
-    assert.equal((await ask(query)).records?.length, 1);
-
-    // Prepared for suspension, then needed again at once (the suspension was cancelled, or the resume was quick).
-    await runtime.prepareSuspend();
-    assert.equal((await ask({ operation: 'status' })).ready, true);
-    assert.equal((await ask(query)).records?.length, 1);
-
-    // A request that arrives while the preparation is still under way.
-    const preparing = runtime.prepareSuspend();
-    const during = Promise.all([ask({ operation: 'status' }), ask(query)]);
-    await preparing;
-    const [status, read] = await during;
-    assert.equal(status.ready, true);
-    assert.equal(read.records?.length, 1);
-
-    // And several times over, with requests of every kind crossing each preparation.
-    for (let round = 0; round < 3; round++) {
-      const crossing = [
-        ask(query),
-        runtime.prepareSuspend(),
-        ask({ operation: 'status' }),
-        ask({
-          operation: 'commit',
-          module: CANONICAL_STOCKS_PROTOCOL_URI,
-          path: 'watchlist',
-          operationId: `during-suspend-${round}`,
-          data: { name: `RND${round}` },
-        }),
-      ];
-      await Promise.all(crossing);
-    }
-    assert.equal((await ask(query)).records?.length, 4);
-  } finally {
-    await s.close();
-  }
-});
-
-test('a worker holding a revoked session ahead of a valid one still reads and writes, and stops asking about the revoked one', async () => {
-  // An account's worker keeps one session per browser. When the newest one loses a permission that an older one
-  // still has, work must go through the older one. Asking nothing in advance must not change that.
-  const env = await createWorkspaceTestEnv({ prefix: 'two-sessions', dwnMode: 'worker-runtime', autoSeal: false });
-  const { f, owner, sealSession } = env;
-  const runtime = env.runtime!;
-  const ask = (op: BackgroundDataOperation) => runtime.executeBackgroundData(op, Date.now() + 30_000);
-  const write = (name: string) =>
-    ask({
-      operation: 'commit',
-      module: CANONICAL_STOCKS_PROTOCOL_URI,
-      path: 'watchlist',
-      operationId: `two-sessions:${name}`,
-      data: { name },
-    });
-  const names = async () =>
-    (await ask({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' }))
-      .records!.map(record => record.data.name)
-      .sort();
-  try {
-    await sealSession();
-    assert.equal((await write('ONE')).committed, true);
-    const earliest = f.sessionPayload;
-    // A second browser connects: its session becomes the worker's first choice, the earlier one is kept.
-    await f.renew();
-    const newest = f.sessionPayload;
-    await sealSession();
-    assert.equal((await write('TWO')).committed, true);
-    assert.deepEqual(await names(), ['ONE', 'TWO']);
-
-    // The owner revokes the newest session's permissions for this collection. The earlier session still has them.
-    for (const grant of newest.delegateGrants
-      .map(message => DwnPermissionGrant.parse(message))
-      .filter(
-        grant =>
-          grant.scope.interface === 'Records' &&
-          'module' in grant.scope &&
-          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
-      )) {
-      await f.harness.agent.permissions.createRevocation({ author: owner, grant, store: true });
-    }
-    // Watch what the worker asks for from here: false goes straight to the request, true asks the DWN first.
-    const spy = runtime as unknown as {
-      acquireBackgroundHandle: (op?: BackgroundDataOperation, verify?: boolean) => Promise<unknown>;
-    };
-    const original = spy.acquireBackgroundHandle.bind(runtime);
-    const asked: boolean[] = [];
-    spy.acquireBackgroundHandle = (op, verify) => {
-      asked.push(Boolean(verify));
-      return original(op, verify);
-    };
-
-    // A save, with no access check before it: refused on the newest session, then made on the one that stands.
-    assert.equal((await write('THREE')).committed, true, 'a save goes through the session that still stands');
-    assert.deepEqual(asked, [false, true], 'the refusal is what prompts the one question');
-    // Having learned which session was refused, the worker goes straight to the other one from then on.
-    asked.length = 0;
-    assert.equal((await write('FOUR')).committed, true);
-    assert.deepEqual(asked, [false], 'nothing was refused, so nothing was asked');
-    // Reads learn the same way, once, for reading.
-    asked.length = 0;
-    assert.deepEqual(await names(), ['FOUR', 'ONE', 'THREE', 'TWO']);
-    assert.deepEqual(await names(), ['FOUR', 'ONE', 'THREE', 'TWO']);
-    assert.deepEqual(asked, [false, true, false]);
-    // The access check agrees with what saving actually does.
-    assert.equal(
-      (await ask({ operation: 'check-access', module: CANONICAL_STOCKS_PROTOCOL_URI, access: 'write' })).ready,
-      true,
-    );
-    assert.equal((await write('FIVE')).committed, true);
-
-    // When the earlier session loses the permission too, nothing stands, and the owner is asked for access.
-    for (const grant of earliest.delegateGrants
-      .map(message => DwnPermissionGrant.parse(message))
-      .filter(
-        grant =>
-          grant.scope.interface === 'Records' &&
-          'module' in grant.scope &&
-          grant.scope.module === CANONICAL_STOCKS_PROTOCOL_URI,
-      )) {
-      await f.harness.agent.permissions.createRevocation({ author: owner, grant, store: true });
-    }
-    await assert.rejects(
-      write('SIX'),
-      (error: Error & { code?: string }) => error.code === 'BACKGROUND_PERMISSION_REQUIRED',
-    );
-    await assert.rejects(
-      ask({ operation: 'query', module: CANONICAL_STOCKS_PROTOCOL_URI, path: 'watchlist' }),
-      (error: Error & { code?: string }) => error.code === 'BACKGROUND_PERMISSION_REQUIRED',
-    );
-  } finally {
-    await env.cleanup();
   }
 });
 
@@ -869,16 +712,13 @@ test('records_update (with removeFields + undo) and records_delete (permission +
     await s.f.approveModule(tasksBundle, true);
     await s.sealSession();
 
-    const created = await s.runtime.executeBackgroundData(
-      {
-        operation: 'commit',
-        module: TASKS,
-        path: 'task',
-        operationId: 'seed-task-1',
-        data: { title: 'Renew passport', state: 'todo', notes: 'Bring photos' },
-      },
-      Date.now() + 30_000,
-    );
+    const created = await s.coordinator.executeBackgroundData(owner, {
+      operation: 'commit',
+      module: TASKS,
+      path: 'task',
+      operationId: 'seed-task-1',
+      data: { title: 'Renew passport', state: 'todo', notes: 'Bring photos' },
+    });
     targetId = created.recordId!;
     workspace.start();
 

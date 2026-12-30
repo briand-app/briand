@@ -26,7 +26,6 @@ import {
   QUEUE_ENVELOPE_VERSION,
   type CheckpointOutboxState,
   type ConfidentialChannelBinding,
-  type ConfidentialInferenceAdapter,
   type ConfidentialQueueClient,
   type EncryptedQueueEnvelope,
   type RelayToWorkerMessage,
@@ -42,6 +41,7 @@ import {
   type DwnRevocationCheckResult,
   type DwnStateProbeResult,
 } from './confidential-worker-runtime.js';
+import type { InferenceProvider } from './inference.js';
 import { BackgroundJobLedger } from './jobs/index.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
@@ -225,18 +225,30 @@ function makeFakeWsHarness() {
   return { FakeWebSocket, sent, open: () => openFn?.(), deliver, waitForSent };
 }
 
-function makeMockInference(reply = 'OK'): ConfidentialInferenceAdapter {
+function makeMockInference(reply = 'OK'): InferenceProvider {
+  const model = 'tinfoil/test-model';
   return {
-    providerId: 'tinfoil-ehbp',
-    routerTransitiveTrust: true,
-    model: 'tinfoil/test-model',
-    async verifyReady() {},
-    async runChat() {
+    model,
+    models: { chat: model, catalog: model, appPlanning: model, appCode: model, webSearch: model },
+    async run() {
       return {
         content: reply,
-        model: 'tinfoil/test-model',
-        finishReason: 'stop',
+        reasoningDetails: [],
         usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        model,
+        durationMs: 1,
+        generationIds: [],
+        finishReason: 'stop',
+        toolRuns: [],
+      };
+    },
+    async generate() {
+      return {
+        content: reply,
+        reasoningDetails: [],
+        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+        finishReason: 'stop',
+        model,
       };
     },
   };
@@ -247,7 +259,7 @@ async function bootAndBindRuntime(input: {
   store: FakePrivateDwnStore;
   kUser: Uint8Array;
   nowMs: () => number;
-  inference?: ConfidentialInferenceAdapter;
+  inferenceProvider?: InferenceProvider;
   queueClient?: ConfidentialQueueClient;
   semanticIndex?: MemorySemanticIndex;
   safety?: SafetyChecker;
@@ -269,7 +281,7 @@ async function bootAndBindRuntime(input: {
     workDir,
     manifest: TEST_MANIFEST,
     quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
-    inference: input.inference ?? makeMockInference(),
+    inferenceProvider: input.inferenceProvider ?? makeMockInference(),
     dwnBackend: input.store.asBackend(input.dwnBackendOverrides),
     queueClient: input.queueClient,
     semanticIndex: input.semanticIndex,
@@ -505,13 +517,13 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       store,
       kUser,
       nowMs: () => NOW_MS,
-      inference: makeMockInference(JSON.stringify({ summary: 'No changes needed', operations: [] })),
+      inferenceProvider: makeMockInference(JSON.stringify({ summary: 'No changes needed', operations: [] })),
       pollMs: 25,
     });
     try {
       const ws = rt.runtime.getWorkspace()!;
       let dreamJobs = ws.coordinator.jobs.list(OWNER_DID, { kind: 'memory.dream', limit: 10 });
-      for (let i = 0; i < 60 && !dreamJobs.some(j => j.status === 'succeeded' || j.status === 'failed'); i += 1) {
+      for (let i = 0; i < 200 && !dreamJobs.some(j => j.status === 'succeeded' || j.status === 'failed'); i += 1) {
         await new Promise(r => setTimeout(r, 25));
         dreamJobs = ws.coordinator.jobs.list(OWNER_DID, { kind: 'memory.dream', limit: 10 });
       }
@@ -677,7 +689,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       const failLease = ws.coordinator.jobs.claim(30_000)!;
       ws.coordinator.jobs.fail(failLease, { code: 'TEST_FAIL', message: 'Boom' }, { retryable: false });
 
-      for (let i = 0; i < 40 && (pushedResults.length < 1 || pushedErrors.length < 1); i += 1) {
+      for (let i = 0; i < 200 && (pushedResults.length < 1 || pushedErrors.length < 1); i += 1) {
         await new Promise(r => setTimeout(r, 20));
       }
       assert.equal(pushedResults.length, 1);
@@ -738,7 +750,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       kUser,
       nowMs: () => NOW_MS,
       semanticIndex,
-      inference: makeMockInference(
+      inferenceProvider: makeMockInference(
         JSON.stringify({
           triggered: true,
           headline: 'Sourdough Watch',
@@ -780,7 +792,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
 
       // 2. Manual Memory Dream runs cleanly inside confidential runtime.
       const dreamJob = ws.memoryDream.runNow(OWNER_DID, 'matrix-dream-1', 'auto');
-      for (let i = 0; i < 60; i += 1) {
+      for (let i = 0; i < 200; i += 1) {
         const cur = ws.coordinator.jobs.get(OWNER_DID, dreamJob.id);
         if (cur.status === 'succeeded' || cur.status === 'failed') break;
         await new Promise(r => setTimeout(r, 25));
@@ -799,7 +811,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
         enabled: true,
       });
       const rJob = ws.routines.runNow(OWNER_DID, routine.id, 'matrix-routine-1');
-      for (let i = 0; i < 60; i += 1) {
+      for (let i = 0; i < 200; i += 1) {
         const cur = ws.coordinator.jobs.get(OWNER_DID, rJob.id);
         if (cur.status === 'succeeded' || cur.status === 'failed') break;
         await new Promise(r => setTimeout(r, 25));
@@ -947,7 +959,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       store: store2,
       kUser,
       nowMs: () => NOW_MS,
-      inference: makeMockInference(),
+      inferenceProvider: makeMockInference(),
       dwnBackendOverrides: {
         execute: async (op, assertActive) => {
           if (op.operation === 'commit') order.push('state_flush_commit');
@@ -1006,7 +1018,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
           };
         },
       },
-      inference: makeMockInference(
+      inferenceProvider: makeMockInference(
         JSON.stringify({
           triggered: true,
           headline: 'Guarded Check',
@@ -1030,7 +1042,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
         input: { text: 'Hello guarded world', conversationKey: 'conv_guarded_key_0001' },
         idempotencyKey: 'guarded-chat-1',
       });
-      for (let i = 0; i < 60; i += 1) {
+      for (let i = 0; i < 200; i += 1) {
         const cur = ws.coordinator.jobs.get(OWNER_DID, chatJob.id);
         if (cur.status === 'succeeded' || cur.status === 'failed') break;
         await new Promise(r => setTimeout(r, 25));
@@ -1050,7 +1062,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
         enabled: true,
       });
       const rJob = ws.routines.runNow(OWNER_DID, routine.id, 'guarded-routine-1');
-      for (let i = 0; i < 60; i += 1) {
+      for (let i = 0; i < 200; i += 1) {
         const cur = ws.coordinator.jobs.get(OWNER_DID, rJob.id);
         if (cur.status === 'succeeded' || cur.status === 'failed') break;
         await new Promise(r => setTimeout(r, 25));
@@ -1077,7 +1089,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       }
       const beforeDream = safetyStages.length;
       const dreamJob = ws.memoryDream.runNow(OWNER_DID, 'guarded-dream-1', 'auto');
-      for (let i = 0; i < 60; i += 1) {
+      for (let i = 0; i < 200; i += 1) {
         const cur = ws.coordinator.jobs.get(OWNER_DID, dreamJob.id);
         if (cur.status === 'succeeded' || cur.status === 'failed') break;
         await new Promise(r => setTimeout(r, 25));

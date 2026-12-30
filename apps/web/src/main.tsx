@@ -1,7 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { prepareBrowserStartup } from './browser-startup';
-import { installConfidentialEgressGuard } from './confidential/transport';
+import { installConfidentialEgressGuard } from './confidential/config';
 import { ErrorBoundary } from './shared/ErrorBoundary';
 import './theme';
 import '@fontsource-variable/dm-sans';

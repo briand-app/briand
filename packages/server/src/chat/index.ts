@@ -9,7 +9,6 @@ export {
   needsDeepReasoning,
   needsLiveWebLookup,
   requestedAppChange,
-  requestedPublication,
   requiresSaveBeforeBuild,
   validateBackgroundChat,
 } from './intent.js';

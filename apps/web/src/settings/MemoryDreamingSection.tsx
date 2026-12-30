@@ -1,8 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { LoaderCircle, Moon } from 'lucide-react';
 import type { BackgroundSchedule } from '@briand/shared/background-jobs';
 import type { MemoryDreamConfig, MemoryDreamMode } from '@briand/shared/memory';
-import { backgroundApi } from '../background-client';
+import {
+  backgroundApi,
+  isConfidentialWorkspaceStopped,
+  subscribeWorkspaceReady,
+  WORKSPACE_STOPPED_MESSAGE,
+} from '../background-client';
 import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
@@ -24,6 +29,10 @@ export function MemoryDreamingSection({
 }) {
   const [dreamConfig, setDreamConfig] = useState<MemoryDreamConfig>(() => ({ ...DEFAULT_DREAM_CONFIG }));
   const [dreamSchedule, setDreamSchedule] = useState<BackgroundSchedule | null>(null);
+  const [dreamLoaded, setDreamLoaded] = useState(false);
+  const [workspaceStopped, setWorkspaceStopped] = useState(() =>
+    Boolean(connected && ownerDid && !needsRenewal && !tenantInactive && isConfidentialWorkspaceStopped(ownerDid)),
+  );
   const [dreamSaving, setDreamSaving] = useState(false);
   const [dreamRunning, setDreamRunning] = useState(false);
   const [dreamNotice, setDreamNotice] = useState('');
@@ -33,20 +42,45 @@ export function MemoryDreamingSection({
     keyLockerReady,
   );
 
+  const load = useCallback(async () => {
+    if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
+    if (isConfidentialWorkspaceStopped(ownerDid)) {
+      if (browserData.getSnapshot().did === ownerDid) {
+        setWorkspaceStopped(true);
+      }
+      return;
+    }
+    try {
+      const res = await backgroundApi<{ schedule: BackgroundSchedule | null; config: MemoryDreamConfig }>(
+        '/memory/dream',
+      );
+      if (browserData.getSnapshot().did !== ownerDid) return;
+      if (res.config) setDreamConfig(res.config);
+      setDreamSchedule(res.schedule ?? null);
+      setDreamLoaded(true);
+      setWorkspaceStopped(false);
+      setDreamError('');
+    } catch {
+      if (browserData.getSnapshot().did === ownerDid && isConfidentialWorkspaceStopped(ownerDid)) {
+        setWorkspaceStopped(true);
+      }
+    }
+  }, [connected, ownerDid, needsRenewal, tenantInactive]);
+
   useEffect(() => {
+    setDreamLoaded(false);
+    setWorkspaceStopped(false);
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
     let active = true;
-    void backgroundApi<{ schedule: BackgroundSchedule | null; config: MemoryDreamConfig }>('/memory/dream')
-      .then(res => {
-        if (!active || browserData.getSnapshot().did !== ownerDid) return;
-        if (res.config) setDreamConfig(res.config);
-        setDreamSchedule(res.schedule ?? null);
-      })
-      .catch(() => {});
+    void load();
+    const unwatchBg = subscribeWorkspaceReady(ownerDid, () => {
+      if (active) void load();
+    });
     return () => {
       active = false;
+      unwatchBg();
     };
-  }, [connected, ownerDid, needsRenewal, tenantInactive]);
+  }, [connected, ownerDid, needsRenewal, tenantInactive, load]);
 
   async function saveDreamSettings(next: MemoryDreamConfig) {
     if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
@@ -62,6 +96,8 @@ export function MemoryDreamingSection({
       if (browserData.getSnapshot().did !== ownerDid) return;
       setDreamConfig(res.config);
       setDreamSchedule(res.schedule);
+      setDreamLoaded(true);
+      setWorkspaceStopped(false);
       setDreamNotice(
         res.config.enabled
           ? `Memory cleanup scheduled every ${res.config.intervalHours}h.`
@@ -115,11 +151,16 @@ export function MemoryDreamingSection({
             wakes in Settings to resume overnight Memory cleanup.
           </p>
         ) : null}
+        {workspaceStopped && !dreamLoaded && (
+          <p className="inline-warning" role="status" data-testid="dream-workspace-stopped">
+            {WORKSPACE_STOPPED_MESSAGE}
+          </p>
+        )}
         <label className="settings-toggle-row">
           <input
             type="checkbox"
             checked={dreamConfig.enabled}
-            disabled={dreamSaving}
+            disabled={dreamSaving || (workspaceStopped && !dreamLoaded)}
             onChange={event => void saveDreamSettings({ ...dreamConfig, enabled: event.target.checked })}
           />
           <span>Clean up memories automatically</span>
@@ -129,7 +170,7 @@ export function MemoryDreamingSection({
             <span>How often</span>
             <select
               value={String(dreamConfig.intervalHours)}
-              disabled={dreamSaving || !dreamConfig.enabled}
+              disabled={dreamSaving || !dreamConfig.enabled || (workspaceStopped && !dreamLoaded)}
               onChange={event => void saveDreamSettings({ ...dreamConfig, intervalHours: Number(event.target.value) })}
             >
               <option value="6">Every 6 hours</option>
@@ -142,7 +183,7 @@ export function MemoryDreamingSection({
             <span>How to handle changes</span>
             <select
               value={dreamConfig.mode}
-              disabled={dreamSaving}
+              disabled={dreamSaving || (workspaceStopped && !dreamLoaded)}
               onChange={event =>
                 void saveDreamSettings({ ...dreamConfig, mode: event.target.value as MemoryDreamMode })
               }

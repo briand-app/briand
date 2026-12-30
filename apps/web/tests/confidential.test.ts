@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,7 @@ import { errorText } from '../src/error-text';
 import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
+import { buildConfidentialSetupBundle } from '../src/connectors/connector-helpers';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import {
   getCachedKeyLockerStatus,
@@ -31,6 +32,7 @@ import {
   writeKeyLockerWasEnrolled,
 } from '../src/confidential/key-locker-client';
 import { RoutinesPanel } from '../src/inbox/RoutinesPanel';
+import { MemoryDreamingSection } from '../src/settings/MemoryDreamingSection';
 import { verifyRemoteKeyLockerDelegateGrants } from '../src/enbox/remote-grants';
 import { DidJwk } from '@enbox/dids';
 import { verifyEnvelopeSenderAuth } from '../src/confidential/contracts';
@@ -49,7 +51,6 @@ import {
   getExpectedReleaseChannel,
   isConfidentialRequestAllowed,
   setConfidentialApiOriginForTesting,
-  setConfidentialModeForTesting,
   setExpectedReleaseChannelForTesting,
   setExpectedTrustRootsSha256ForTesting,
   setImageBuildTimeForTesting,
@@ -84,7 +85,6 @@ import {
   selectCanonicalUserKeyRecord,
   serializeRekorSetPayload,
   serializeReleaseManifestPayload,
-  standardAppHasSharedAccessWarning,
   unsealWorkerCredentials,
   validateWorkspaceUserKeyRecord,
   type AttestationEvidenceBundle,
@@ -113,12 +113,9 @@ import {
 } from '../src/confidential/transport';
 import {
   clearCachedWorkspaceUserKey,
-  clearSharedCollectionState,
   ensureWorkspaceUserKey,
   getActiveInternalWorkspaceBundle,
   getCachedWorkspaceUserKey,
-  isCollectionAccessibleToStandardApp,
-  markCollectionSharedWithStandard,
   setCachedWorkspaceUserKeyForTesting,
 } from '../src/confidential/vault';
 import {
@@ -452,17 +449,6 @@ describe('confidential vault & singleton K_user', () => {
     expect(tieWinner?.id).toBe('rec-a');
   });
 
-  it('warns only for shared user collections accessible to standard briand.app', () => {
-    const tasks = 'https://enbox.id/modules/tasks/v1';
-    const notes = 'https://enbox.id/modules/notebook/v1';
-    expect(standardAppHasSharedAccessWarning(tasks, [tasks])).toBe(true);
-    expect(standardAppHasSharedAccessWarning(notes, [tasks])).toBe(false);
-    expect(standardAppHasSharedAccessWarning(BRIAND_PRIVATE_PROTOCOL_URI, [BRIAND_PRIVATE_PROTOCOL_URI])).toBe(false);
-    expect(standardAppHasSharedAccessWarning(WORKSPACE_SECRETS_PROTOCOL_URI, [WORKSPACE_SECRETS_PROTOCOL_URI])).toBe(
-      false,
-    );
-  });
-
   it('never calls records.create on transient DWN query failure or unreadable existing K_user record', async () => {
     const owner = 'did:dht:owner-vault-outage';
     clearCachedWorkspaceUserKey(owner);
@@ -521,11 +507,9 @@ describe('confidential vault & singleton K_user', () => {
 
 describe('confidential egress allowlist & canary guard', () => {
   beforeEach(() => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
   });
   afterEach(() => {
-    setConfidentialModeForTesting(undefined);
     setConfidentialApiOriginForTesting(undefined);
   });
 
@@ -581,11 +565,9 @@ describe('confidential egress allowlist & canary guard', () => {
 
 describe('ConfidentialBadge idle vs verifying and auth-before-session ordering', () => {
   beforeEach(() => {
-    setConfidentialModeForTesting(true);
     verificationStore.reset();
   });
   afterEach(() => {
-    setConfidentialModeForTesting(undefined);
     verificationStore.reset();
   });
 
@@ -869,11 +851,6 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
       expect(conflictHtml).not.toContain('Authorize &amp; retry');
       expect(conflictHtml).not.toContain('> Retry<');
       expect(conflictHtml).toContain('Dismiss');
-
-      // Hidden in standard (non-confidential) mode even if items exist.
-      setConfidentialModeForTesting(false);
-      expect(renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }))).toBe('');
-      setConfidentialModeForTesting(true);
 
       // Dismiss clears state and notifies listeners.
       confidentialTransport.clearPausedCheckpoints();
@@ -1513,7 +1490,6 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
 
 describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', () => {
   afterEach(() => {
-    setConfidentialModeForTesting(undefined);
     setConfidentialApiOriginForTesting(undefined);
     setTdxVerifierBackendForTesting(undefined);
     setPinnedManifestKeysForTesting(undefined);
@@ -1529,7 +1505,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     const CANARY_KUSER_HINT = 'CANARY-REPLY-6c5d9a0e';
 
     const nowSec = Math.floor(Date.now() / 1000);
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
     const mrOwner = await computeGcpMrOwner({
@@ -1962,7 +1937,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
   it('falls back directly to forceNew on 409 ALREADY_BOUND without sending device_join', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
     const mrOwner = await computeGcpMrOwner({
@@ -2245,7 +2219,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
   });
 
   it('auto-wakes closed confidential channel in gatewayApi and retries GET once on disconnect', async () => {
-    setConfidentialModeForTesting(true);
     const owner = 'did:dht:owner-autowake';
     const fakeEnbox = { connectedDid: owner, delegateDid: 'did:jwk:delegate-autowake' } as any;
     let open = false;
@@ -2303,7 +2276,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
   it('sends browser_hello strictly once even when session_state reports workerConnected before worker_attestation', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
     const mrOwner = await computeGcpMrOwner({
@@ -2442,7 +2414,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
   it('sends keepalive ping frames, acquires/releases Screen Wake Lock, fails fast on terminal states, and resumes across sleep', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
     const mrOwner = await computeGcpMrOwner({
@@ -2834,14 +2805,14 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 });
 
 describe('private static build headers & manifest', () => {
-  it('verifies dist-private/_headers and manifest.webmanifest when built', () => {
-    const outDir = resolve(dirname(fileURLToPath(import.meta.url)), '../dist-private');
+  it('verifies dist/_headers and manifest.webmanifest when built', () => {
+    const outDir = resolve(dirname(fileURLToPath(import.meta.url)), '../dist');
     if (!existsSync(resolve(outDir, '_headers'))) return;
     const headers = readFileSync(resolve(outDir, '_headers'), 'utf8');
     expect(headers).toContain('X-DNS-Prefetch-Control: off');
     expect(headers).toContain('Referrer-Policy: no-referrer');
     expect(headers).toContain("script-src 'self' 'wasm-unsafe-eval'");
-    expect(headers).toContain("frame-src 'self' blob:");
+    expect(headers).toContain("frame-src 'none'");
     expect(headers).not.toContain('*.on.briand.app');
     expect(headers).not.toContain('preview.on.briand.app');
 
@@ -2851,7 +2822,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('strips X-Enbox-Owner case-insensitively on /v1/* relay requests', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     let seenHeaders: Headers | undefined;
     const t = new ConfidentialTransport({
@@ -2869,7 +2839,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('reconciles raw checkpoint_ct envelopes via reconcile_checkpoints frame', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
@@ -2942,7 +2911,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('restores previous key locker opt-out state when PUT fails', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const owner = 'did:dht:owner-kl-restore';
     const seenUrls: string[] = [];
@@ -2979,7 +2947,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('throws immediately on pre-aborted encryptedFetch signal and returns null body for 204/205/304', async () => {
-    setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const binding: ConfidentialChannelBinding = {
@@ -3058,7 +3025,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('sends an encrypted rpc.cancel frame when an in-flight encryptedFetch is aborted', async () => {
-    setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const binding: ConfidentialChannelBinding = {
@@ -3134,7 +3100,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('sends rpc.cancel and removes the abort listener when encryptedFetch times out', async () => {
-    setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const binding: ConfidentialChannelBinding = {
@@ -3206,7 +3171,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('isolates throwing event and paused-checkpoint listeners without closing the channel', async () => {
-    setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const binding: ConfidentialChannelBinding = {
@@ -3283,21 +3247,12 @@ describe('private static build headers & manifest', () => {
     wch.zeroize();
   });
 
-  it('guards private-only bundle lookup in standard mode and clears shared collection warnings', () => {
-    setConfidentialModeForTesting(false);
-    expect(getActiveInternalWorkspaceBundle(BRIAND_PRIVATE_PROTOCOL_URI)).toBeUndefined();
-    expect(getActiveInternalWorkspaceBundle(WORKSPACE_SECRETS_PROTOCOL_URI)).toBeUndefined();
-    setConfidentialModeForTesting(true);
+  it('resolves private workspace bundles', () => {
     expect(getActiveInternalWorkspaceBundle(BRIAND_PRIVATE_PROTOCOL_URI)).toBeDefined();
-
-    markCollectionSharedWithStandard('https://enbox.id/modules/tasks/v1', true);
-    expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(true);
-    clearSharedCollectionState();
-    expect(isCollectionAccessibleToStandardApp('https://enbox.id/modules/tasks/v1')).toBe(false);
+    expect(getActiveInternalWorkspaceBundle(WORKSPACE_SECRETS_PROTOCOL_URI)).toBeDefined();
   });
 
-  it('renders static desktop/mobile screenshot gallery without mounting any iframe in confidential AppLiveFrame', () => {
-    setConfidentialModeForTesting(true);
+  it('renders static desktop/mobile screenshot gallery without mounting any iframe in AppLiveFrame', () => {
     const draftHtml = renderToStaticMarkup(
       createElement(AppLiveFrame, {
         appId: 'app-draft-1',
@@ -3313,25 +3268,10 @@ describe('private static build headers & manifest', () => {
     expect(draftHtml).toContain('aria-label="Desktop width"');
     expect(draftHtml).toContain('aria-label="Mobile width"');
     expect(draftHtml).not.toContain('My data');
-
-    const publishedHtml = renderToStaticMarkup(
-      createElement(AppLiveFrame, {
-        appId: 'app-pub-1',
-        versionId: 'v2',
-        appName: 'Budget Tracker',
-        publishedUrl: 'https://budget-tracker.on.briand.app',
-        versionIsPublished: true,
-      }),
-    );
-    expect(publishedHtml).not.toContain('<iframe');
-    expect(publishedHtml).toContain('data-testid="private-screenshot-gallery"');
-    expect(publishedHtml).toContain('data-testid="private-published-external-only"');
-    expect(publishedHtml).not.toContain('app-live-overlay');
-    expect(publishedHtml).not.toContain('My data');
+    expect(draftHtml).not.toContain('app-live-overlay');
   });
 
   it('guards superseded verificationStore publishes and aborts in-flight handshake sockets on close', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     verificationStore.reset();
 
@@ -3429,7 +3369,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('survives null-payload channel frames without poisoning recvQueue', async () => {
-    setConfidentialModeForTesting(true);
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const binding: ConfidentialChannelBinding = {
@@ -3493,7 +3432,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('does not install a local 25s keepalive timer in openEncryptedChangeStream', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const seenIntervals: number[] = [];
     const origSetInterval = globalThis.setInterval;
@@ -3609,7 +3547,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('distinguishes authoritative empty checkpoint reconciliation from errors and coalesces concurrent calls', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
@@ -3692,7 +3629,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('propagates confidential queue polling errors in ChangeStream fallback', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const relaySpy = spyOn(confidentialTransport, 'relayJson').mockRejectedValue(new Error('relay 503'));
     try {
@@ -3788,7 +3724,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('waits past stale late REPORT_DATA_MISMATCH attestation and fails without deleting session on RELAY_VERIFICATION_UNAVAILABLE', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const nowSec = Math.floor(Date.now() / 1000);
     setImageBuildTimeForTesting(nowSec - 600);
@@ -3994,7 +3929,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('queues fresh worker_attestation arriving while stale verification is still running', async () => {
-    setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
     const nowSec = Math.floor(Date.now() / 1000);
     setImageBuildTimeForTesting(nowSec - 600);
@@ -4175,7 +4109,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('executeCleanForget deletes returned and earlier-session matching encrypted queue jobs while preserving unrelated ones', async () => {
-    setConfidentialModeForTesting(true);
     const owner = 'did:dht:owner-forget-q';
     const userKey = await generateWorkspaceUserKey();
     setCachedWorkspaceUserKeyForTesting(owner, userKey.record);
@@ -4247,15 +4180,27 @@ describe('private static build headers & manifest', () => {
     }
   });
 
-  it('fails closed in finalizePrivateStaticBuild when VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 is missing or malformed', async () => {
+  it('fails closed in finalizePrivateStaticBuild when VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 is missing/malformed or public static files drift', async () => {
+    const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
     const dir = mkdtempSync(join(tmpdir(), 'briand-priv-build-'));
     const origPin = process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
     const origAllow = process.env.ALLOW_UNPINNED_TRUST_ROOTS;
-    try {
+    const origNodeEnv = process.env.NODE_ENV;
+    const seedValidPublicFiles = () => {
+      writeFileSync(join(dir, '_headers'), readFileSync(resolve(publicDir, '_headers'), 'utf8'));
       writeFileSync(
         join(dir, 'manifest.webmanifest'),
-        JSON.stringify({ name: 'Briand', share_target: { action: '/share-target' } }),
+        readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8'),
       );
+      mkdirSync(join(dir, '.well-known'), { recursive: true });
+      writeFileSync(
+        join(dir, '.well-known', 'enbox-app'),
+        readFileSync(resolve(publicDir, '.well-known', 'enbox-app'), 'utf8'),
+      );
+    };
+    try {
+      process.env.NODE_ENV = 'production';
+      seedValidPublicFiles();
       delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
       delete process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256;
       await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256');
@@ -4265,6 +4210,33 @@ describe('private static build headers & manifest', () => {
 
       process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 =
         '1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6';
+
+      // Fails closed on drifted manifest.webmanifest (e.g. share_target re-introduced) instead of silently overwriting.
+      writeFileSync(
+        join(dir, 'manifest.webmanifest'),
+        JSON.stringify({
+          name: 'Private Briand',
+          short_name: 'Private Briand',
+          share_target: { action: '/share-target' },
+        }),
+      );
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('share_target');
+
+      // Fails closed on drifted _headers (e.g. loosened frame-src).
+      seedValidPublicFiles();
+      writeFileSync(
+        join(dir, '_headers'),
+        readFileSync(resolve(publicDir, '_headers'), 'utf8').replace("frame-src 'none'", "frame-src 'self' blob:"),
+      );
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow("frame-src 'none'");
+
+      // Fails closed on drifted .well-known/enbox-app redirect URI.
+      seedValidPublicFiles();
+      writeFileSync(join(dir, '.well-known', 'enbox-app'), JSON.stringify({ redirectUris: ['https://briand.app/'] }));
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('enbox-app');
+
+      // Succeeds when valid files copied from apps/web/public/ are intact.
+      seedValidPublicFiles();
       await finalizePrivateStaticBuild(dir);
       const manifest = JSON.parse(readFileSync(join(dir, 'manifest.webmanifest'), 'utf8'));
       expect('share_target' in manifest).toBe(false);
@@ -4273,8 +4245,125 @@ describe('private static build headers & manifest', () => {
       else process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = origPin;
       if (origAllow === undefined) delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
       else process.env.ALLOW_UNPINNED_TRUST_ROOTS = origAllow;
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects VITE_DEV_MOCK_ATTESTATION, non-production NODE_ENV, dev bundle markers, non-prod channels, and old image build dates in finalizePrivateStaticBuild', async () => {
+    const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
+    const dir = mkdtempSync(join(tmpdir(), 'briand-priv-guards-'));
+    const savedEnv = {
+      VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256,
+      ALLOW_UNPINNED_TRUST_ROOTS: process.env.ALLOW_UNPINNED_TRUST_ROOTS,
+      VITE_DEV_MOCK_ATTESTATION: process.env.VITE_DEV_MOCK_ATTESTATION,
+      NODE_ENV: process.env.NODE_ENV,
+      VITE_CONFIDENTIAL_RELEASE_CHANNEL: process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL,
+      VITE_CONFIDENTIAL_IMAGE_BUILD_DATE: process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE,
+    };
+    const restoreEnv = () => {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    try {
+      const validPin = '1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6';
+      const resetBaseEnv = () => {
+        delete process.env.ALLOW_UNPINNED_TRUST_ROOTS;
+        delete process.env.VITE_DEV_MOCK_ATTESTATION;
+        delete process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL;
+        delete process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE;
+        process.env.NODE_ENV = 'production';
+        process.env.VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256 = validPin;
+      };
+      writeFileSync(join(dir, '_headers'), readFileSync(resolve(publicDir, '_headers'), 'utf8'));
+      writeFileSync(
+        join(dir, 'manifest.webmanifest'),
+        readFileSync(resolve(publicDir, 'manifest.webmanifest'), 'utf8'),
+      );
+      mkdirSync(join(dir, '.well-known'), { recursive: true });
+      writeFileSync(
+        join(dir, '.well-known', 'enbox-app'),
+        readFileSync(resolve(publicDir, '.well-known', 'enbox-app'), 'utf8'),
+      );
+      mkdirSync(join(dir, 'assets'), { recursive: true });
+      writeFileSync(join(dir, 'assets', 'main-abc123.js'), 'console.log("clean production bundle");\n');
+
+      // 1. Rejects VITE_DEV_MOCK_ATTESTATION=1 unconditionally (even with ALLOW_UNPINNED_TRUST_ROOTS=1)
+      resetBaseEnv();
+      process.env.ALLOW_UNPINNED_TRUST_ROOTS = '1';
+      process.env.VITE_DEV_MOCK_ATTESTATION = '1';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_DEV_MOCK_ATTESTATION');
+
+      // 2. Rejects NODE_ENV=development unconditionally
+      resetBaseEnv();
+      process.env.ALLOW_UNPINNED_TRUST_ROOTS = '1';
+      process.env.NODE_ENV = 'development';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('NODE_ENV');
+
+      // 3. Rejects non-production release channels (e.g., private-dev, private-staging)
+      resetBaseEnv();
+      process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL = 'private-dev';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_RELEASE_CHANNEL');
+
+      process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL = 'private-staging';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_RELEASE_CHANNEL');
+
+      // 4. Rejects VITE_CONFIDENTIAL_IMAGE_BUILD_DATE before floor (2026-12-01T00:00:00Z) or invalid
+      resetBaseEnv();
+      process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE = '1';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_IMAGE_BUILD_DATE');
+
+      process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE = 'not-a-date';
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('VITE_CONFIDENTIAL_IMAGE_BUILD_DATE');
+
+      // 5. Rejects emitted JS assets containing forbidden dev mock markers
+      resetBaseEnv();
+      writeFileSync(join(dir, 'assets', 'leak-1.js'), 'const x = { devMockAttestation: true };\n');
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('devMockAttestation');
+      rmSync(join(dir, 'assets', 'leak-1.js'));
+
+      writeFileSync(join(dir, 'assets', 'leak-2.js'), 'fetch("/api/dev/attestation-config");\n');
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('/api/dev/attestation-config');
+      rmSync(join(dir, 'assets', 'leak-2.js'));
+
+      writeFileSync(join(dir, 'assets', 'leak-3.js'), 'throw new Error("Synthetic dev quote mismatch");\n');
+      await expect(finalizePrivateStaticBuild(dir)).rejects.toThrow('Synthetic dev quote');
+      rmSync(join(dir, 'assets', 'leak-3.js'));
+
+      // 6. Succeeds with clean assets, private-experimental channel, and valid build date >= 2026-12-01T00:00:00Z
+      resetBaseEnv();
+      process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL = 'private-experimental';
+      process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE = '2026-12-26T00:00:00Z';
+      await finalizePrivateStaticBuild(dir);
+      expect(existsSync(join(dir, '.well-known', 'briand-build-manifest.json'))).toBe(true);
+    } finally {
+      restoreEnv();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds confidential MCP setup bundle rewriting all commands and deep-links to private-mcp.briand.app', () => {
+    const bundle = buildConfidentialSetupBundle(undefined, {
+      mcpUrl: 'https://api.briand.app/mcp',
+      claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
+      codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
+      openCodeCommand: 'opencode mcp add briand --url https://api.briand.app/mcp',
+      cursorDeepLink: 'cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=stale',
+      vscodeDeepLink: 'vscode:mcp/install?stale',
+    });
+    expect(bundle.mcpUrl).toBe('https://private-mcp.briand.app/mcp');
+    expect(bundle.claudeCodeCommand).toBe('claude mcp add --transport http briand https://private-mcp.briand.app/mcp');
+    expect(bundle.codexCommand).toBe('codex mcp add briand --url https://private-mcp.briand.app/mcp');
+    expect(bundle.openCodeCommand).toBe('opencode mcp add briand --url https://private-mcp.briand.app/mcp');
+    const cursorConfig = JSON.parse(
+      Buffer.from(new URL(bundle.cursorDeepLink!).searchParams.get('config')!, 'base64').toString('utf8'),
+    );
+    expect(cursorConfig).toEqual({ url: 'https://private-mcp.briand.app/mcp' });
+    const vscodeConfig = JSON.parse(decodeURIComponent(bundle.vscodeDeepLink!.split('?')[1]!));
+    expect(vscodeConfig).toEqual({ name: 'briand', type: 'http', url: 'https://private-mcp.briand.app/mcp' });
   });
 
   it('maps RPC size and quota errors cleanly instead of DWN storage messages', () => {
@@ -4285,7 +4374,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('tracks explicit workspace stop in browserBackground and blocks background GET auto-connect while POST still wakes it', async () => {
-    setConfidentialModeForTesting(true);
     const owner = 'did:dht:explicitstop1';
     let wakeCalls = 0;
     const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
@@ -4354,7 +4442,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('prevents disable() from clobbering a concurrent connect() and keeps explicitlyStoppedOwner until ready', async () => {
-    setConfidentialModeForTesting(true);
     const owner = 'did:dht:explicitstop-race';
     let resolveStop!: () => void;
     const stopDeferred = new Promise<void>(resolve => {
@@ -4417,7 +4504,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('settles unloaded workspace stores and background jobs to WORKSPACE_STOPPED when explicitly stopped', async () => {
-    setConfidentialModeForTesting(true);
     const owner = 'did:dht:explicitstop-stores';
     const origGetSnap = spyOn(browserData, 'getSnapshot').mockReturnValue({ did: owner, phase: 'connected' } as any);
     const origStop = spyOn(confidentialTransport, 'stopWorker').mockResolvedValue(undefined);
@@ -4446,6 +4532,18 @@ describe('private static build headers & manifest', () => {
 
       const existingLoaded = { owner, jobId: undefined, jobs: [{ id: 'j1' } as any], loaded: true };
       expect(settleStoppedBackgroundJobs(existingLoaded, owner)).toBe(existingLoaded);
+
+      // MemoryDreamingSection renders stopped-workspace notice and disables unverified default inputs while stopped.
+      const stoppedDreamHtml = renderToStaticMarkup(
+        createElement(MemoryDreamingSection, {
+          connected: true,
+          ownerDid: owner,
+          needsRenewal: false,
+          tenantInactive: false,
+        }),
+      );
+      expect(stoppedDreamHtml).toContain('data-testid="dream-workspace-stopped"');
+      expect(stoppedDreamHtml).toContain('Workspace is stopped');
     } finally {
       clearOwnerWorkspaceStores(owner);
       (browserBackground as any).explicitlyStoppedOwner = undefined;
@@ -4456,7 +4554,6 @@ describe('private static build headers & manifest', () => {
   });
 
   it('verifies Key Locker attestation offline with key-locker role & 48h Rekor delay without mutating worker verificationStore, and HPKE-seals browser actions directly to pkKL', async () => {
-    setConfidentialModeForTesting(true);
     const nowSec = Math.floor(Date.now() / 1000);
     const klKeys = await generateX25519RawKeyPair();
     const browserKeys = await generateX25519RawKeyPair();
@@ -5022,7 +5119,6 @@ describe('private static build headers & manifest', () => {
   });
 
   afterAll(() => {
-    setConfidentialModeForTesting(undefined);
     setExpectedTrustRootsSha256ForTesting(undefined);
   });
 });

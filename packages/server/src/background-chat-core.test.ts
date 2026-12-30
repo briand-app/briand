@@ -13,7 +13,6 @@ import {
   needsDeepReasoning,
   needsLiveWebLookup,
   requestedAppChange,
-  requestedPublication,
 } from './chat/index.js';
 import { buildMediaTools } from './chat/tools/media.js';
 import type { ChatTurnContext } from './chat/types.js';
@@ -29,26 +28,6 @@ import {
   until,
 } from './test-support/background-workspace-harness.js';
 import { draftTurnPlan, isCompoundMultiStepRequest } from './turn-plan.js';
-
-test('public release requires an affirmative instruction about the app in this turn', () => {
-  for (const text of [
-    'Build and publish a watchlist dashboard.',
-    'Please publish it.',
-    'Could you put the app online?',
-    'I want you to deploy this app.',
-  ])
-    assert.equal(requestedPublication(text), true, text);
-  for (const text of [
-    'Show me how to publish.',
-    'Build an app with a button to publish a post.',
-    'Build a preview so I can publish it later.',
-    'Make a preview; do not publish it.',
-    'Make an app for this.',
-    'Can I publish it?',
-    'Build a UI with the label “publish it”.',
-  ])
-    assert.equal(requestedPublication(text), false, text);
-});
 
 test('a durable chat retries an elapsed worker deadline without review and reuses its generated reply', async () => {
   let inferenceCalls = 0;

@@ -8,9 +8,7 @@ import type { InferenceProvider } from './inference.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { buildAppRepairInstructions, MicroAppService } from './microapps/index.js';
 import {
-  createDeferred,
   createMicroAppTestEnv,
-  makeStubPublisher,
   makeVerifiedSummary,
   minimalAppSource,
   minimalAppTsx,
@@ -80,11 +78,9 @@ test('MicroAppService feeds APP_RUNTIME_INVALID failures into buildAppRepairInst
   }
 });
 
-test('MicroAppService enforces release rules: rejects broken runtime builds, retries infra 503 without consuming repairs, marks exhausted app failed, and preserves v2 on delayed v1 publish', async () => {
-  let mode: 'broken-runtime' | 'infra-503' | 'delayed-publish' = 'broken-runtime';
-  let [generateCount, planAttemptCount, failInfraCount] = [0, 0, 0];
-  const delayedV1PublishGate = createDeferred();
-  const delayedV1Started = createDeferred();
+test('MicroAppService enforces release rules: rejects broken runtime builds, retries infra 503 without consuming repairs, and marks exhausted app failed', async () => {
+  let mode: 'broken-runtime' | 'infra-503' = 'broken-runtime';
+  let [generateCount, failInfraCount] = [0, 0];
 
   const env = await createMicroAppTestEnv({
     prefix: 'release-rules',
@@ -125,13 +121,7 @@ test('MicroAppService enforces release rules: rejects broken runtime builds, ret
       appCode: 'test-coder',
     }),
     run: async () => {
-      planAttemptCount += 1;
-      const name =
-        mode === 'infra-503'
-          ? 'Infra Resilient App'
-          : mode === 'delayed-publish' && planAttemptCount >= 2
-            ? 'Events Board v2'
-            : 'Events Board';
+      const name = mode === 'infra-503' ? 'Infra Resilient App' : 'Events Board';
       return reply(simplePlanJson({ name, uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }));
     },
     generate: async () => {
@@ -139,29 +129,20 @@ test('MicroAppService enforces release rules: rejects broken runtime builds, ret
       return reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: `Events v${generateCount}` })));
     },
   };
-  const publisher = makeStubPublisher({
-    onPublish: async () => {
-      if (mode === 'delayed-publish') {
-        delayedV1Started.resolve();
-        await delayedV1PublishGate.promise;
-      }
-    },
-  });
 
-  const workspace = env.createWorkspace({ inference, publisher });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
 
-    // 1. Persistently broken runtime build fails with APP_BUILD_INVALID and never enqueues publish.
+    // 1. Persistently broken runtime build fails with APP_BUILD_INVALID.
     const brokenJob = workspace.submit(
       env.owner,
       'apps.build',
-      { modules: [EVENTS], writeModules: [], publish: true },
+      { modules: [EVENTS], writeModules: [] },
       'broken-runtime-1',
     );
     const brokenDone = await until(env.ledger, env.owner, brokenJob.id, 'failed');
     assert.equal(brokenDone.error?.code, 'APP_BUILD_INVALID');
-    assert.equal(env.ledger.list(env.owner, { kind: 'apps.publish' }).length, 0);
 
     // 2. Persistent 503 infra exhaustion consumes 0 source repairs, marks persisted app 'failed' (not 'building'),
     //    and manual retry verifies checkpointed source without regenerating!
@@ -194,35 +175,6 @@ test('MicroAppService enforces release rules: rejects broken runtime builds, ret
     const recoveredApp = (await workspace.apps(env.owner)).apps.find(a => a.appId === infraApp!.appId);
     assert.equal(recoveredApp?.status, 'preview');
     assert.ok(recoveredApp?.currentVersion);
-
-    // 3. Delayed v1 publish finishing AFTER v2 build preserves v2 as currentVersion and records v1 as publishedVersion.
-    mode = 'delayed-publish';
-    planAttemptCount = 0;
-    const build1 = workspace.submit(env.owner, 'apps.build', { modules: [EVENTS], writeModules: [] }, 'delayed-v1');
-    const build1Done = await until(env.ledger, env.owner, build1.id, 'succeeded');
-    const appId = (build1Done.result as any).app.appId as string;
-    const v1 = (build1Done.result as any).versionId as string;
-
-    const pubV1 = workspace.submit(env.owner, 'apps.publish', { appId, versionId: v1 }, 'pub-v1');
-    await delayedV1Started.promise;
-
-    const build2 = workspace.submit(
-      env.owner,
-      'apps.build',
-      { modules: [EVENTS], writeModules: [], appId, request: 'Version 2 update' },
-      'delayed-v2',
-    );
-    const v2 = ((await until(env.ledger, env.owner, build2.id, 'succeeded')).result as any).versionId as string;
-    assert.notEqual(v2, v1);
-
-    delayedV1PublishGate.resolve();
-    await until(env.ledger, env.owner, pubV1.id, 'succeeded');
-
-    const latestApp = (await workspace.apps(env.owner)).apps.find(a => a.appId === appId);
-    assert.equal(latestApp?.currentVersion, v2);
-    assert.equal(latestApp?.publishedVersion, v1);
-    assert.equal(latestApp?.publishedUrl, `https://${appId}.on.briand.app`);
-    assert.equal(latestApp?.status, 'published');
   } finally {
     await env.cleanup();
   }
@@ -500,7 +452,7 @@ test('MicroAppService marks a first build failed immediately on APP_ARTIFACT_TOO
   }
 });
 
-test('MicroAppService rejects returned failed verification summary (triggering repair) and enforces publish verification allowlist', async () => {
+test('MicroAppService rejects returned failed verification summary (triggering repair) and verifies complete summary', async () => {
   let [buildCalls, genCount] = [0, 0];
   const env = await createMicroAppTestEnv({
     prefix: 'verify-allowlist',
@@ -528,7 +480,6 @@ test('MicroAppService rejects returned failed verification summary (triggering r
     },
   });
 
-  const publisher = makeStubPublisher({ deploymentId: (_a, n) => `dep-${n}` });
   const workspace = env.createWorkspace({
     inference: {
       model: 'test-verify-allowlist',
@@ -544,14 +495,13 @@ test('MicroAppService rejects returned failed verification summary (triggering r
         );
       },
     },
-    publisher,
   });
   try {
     workspace.start();
     const buildJob = workspace.submit(
       env.owner,
       'apps.build',
-      { modules: [EVENTS], writeModules: [], publish: false },
+      { modules: [EVENTS], writeModules: [] },
       'failed-status-repair',
     );
     const buildRes = (await until(env.ledger, env.owner, buildJob.id, 'succeeded')).result as {
@@ -559,49 +509,9 @@ test('MicroAppService rejects returned failed verification summary (triggering r
       versionId: string;
     };
     assert.deepEqual([buildCalls, genCount], [2, 2]);
-    const { appId } = buildRes.app;
-    const { versionId } = buildRes;
-
-    const [storedVersion] = await workspace.microapps.versions(env.owner, appId);
+    const [storedVersion] = await workspace.microapps.versions(env.owner, buildRes.app.appId);
     assert.ok(storedVersion);
-    const { verification: _orig, ...versionWithoutVerification } = storedVersion as unknown as Record<string, unknown>;
-    for (const [label, payload] of [
-      ['missing-verification', versionWithoutVerification],
-      [
-        'unrecognized-status',
-        {
-          ...versionWithoutVerification,
-          verification: { status: 'workflow_unverified', structuralPassed: false, requiredViews: [], timedOut: false },
-        },
-      ],
-      ['malformed-null', { ...versionWithoutVerification, verification: null }],
-      ['malformed-empty-object', { ...versionWithoutVerification, verification: {} }],
-    ] as const) {
-      await workspace.capture.upsertModule(
-        env.owner,
-        APPS_PROTOCOL_URI,
-        'appVersion',
-        `${appId}:${versionId}`,
-        payload,
-        `tamper-${label}`,
-      );
-      const pubJob = workspace.submit(env.owner, 'apps.publish', { appId, versionId }, `publish-${label}`);
-      const failedPub = await until(env.ledger, env.owner, pubJob.id, 'failed');
-      assert.equal(failedPub.error?.code, 'APP_NOT_PUBLISHABLE', `${label}: must fail with APP_NOT_PUBLISHABLE`);
-    }
-    assert.equal(publisher.calls, 0);
-
-    await workspace.capture.upsertModule(
-      env.owner,
-      APPS_PROTOCOL_URI,
-      'appVersion',
-      `${appId}:${versionId}`,
-      storedVersion as unknown as Record<string, unknown>,
-      'restore-valid-verification',
-    );
-    const okPub = workspace.submit(env.owner, 'apps.publish', { appId, versionId }, 'publish-valid');
-    await until(env.ledger, env.owner, okPub.id, 'succeeded');
-    assert.equal(publisher.calls, 1);
+    assert.equal(storedVersion.verification?.status, 'verified');
   } finally {
     await env.cleanup();
   }

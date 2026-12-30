@@ -1,16 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEFAULT_SPEECH_MODEL,
   MAX_SPEECH_BYTES,
-  OpenRouterSpeechTranscriber,
   SpeechTranscriptionError,
   TinfoilEhbpSpeechTranscriber,
   validateSpeechInput,
 } from './speech-transcription.js';
 import { TinfoilEhbpTransport } from './inference.js';
 import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 
 function makeWavBytes(sampleCount = 160): Buffer {
   const dataBytes = sampleCount * 2;
@@ -62,23 +60,19 @@ test('validateSpeechInput accepts valid audio containers and rejects spoofed or 
     'en-US',
   );
 
-  // Spoofed magic bytes
   assert.throws(
     () =>
       validateSpeechInput({ audio: Buffer.from('not-a-wav-file-at-all-'.repeat(4)).toString('base64'), format: 'wav' }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'invalid-input' && err.status === 400,
   );
-  // Unsupported format
   assert.throws(
     () => validateSpeechInput({ audio: makeWavBytes().toString('base64'), format: 'flac' as any }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'unsupported-media' && err.status === 400,
   );
-  // Invalid language tag
   assert.throws(
     () => validateSpeechInput({ audio: makeWavBytes().toString('base64'), format: 'wav', language: 'en; DROP TABLE' }),
     (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'invalid-input',
   );
-  // Oversized audio (> 6 MiB)
   const oversized = Buffer.alloc(MAX_SPEECH_BYTES + 16);
   oversized.write('RIFF', 0, 'ascii');
   oversized.write('WAVE', 8, 'ascii');
@@ -88,99 +82,23 @@ test('validateSpeechInput accepts valid audio containers and rejects spoofed or 
   );
 });
 
-test('OpenRouterSpeechTranscriber posts expected payload, maps mp4->m4a, and sanitizes output', async () => {
-  const calls: Array<{ url: string; headers: Headers; body: any }> = [];
-  const apiKey = 'sk-or-v1-supersecretkeyvalue123456';
-  const transcriber = new OpenRouterSpeechTranscriber({
-    apiKey,
-    protectedValues: ['briand-internal-token-9876543210'],
-    fetch: async (input, init) => {
-      calls.push({
-        url: String(input),
-        headers: new Headers(init?.headers),
-        body: JSON.parse(String(init?.body)),
-      });
-      return new Response(
-        JSON.stringify({
-          text: `  Hello\u0000 world from ${apiKey} and briand-internal-token-9876543210!\nSecond line. `,
-          usage: { seconds: 4.5, total_tokens: 42, cost: 0.00026 },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json', 'x-generation-id': 'gen-stt-1' } },
-      );
-    },
-  });
-
-  const wavBase64 = makeWavBytes().toString('base64');
-  const result = await transcriber.transcribe(
-    { audio: wavBase64, format: 'wav', language: 'en-US' },
-    { signal: new AbortController().signal },
-  );
-
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://openrouter.ai/api/v1/audio/transcriptions');
-  assert.equal(calls[0].headers.get('x-enbox-usage-purpose'), 'speech');
-  assert.equal(calls[0].headers.get('authorization'), `Bearer ${apiKey}`);
-  assert.deepEqual(calls[0].body, {
-    model: DEFAULT_SPEECH_MODEL,
-    input_audio: { data: wavBase64, format: 'wav' },
-    language: 'en',
-  });
-  assert.equal(result.model, DEFAULT_SPEECH_MODEL);
-  assert.equal(result.durationSeconds, 4.5);
-  assert.equal(result.usage.totalTokens, 42);
-  assert.equal(result.usage.cost, 0.00026);
-  assert.equal(result.text.includes(apiKey), false);
-  assert.equal(result.text.includes('briand-internal-token-9876543210'), false);
-  assert.equal(result.text.includes('\u0000'), false);
-  assert.match(result.text, /^Hello world from/);
-  assert.match(result.text, /\nSecond line\.$/);
-
-  // Verify mp4 -> m4a provider mapping
-  const mp4Base64 = makeMp4Bytes().toString('base64');
-  await transcriber.transcribe({ audio: mp4Base64, format: 'mp4' }, { signal: new AbortController().signal });
-  assert.equal(calls[1].body.input_audio.format, 'm4a');
-});
-
-test('OpenRouterSpeechTranscriber propagates EntitlementError and maps aborts/provider failures', async () => {
-  const wavBase64 = makeWavBytes().toString('base64');
-  const entitlementTranscriber = new OpenRouterSpeechTranscriber({
-    apiKey: 'sk-test-key-1234567890',
-    fetch: async () => {
-      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
-    },
-  });
-  await assert.rejects(
-    () =>
-      entitlementTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
-    (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
-  );
-
-  const failingTranscriber = new OpenRouterSpeechTranscriber({
-    apiKey: 'sk-test-key-1234567890',
-    fetch: async () => new Response(JSON.stringify({ error: { message: 'upstream error' } }), { status: 502 }),
-  });
-  await assert.rejects(
-    () => failingTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
-    (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'unavailable' && err.status === 503,
-  );
-
-  const aborted = new AbortController();
-  aborted.abort();
-  await assert.rejects(
-    () => failingTranscriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: aborted.signal }),
-    (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'cancelled' && err.status === 408,
-  );
-});
-
-test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as EntitlementError and maps aborts/failures', async () => {
   const wavBase64 = makeWavBytes(80).toString('base64');
+  let mode: '402' | '502' = '402';
   const server = await LocalEhbpMockServer.start({
     behavior: {
-      handle: async () => ({
-        status: 402,
-        contentType: 'application/json',
-        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
-      }),
+      handle: async () =>
+        mode === '402'
+          ? {
+              status: 402,
+              contentType: 'application/json',
+              body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+            }
+          : {
+              status: 502,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: { message: 'upstream error' } }),
+            },
     },
   });
   let transport: TinfoilEhbpTransport | undefined;
@@ -194,6 +112,19 @@ test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as Entitl
     await assert.rejects(
       () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
       (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+    );
+
+    mode = '502';
+    await assert.rejects(
+      () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'unavailable' && err.status === 503,
+    );
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: aborted.signal }),
+      (err: unknown) => err instanceof SpeechTranscriptionError && err.code === 'cancelled' && err.status === 408,
     );
   } finally {
     await transport?.close().catch(() => {});
@@ -234,7 +165,6 @@ test('TinfoilEhbpSpeechTranscriber dynamically redacts rotated protectedValues s
     assert.equal(first.text.includes(activeProxyToken), false);
     assert.equal(first.text.includes(activeBraveKey), false);
 
-    // Rotate secrets without rebuilding the transcriber instance.
     activeProxyToken = 'worker-proxy-token-rotated-0002';
     activeBraveKey = 'brave-api-key-rotated-0002';
     nextTranscript = `Rotated ${activeProxyToken} and ${activeBraveKey} ok`;

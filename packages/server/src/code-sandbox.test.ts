@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JobWaitError } from './background-job-runner.js';
 import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
 import type { ChatTurnContext } from './chat/types.js';
-import { executeCodeLocally, RemoteCodeSandboxRunner } from './code-sandbox.js';
-import { startBuilderServer } from './builder-machine-main.js';
+import { executeCodeLocally } from './code-sandbox.js';
 import { buildRunSystemPrompt } from './inference/prompts.js';
 import { SAFETY_RULES } from './safety-classifier.js';
 import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
@@ -118,28 +116,6 @@ test('executeCodeLocally terminates infinite loops via timeout', async () => {
   });
   assert.equal(out.ok, false);
   assert.match(out.error ?? '', /timed out/i);
-});
-
-test('RemoteCodeSandboxRunner round-trips POST /run-code against builder server', async () => {
-  const server = await startBuilderServer({ HOST: '127.0.0.1', PORT: '0' });
-  const addr = server.address() as AddressInfo;
-  const runner = new RemoteCodeSandboxRunner({ remoteUrl: `http://127.0.0.1:${addr.port}/run-code` });
-  try {
-    const out = await runner.run({
-      data: { params: { x: 21 } },
-      code: `
-        writeFile('double.json', { result: input.params.x * 2 });
-        return input.params.x * 2;
-      `,
-    });
-    assert.equal(out.ok, true);
-    assert.equal(out.result, 42);
-    assert.equal(out.files.length, 1);
-    assert.equal(out.files[0].filename, 'double.json');
-    assert.equal(out.files[0].mimeType, 'application/json');
-  } finally {
-    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
-  }
 });
 
 test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, and child_process spawning', async () => {

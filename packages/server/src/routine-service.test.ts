@@ -10,7 +10,7 @@ import { BackgroundJobRunner, JobExecutionError } from './background-job-runner.
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { buildRoutineTools } from './chat/tools/routines.js';
 import type { ChatTurnContext } from './chat/types.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
+import type { WorkspaceCoordinator } from './background-workspace.js';
 import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import { RoutineService } from './routine-service.js';
 import { createStubInference, inferenceResult } from './test-support/background-workspace-harness.js';
@@ -28,7 +28,7 @@ test('RoutineService re-reads live routine before patching status: preserves mid
   let onGenerateStart: (() => void) | undefined;
 
   const fakeWorkspace = {
-    coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
+    coordinator: { jobs, jobRunner: runner } as unknown as WorkspaceCoordinator,
     inference: createStubInference({
       model: 'routine-live-model',
       run: async () => {
@@ -427,7 +427,7 @@ test('P2 regressions: custom modules + leak filtering and weekly schedule anchor
   const inf = createStubInference({ model: 'rt-p2', run: async r => ((prompt = JSON.stringify(r.messages)), okRes) });
   const recs = async (_o: string, m: string, p: string) => (m === URI && p === 'plant' ? j(rRaw) : []);
   const capture = { directory: async () => [{ bundle: j(bRaw) }], records: recs };
-  const coord = { jobs, jobRunner: new BackgroundJobRunner(jobs) } as unknown as CloudCoordinator;
+  const coord = { jobs, jobRunner: new BackgroundJobRunner(jobs) } as unknown as WorkspaceCoordinator;
   const ws = {
     coordinator: coord,
     inference: inf,

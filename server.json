@@ -8,11 +8,11 @@
     "source": "github"
   },
   "version": "2.0.0",
-  "websiteUrl": "https://briand.app",
+  "websiteUrl": "https://private.briand.app",
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://api.briand.app/mcp"
+      "url": "https://private-mcp.briand.app/mcp"
     }
   ]
 }

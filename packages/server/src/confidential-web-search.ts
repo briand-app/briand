@@ -1,6 +1,6 @@
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 import { InferenceToolError, type FunctionToolDefinition, type InferenceTool, type Usage } from './inference.js';
-import { readBoundedJson, zeroUsage } from './openrouter-http.js';
+import { readBoundedJson, zeroUsage } from './http-utils.js';
 
 export const MAX_SEARCHES = 10;
 export const MAX_RESULTS = 8;

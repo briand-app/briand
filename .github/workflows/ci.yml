@@ -43,13 +43,13 @@ jobs:
         run: bun run check
 
       - name: Build
+        env:
+          VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"briand-release-2026-12","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}},{"keyId":"briand-release-cosign-2","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g"}}]'
+          VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6"
         run: bun run build
 
       - name: Run standalone Claude Code plugin tests
         run: node --test plugins/claude-code/briand-hooks.test.mjs
-
-      - name: Run MCP 2025-11-25 conformance suite
-        run: bun run test:mcp-conformance
 
   test-unit:
     runs-on: ubuntu-latest
@@ -239,6 +239,9 @@ jobs:
         run: bunx playwright install chromium
 
       - name: Build web app for service worker E2E
+        env:
+          VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"briand-release-2026-12","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}},{"keyId":"briand-release-cosign-2","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g"}}]'
+          VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6"
         run: bun run build:web
 
       - name: Run service worker E2E suite
@@ -246,6 +249,9 @@ jobs:
 
       - name: Run microapps E2E suite
         run: bun run test:microapps
+
+      - name: Run confidential web E2E suite
+        run: (cd apps/web && npx playwright test --config=playwright.confidential.config.ts)
 
       - name: Run microapp runtime & verification tests
         run: bun run --filter @briand/server test:bucket -- --bucket=microapps-runtime
@@ -302,17 +308,23 @@ jobs:
 
       - name: Build confidential web bundle with pinned cosigning manifest keys
         env:
-          VITE_CONFIDENTIAL_MODE: "1"
           VITE_CONFIDENTIAL_MANIFEST_KEYS: '[{"keyId":"briand-release-2026-12","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"ysVBoGHMjqP8s9rsB-_nJ7RoCPrgqnyHPSvVAVUZpn0"}},{"keyId":"briand-release-cosign-2","publicKeyJwk":{"kty":"OKP","crv":"Ed25519","x":"0R-jFNhHutSs2QQe5-3KicbFGcvTCaHkB1GC6_DnO-g"}}]'
           VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6"
-        run: bun run --filter @briand/web build:private
+        run: bun run build:web
 
-      - name: Verify standard web build emits zero WASM files
+      - name: Verify TDX WASM verifier emitted and zero dev mock code in production web bundle
         run: |
-          bun run build:web
-          WASM_COUNT=$(find apps/web/dist/assets -maxdepth 2 -name '*.wasm' | wc -l)
-          echo "Found $WASM_COUNT .wasm files in standard apps/web/dist/assets"
-          test "$WASM_COUNT" -eq 0
+          set -euo pipefail
+          shopt -s nullglob
+          wasm_files=(apps/web/dist/assets/briand_tdx_verifier_bg-*.wasm)
+          if [ "${#wasm_files[@]}" -eq 0 ]; then
+            echo "ERROR: Missing apps/web/dist/assets/briand_tdx_verifier_bg-*.wasm in production web bundle" >&2
+            exit 1
+          fi
+          if grep -rnE "devMockAttestation|/api/dev/attestation-config|Synthetic dev quote" apps/web/dist/assets/*.js; then
+            echo "ERROR: Forbidden dev mock attestation code found in production web bundle" >&2
+            exit 1
+          fi
 
       - name: Run Go mcp-ingress tests
         run: (cd packages/mcp-ingress && go test ./...)

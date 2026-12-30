@@ -10,6 +10,7 @@ import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-r
 import type { CheckpointOutboxState } from './confidential-contracts.js';
 import { ConfidentialSecurityError } from './confidential-contracts.js';
 import type { MicroAppArtifactStore } from './microapp-artifacts.js';
+import type { WorkspaceCoordinator } from './workspace/types.js';
 
 export interface ConfidentialCoordinatorOptions {
   /** Strictly bound to ONE owner DID established by the verified delegate. */
@@ -53,7 +54,7 @@ export interface ConfidentialCoordinatorOptions {
  * - Strictly enforces single-tenant `ownerDid` binding.
  * - Hooks credential-free `checkpoint_ct` persistence before writes and clears on confirm.
  */
-export class ConfidentialWorkerCoordinator {
+export class ConfidentialWorkerCoordinator implements WorkspaceCoordinator {
   readonly ownerDid: string;
   readonly jobs: BackgroundJobLedger;
   readonly jobRunner: BackgroundJobRunner;
@@ -295,22 +296,6 @@ export class ConfidentialWorkerCoordinator {
 
   async stopRunner(): Promise<void> {
     await this.jobRunner.close();
-  }
-
-  async storeMachineDelegatedSession(): Promise<{ ok: true }> {
-    throw new ConfidentialSecurityError(
-      'External gateway delegated-session push is disabled inside the TDX worker.',
-      'GATEWAY_PUSH_DISABLED',
-      403,
-    );
-  }
-
-  async evictMachineDelegatedSession(): Promise<{ ok: true }> {
-    return { ok: true };
-  }
-
-  async suspendMachine(): Promise<{ ok: true }> {
-    return { ok: true };
   }
 
   async purgeOwner(

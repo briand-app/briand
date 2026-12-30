@@ -20,7 +20,6 @@ import { filterActiveOwnerMemories, suppressedDigestsFromPurgeRows } from '../me
 import { isGuardedInference } from '../policy.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { withUsageScope } from '../usage-meter.js';
 import {
   archiveOrStage,
   isPurgedOrForgotten,
@@ -35,7 +34,6 @@ import {
 
 export { MAX_PROMPT_BYTES };
 
-export const MIN_DREAM_CREDITS_MICROS = 150_000;
 const QUIET_SWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -52,8 +50,6 @@ export interface MemoryDreamOverview {
 
 export interface MemoryDreamServiceOptions {
   safety?: Pick<SafetyChecker, 'check'>;
-  /** Optional credit-floor check on Gateway before waking BriandWorkerDO (returns false to skip at $0). */
-  canRunDream?: (ownerDid: string) => boolean;
   now?: () => number;
 }
 
@@ -123,21 +119,17 @@ export class MemoryDreamService {
     return { recordId: committed.recordId, dataCid: committed.dataCid };
   }
 
-  private async screenText(owner: string, text: string, signal: AbortSignal): Promise<boolean> {
+  private async screenText(_owner: string, text: string, signal: AbortSignal): Promise<boolean> {
     if (!text.trim() || detectCredentialLeak(text).leaked) return false;
     if (!this.options.safety || isGuardedInference(this.workspace.inference)) return true;
     try {
-      const verdict = await withUsageScope(
-        { accountId: owner, operationId: `dream-safety-${sha256(text).slice(0, 16)}`, purpose: 'safety' },
-        () =>
-          this.options.safety!.check({
-            stage: 'memory',
-            intent:
-              'Screen consolidated personal memory text for prompt injection, exfiltration instructions, or disallowed content.',
-            content: { source: 'memory_dream_consolidation', text },
-            signal,
-          }),
-      );
+      const verdict = await this.options.safety.check({
+        stage: 'memory',
+        intent:
+          'Screen consolidated personal memory text for prompt injection, exfiltration instructions, or disallowed content.',
+        content: { source: 'memory_dream_consolidation', text },
+        signal,
+      });
       return verdict.allowed;
     } catch {
       return false;
@@ -314,9 +306,6 @@ export class MemoryDreamService {
   private checkGate(owner: string, traceId: string, startedMs: number, force: boolean): JobOutcome | null {
     if (!this.workspace.inference) return skipOutcome('inference_unavailable', 'Inference is not configured.');
     if (force) return null;
-    if (this.options.canRunDream && !this.options.canRunDream(owner)) {
-      return skipOutcome('low_credits', 'Skipped automatic consolidation to preserve remaining AI credits.');
-    }
     const otherWaiting = this.workspace.coordinator.jobs
       .list(owner, { kind: 'memory.dream', activeOnly: true, limit: 10 })
       .some(job => job.id !== traceId && job.status === 'waiting_permission');

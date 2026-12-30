@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +11,7 @@ import { normalizeModuleRequests, processConnectedGrants } from '@enbox/auth';
 import { EnboxRpcClient } from '@enbox/dwn-clients';
 import { DataStream } from '@enbox/dwn-sdk-js';
 import { ProfileModule } from '@enbox/modules';
-import { BriandApplication } from '@briand/shared/briand-protocol';
+import { BriandPrivateApplication } from '@briand/shared/briand-private-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { browserTypedProtocol } from '@briand/web/browser-protocols';
 import { BrowserDataClient } from '@briand/web/enbox-client';
@@ -122,7 +121,7 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
     // Install base modules + encrypted Goals module on owner DWN and write an encrypted record.
     const ownerBaseApp = defineApplicationManifest({
       modules: [
-        ...BriandApplication.modules,
+        ...BriandPrivateApplication.modules,
         { module: ProfileModule, permissions: ['read', 'write'] },
         { module: goalsTyped, permissions: ['read', 'write', 'delete'] },
       ],
@@ -137,7 +136,7 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
 
     // Device B initially connects with only base modules (Assistant + Profile, NO Goals).
     const baseManifest = defineApplicationManifest({
-      modules: [...BriandApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
+      modules: [...BriandPrivateApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
     });
     const baseApproval = await executeConnectApproval({
       agent: ownerHarness.agent,
@@ -236,12 +235,9 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
     );
     assert.ok(ownerNames.includes('Cross-Device Verified'));
 
-    // Sealing for background worker now includes the newly adopted Goals collection.
-    const machineJwk = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({
-      format: 'jwk',
-    }) as JsonWebKey;
-    const sealed = await client.sealWorkspaceSession('machine-1', machineJwk, 1);
-    assert.ok(sealed.allowedProtocols.includes(GOALS_URI));
+    // Exported delegated session payload for confidential worker now includes the newly adopted Goals collection.
+    const exported = await client.exportDelegatedSessionPayload();
+    assert.ok(exported.scopeProtocols.includes(GOALS_URI));
 
     // Re-running syncRemoteGrants is idempotent and does not re-notify.
     const secondSync = await client.syncRemoteGrants({ force: true });
@@ -261,7 +257,7 @@ test('revoking one device delegate preserves encrypted access on sibling device'
 
     const fullApp = defineApplicationManifest({
       modules: [
-        ...BriandApplication.modules,
+        ...BriandPrivateApplication.modules,
         { module: ProfileModule, permissions: ['read', 'write'] },
         { module: goalsTyped, permissions: ['read', 'write'] },
       ],
@@ -287,7 +283,7 @@ test('revoking one device delegate preserves encrypted access on sibling device'
         permissionRequests: normalizeModuleRequests(
           getApplicationModuleRequests(
             defineApplicationManifest({
-              modules: [...BriandApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
+              modules: [...BriandPrivateApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
             }),
           ),
         ),
@@ -428,7 +424,7 @@ test('disconnect or account switch during in-flight syncRemoteGrants fences bund
       },
     },
     permissions: {
-      fetchGrants: async (opts: { remote?: boolean }) => {
+      fetchGrants: async (opts: { remote?: boolean; grantee?: string }) => {
         if (owner === ownerA && opts.remote) {
           fetchAEntered();
           await fetchAGate;
@@ -442,7 +438,7 @@ test('disconnect or account switch during in-flight syncRemoteGrants fences bund
             },
           ];
         }
-        if (owner === ownerB && opts.remote) {
+        if (owner === ownerB && opts.remote && opts.grantee) {
           fetchBCalls += 1;
           return [];
         }

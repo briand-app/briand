@@ -1,7 +1,7 @@
 import type { TurnPlanPreview } from '@briand/shared/background-jobs';
 import type { WebSource } from '@briand/shared/web-sources';
 import type { InferenceRoundTrace } from '@briand/shared/traces';
-import { addUsage } from '../openrouter-http.js';
+import { addUsage } from '../http-utils.js';
 
 export { addUsage };
 

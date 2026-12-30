@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { browserBackground } from '../background-client';
-import { getBuildFingerprint, isConfidentialMode, isKeyLockerEnabled } from './config';
+import { getBuildFingerprint, isKeyLockerEnabled } from './config';
 import {
   enrollKeyLocker,
   getCachedKeyLockerStatus,
@@ -19,7 +19,7 @@ import './confidential.css';
 const FOCUS_RECHECK_MIN_INTERVAL_MS = 30_000;
 
 export function useKeyLockerOptOut(ownerDid?: string, keyLockerReady?: boolean): boolean {
-  const enabled = isConfidentialMode() && (Boolean(keyLockerReady) || isKeyLockerEnabled());
+  const enabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
   const readStored = () => (enabled ? readStoredKeyLockerOptOut(ownerDid) : false);
   const readLive = () => {
     if (!enabled) return false;
@@ -70,7 +70,7 @@ export function useKeyLockerLiveStatus(
   );
 
   useEffect(() => {
-    if (!isConfidentialMode() || !keyLockerEnabled || !ownerDid || !sessionReady) return;
+    if (!keyLockerEnabled || !ownerDid || !sessionReady) return;
     if (!getCachedKeyLockerStatus(ownerDid)) {
       void refreshKeyLockerStatus(ownerDid);
     }
@@ -96,9 +96,7 @@ export function useKeyLockerLiveStatus(
 
   return {
     optOut,
-    needsReenroll: Boolean(
-      isConfidentialMode() && keyLockerEnabled && !optOut && wasEnrolled && status?.available && !status.enrolled,
-    ),
+    needsReenroll: Boolean(keyLockerEnabled && !optOut && wasEnrolled && status?.available && !status.enrolled),
     sessionReady,
     status,
     wasEnrolled,
@@ -120,11 +118,9 @@ export function KeyLockerSettingsSection({
   const fingerprint = getBuildFingerprint();
 
   useEffect(() => {
-    if (!isConfidentialMode() || !keyLockerEnabled || !ownerDid) return;
+    if (!keyLockerEnabled || !ownerDid) return;
     void confidentialTransport.syncKeyLockerOptOut(ownerDid);
   }, [keyLockerEnabled, ownerDid]);
-
-  if (!isConfidentialMode()) return null;
 
   async function runAction(work: () => Promise<string>) {
     if (!ownerDid || !keyLockerEnabled) return;
@@ -176,7 +172,7 @@ export function KeyLockerSettingsSection({
                   onClick={() =>
                     void runAction(async () => {
                       await enrollKeyLocker(ownerDid);
-                      return 'Verified Key Locker hardware and sealed your dedicated background permission. Scheduled routines, Memory Dream, and push alerts will now run while your browser is closed.';
+                      return 'Verified Key Locker hardware and sealed your dedicated background permission. Scheduled routines, Memory Dream, connected AI tools, and push alerts will now run while your browser is closed.';
                     })
                   }
                 >
@@ -245,8 +241,8 @@ export function KeyLockerSettingsSection({
           </summary>
           <ul className="confidential-disclosure-list">
             <li>
-              <strong>Vault separation:</strong> Confidential data uses <code>briand-private/v1</code> and{' '}
-              <code>workspace-secrets/v1</code>, unreadable by standard <code>briand.app</code>.
+              <strong>Private vault:</strong> Confidential data uses dedicated <code>briand-private/v1</code> and{' '}
+              <code>workspace-secrets/v1</code> Enbox protocols isolated from other apps.
             </li>
             <li>
               <strong>Hardware verification:</strong> Your browser verifies each GCP Intel TDX workspace offline in WASM
@@ -279,9 +275,9 @@ export function KeyLockerSettingsSection({
               ciphertext sizes, usage, and billing metadata.
             </li>
             <li>
-              <strong>Web origin trust:</strong> <code>private.briand.app</code> uses a dedicated deploy token on the
-              same Cloudflare account as standard <code>briand.app</code> with hardware MFA and published build
-              fingerprints{fingerprint ? ` (${fingerprint})` : ''}. A future signed native app removes web-origin trust.
+              <strong>Web origin trust:</strong> <code>private.briand.app</code> is deployed as a pure static site with
+              a dedicated deploy token, hardware MFA, and published build fingerprints
+              {fingerprint ? ` (${fingerprint})` : ''}. A future signed native app removes web-origin trust.
             </li>
           </ul>
         </details>

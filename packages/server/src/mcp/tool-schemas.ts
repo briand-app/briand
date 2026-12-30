@@ -1,7 +1,7 @@
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { MAX_CAPTURE_BATCH_RECORDS } from '../capture/index.js';
 
-/** Canonical 15 user-facing MCP tools. */
+/** Canonical 14 user-facing MCP tools. */
 export const CANONICAL_MCP_TOOL_NAMES = [
   'memory_recall',
   'memory_propose',
@@ -13,7 +13,6 @@ export const CANONICAL_MCP_TOOL_NAMES = [
   'module_install',
   'app_list',
   'app_build',
-  'app_publish',
   'job_status',
   'job_respond',
   'search',
@@ -300,38 +299,15 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
       modules: { type: 'array', minItems: 1, items: protocolUri(), description: 'Module URIs from protocol_list.' },
       writeModules: { type: 'array', items: protocolUri(), description: 'Editable module URIs ([] for read-only).' },
       appId: reqStr(200, 'Existing app ID from app_list when revising an app.'),
-      publish: {
-        type: 'boolean',
-        description: 'When true, publish automatically after build verification (requires apps:publish scope).',
-      },
       idempotencyKey: idempotencyKey('Stable key to deduplicate build retries.'),
     },
     required: ['modules', 'idempotencyKey'],
     additionalProperties: false,
   },
-  app_publish: {
-    type: 'object',
-    properties: {
-      appId: reqStr(200, 'Authorized app ID from app_list.'),
-      versionId: reqStr(64, 'Verified version ID from app_list or app_build to publish or roll back to.'),
-      expectedPublishedVersion: {
-        type: ['string', 'null'],
-        maxLength: 64,
-        pattern: '^$|\\S',
-        description: 'Currently published version ID (or null if unpublished) to prevent conflicting publishes.',
-      },
-      idempotencyKey: idempotencyKey('Stable key to deduplicate publish retries.'),
-    },
-    required: ['appId', 'versionId', 'idempotencyKey'],
-    additionalProperties: false,
-  },
   job_status: {
     type: 'object',
     properties: {
-      jobId: reqStr(
-        200,
-        'Job ID returned by record_prepare, module_install, conversation_sync, app_build, or app_publish.',
-      ),
+      jobId: reqStr(200, 'Job ID returned by record_prepare, module_install, conversation_sync, or app_build.'),
       waitSeconds: {
         type: 'integer',
         minimum: 0,

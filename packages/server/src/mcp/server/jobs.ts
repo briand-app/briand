@@ -32,8 +32,6 @@ export function requiredScopeForJob(job: BackgroundJob): McpScopeRequirement | u
       return 'module:prepare';
     case 'apps.build':
       return 'apps:manage';
-    case 'apps.publish':
-      return { allOf: ['apps:manage', 'apps:publish'] };
     default:
       return undefined;
   }
@@ -60,34 +58,16 @@ export function appLinks(ctx: McpServerContext, app: PersonalApp, versionId = ap
           exportUrl: `${appBase}${version}#export`,
         }
       : {}),
-    ...(app.publishedVersion && app.publishedUrl
-      ? {
-          publishedVersion: app.publishedVersion,
-          ...(versionId === app.publishedVersion ? { publishedUrl: app.publishedUrl } : {}),
-        }
-      : {}),
   };
 }
 
 export function presentAppJob(ctx: McpServerContext, job: BackgroundJob): BackgroundJob {
-  if (job.kind !== 'apps.build' && job.kind !== 'apps.publish') return job;
-  const child = job.publicationJob;
-  const ownChild =
-    child?.origin?.channel === 'mcp' &&
-    child.origin.actorId === job.origin?.actorId &&
-    ctx.originLineage(child.origin) === ctx.originLineage(job.origin);
-  const { publicationJob: _child, ...visible } = job;
+  if (job.kind !== 'apps.build') return job;
   const result = isRecord(job.result) ? { ...job.result } : undefined;
-  if (result?.app) result.app = appLinks(ctx, result.app, result.versionId ?? result.app.publishedVersion);
-  if (result && child && !ownChild) {
-    delete result.publicationJobId;
-    // A site-initiated publication is a separate owner request.
-    result.publicationRequested = false;
-  }
+  if (result?.app) result.app = appLinks(ctx, result.app, result.versionId);
   return {
-    ...visible,
+    ...job,
     ...(result ? { result } : {}),
-    ...(ownChild ? { publicationJob: presentAppJob(ctx, child!) } : {}),
   };
 }
 
@@ -133,7 +113,7 @@ export async function waitForJob(
 
       unsubscribe = ledger.changes.add((changedOwner, changedJobId) => {
         if (changedOwner !== entry.ownerDid) return;
-        if (changedJobId && changedJobId !== job.id && changedJobId !== current.publicationJob?.id) return;
+        if (changedJobId && changedJobId !== job.id) return;
         finish();
       });
       signal?.addEventListener('abort', finish, { once: true });
@@ -182,11 +162,6 @@ function requestSummary(ctx: McpServerContext, job: BackgroundJob) {
             : 'Build personal app',
       };
     }
-    if (job.kind === 'apps.publish') {
-      const app = isRecord(job.result) && isRecord(job.result.app) ? job.result.app : undefined;
-      const name = typeof app?.name === 'string' && app.name.trim() ? app.name.trim() : undefined;
-      return { headline: name ? `Publish ${name}` : 'Publish personal app' };
-    }
     if (job.kind === 'module.access') {
       const moduleUri = isRecord(input) && typeof input.module === 'string' ? input.module : '';
       return { headline: moduleUri ? `Allow access to ${labelFor(moduleUri)}` : 'Request wallet access' };
@@ -199,8 +174,7 @@ function requestSummary(ctx: McpServerContext, job: BackgroundJob) {
 
 function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
   const activityUrl = `${ctx.site()}/?view=activity&job=${encodeURIComponent(job.id)}`;
-  const effective = job.publicationJob ?? job;
-  const needsOwner = effective.status === 'waiting_permission' || effective.status === 'waiting_review';
+  const needsOwner = job.status === 'waiting_permission' || job.status === 'waiting_review';
   const records = isRecord(job.result) && Array.isArray(job.result.records) ? job.result.records : [];
   const committed =
     job.status === 'succeeded' &&
@@ -209,56 +183,42 @@ function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
       : job.kind !== 'module.access');
   // An app builder's ordinary question can be answered through job_respond; sharing approvals are owner-only in Briand.
   const isOwnerOnlyReview =
-    effective.status === 'waiting_review' &&
-    isRecord(effective.result) &&
-    Array.isArray(effective.result.sharingApprovals);
+    job.status === 'waiting_review' && isRecord(job.result) && Array.isArray(job.result.sharingApprovals);
   const asked =
     !isOwnerOnlyReview &&
-    effective.status === 'waiting_review' &&
-    isRecord(effective.result) &&
-    typeof effective.result.question === 'string'
-      ? effective.result.question
+    job.status === 'waiting_review' &&
+    isRecord(job.result) &&
+    typeof job.result.question === 'string'
+      ? job.result.question
       : undefined;
   const questionRound =
-    asked && isRecord(effective.result) && typeof effective.result.questionRound === 'number'
-      ? effective.result.questionRound
+    asked && isRecord(job.result) && typeof job.result.questionRound === 'number'
+      ? job.result.questionRound
       : undefined;
   const response = {
     status: job.status,
     committed,
     jobId: job.id,
     activityUrl,
-    message: statusSentence({ ...effective, kind: effective.kind }),
-    ...(needsOwner ? { approvalUrl: `${ctx.site()}/?view=activity&job=${encodeURIComponent(effective.id)}` } : {}),
+    message: statusSentence({ ...job, kind: job.kind }),
+    ...(needsOwner ? { approvalUrl: `${ctx.site()}/?view=activity&job=${encodeURIComponent(job.id)}` } : {}),
     ...(asked ? { question: asked, ...(questionRound !== undefined ? { questionRound } : {}) } : {}),
-    ...(effective.status === 'waiting_review' &&
-    isRecord(effective.result) &&
-    Array.isArray(effective.result.sharingApprovals)
-      ? { sharingApprovals: effective.result.sharingApprovals }
+    ...(job.status === 'waiting_review' && isRecord(job.result) && Array.isArray(job.result.sharingApprovals)
+      ? { sharingApprovals: job.result.sharingApprovals }
       : {}),
     ...requestSummary(ctx, job),
   };
-  if (job.kind !== 'apps.build' && job.kind !== 'apps.publish') return response;
+  if (job.kind !== 'apps.build') return response;
   const result = isRecord(job.result) ? job.result : {};
-  const links = result.app ? appLinks(ctx, result.app, result.versionId ?? result.app.publishedVersion) : undefined;
-  const publication =
-    effective.kind === 'apps.publish' && effective.status === 'succeeded' && isRecord(effective.result)
-      ? effective.result.publication
-      : undefined;
-  const publicationRequested = job.kind === 'apps.build' && result.publicationRequested === true;
+  const links = result.app ? appLinks(ctx, result.app, result.versionId) : undefined;
   const verificationStatus =
     isRecord(result.verification) && typeof result.verification.status === 'string'
       ? result.verification.status
       : job.progress?.verification?.status;
   return {
     ...response,
-    ...(publicationRequested
-      ? { status: job.publicationJob?.status ?? 'queued', committed: Boolean(publication?.url) }
-      : {}),
     ...(links?.previewUrl ? { previewUrl: links.previewUrl } : {}),
-    ...(publicationRequested ? { publicationStatus: job.publicationJob?.status ?? 'queued' } : {}),
     ...(verificationStatus ? { verificationStatus } : {}),
-    ...(publication?.url ? { publishedUrl: publication.url } : {}),
   };
 }
 
@@ -310,12 +270,10 @@ function presentCaptureRecordsOutcome(
 /** Lean top-level view of a background job without echoing internal scheduler metadata. */
 export function presentJobOutcome(ctx: McpServerContext, job: BackgroundJob): Record<string, unknown> {
   const visible = presentAppJob(ctx, job);
-  const effective = visible.publicationJob ?? visible;
   const base = backgroundResponse(ctx, visible);
-  const result = isRecord(effective.result) ? effective.result : undefined;
   const jobResult = isRecord(visible.result) ? visible.result : undefined;
-  if (effective.status === 'waiting_permission' && result && isRecord(result.permissionRequest)) {
-    return { ...base, permissionRequest: result.permissionRequest };
+  if (visible.status === 'waiting_permission' && jobResult && isRecord(jobResult.permissionRequest)) {
+    return { ...base, permissionRequest: jobResult.permissionRequest };
   }
   if (visible.kind === 'memory.propose') {
     if (visible.status === 'queued' || visible.status === 'running') {
@@ -357,7 +315,7 @@ export function presentJobOutcome(ctx: McpServerContext, job: BackgroundJob): Re
   ) {
     return presentCaptureRecordsOutcome(ctx, visible, jobResult.records, base);
   }
-  if ((visible.kind === 'apps.build' || visible.kind === 'apps.publish') && jobResult?.app) {
+  if (visible.kind === 'apps.build' && jobResult?.app) {
     return {
       ...base,
       app: jobResult.app,

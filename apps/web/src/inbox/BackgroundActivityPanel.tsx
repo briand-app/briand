@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Check, Clock, ExternalLink, Flag, LoaderCircle, RefreshCw, Square } from 'lucide-react';
+import { ArrowLeft, Check, Clock, Flag, LoaderCircle, RefreshCw, Square } from 'lucide-react';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { recordFacts, recordTitle } from '@briand/shared/record-display';
@@ -241,11 +241,7 @@ export default function BackgroundActivityPanel({
 
   function renderJob(job: BackgroundJob) {
     // An app waiting on you or viewed directly gets the same card as in chat and Apps.
-    if (
-      ownerDid &&
-      (job.kind === 'apps.build' || job.kind === 'apps.publish') &&
-      (jobId || job.status.startsWith('waiting_'))
-    ) {
+    if (ownerDid && job.kind === 'apps.build' && (jobId || job.status.startsWith('waiting_'))) {
       return <AppBuildCard key={job.id} owner={ownerDid} jobId={job.id} jobs={jobs} reload={reload} />;
     }
     if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload} />;
@@ -277,7 +273,6 @@ export default function BackgroundActivityPanel({
     }
     const result = job.result as any;
     const conversationId = result?.conversation?.id ?? result?.conversationId;
-    const url = result?.publication?.url ?? result?.app?.publishedUrl;
     return (
       <article className={`background-job status-${job.status}`} key={job.id}>
         <div className="job-state-icon">
@@ -318,11 +313,6 @@ export default function BackgroundActivityPanel({
             <button className="button secondary" onClick={onApps}>
               View app
             </button>
-          )}
-          {typeof url === 'string' && url.startsWith('https://') && (
-            <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">
-              Open <ExternalLink size={14} />
-            </a>
           )}
           {['failed', 'waiting_configuration'].includes(job.status) && (
             <button

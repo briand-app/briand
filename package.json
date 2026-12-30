@@ -28,27 +28,25 @@
     "apps/web"
   ],
   "scripts": {
-    "dev": "concurrently -k -n server,web \"bun run --filter @briand/server dev\" \"bun run --filter @briand/web dev\"",
+    "dev": "concurrently -k -n server,web \"bun run --filter @briand/server dev\" \"VITE_DEV_MOCK_ATTESTATION=1 bun run --filter @briand/web dev\"",
     "check": "turbo run check && tsc --noEmit",
     "lint": "biome check .",
     "format": "biome format --write .",
     "build": "turbo run build",
-    "build:web": "bun run --filter @briand/web build:pages",
+    "build:web": "bun run --filter @briand/web build",
     "start": "bun run --filter @briand/server start",
     "test": "bun run --filter @briand/server test",
-    "test:mcp-conformance": "node --import tsx scripts/mcp-conformance.ts",
     "test:e2e": "playwright test",
     "test:microapps": "playwright test --config playwright.microapps.config.ts",
     "test:sw": "playwright test --config playwright.sw.config.ts",
     "smoke:app-export": "node --import tsx scripts/smoke-app-export.ts",
     "modules:refresh": "node packages/modules/scripts/refresh-module-directory.mjs",
-    "clean": "rm -rf apps/web/dist .turbo packages/*/.turbo apps/*/.turbo"
+    "clean": "rm -rf apps/web/dist apps/web/dist-private .turbo packages/*/.turbo apps/*/.turbo"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
     "@briand/server": "workspace:*",
     "@briand/shared": "workspace:*",
-    "@modelcontextprotocol/conformance": "0.2.0",
     "@playwright/test": "^1.56.1",
     "@types/node": "^22.19.0",
     "concurrently": "^9.2.1",

@@ -1,9 +1,4 @@
-import {
-  hasCompleteAppVerification,
-  type AppArtifact,
-  type AppVerificationSummary,
-} from '@briand/shared/app-artifacts';
-import type { AppPublicationState } from '@briand/shared/background-jobs';
+import { type AppArtifact, type AppVerificationSummary } from '@briand/shared/app-artifacts';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import {
@@ -21,9 +16,8 @@ import {
   type JobExecutionContext,
   type JobOutcome,
 } from '../background-job-runner.js';
-import { sumUsage } from '../openrouter-http.js';
+import { sumUsage } from '../http-utils.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { withUsageScope } from '../usage-meter.js';
 import { runCodegenAndVerifyPhase } from './codegen-phase.js';
 import { ensureFilesModuleBundle, resolveBuildAccess, resolveRuntimeModules } from './permissions.js';
 import { runPlanningPhase } from './planning-phase.js';
@@ -246,38 +240,15 @@ async function buildOutcomeWithReleaseGate(
   artifact: AppArtifact,
   finalVerification: AppVerificationSummary | undefined,
 ): Promise<JobOutcome> {
-  const { input, buildModels, context } = ctx;
-  const canAutoPublish =
-    input.publish === true &&
-    (hasCompleteAppVerification(finalVerification, { requireWalletUi: true }) ||
-      finalVerification?.status === 'skipped');
-  const publicationState: AppPublicationState = canAutoPublish ? 'pending' : 'not_requested';
+  const { buildModels } = ctx;
   await ctx.writeBuildTrace('completed', { versionId: artifact.versionId });
   return {
     result: {
       app,
       versionId: artifact.versionId,
-      publicationRequested: canAutoPublish,
-      publicationState,
       ...(finalVerification ? { verification: finalVerification } : {}),
       buildModels,
     },
-    ...(canAutoPublish
-      ? {
-          followups: [
-            {
-              kind: 'apps.publish' as const,
-              title: `Publish ${app.name}`,
-              input: {
-                appId: app.appId,
-                versionId: artifact.versionId,
-                context: { ...input.context, buildJobId: context.lease.job.id },
-              },
-              idempotencyKey: `publish:${context.lease.job.id}`,
-            },
-          ],
-        }
-      : {}),
   };
 }
 
@@ -545,72 +516,70 @@ export async function runAppBuild(
     appPlanning: service.workspace.inference.models?.appPlanning ?? service.workspace.inference.model,
     appCode: service.workspace.inference.models?.appCode ?? service.workspace.inference.model,
   };
-  return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'answer' }, async () => {
-    const state: BuildCheckpoint =
-      isRecord(context.lease.checkpoint) && typeof context.lease.checkpoint.appId === 'string'
-        ? (context.lease.checkpoint as unknown as BuildCheckpoint)
-        : { appId: input.appId ?? `app-${hash(context.lease.job.id).slice(0, 24)}` };
-    state.startedAt ??= createdAt;
-    state.planningAttempts ??= [];
-    state.codeAttempts ??= [];
-    const writeBuildTrace = createBuildTraceWriter(service, owner, input, state, buildModels, context);
-    const persistCheckpoint = (stage: string) => {
-      const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
-      context.checkpoint(stage, durable);
-    };
-    const note = (outcome: string, detail: Record<string, unknown> = {}) =>
-      console.info(
-        JSON.stringify({
-          event: 'app_build',
-          job: context.lease.job.id,
-          appPlanning: buildModels.appPlanning,
-          appCode: buildModels.appCode,
-          outcome,
-          ...detail,
-        }),
-      );
-    const fallbackBuildDeadlineAt = Date.now() + 12 * 60_000;
-    const remainingLlmBudgetMs = (reserveMs: number) =>
-      Math.max(0, (context.deadlineAt ?? fallbackBuildDeadlineAt) - Date.now() - reserveMs);
+  const state: BuildCheckpoint =
+    isRecord(context.lease.checkpoint) && typeof context.lease.checkpoint.appId === 'string'
+      ? (context.lease.checkpoint as unknown as BuildCheckpoint)
+      : { appId: input.appId ?? `app-${hash(context.lease.job.id).slice(0, 24)}` };
+  state.startedAt ??= createdAt;
+  state.planningAttempts ??= [];
+  state.codeAttempts ??= [];
+  const writeBuildTrace = createBuildTraceWriter(service, owner, input, state, buildModels, context);
+  const persistCheckpoint = (stage: string) => {
+    const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
+    context.checkpoint(stage, durable);
+  };
+  const note = (outcome: string, detail: Record<string, unknown> = {}) =>
+    console.info(
+      JSON.stringify({
+        event: 'app_build',
+        job: context.lease.job.id,
+        appPlanning: buildModels.appPlanning,
+        appCode: buildModels.appCode,
+        outcome,
+        ...detail,
+      }),
+    );
+  const fallbackBuildDeadlineAt = Date.now() + 12 * 60_000;
+  const remainingLlmBudgetMs = (reserveMs: number) =>
+    Math.max(0, (context.deadlineAt ?? fallbackBuildDeadlineAt) - Date.now() - reserveMs);
 
-    try {
-      const ctx = await prepareBuildRuntimeContext({
-        service,
-        owner,
-        input,
-        state,
-        context,
-        buildModels,
-        eligibleWriteModules,
-        persistCheckpoint,
-        note,
-        remainingLlmBudgetMs,
-        writeBuildTrace,
-      });
-      await runPlanningPhase(ctx);
-      if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
-        ensureFilesModuleBundle(ctx.modules, ctx.directory);
-      }
-      await ensureAppStartedRecord(service, ctx, createdAt);
-      const artifact = await runCodegenAndVerifyPhase(ctx);
-      const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;
-      state.verification = finalVerification;
-      state.artifact = {
-        versionId: artifact.versionId,
-        digest: artifact.digest,
-        ...(finalVerification ? { verification: finalVerification } : {}),
-      };
-      state.readyAt ??= new Date().toISOString();
-      persistCheckpoint('saving_app');
-      note('built', {
-        repairs: state.sourceRepairs ?? 0,
-        formatRepairs: state.formatRepairs ?? 0,
-        verificationStatus: finalVerification?.status ?? 'legacy',
-      });
-      const app = await persistBuiltVersionAndApp(service, ctx, artifact, finalVerification, createdAt);
-      return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification);
-    } catch (error) {
-      return handleBuildCatchError(service, owner, state, context, persistCheckpoint, writeBuildTrace, error);
+  try {
+    const ctx = await prepareBuildRuntimeContext({
+      service,
+      owner,
+      input,
+      state,
+      context,
+      buildModels,
+      eligibleWriteModules,
+      persistCheckpoint,
+      note,
+      remainingLlmBudgetMs,
+      writeBuildTrace,
+    });
+    await runPlanningPhase(ctx);
+    if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
+      ensureFilesModuleBundle(ctx.modules, ctx.directory);
     }
-  });
+    await ensureAppStartedRecord(service, ctx, createdAt);
+    const artifact = await runCodegenAndVerifyPhase(ctx);
+    const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;
+    state.verification = finalVerification;
+    state.artifact = {
+      versionId: artifact.versionId,
+      digest: artifact.digest,
+      ...(finalVerification ? { verification: finalVerification } : {}),
+    };
+    state.readyAt ??= new Date().toISOString();
+    persistCheckpoint('saving_app');
+    note('built', {
+      repairs: state.sourceRepairs ?? 0,
+      formatRepairs: state.formatRepairs ?? 0,
+      verificationStatus: finalVerification?.status ?? 'legacy',
+    });
+    const app = await persistBuiltVersionAndApp(service, ctx, artifact, finalVerification, createdAt);
+    return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification);
+  } catch (error) {
+    return handleBuildCatchError(service, owner, state, context, persistCheckpoint, writeBuildTrace, error);
+  }
 }

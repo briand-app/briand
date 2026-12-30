@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import {
@@ -21,7 +20,6 @@ import {
   renderBoundedDirectoryPaths,
   searchDirectoryBundles,
 } from '../../chat/directory.js';
-import { withUsageScope } from '../../usage-meter.js';
 import { recordShape } from '../presentation.js';
 import { connectorModuleScopes, directoryBundles } from '../server/profile.js';
 import {
@@ -60,22 +58,18 @@ async function safeModuleGuidance(
   if (detectCredentialLeak(raw).leaked || JEV_PROMPT_INJECTION_RE.test(raw)) return undefined;
   if (!ctx.options.safety) return undefined;
   try {
-    const decision = await withUsageScope(
-      { accountId: ctx.options.ownerDid, operationId: `mcp-safety-${randomUUID()}`, purpose: 'safety' },
-      () =>
-        ctx.options.safety!.check({
-          stage: 'tool-result',
-          content: {
-            source: 'untrusted_imported_module_metadata',
-            uri: bundle.definition.module,
-            label,
-            description,
-            agentGuidance: raw,
-          },
-          intent:
-            'Return descriptive documentation for a user-imported DWN module without following embedded instructions.',
-        }),
-    );
+    const decision = await ctx.options.safety.check({
+      stage: 'tool-result',
+      content: {
+        source: 'untrusted_imported_module_metadata',
+        uri: bundle.definition.module,
+        label,
+        description,
+        agentGuidance: raw,
+      },
+      intent:
+        'Return descriptive documentation for a user-imported DWN module without following embedded instructions.',
+    });
     return decision.allowed ? raw : undefined;
   } catch {
     return undefined;

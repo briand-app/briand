@@ -10,7 +10,7 @@ import { buildAppTools } from './chat/tools/apps.js';
 import { buildCompactRunRecord, buildTurnTrace, createTurnTraceTracker, handleTurnError } from './chat/trace.js';
 import type { ChatCheckpoint } from './chat/types.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 import { InferenceError } from './inference.js';
 import { AttachmentAnalysisError } from './media-analysis.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
@@ -1035,21 +1035,21 @@ test('Batch 1 records_save dedupe & finishing omission: ignores distinct records
   }
 });
 
-test('P2 chat unit regressions: apps_list/publish, deduplicated compact trace, and handleTurnError deadline cleanup', async () => {
+test('P2 chat unit regressions: apps_list (without app_publish), deduplicated compact trace, and handleTurnError deadline cleanup', async () => {
   const [owner, j, ts, ctrl] = ['did:dht:chat-p2-unit', JSON.parse, '2026-12-01T00:00:00Z', new AbortController()];
-  let pubIn: Record<string, unknown> | undefined;
   const appIn =
-    '{"owner":"did:dht:chat-p2-unit","input":{"text":"Please publish this app.","conversationKey":"conv-p2-app-0001"},"waits":[],"state":{"conversation":{"id":"c1","data":{}},"userMessage":{"id":"m1","data":{}}},"context":{"lease":{"job":{"id":"j-app","origin":{"channel":"chat"}}}}}';
+    '{"owner":"did:dht:chat-p2-unit","input":{"text":"List my apps.","conversationKey":"conv-p2-app-0001"},"waits":[],"state":{"conversation":{"id":"c1","data":{}},"userMessage":{"id":"m1","data":{}}},"context":{"lease":{"job":{"id":"j-app","origin":{"channel":"chat"}}}}}';
   const apps = j('{"accessRequired":true,"apps":[{"appId":"a1","name":"T","currentVersion":"v1","buildJobId":"p"}]}');
-  const submit = (_o: string, _k: string, i: Record<string, unknown>) => ((pubIn = i), { id: 'p1', status: 'queued' });
-  const wsApps = { apps: async () => apps, coordinator: { jobs: { get: assert.fail } }, submit };
+  const wsApps = { apps: async () => apps, coordinator: { jobs: { get: assert.fail } }, submit: assert.fail };
   const appTools = buildAppTools({ ...j(appIn), persist() {}, workspace: wsApps } as never);
   const runT = async (n: string, a: Record<string, unknown> = {}) =>
     (await appTools.find(x => x.definition.function.name === n)!.execute(a, { signal: ctrl.signal, callId: n }))
       .result as Record<string, unknown>;
   assert.equal((await runT('apps_list')).accessRequired, true);
-  assert.equal((await runT('app_publish', { appId: 'a1', versionId: 'v1' })).status, 'queued');
-  assert.equal((pubIn?.context as { buildJobId?: string } | undefined)?.buildJobId, undefined);
+  assert.equal(
+    appTools.some(x => x.definition.function.name === 'app_publish'),
+    false,
+  );
   const trRaw = `{"conversation":{"id":"c-tr","data":{"logicalId":"c-tr","title":"T"}},"systemPrompt":"${'H'.repeat(2000)}","attachments":[{"recordId":"a1","filename":"c.png","mimeType":"image/png","size":1024}],"saves":{"s1":{"input":{"source":"site","sourceId":"s1","text":"t","candidates":[]},"outcome":{"result":{"saved":true}}}},"passes":[{"pass":1,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1000,"status":"completed","model":"m","rounds":[{"round":1,"phase":"research","model":"m","finishReason":"tool_calls","durationMs":120,"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"assistantText":"${'V'.repeat(400)}","reasoningDetails":[{"type":"reasoning.text","text":"T"}],"toolCalls":[{"id":"t1","name":"module_records","arguments":"{}"}],"toolRuns":[{"id":"t1","name":"module_records","status":"completed","arguments":{"module":"events"},"result":{"bulky":"${'X'.repeat(4000)}"}}]}]}],"answer":{"content":"Done.","model":"m","finishReason":"stop","durationMs":1000,"generationIds":["g1"],"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"sources":[]}}`;
   const trState: ChatCheckpoint = j(trRaw);
   const rd = trState.passes![0]!.rounds![0]!;

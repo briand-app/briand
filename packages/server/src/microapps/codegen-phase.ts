@@ -4,7 +4,7 @@ import { moduleAgentGuidance, moduleDescription, moduleTitle } from '@briand/sha
 import { protocolPaths } from '@briand/shared/record-schema';
 import type { AppCodeAttemptTrace } from '@briand/shared/traces';
 import { JobExecutionError } from '../background-job-runner.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import { buildAppGenerationInstructions, buildAppRepairInstructions } from './instructions.js';
 import { appGenerationPrompt, appPathCapabilities, detectAppPromptCapabilities } from './planning.js';
 import {

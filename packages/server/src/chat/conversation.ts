@@ -143,14 +143,9 @@ function collectAssistantReplyMetadata(state: ChatCheckpoint) {
     }
   }
   const queued = state.queuedApps ?? [];
-  const builds = [
-    ...new Set(
-      queued.map(j => (j.kind === 'apps.publish' ? j.buildJobId : j.jobId)).filter((id): id is string => !!id),
-    ),
-  ];
-  const publications = queued.filter(j => j.kind === 'apps.publish' && !j.buildJobId).map(j => j.jobId);
+  const builds = [...new Set(queued.map(j => j.jobId).filter((id): id is string => !!id))];
   const assistantAttachments = sanitizeAssistantAttachmentRefs(state.generatedAttachments);
-  return { savedModules, savedReceipts, builds, publications, assistantAttachments };
+  return { savedModules, savedReceipts, builds, assistantAttachments };
 }
 
 /** Resolves or creates the conversation record for this turn; returns true when newly created. */
@@ -254,8 +249,7 @@ export async function writeAssistantReplyIfNeeded(params: {
   );
   state.answerCreatedAt ??= nextAnswerCreatedAt(state);
   persist('reply_prepared');
-  const { savedModules, savedReceipts, builds, publications, assistantAttachments } =
-    collectAssistantReplyMetadata(state);
+  const { savedModules, savedReceipts, builds, assistantAttachments } = collectAssistantReplyMetadata(state);
   state.assistantMessage = await writeChatRecord(
     workspace,
     context,
@@ -271,7 +265,6 @@ export async function writeAssistantReplyIfNeeded(params: {
       ...(savedModules.size ? { savedModules: [...savedModules] } : {}),
       ...(savedReceipts.length ? { savedReceipts } : {}),
       ...(builds.length ? { appBuildJobIds: builds } : {}),
-      ...(publications.length ? { appPublishJobIds: publications } : {}),
       createdAt: state.answerCreatedAt,
       runId: context.lease.job.id,
     },

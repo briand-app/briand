@@ -11,9 +11,9 @@ import {
   type GenerationResult,
   type ModelRouting,
 } from './inference.js';
-import { EntitlementError } from './entitlement-ledger.js';
-import { zeroUsage } from './openrouter-http.js';
-import { SAFETY_POLICY_VERSION, SafetyClassifierError, type SafetyClassifier } from './safety-classifier.js';
+import { EntitlementError } from './http-error.js';
+import { zeroUsage } from './http-utils.js';
+import { SAFETY_POLICY_VERSION, SafetyClassifierError, type SafetyChecker } from './safety-classifier.js';
 
 const PRECHECK_EXEMPT_CATALOG_TOOLS = new Set([
   // Zero-egress, zero-mutation first-party directory lookup; arguments still run deterministic secret screening.
@@ -29,13 +29,12 @@ const DETERMINISTIC_ACK_TOOLS = new Set([
   'routine_delete',
   'apps_list',
   'app_build',
-  'app_publish',
 ]);
 const REFUSAL =
   'I can help with a safe alternative, but I can’t help facilitate harm, abuse, credential exposure, or unauthorized access.';
 type Audit = NonNullable<InferenceResult['policy']>;
 type Stage = 'input' | 'context' | 'tool' | 'tool-result' | 'output' | 'memory';
-type Classifier = Pick<SafetyClassifier, 'check'>;
+type Classifier = Pick<SafetyChecker, 'check'>;
 
 export function expandProtectedSecrets(values: readonly (string | undefined)[]): string[] {
   return values

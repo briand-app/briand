@@ -187,7 +187,7 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
   await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toBeHidden();
   await setupBar.getByText('Manual setup and developer tools').click();
   await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toBeVisible();
-  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toHaveValue('https://api.briand.app/mcp');
+  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toHaveValue('https://private-mcp.briand.app/mcp');
   const html = await panel.innerHTML();
   expect(html).not.toContain('/mcp/c/');
   expect(html).not.toContain('enbox_mcp_');
@@ -200,7 +200,7 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
   await expect(panel.getByTestId('connector-setup-card')).toBeFocused();
   await expect(panel.getByTestId('connector-setup-card')).toBeInViewport();
   await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
-    'https://api.briand.app/mcp',
+    'https://private-mcp.briand.app/mcp',
   );
 
   const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
@@ -208,7 +208,7 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
   await expect(panel.getByTestId('connector-setup-card')).toBeFocused();
   await expect(panel.getByTestId('connector-setup-card')).toBeInViewport();
   await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
-    'https://api.briand.app/mcp',
+    'https://private-mcp.briand.app/mcp',
   );
 
   // Short instructions copy button lives alongside SKILL.md actions and stays <= 1,500 chars
@@ -258,4 +258,46 @@ test('Connected tools panel grants per-collection access inline and guides memor
     'Events (Read)',
   );
   expect(mock.grantedCalls).toEqual([{ entryId: 'conn-verified-claude', module: EVENTS_URI, access: 'read' }]);
+});
+
+test('Connected tools panel falls back cleanly to static confidential MCP setup when /api/connectors returns 404', async ({
+  page,
+}) => {
+  await mockBrowserData(page, { connected: true, bitemporal: true });
+  await mockStandardApiRoutes(
+    page,
+    { conversation: [], message: [], run: [], purge: [], memory: [] },
+    {
+      background: { modules: [EVENTS_URI] },
+      onRoute: async ({ path, json }) => {
+        if (path === '/api/connectors') {
+          await json({ error: 'Not found' }, 404);
+          return true;
+        }
+        return false;
+      },
+      onUnmatched: async ({ method, path, json }) => {
+        await json({ error: `Unmocked: ${method} ${path}` }, 404);
+      },
+    },
+  );
+
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Connected tools' }).click();
+
+  const panel = page.getByRole('region', { name: 'Connected tools' });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+
+  const setupBar = panel.getByTestId('public-oauth-setup-bar');
+  await expect(setupBar).toBeVisible();
+  await setupBar.getByText('Manual setup and developer tools').click();
+  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toHaveValue('https://private-mcp.briand.app/mcp');
+  await expect(setupBar.getByLabel('Claude Code CLI command')).toHaveValue(
+    'claude mcp add --transport http briand https://private-mcp.briand.app/mcp',
+  );
+  await expect(setupBar.getByLabel('Codex CLI command')).toHaveValue(
+    'codex mcp add briand --url https://private-mcp.briand.app/mcp',
+  );
 });

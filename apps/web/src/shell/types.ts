@@ -31,8 +31,6 @@ export interface ActiveAppPane {
   appId: string;
   versionId: string;
   name: string;
-  publishedUrl?: string;
-  publishedVersion?: string;
   buildJobId?: string;
   editableApp?: PersonalApp;
   openedAt?: string;

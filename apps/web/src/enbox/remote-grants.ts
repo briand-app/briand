@@ -9,7 +9,6 @@ import {
   BriandPrivateProtocol,
   normalizeModuleUri,
 } from '@briand/shared/briand-private-protocol';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import {
   assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
@@ -20,14 +19,12 @@ import {
 } from '@briand/shared/key-locker-scope';
 import { stripModuleAgentGuidance } from '@briand/shared/module-directory';
 import type { ModuleAccess } from '@briand/shared/record-schema';
-import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
   ACCESS_PERMISSIONS as accessPermissions,
   browserTypedProtocol,
   findDirectoryBundle,
 } from '../browser-protocols';
-import { isConfidentialMode } from '../confidential/config';
-import { detectStandardSharedCollections, getActiveInternalWorkspaceBundle } from '../confidential/vault';
+import { getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { baseIdentityBundles, buildApplicationManifest, mergeStoredSessionRevocations } from './auth-helpers';
 import type { BrowserDataClient } from './client';
@@ -258,9 +255,6 @@ export async function syncRemoteGrantsForClient(
 
   if (!(await isCurrentSession())) return { addedModules: [] };
   const resultModules = [...addedModules];
-  if (isConfidentialMode()) {
-    void detectStandardSharedCollections(api, ownerDid, [...remoteModuleAccess.keys()]).catch(() => {});
-  }
   if (importedCount > 0 || resultModules.length > 0) {
     client.clearInFlightQueries();
     client.grantsChanged(resultModules);
@@ -682,32 +676,4 @@ export async function mintDedicatedKeyLockerSessionForClient(
     allowedProtocols: scopeProtocols,
     expiresAt: extractEarliestGrantExpiryMs(compact.delegateGrants),
   };
-}
-
-/** Reuse the wallet approval already given to Briand. Credentials exist only
- * inside this call until sealed to the worker's verified public key. */
-export async function sealWorkspaceSessionForClient(
-  client: BrowserDataClient,
-  machineId: string,
-  machinePublicKeyJwk: JsonWebKey,
-  grantGeneration: number,
-) {
-  if (isConfidentialMode()) {
-    throw new BrowserDataError(
-      'Legacy plaintext-gateway session sealing is disabled in confidential mode. Use the verified TDX channel.',
-      410,
-    );
-  }
-  const sessionPayload = await exportDelegatedSessionPayloadForClient(client);
-  const ownerDid = sessionPayload.ownerDid;
-  const allowedProtocols = sessionPayload.scopeProtocols;
-  const envelope = await sealDelegatedSessionForMachine({
-    ownerDid,
-    contextId: BACKGROUND_CONTEXT_ID,
-    machineId,
-    grantGeneration,
-    machinePublicKeyJwk,
-    sessionPayload,
-  });
-  return { grantGeneration, allowedProtocols, envelope };
 }

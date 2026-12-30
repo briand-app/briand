@@ -12,11 +12,7 @@ export async function deleteConversationRecord(
   const api = await client.access(expectedOwner);
   const owner = api.connectedDid;
   const cleanupKey = 'attachment-cleanup:' + id;
-  const [messages, traces, feedbacks] = await Promise.all([
-    client.list('message', owner),
-    client.list('trace', owner),
-    client.list('feedback', owner),
-  ]);
+  const [messages, traces] = await Promise.all([client.list('message', owner), client.list('trace', owner)]);
   if (!client.readCompleteness('message', owner))
     throw new BrowserDataError(
       'All message references must load before deleting a conversation with attachments. Retry when connected.',
@@ -44,14 +40,10 @@ export async function deleteConversationRecord(
   await client.writeLocalState(owner, cleanupKey, attachments);
   const targetMessages = messages.filter(record => record.conversationId === id);
   const targetTraces = traces.filter(record => record.conversationId === id);
-  const targetFeedbacks = feedbacks.filter(record => record.conversationId === id);
   await mapWithConcurrency(targetMessages, 4, record =>
     removeCoreRecordWithApi(client, api, owner, 'message', record.id),
   );
   await mapWithConcurrency(targetTraces, 4, record => removeCoreRecordWithApi(client, api, owner, 'trace', record.id));
-  await mapWithConcurrency(targetFeedbacks, 4, record =>
-    removeCoreRecordWithApi(client, api, owner, 'feedback', record.id).catch(() => {}),
-  );
   if (attachments.length) {
     const remainingMessages = await client.list('message', owner);
     if (!client.readCompleteness('message', owner))

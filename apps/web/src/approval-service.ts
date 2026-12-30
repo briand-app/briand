@@ -1,5 +1,5 @@
-import { api, ApiError, apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
-import { assertConfidentialUrlAllowed, isConfidentialMode, isPrivateRelayHttpPath } from './confidential/config';
+import { api, ApiError, authHeaders, clearInferenceSessionToken } from './api';
+import { isPrivateRelayHttpPath } from './confidential/config';
 import { confidentialTransport } from './confidential/transport';
 import { browserData } from './enbox';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
@@ -123,6 +123,7 @@ async function withGatewaySession<T>(
   }
 }
 
+/** Fetches binary/streaming responses strictly over the verified encrypted TDX channel. */
 export async function gatewayFetch(
   path: string,
   init: RequestInit = {},
@@ -140,35 +141,14 @@ export async function gatewayFetch(
         if (!headers.has(key)) headers.set(key, value);
       }
       headers.set('X-Enbox-Owner', owner);
-      if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
-        // Confidential mode: never transmit plaintext API paths to Cloudflare;
-        // send encrypted inside the verified TDX channel.
-        try {
-          const response = await sendConfidentialEncryptedFetch(
-            owner,
-            path,
-            { ...init, ...(signal ? { signal } : {}), headers },
-            opts.timeoutMs,
-            signal,
-          );
-          if (response.status === 401) clearInferenceSessionToken();
-          return response;
-        } catch (error) {
-          if (deadline?.aborted && !init.signal?.aborted) {
-            throw new ApiError('Briand did not answer in time. Try again.', 504);
-          }
-          throw error;
-        }
-      }
       try {
-        const targetUrl = apiUrl(path);
-        assertConfidentialUrlAllowed(targetUrl, init.method ?? 'GET');
-        const response = await fetch(targetUrl, {
-          credentials: apiCredentials(),
-          ...init,
-          ...(signal ? { signal } : {}),
-          headers,
-        });
+        const response = await sendConfidentialEncryptedFetch(
+          owner,
+          path,
+          { ...init, ...(signal ? { signal } : {}), headers },
+          opts.timeoutMs,
+          signal,
+        );
         if (response.status === 401) clearInferenceSessionToken();
         return response;
       } catch (error) {
@@ -193,7 +173,7 @@ export async function gatewayApi<T>(
 ): Promise<T> {
   const opts = normalizeOptions(expectedOwnerOrOptions);
   return withGatewaySession(opts, init.signal, async owner => {
-    if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
+    if (!isPrivateRelayHttpPath(path)) {
       const headers = new Headers(init.headers);
       if (!headers.has('Content-Type') && init.body !== undefined) {
         headers.set('Content-Type', 'application/json');

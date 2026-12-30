@@ -36,7 +36,7 @@ import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer, renderPdfPagesI
 import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
 import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 
 const CANARY_SECRET = 'CANARY_PRIVATE_NOTE_9f3c1e72b8a4';
 const CANARY_ERROR = 'CANARY_PROVIDER_RAW_DIAG_7a1b2c3d';

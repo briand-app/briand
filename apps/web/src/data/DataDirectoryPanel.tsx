@@ -48,7 +48,6 @@ import type { CapturePolicy } from '@briand/shared/workspace-protocol';
 import { browserProtocols } from '../enbox';
 import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
 import DataRecords from './DataRecords';
 import { BriandMark } from '../shared/BriandMark';
 import { InitialTile, hueClass, PageHeader, errorText, timeAgo } from '../shared/ui';
@@ -617,10 +616,6 @@ export default function DataDirectoryPanel({
               {!onAsk && <span className="field-hint">Finish your current chat draft first.</span>}
               {appBindingPaths(selected).length > 0 && renderApp(selected.protocol)}
             </div>
-            <SharedCollectionWarning
-              moduleUris={[selected.protocol]}
-              labels={{ [selected.protocol]: selected.label }}
-            />
             <section className="module-records">
               {ownerDid && (
                 <DataRecords

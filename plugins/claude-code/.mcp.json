@@ -2,7 +2,7 @@
   "mcpServers": {
     "briand": {
       "type": "http",
-      "url": "https://api.briand.app/mcp"
+      "url": "https://private-mcp.briand.app/mcp"
     }
   }
 }

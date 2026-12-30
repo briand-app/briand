@@ -1,5 +1,5 @@
 import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
-import type { AppPublicationState, BackgroundJob } from '@briand/shared/background-jobs';
+import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 
@@ -28,8 +28,6 @@ const steps: Record<string, string> = {
   applying_steering: 'Applying your guidance',
   retrying: 'Retrying',
   interrupted: 'Resuming',
-  publishing: 'Publishing',
-  published: 'Publishing',
 };
 
 export function jobStep(job: Pick<BackgroundJob, 'status' | 'stage' | 'progress'> | undefined): string | undefined {
@@ -49,7 +47,7 @@ export function jobStep(job: Pick<BackgroundJob, 'status' | 'stage' | 'progress'
   return base;
 }
 
-type AppBuildStepId = 'plan' | 'questions' | 'sources' | 'write' | 'test' | 'repair' | 'save' | 'publish';
+type AppBuildStepId = 'plan' | 'questions' | 'sources' | 'write' | 'test' | 'repair' | 'save';
 
 interface AppBuildStepItem {
   id: AppBuildStepId;
@@ -75,32 +73,6 @@ export function extractJobVerification(
     }
   }
   return undefined;
-}
-
-export function extractPublicationState(
-  build: Pick<BackgroundJob, 'status' | 'progress' | 'result' | 'publicationJob'> | undefined,
-  publication?: Pick<BackgroundJob, 'status'> | undefined,
-): AppPublicationState {
-  const pub = publication ?? build?.publicationJob;
-  if (pub) {
-    if (pub.status === 'succeeded') return 'published';
-    if (pub.status === 'failed') return 'failed';
-    if (pub.status === 'cancelled') return 'not_requested';
-    return 'pending';
-  }
-  const fromProgress = build?.progress?.publicationState;
-  if (fromProgress) return fromProgress;
-  const result = isRecord(build?.result) ? build.result : undefined;
-  if (
-    result?.publicationState === 'not_requested' ||
-    result?.publicationState === 'pending' ||
-    result?.publicationState === 'published' ||
-    result?.publicationState === 'failed'
-  ) {
-    return result.publicationState;
-  }
-  if (result?.publicationRequested === true) return 'pending';
-  return 'not_requested';
 }
 
 interface VerificationBadge {
@@ -132,16 +104,13 @@ export function describeVerification(verification: AppVerificationSummary | unde
 
 /**
  * Compute truthful build steps showing only stages that apply or actually ran.
- * Never implies optional steps (questions, sources, repairs, publication) ran.
+ * Never implies optional steps (questions, sources, repairs) ran.
  */
 export function appBuildSteps(
-  build: Pick<BackgroundJob, 'status' | 'stage' | 'progress' | 'result' | 'publicationJob'> | undefined,
-  publication?: Pick<BackgroundJob, 'status' | 'stage'> | undefined,
+  build: Pick<BackgroundJob, 'status' | 'stage' | 'progress' | 'result'> | undefined,
 ): AppBuildStepItem[] {
   const stage = build?.stage ?? 'queued';
   const verification = extractJobVerification(build);
-  const pub = publication ?? build?.publicationJob;
-  const pubState = extractPublicationState(build, pub);
   const result = isRecord(build?.result) ? build.result : undefined;
   const appManifest = isRecord(result?.app) && isRecord(result.app.manifest) ? result.app.manifest : undefined;
   const usedSources =
@@ -154,8 +123,6 @@ export function appBuildSteps(
   const repairsCount = sourceRepairs + formatRepairs;
   const usedRepairs = repairsCount > 0 || stage === 'repairing_source' || stage === 'repairing_source_format';
   const formatOnlyRepair = stage === 'repairing_source_format' && sourceRepairs === 0;
-  const includePublish =
-    pub !== undefined || pubState === 'pending' || pubState === 'published' || pubState === 'failed';
 
   const repairItem = { id: 'repair' as const, label: repairsCount > 0 ? `Fixing (${repairsCount})` : 'Fixing' };
   const ordered: Array<{ id: AppBuildStepId; label: string }> = [
@@ -168,24 +135,16 @@ export function appBuildSteps(
     { id: 'test', label: 'Testing your app' },
     ...(usedRepairs && !formatOnlyRepair ? [repairItem] : []),
     { id: 'save', label: 'Saving' },
-    ...(includePublish ? [{ id: 'publish' as const, label: 'Publishing' }] : []),
   ];
 
   const currentId = ((): AppBuildStepId | 'done' => {
-    if (pub) {
-      if (pub.status === 'succeeded') return 'done';
-      return 'publish';
-    }
-    if (build?.status === 'succeeded') {
-      return pubState === 'pending' ? 'publish' : 'done';
-    }
+    if (build?.status === 'succeeded') return 'done';
     if (build?.status === 'waiting_review' || stage === 'needs_app_clarification') return 'questions';
     if (stage === 'researching_sources' || stage === 'checking_sources') return 'sources';
     if (stage === 'app_specified' || stage === 'app_started' || stage === 'writing_app') return 'write';
     if (stage === 'source_generated' || stage === 'checking_app' || stage === 'verification_interrupted') return 'test';
     if (stage === 'repairing_source' || stage === 'repairing_source_format') return 'repair';
     if (stage === 'saving_app' || stage === 'app_built') return 'save';
-    if (stage === 'publishing' || stage === 'published') return 'publish';
     if (stage === 'retrying' || stage === 'interrupted') {
       if (usedRepairs) return 'repair';
       if (verification?.status === 'unavailable' || verification?.status === 'failed') return 'test';
@@ -229,8 +188,6 @@ export function appLibraryStatus(app: PersonalApp, job: BackgroundJob | undefine
     return step ? `${step}…` : 'Building…';
   }
   if (app.status === 'failed') return 'Build needs attention';
-  if (app.publishedVersion && app.publishedVersion !== app.currentVersion) return 'New preview';
-  if (app.publishedUrl) return 'Published';
   return 'Preview ready';
 }
 
@@ -250,7 +207,6 @@ const turnSteps: Record<string, string> = {
   plan_approved: 'Starting plan',
   applying_steering: 'Applying your guidance',
   app_queued: 'Starting app',
-  publication_queued: 'Starting app',
   answering: 'Thinking',
   answer_generated: 'Generating response',
   reply_prepared: 'Generating response',

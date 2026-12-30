@@ -5,16 +5,16 @@
   "description": "Connect Claude Code to Briand on Enbox: Agent Skill (SKILL.md), remote MCP server, and opt-in automatic memory recall and session capture hooks.",
   "author": {
     "name": "Briand",
-    "url": "https://briand.app"
+    "url": "https://private.briand.app"
   },
   "icon": "./.claude-plugin/icon.png",
   "mcpServers": "./.mcp.json",
   "network": {
     "hosts": [
-      "api.briand.app"
+      "private-mcp.briand.app"
     ]
   },
-  "homepage": "https://briand.app",
+  "homepage": "https://private.briand.app",
   "repository": "https://github.com/briand-app/briand",
   "license": "AGPL-3.0"
 }

@@ -6,7 +6,6 @@ import {
   type PushSubscriptionPublic,
 } from '@briand/shared/routines';
 import { browserData } from '../enbox';
-import { isConfidentialMode } from '../confidential/config';
 import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import {
   getPushPermissionState,
@@ -51,9 +50,8 @@ export function NotificationsSection({
   const {
     optOut: keyLockerOptedOut,
     needsReenroll: keyLockerNeedsReenroll,
-    sessionReady: confidentialSessionOpen,
+    sessionReady: confidentialSessionReady,
   } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
-  const confidentialSessionReady = !isConfidentialMode() || confidentialSessionOpen;
 
   const prefsGenRef = useRef(0);
 
@@ -114,12 +112,12 @@ export function NotificationsSection({
           </>
         ) : (
           <>
-            {isConfidentialMode() && keyLockerOptedOut ? (
+            {keyLockerOptedOut ? (
               <p className="field-hint" data-testid="notifications-key-locker-paused">
                 Background wakes are paused (zero-storage opt-out is enabled). Overnight routine briefings and
                 background alerts will only fire while a Private Briand tab is open.
               </p>
-            ) : isConfidentialMode() && keyLockerNeedsReenroll ? (
+            ) : keyLockerNeedsReenroll ? (
               <p className="inline-warning" role="status" data-testid="notifications-key-locker-reset">
                 Background wakes were turned off (Key Locker restarted or your permission expired). Re-enable background
                 wakes below to resume overnight routine alerts.

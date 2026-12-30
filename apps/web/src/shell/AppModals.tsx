@@ -1,11 +1,12 @@
 import { lazy, Suspense } from 'react';
 import { Check, LoaderCircle, Trash2 } from 'lucide-react';
-import AppCreator, { draftFromApp } from '../apps/AppCreator';
+import { draftFromApp } from '../apps/useAppActions';
 import { Modal } from '../shared/ui';
-import ConversationImport from './ConversationImport';
-import FeedbackDialog from './FeedbackDialog';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
+const AppCreator = lazy(() => import('../apps/AppCreator'));
+const ConversationImport = lazy(() => import('./ConversationImport'));
+const FeedbackDialog = lazy(() => import('./FeedbackDialog'));
 const ProfileWizard = lazy(() => import('../settings/ProfileWizard'));
 
 export function AppModals({ app }: { app: WorkspaceAppState }) {
@@ -15,38 +16,41 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
   return (
     <>
       {nav.editingAppPane && ownerDid && (
-        <AppCreator
-          key={ownerDid}
-          owner={ownerDid}
-          draft={draftFromApp(nav.editingAppPane.app)}
-          onClose={() => nav.setEditingAppPane(undefined)}
-          onCreated={() => {
-            nav.setEditingAppPane(undefined);
-            data.backgroundWork.reload();
-          }}
-        />
+        <Suspense fallback={null}>
+          <AppCreator
+            key={ownerDid}
+            owner={ownerDid}
+            draft={draftFromApp(nav.editingAppPane.app)}
+            onClose={() => nav.setEditingAppPane(undefined)}
+            onCreated={() => {
+              nav.setEditingAppPane(undefined);
+              data.backgroundWork.reload();
+            }}
+          />
+        </Suspense>
       )}
 
       {chat.feedbackModal &&
         ownerDid &&
         (chat.feedbackModal.conversation || chat.current || chat.feedbackModal.failure) && (
-          <FeedbackDialog
-            key={ownerDid}
-            owner={ownerDid}
-            conversation={chat.feedbackModal.conversation ?? chat.current}
-            messages={
-              chat.feedbackModal.messages ??
-              (chat.feedbackModal.conversation ? undefined : chat.current ? chat.messages : undefined)
-            }
-            jobs={data.backgroundWork.jobs}
-            briandVersion={session.serverStatus?.version}
-            initialRating={chat.feedbackModal.rating}
-            targetMessageId={chat.feedbackModal.targetMessageId}
-            targetTraceId={chat.feedbackModal.targetTraceId}
-            failure={chat.feedbackModal.failure}
-            onSubmitted={record => chat.setFeedbacks(prev => [record, ...prev])}
-            onClose={() => chat.setFeedbackModal(null)}
-          />
+          <Suspense fallback={null}>
+            <FeedbackDialog
+              key={ownerDid}
+              owner={ownerDid}
+              conversation={chat.feedbackModal.conversation ?? chat.current}
+              messages={
+                chat.feedbackModal.messages ??
+                (chat.feedbackModal.conversation ? undefined : chat.current ? chat.messages : undefined)
+              }
+              jobs={data.backgroundWork.jobs}
+              briandVersion={session.serverStatus?.version}
+              initialRating={chat.feedbackModal.rating}
+              targetMessageId={chat.feedbackModal.targetMessageId}
+              targetTraceId={chat.feedbackModal.targetTraceId}
+              failure={chat.feedbackModal.failure}
+              onClose={() => chat.setFeedbackModal(null)}
+            />
+          </Suspense>
         )}
 
       {nav.importing && ownerDid && (
@@ -56,7 +60,9 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
           onClose={() => nav.setImporting(false)}
           wide
         >
-          <ConversationImport key={ownerDid} ownerDid={ownerDid} />
+          <Suspense fallback={null}>
+            <ConversationImport key={ownerDid} ownerDid={ownerDid} />
+          </Suspense>
         </Modal>
       )}
 

@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
-import { abortable } from './openrouter-http.js';
+import { abortable } from './http-utils.js';
 
 export const PHOTON_GEOCODE_URL = 'https://photon.komoot.io/api/';
 export const MAX_GEOCODE_QUERIES = 50;

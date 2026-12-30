@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import jsQR from 'jsqr';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -39,6 +40,7 @@ export const artifactFile = (path: string, text: string) => ({
 export async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
   await mockBrowserData(page, options);
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
+  if (granted.has(APPS_PROTOCOL_URI)) granted.add(BRIAND_PRIVATE_PROTOCOL_URI);
   const lastWrites: Record<string, string> = {
     [watchlist.id]: date,
     [tasks.id]: new Date(Date.now() - 3 * 3600_000).toISOString(),

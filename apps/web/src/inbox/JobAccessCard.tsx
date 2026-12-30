@@ -12,7 +12,6 @@ import {
   type JobPermission,
 } from '../job-access';
 import type { ApprovalReason } from '../wallet-approval';
-import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
 import { getActiveBriandProtocolUri, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { errorText } from '../shared/ui';
 
@@ -65,10 +64,6 @@ export function JobAccessCard({
       <div className="job-description">
         <h3>{savingApp ? 'Save this app to your wallet' : `Allow access to ${list}`}</h3>
         <p>{description}</p>
-        <SharedCollectionWarning
-          moduleUris={permission.modules}
-          labels={Object.fromEntries(permission.modules.map(uri => [uri, nameOf(uri)]))}
-        />
         <div className="review-actions">
           <button className="button primary" disabled={busy} onClick={onApprove}>
             {busy ? 'Waiting for your wallet…' : 'Allow access'}

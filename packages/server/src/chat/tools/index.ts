@@ -55,8 +55,6 @@ export function chatToolLabel(
         : 'Running calculation';
     case 'app_build':
       return 'Building app';
-    case 'app_publish':
-      return 'Publishing app';
     case 'generate_image':
       return 'Generating image';
     case 'attachment_inspect':

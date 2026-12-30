@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { ValidateFunction } from 'ajv';
 import { parseDsmlToolCalls, stripDsmlMarkup, visibleBeforeDsml } from '@briand/shared/dsml';
 import type { InferenceRoundTrace } from '@briand/shared/traces';
-import { EntitlementError } from '../entitlement-ledger.js';
-import { addUsage, usageOf, zeroUsage } from '../openrouter-http.js';
+import { EntitlementError } from '../http-error.js';
+import { addUsage, usageOf, zeroUsage } from '../http-utils.js';
 import { buildInitialMessages, validateInputMessages } from './context.js';
 import { buildRunSystemPrompt, CONTEXT_BOUNDARY } from './prompts.js';
 import {

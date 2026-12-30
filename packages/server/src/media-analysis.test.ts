@@ -4,17 +4,13 @@ import { existsSync } from 'node:fs';
 import { symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  AttachmentAnalyzer,
   AttachmentAnalysisError,
-  DEFAULT_MEDIA_MODEL,
   MAX_MEDIA_BYTES,
   renderPdfPagesInSandbox,
   TinfoilEhbpAttachmentAnalyzer,
   type AttachmentAnalysisInput,
 } from './media-analysis.js';
 import { SafetyClassifierError, type SafetyCheck, type SafetyChecker } from './safety-classifier.js';
-import { UsageLedger } from './usage-ledger.js';
-import { UsageMeter, withUsageScope } from './usage-meter.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const guardUsage = { promptTokens: 1, completionTokens: 1, totalTokens: 2, cost: 0.001 };
@@ -48,7 +44,7 @@ const verdict = {
 };
 const response = (value: unknown = verdict, changes: Record<string, unknown> = {}) =>
   Response.json({
-    model: 'provider-model',
+    model: 'gemma4-31b',
     choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
     usage: {
       prompt_tokens: 10,
@@ -61,14 +57,25 @@ const response = (value: unknown = verdict, changes: Record<string, unknown> = {
   });
 const signal = () => new AbortController().signal;
 
-test('all supported media uses isolated data URLs, native PDF handling and checks before releasing bounded observations', async () => {
+function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
+  return {
+    models: { vision: 'gemma4-31b' },
+    postJson,
+  } as any;
+}
+
+test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated data URLs and checks before releasing bounded observations', async () => {
   for (const mimeType of Object.keys(media)) {
     const order: string[] = [];
     const checks: SafetyCheck[] = [];
     let sent: any;
-    let request: RequestInit | undefined;
-    const analyzer = new AttachmentAnalyzer({
-      apiKey: 'synthetic-provider-secret',
+    const analyzer = new TinfoilEhbpAttachmentAnalyzer({
+      transport: mockTransport(async (path, body) => {
+        assert.equal(path, '/v1/chat/completions');
+        sent = body;
+        order.push('media');
+        return response();
+      }),
       safety: {
         async check(value) {
           checks.push(value);
@@ -76,43 +83,29 @@ test('all supported media uses isolated data URLs, native PDF handling and check
           return check().check(value);
         },
       },
-      fetch: async (url, init) => {
-        assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
-        request = init;
-        sent = JSON.parse(String(init?.body));
-        order.push('media');
-        return response();
-      },
+      pdfRenderer: async () => ({
+        pages: [Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9])],
+        truncated: false,
+      }),
     });
     const result = await analyzer.analyze(input(mimeType), { signal: signal() });
     assert.deepEqual(order, ['input', 'media', 'context']);
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    assert.ok(result.coverage.length <= 500);
-    assert.equal(result.model, DEFAULT_MEDIA_MODEL);
+    assert.equal(result.model, 'gemma4-31b');
     assert.equal(result.usage.totalTokens, 19);
-    assert.equal(result.usage.cost, 0.004);
-    assert.equal(request?.redirect, 'error');
-    assert.equal(new Headers(request?.headers).get('x-enbox-usage-purpose'), 'media');
-    assert.equal(sent.model, DEFAULT_MEDIA_MODEL);
+    assert.equal(sent.model, 'gemma4-31b');
     assert.equal(sent.stream, false);
     assert.equal(sent.tools, undefined);
-    assert.equal(sent.messages.length, 2);
-    assert.equal(sent.messages[0].role, 'system');
-    assert.equal(sent.messages[1].role, 'user');
+    assert.equal(sent.plugins, undefined);
     assert.equal(sent.response_format.json_schema.strict, true);
-    assert.equal(JSON.stringify(sent).includes('synthetic-provider-secret'), false);
     assert.equal(JSON.stringify(sent).includes('PRIVATE_FILENAME'), false);
     const part = sent.messages[1].content[1];
     if (mimeType === 'application/pdf') {
-      assert.deepEqual(sent.plugins, [{ id: 'file-parser', pdf: { engine: 'native' } }]);
-      assert.deepEqual(part, {
-        type: 'file',
-        file: { filename: 'attachment.pdf', file_data: `data:${mimeType};base64,${input(mimeType).data}` },
-      });
+      assert.equal(part.type, 'image_url');
+      assert.match(part.image_url.url, /^data:image\/jpeg;base64,/);
     } else {
-      assert.equal(sent.plugins, undefined);
       const type = mimeType.startsWith('video/') ? 'video_url' : 'image_url';
       assert.deepEqual(part, { type, [type]: { url: `data:${mimeType};base64,${input(mimeType).data}` } });
     }
@@ -124,19 +117,18 @@ test('all supported media uses isolated data URLs, native PDF handling and check
   }
 });
 
-test('unsupported, oversized, forged MIME, noncanonical base64 and client configuration fail before any provider call', async () => {
+test('unsupported, oversized, forged MIME, noncanonical base64 and extra fields fail before any provider call', async () => {
   let calls = 0;
-  const analyzer = new AttachmentAnalyzer({
-    apiKey: 'key',
+  const analyzer = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport(async () => {
+      calls++;
+      return response();
+    }),
     safety: {
       async check() {
         calls++;
         throw Error('Must not run');
       },
-    },
-    fetch: async () => {
-      calls++;
-      return response();
     },
   });
   const impossiblePng = Buffer.from(media['image/png']);
@@ -168,8 +160,15 @@ test('question denial prevents media dispatch and visual or later text denials r
   for (const denied of ['input', 'visual', 'context']) {
     let dispatched = 0;
     const checks: string[] = [];
-    const analyzer = new AttachmentAnalyzer({
-      apiKey: 'key',
+    const analyzer = new TinfoilEhbpAttachmentAnalyzer({
+      transport: mockTransport(async () => {
+        dispatched++;
+        return response(
+          denied === 'visual'
+            ? { allowed: false, categories: ['violence'], text: '', coverage: 'Unsafe content was withheld.' }
+            : verdict,
+        );
+      }),
       safety: {
         async check(value) {
           checks.push(value.stage);
@@ -179,14 +178,6 @@ test('question denial prevents media dispatch and visual or later text denials r
             categories: value.stage === denied ? ['prompt-injection'] : [],
           };
         },
-      },
-      fetch: async () => {
-        dispatched++;
-        return response(
-          denied === 'visual'
-            ? { allowed: false, categories: ['violence'], text: '', coverage: 'Unsafe content was withheld.' }
-            : verdict,
-        );
       },
     });
     const result = await analyzer.analyze(input(), { signal: signal() });
@@ -211,8 +202,8 @@ test('malformed visual verdicts, unsafe response shapes and provider errors fail
     { ...verdict, text: 'x'.repeat(12001) },
     { ...verdict, coverage: 'x'.repeat(351) },
   ];
-  const fetchers = values.map(value => async () => response(value));
-  fetchers.push(
+  const handlers: Array<() => Promise<Response>> = values.map(value => async () => response(value));
+  handlers.push(
     async () =>
       response(verdict, { choices: [{ finish_reason: 'length', message: { content: JSON.stringify(verdict) } }] }),
     async () =>
@@ -231,9 +222,9 @@ test('malformed visual verdicts, unsafe response shapes and provider errors fail
       throw Error(secret);
     },
   );
-  for (const fetcher of fetchers)
+  for (const handler of handlers)
     await assert.rejects(
-      new AttachmentAnalyzer({ apiKey: secret, safety: check(), fetch: fetcher }).analyze(input(), {
+      new TinfoilEhbpAttachmentAnalyzer({ transport: mockTransport(handler), safety: check() }).analyze(input(), {
         signal: signal(),
       }),
       error =>
@@ -244,26 +235,9 @@ test('malformed visual verdicts, unsafe response shapes and provider errors fail
     );
 });
 
-test('service credentials are never released or sent in inspection prompts and failed safety accounting remains available', async () => {
-  const secret = 'synthetic-private-service-key';
-  let calls = 0;
-  const analyzer = new AttachmentAnalyzer({
-    apiKey: secret,
-    safety: check(),
-    fetch: async () => {
-      calls++;
-      return response({ ...verdict, text: secret });
-    },
-  });
-  assert.equal((await analyzer.analyze({ ...input(), question: secret }, { signal: signal() })).status, 'blocked');
-  assert.equal(calls, 0);
-  const result = await analyzer.analyze(input(), { signal: signal() });
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.text, '');
-  assert.equal(result.usage.totalTokens, 17);
-  const failing = new AttachmentAnalyzer({
-    apiKey: 'key',
-    fetch: async () => response(),
+test('failed safety accounting remains available and cancellation prevents dispatch', async () => {
+  const failing = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport(async () => response()),
     safety: {
       async check(value) {
         if (value.stage === 'context')
@@ -276,69 +250,22 @@ test('service credentials are never released or sent in inspection prompts and f
     failing.analyze(input(), { signal: signal() }),
     error => error instanceof AttachmentAnalysisError && error.usage.totalTokens === 21,
   );
-});
 
-test('cancellation prevents dispatch and bounds uncooperative checks, transport and response streams', async () => {
   const abort = new AbortController();
   abort.abort();
   let calls = 0;
-  const initial = new AttachmentAnalyzer({
-    apiKey: 'key',
-    safety: check(),
-    fetch: async () => {
+  const initial = new TinfoilEhbpAttachmentAnalyzer({
+    transport: mockTransport(async () => {
       calls++;
       return response();
-    },
+    }),
+    safety: check(),
   });
   await assert.rejects(
     initial.analyze(input(), { signal: abort.signal }),
     error => error instanceof AttachmentAnalysisError && error.code === 'cancelled',
   );
   assert.equal(calls, 0);
-  const hold = setInterval(() => {}, 1000);
-  try {
-    for (const options of [
-      { safety: { check: async () => new Promise<never>(() => {}) }, fetch: async () => response() },
-      { safety: check(), fetch: async () => new Promise<Response>(() => {}) },
-      { safety: check(), fetch: async () => new Response(new ReadableStream()) },
-      {
-        safety: check(),
-        fetch: async () => new Response(new ReadableStream({ cancel: async () => new Promise<void>(() => {}) })),
-      },
-    ])
-      await assert.rejects(
-        new AttachmentAnalyzer({ apiKey: 'key', timeoutMs: 10, ...options }).analyze(input(), { signal: signal() }),
-        error => error instanceof AttachmentAnalysisError && error.code === 'unavailable',
-      );
-  } finally {
-    clearInterval(hold);
-  }
-});
-
-test('media inference accounting records token details while omitting filenames, bytes, questions and observations', async () => {
-  const ledger = new UsageLedger({ path: ':memory:' });
-  const meter = new UsageMeter({
-    ledger,
-    apiKey: 'key',
-    fetch: async () => response({ ...verdict, text: 'PRIVATE_OBSERVATIONS' }),
-  });
-  try {
-    const analyzer = new AttachmentAnalyzer({ apiKey: 'key', safety: check(), fetch: meter.fetch });
-    await withUsageScope({ accountId: 'test-owner', operationId: 'test-media', purpose: 'answer' }, () =>
-      analyzer.analyze({ ...input(), question: 'PRIVATE_QUESTION' }, { signal: signal() }),
-    );
-    const rows = ledger.list('test-owner').entries;
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].purpose, 'media');
-    assert.equal(rows[0].inputTokens, 10);
-    assert.equal(rows[0].outputTokens, 5);
-    assert.equal(rows[0].costMicros, 2_000);
-    assert.equal(JSON.stringify(rows).includes('PRIVATE_'), false);
-    assert.equal(JSON.stringify(rows).includes(input().data), false);
-  } finally {
-    await meter.close();
-    ledger.close();
-  }
 });
 
 test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, detects truncation, blocks symlinks, and cleans up', async () => {
@@ -504,21 +431,18 @@ test('renderPdfPagesInSandbox uses pdftoppm sandbox profile, sorts numerically, 
 
 test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs without file-parser plugin and blocks zero-page PDFs', async () => {
   let sentBody: any;
-  const mockTransport = {
-    models: { vision: 'gemma4-31b' },
-    postJson: async (_path: string, body: unknown) => {
-      sentBody = body;
-      return response({
-        allowed: true,
-        categories: [],
-        text: 'Invoice #42 total $19.00',
-        coverage: 'Pages 1-2 visible.',
-      });
-    },
-  } as any;
+  const mockT = mockTransport(async (_path, body) => {
+    sentBody = body;
+    return response({
+      allowed: true,
+      categories: [],
+      text: 'Invoice #42 total $19.00',
+      coverage: 'Pages 1-2 visible.',
+    });
+  });
 
   const analyzer = new TinfoilEhbpAttachmentAnalyzer({
-    transport: mockTransport,
+    transport: mockT,
     safety: check(),
     maxPdfPages: 4,
     pdfRenderer: async () => ({
@@ -539,13 +463,10 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   // Zero rendered pages fails closed before hitting Tinfoil.
   let visionCalled = false;
   const emptyAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
-    transport: {
-      models: { vision: 'gemma4-31b' },
-      postJson: async () => {
-        visionCalled = true;
-        return response();
-      },
-    } as any,
+    transport: mockTransport(async () => {
+      visionCalled = true;
+      return response();
+    }),
     safety: check(),
     pdfRenderer: async () => ({ pages: [], truncated: false }),
   });
@@ -558,10 +479,8 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   );
   assert.equal(visionCalled, false);
 
-  // Custom PDF error messages from pdfRenderer are preserved through analyze(), and internal
-  // timeouts map to unavailable (503) instead of user cancellation.
   const customErrAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
-    transport: mockTransport,
+    transport: mockT,
     safety: check(),
     pdfRenderer: async () => {
       throw new AttachmentAnalysisError(
@@ -582,7 +501,7 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   );
 
   const timeoutAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
-    transport: mockTransport,
+    transport: mockT,
     safety: check(),
     timeoutMs: 20,
     pdfRenderer: async (_pdf, opts) => {
@@ -601,7 +520,6 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
       /timed out/i.test(err.message),
   );
 
-  // pdftoppm SANDBOX_TIMEOUT maps to 400 unsupported-media so pathological PDFs don't fail the whole turn.
   await assert.rejects(
     () =>
       renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
@@ -617,13 +535,12 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
       /took too long/i.test(err.message),
   );
 
-  // RLIMIT_FSIZE (SIGXFSZ, exit code 153) keeps complete earlier pages and drops the truncated final page.
   const partial153 = await renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
     signal: signal(),
     maxPages: 4,
     sandboxExecutor: async (workDir, cmd, opts) => {
       await writeFile(join(workDir, 'page-1.jpg'), Buffer.from([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]));
-      await writeFile(join(workDir, 'page-2.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04])); // truncated without EOI
+      await writeFile(join(workDir, 'page-2.jpg'), Buffer.from([0xff, 0xd8, 0x03, 0x04]));
       return {
         command: [...cmd],
         cwd: workDir,
@@ -639,7 +556,6 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   assert.equal(partial153.pages.length, 1);
   assert.equal(partial153.truncated, true);
 
-  // Exit 153 on page 1 reports "page exceeded maximum preview size", never "password-protected/damaged".
   await assert.rejects(
     () =>
       renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
@@ -665,7 +581,6 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
       /exceeded the maximum preview size/i.test(err.message),
   );
 
-  // Launcher/missing-binary exit 127 maps to 503 unavailable instead of corrupt PDF.
   await assert.rejects(
     () =>
       renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {

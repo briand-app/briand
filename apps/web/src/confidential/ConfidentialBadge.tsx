@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, RefreshCw, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react';
-import { isConfidentialMode } from './config';
 import { useConfidentialVerification } from './verifier';
 import './confidential.css';
 
@@ -32,8 +31,6 @@ export function ConfidentialBadge({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
-
-  if (!isConfidentialMode()) return null;
 
   const meta =
     state.phase === 'active'

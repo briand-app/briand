@@ -21,7 +21,6 @@ export {
   type Usage,
 } from './types.js';
 export { projectAttachmentContexts, projectMemoryContext } from './context.js';
-export { OpenRouterClient } from './client.js';
 export {
   APPROVED_BLIND_PROXY_PATHS,
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,

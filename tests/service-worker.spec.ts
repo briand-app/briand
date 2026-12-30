@@ -17,9 +17,10 @@ const contentTypes: Record<string, string> = {
   '.woff2': 'font/woff2',
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
+  '.wasm': 'application/wasm',
 };
 const pageCsp =
-  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 let server: Server;
 let origin = '';
 let workerRevision = 0;
@@ -156,12 +157,19 @@ test('API, auth, DWN, and third-party responses are never added to the shell cac
   );
   await openControlled(page);
   const requestsBefore = apiRequests;
-  await page.evaluate(async () => {
-    await fetch('/api/private-sentinel');
-    await fetch('/api/auth/connect', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const blockedPlaintext = await page.evaluate(async () => {
+    await fetch('/api/status');
+    await fetch('/api/auth/challenge', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     await fetch('/dwn/private-sentinel');
     await fetch('https://dwn.example.test/private');
+    try {
+      await fetch('/api/background/private-sentinel');
+      return false;
+    } catch (err) {
+      return (err as { code?: string })?.code === 'CONFIDENTIAL_PLAINTEXT_BLOCKED';
+    }
   });
+  expect(blockedPlaintext).toBe(true);
   expect(apiRequests).toBeGreaterThanOrEqual(requestsBefore + 2);
   const cached = await cacheKeys(page);
   for (const url of cached.flatMap(cache => cache.urls)) {
@@ -170,7 +178,7 @@ test('API, auth, DWN, and third-party responses are never added to the shell cac
     expect(new URL(url).pathname).not.toBe('/_worker.js');
     expect(new URL(url).pathname).not.toBe('/_routes.json');
   }
-  expect(await page.evaluate(async () => !!(await caches.match('/api/private-sentinel')))).toBe(false);
+  expect(await page.evaluate(async () => !!(await caches.match('/api/status')))).toBe(false);
   expect(await page.evaluate(async () => !!(await caches.match('/dwn/private-sentinel')))).toBe(false);
 });
 
