@@ -61,6 +61,7 @@ export class LocalEhbpMockServer {
   readonly decryptedRequests: DecryptedMockRequest[] = [];
   private identity!: Identity;
   private publicKeyHex = '';
+  private kemId = 0x0020;
   private baseUrl = '';
   private behavior: MockEnclaveBehavior;
 
@@ -86,7 +87,8 @@ export class LocalEhbpMockServer {
       options.expectedProxyToken ?? 'worker-proxy-test-token',
       options.enclaveHost ?? 'inference.tinfoil.sh',
     );
-    instance.identity = await Identity.generate(options.kemId ?? 0x0020);
+    instance.kemId = options.kemId ?? 0x0020;
+    instance.identity = await Identity.generate(instance.kemId);
     instance.publicKeyHex = await instance.identity.getPublicKeyHex();
     await new Promise<void>(resolve => instance.server.listen(0, '127.0.0.1', resolve));
     const addr = instance.server.address();
@@ -116,6 +118,12 @@ export class LocalEhbpMockServer {
     this.decryptedRequests.length = 0;
   }
 
+  /** Rotates the mock enclave's HPKE keypair (simulating an enclave key rotation). */
+  async rotateKey(): Promise<void> {
+    this.identity = await Identity.generate(this.kemId);
+    this.publicKeyHex = await this.identity.getPublicKeyHex();
+  }
+
   async stop(): Promise<void> {
     await new Promise<void>(resolve => this.server.close(() => resolve()));
   }
@@ -131,7 +139,7 @@ export class LocalEhbpMockServer {
     failVerificationWith?: Error;
     onClosed?: () => void;
   }): Promise<TinfoilUnderlyingClient> {
-    const clientIdentity = await Identity.fromPublicKeyHex(this.publicKeyHex);
+    let clientIdentity = await Identity.fromPublicKeyHex(this.publicKeyHex);
     const enclave = options.enclaveHostOverride ?? this.enclaveHost;
     let closed = false;
     let lastAttempt: VerificationAttempt | undefined;
@@ -151,7 +159,7 @@ export class LocalEhbpMockServer {
       } as unknown as VerificationReport;
     };
 
-    const ensureVerified = async () => {
+    const verifyAndMaybeRefresh = async (forceRefresh = false) => {
       if (closed) throw new AttestationError('client closed');
       if (options.failVerificationWith) {
         const err =
@@ -166,13 +174,15 @@ export class LocalEhbpMockServer {
       if (options.verificationCheck && report.verifiedFacts) {
         await options.verificationCheck(report.verifiedFacts);
       }
+      if (forceRefresh) {
+        clientIdentity = await Identity.fromPublicKeyHex(this.publicKeyHex);
+      }
       currentReport = report;
       lastAttempt = { report };
       return report;
     };
 
-    const sealedFetch: Fetch = async (input, init) => {
-      await ensureVerified();
+    const sendOnce = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const request = new Request(input, { ...init, duplex: 'half' } as RequestInit);
       const headers = new Headers(request.headers);
       headers.set('X-Tinfoil-Enclave-Url', `https://${enclave}`);
@@ -197,6 +207,20 @@ export class LocalEhbpMockServer {
         return deliver(sealed.request);
       }
       const response = await deliver(sealed.request);
+      if (
+        response.status === 422 &&
+        (response.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ===
+          PROTOCOL.PROBLEM_JSON_MEDIA_TYPE
+      ) {
+        const parsed = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as { type?: unknown } | null;
+        if (parsed?.type === PROTOCOL.KEY_CONFIG_PROBLEM_TYPE) {
+          await response.body?.cancel().catch(() => {});
+          throw Object.assign(new AttestationError('key configuration mismatch'), { keyConfigMismatch: true });
+        }
+      }
       if (response.status >= 400 && !response.headers.has(PROTOCOL.RESPONSE_NONCE_HEADER)) {
         return response;
       }
@@ -212,11 +236,26 @@ export class LocalEhbpMockServer {
       }
     };
 
+    const sealedFetch: Fetch = async (input, init) => {
+      await verifyAndMaybeRefresh(false);
+      try {
+        return await sendOnce(input, init);
+      } catch (err) {
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        if (err instanceof AttestationError && (err as { keyConfigMismatch?: boolean }).keyConfigMismatch) {
+          if (signal?.aborted) throw signal.reason;
+          await verifyAndMaybeRefresh(true);
+          return sendOnce(input, init);
+        }
+        throw err;
+      }
+    };
+
     return {
       fetch: sealedFetch,
       baseURL: options.proxyHref,
       enclave,
-      ensureVerified,
+      ensureVerified: () => verifyAndMaybeRefresh(false),
       currentVerification: () => currentReport,
       lastVerificationAttempt: () => lastAttempt,
       close: async () => {
@@ -260,13 +299,28 @@ export class LocalEhbpMockServer {
       return;
     }
 
-    // Real HPKE decrypt inside the simulated enclave.
+    // Real HPKE decrypt inside the simulated enclave. A rotated key fails to open the old
+    // encapsulation and responds with RFC 9457 422 `urn:ietf:params:ehbp:error:key-config`.
     const requestEnc = hexToBytes(encHex);
     const suite = (this.identity as unknown as { suite: any }).suite;
-    const recipientCtx = await suite.SetupRecipient(this.identity.getPrivateKey(), requestEnc, {
-      info: new TextEncoder().encode('ehbp request'),
-    });
-    const plaintextBytes = await decryptFramedRequest(recipientCtx, rawBodyBytes);
+    let recipientCtx: any;
+    let plaintextBytes: Uint8Array;
+    try {
+      recipientCtx = await suite.SetupRecipient(this.identity.getPrivateKey(), requestEnc, {
+        info: new TextEncoder().encode('ehbp request'),
+      });
+      plaintextBytes = await decryptFramedRequest(recipientCtx, rawBodyBytes);
+    } catch {
+      res.writeHead(422, { 'Content-Type': PROTOCOL.PROBLEM_JSON_MEDIA_TYPE });
+      res.end(
+        JSON.stringify({
+          type: PROTOCOL.KEY_CONFIG_PROBLEM_TYPE,
+          title: 'Key configuration mismatch',
+          status: 422,
+        }),
+      );
+      return;
+    }
     const plaintextText = new TextDecoder().decode(plaintextBytes);
     let parsedJson: Record<string, unknown> | undefined;
     const contentType = observedHeaders['content-type'] ?? '';
@@ -296,7 +350,7 @@ export class LocalEhbpMockServer {
       return;
     }
     if (reply.rawStatusWithoutNonce !== undefined) {
-      res.writeHead(reply.rawStatusWithoutNonce, { 'Content-Type': 'application/json' });
+      res.writeHead(reply.rawStatusWithoutNonce, { 'Content-Type': reply.contentType ?? 'application/json' });
       res.end(reply.rawUnencryptedErrorBody ?? '{}');
       return;
     }

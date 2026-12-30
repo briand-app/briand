@@ -413,9 +413,10 @@ export class TinfoilEhbpProvider implements InferenceProvider {
   }
 
   /**
-   * Single-attempt streaming completion over EHBP.
-   * Never retries attestation, endpoint, policy, HTTP 4xx/5xx, or interrupted streams —
-   * zero plaintext retry and zero fallback to OpenRouter.
+   * Single-attempt streaming completion over EHBP (the underlying `tinfoil` transport may
+   * recover once from an RFC 9457 422 HPKE key-config rotation before re-sealing).
+   * The provider itself never retries attestation, endpoint, policy, HTTP 4xx/5xx, or
+   * interrupted streams — zero plaintext retry and zero fallback to OpenRouter.
    */
   private async completeStreamingOnce(
     messages: ProviderMessage[],

@@ -81,7 +81,6 @@ async function withMockServer(
     codeDigest?: string;
     expectedCodeDigests?: readonly string[];
     allowedEnclaveHosts?: readonly string[];
-    mode?: 'router-ehbp' | 'direct-enclave-ehbp' | 'gateway-ehbp';
     failVerificationWith?: Error;
     handle: Parameters<typeof LocalEhbpMockServer.start>[0]['behavior']['handle'];
   },
@@ -105,8 +104,6 @@ async function withMockServer(
         proxyURL: server.proxyURL,
         workerProxyToken: 'worker-proxy-test-token',
         sessionId: 'sess-opaque-test-01',
-        mode: options.mode ?? 'router-ehbp',
-        enclaveHost: options.enclaveHost ?? server.host,
         allowedEnclaveHosts: options.allowedEnclaveHosts ?? [server.host],
         pins: {
           buildDateFloor: options.buildDateFloor,
@@ -133,7 +130,7 @@ async function withMockServer(
   }
 }
 
-test('pins exact tinfoil SDK version and accurately discloses router transitive trust vs direct modes', () => {
+test('pins exact tinfoil SDK version and accurately discloses router transitive trust', () => {
   assert.equal(SDK_VERSION, PINNED_TINFOIL_SDK_VERSION);
   assert.doesNotThrow(() => verifyPinnedSdkVersion(SDK_VERSION));
   assert.throws(
@@ -150,15 +147,6 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.equal(router.realtimeWebSocket.supportedOverBlindProxy, false);
   assert.match(router.disclosure, /transitively/i);
   assert.match(router.disclosure, /not claimed/i);
-
-  const direct = buildTrustDisclosure('direct-enclave-ehbp');
-  assert.equal(direct.transitiveRouterTrust, false);
-  assert.equal(direct.directGpuQuoteVerified, false);
-  assert.equal(direct.promptCaching, 'enclave-dependent');
-
-  const gateway = buildTrustDisclosure('gateway-ehbp');
-  assert.equal(gateway.transitiveRouterTrust, false);
-  assert.equal(gateway.promptCaching, 'session-isolated');
 
   assert.deepEqual(APPROVED_BLIND_PROXY_PATHS, [
     '/v1/chat/completions',
@@ -1200,16 +1188,106 @@ test('negative security suite: expired key/collateral, backward clock, attestati
     },
   );
 
-  // Direct `tinfoil` real factory rejects bogus attestation endpoint before sending plaintext.
+  // Enclave HPKE key rotation (post-quantum X-Wing): 422 `application/problem+json` triggers
+  // re-attestation and transparent replay for both JSON chat and multipart STT, while consecutive
+  // 422s fail closed after 1 bounded retry.
+  await withMockServer(
+    {
+      kemId: 0x647a,
+      handle: async req => {
+        if (req.path === '/v1/audio/transcriptions') {
+          return {
+            body: JSON.stringify({
+              text: 'Rotated audio ok',
+              usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+            }),
+          };
+        }
+        return {
+          streamChunks: [
+            sseLine({
+              choices: [
+                { index: 0, delta: { content: `Recovered after rotation: ${req.json?.model}` }, finish_reason: 'stop' },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            'data: [DONE]\n\n',
+          ],
+        };
+      },
+    },
+    async ({ server, transport, provider, telemetry }) => {
+      await server.rotateKey();
+      const recovered = await provider.run({ messages: [{ role: 'user', content: 'Hello after rotation' }] });
+      assert.equal(recovered.content, `Recovered after rotation: ${DEFAULT_TINFOIL_MODELS.chat}`);
+      assert.equal(server.observedProxyHops.length, 2, 'must send initial request + 1 rotated-key replay');
+      assert.notEqual(
+        server.observedProxyHops[0]!.headers[EHBP_ENCAPSULATED_KEY_HEADER],
+        server.observedProxyHops[1]!.headers[EHBP_ENCAPSULATED_KEY_HEADER],
+      );
+      assert.equal(
+        telemetry.some(ev => ev.status === 422),
+        true,
+      );
+      assert.equal(
+        telemetry.some(ev => ev.status === 200 && ev.ok),
+        true,
+      );
+
+      // Multipart `/v1/audio/transcriptions` also recovers seamlessly on HPKE key rotation.
+      server.resetObservations();
+      await server.rotateKey();
+      const stt = new TinfoilEhbpSpeechTranscriber({ transport });
+      const transcript = await stt.transcribe(
+        { audio: makeWavBase64(), format: 'wav' },
+        { signal: new AbortController().signal },
+      );
+      assert.equal(transcript.text, 'Rotated audio ok');
+      assert.equal(server.observedProxyHops.length, 2);
+
+      // Consecutive 422 key mismatches must fail closed after 1 bounded replay.
+      server.resetObservations();
+      server.setBehavior({
+        handle: async () => ({
+          rawStatusWithoutNonce: 422,
+          contentType: 'application/problem+json',
+          rawUnencryptedErrorBody: JSON.stringify({
+            type: 'urn:ietf:params:ehbp:error:key-config',
+            title: 'Still mismatched',
+            status: 422,
+          }),
+        }),
+      });
+      await assert.rejects(
+        () => transport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ATTESTATION_FAILED',
+      );
+      assert.equal(server.observedProxyHops.length, 2, 'replay must be bounded to 1 retry');
+    },
+  );
+
+  // Explicit unsupported runtime `mode` must fail closed instead of silently downgrading to router-ehbp.
+  await assert.rejects(
+    () =>
+      TinfoilEhbpTransport.create({
+        proxyURL: 'https://private-api.briand.app/tinfoil',
+        workerProxyToken: 'worker-token',
+        mode: 'direct-enclave-ehbp' as any,
+      }),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+  );
+
+  // Real `tinfoil` RouterHTTPClient factory rejects bogus attestation documents before sending plaintext.
   let sentBody = false;
   await assert.rejects(
     () =>
       TinfoilEhbpTransport.create({
         proxyURL: 'https://private-api.briand.app/tinfoil',
         workerProxyToken: 'worker-token',
-        mode: 'direct-enclave-ehbp',
-        enclaveHost: 'inference.tinfoil.sh',
-        trust: { kind: 'projectPin', project: 'tinfoilsh/confidential-model-router' },
+        fetchRouterAttestation: async () => ({
+          host: 'router-0.tinfoil.sh',
+          document: new Uint8Array([1, 2, 3]),
+        }),
         fetchAttestation: async () => new Uint8Array([1, 2, 3]),
         fetch: async () => {
           sentBody = true;
