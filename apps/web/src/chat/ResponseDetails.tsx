@@ -14,7 +14,6 @@ type InspectableTrace = (Run | AnyTraceRecord) & { id?: string; traceId?: string
 const KIND_LABELS: Record<string, string> = {
   'assistant.turn': 'Assistant turn',
   'apps.build': 'App build',
-  'apps.publish': 'App publish',
   'capture.records': 'Record capture',
   'memory.extract': 'Memory extraction',
 };
@@ -59,9 +58,6 @@ export default function ResponseDetails({
     prevFocusRef.current = focusedTraceId;
   }, [focusedTraceId]);
 
-  const versionIsPublished = Boolean(
-    activeApp?.publishedUrl && activeApp.publishedVersion && activeApp.publishedVersion === activeApp.versionId,
-  );
   const showAppTab = Boolean(activeApp && paneTab === 'app');
 
   return (
@@ -131,8 +127,6 @@ export default function ResponseDetails({
             appId={activeApp.appId}
             versionId={activeApp.versionId}
             appName={activeApp.name}
-            publishedUrl={activeApp.publishedUrl}
-            versionIsPublished={versionIsPublished}
             layout="split"
             onEdit={
               activeApp.editableApp && onEditApp

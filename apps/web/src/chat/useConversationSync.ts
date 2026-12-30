@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { type BackgroundJob, isTerminalJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
-import type { FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, ConversationDraftIds, Message, Run } from '../api';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
@@ -10,7 +9,7 @@ import type { WorkspaceView } from '../shell/types';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
 import { collectConversationTraces } from '../trace-bundle';
 
-/** Loads messages, feedbacks, and linked trace runs for one conversation from `BriandProtocol`. */
+/** Loads messages and linked trace runs for one conversation from `BriandProtocol`. */
 export async function loadConversation(
   conversationId: string,
   owner: string | undefined,
@@ -18,18 +17,12 @@ export async function loadConversation(
 ): Promise<{
   messages: Message[];
   runs: Run[];
-  feedbacks: Array<FeedbackRecord & { id?: string }>;
 }> {
-  const [messages, feedbacks] = await Promise.all([
-    browserData.messages(conversationId, owner),
-    typeof browserData.feedbacks === 'function'
-      ? browserData.feedbacks(conversationId, owner).catch(() => [])
-      : Promise.resolve([]),
-  ]);
+  const messages = await browserData.messages(conversationId, owner);
   const runs = owner
     ? ((await collectConversationTraces(owner, conversationId, messages, jobs)) as unknown as Run[])
     : [];
-  return { messages, runs, feedbacks };
+  return { messages, runs };
 }
 
 export interface OutgoingDraftState {
@@ -82,7 +75,6 @@ interface UseConversationSyncOptions {
   setSelected: Dispatch<SetStateAction<string | null>>;
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setRuns: Dispatch<SetStateAction<Run[]>>;
-  setFeedbacks: Dispatch<SetStateAction<Array<FeedbackRecord & { id?: string }>>>;
   setLoadingChat: Dispatch<SetStateAction<boolean>>;
   setError: (message: string) => void;
   onResetForSelection: () => void;
@@ -107,7 +99,6 @@ export function useConversationSync({
   setSelected,
   setMessages,
   setRuns,
-  setFeedbacks,
   setLoadingChat,
   setError,
   onResetForSelection,
@@ -190,7 +181,6 @@ export function useConversationSync({
         if (!ready() || selectionGeneration.current !== generation) return;
         setMessages(loaded.messages);
         setRuns(loaded.runs);
-        setFeedbacks(loaded.feedbacks);
       } catch {
         /* Retain the current view when a background read cannot finish. */
       } finally {
@@ -233,7 +223,7 @@ export function useConversationSync({
       window.removeEventListener('online', update);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [owner, selected, setMessages, setRuns, setFeedbacks, jobsRef, conversationViewRef, controllerRef]);
+  }, [owner, selected, setMessages, setRuns, jobsRef, conversationViewRef, controllerRef]);
 
   async function selectConversation(
     id: string | null,
@@ -261,7 +251,6 @@ export function useConversationSync({
     setSelected(id);
     setMessages([]);
     setRuns([]);
-    setFeedbacks([]);
     onResetForSelection();
     setError('');
     setSidebar(false);
@@ -279,7 +268,6 @@ export function useConversationSync({
       if (selectionGeneration.current === generation && browserData.getSnapshot().did === activeOwner) {
         setMessages(loaded.messages);
         setRuns(loaded.runs);
-        setFeedbacks(loaded.feedbacks);
       }
     } catch (e) {
       if (selectionGeneration.current === generation && browserData.getSnapshot().did === activeOwner) {

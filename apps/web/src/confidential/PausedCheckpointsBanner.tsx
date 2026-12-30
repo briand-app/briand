@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from 'react';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
-import { isConfidentialMode } from './config';
 import { confidentialTransport } from './transport';
 import './confidential.css';
 
@@ -112,7 +111,7 @@ export function PausedCheckpointsBanner({
 }) {
   const items = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
-  if (!isConfidentialMode() || items.length === 0) return null;
+  if (items.length === 0) return null;
 
   const { message, retryLabel } = describePausedCheckpoints(items);
 

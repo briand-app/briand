@@ -727,7 +727,7 @@ test('auto-previews assistant image attachments inline and shows linked DWN imag
             sources: [
               {
                 recordId: 'id-portrait-1',
-                moduleUri: 'https://briand.app/modules/briand/v1',
+                moduleUri: 'https://briand.app/modules/briand-private/v1',
                 modulePath: 'attachment',
               },
             ],

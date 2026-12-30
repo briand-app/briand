@@ -14,13 +14,18 @@ import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI } from '@briand/shared/worksp
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { createBackgroundRouter } from './background-routes.js';
-import { BackgroundWorkspace } from './background-workspace.js';
+import { BackgroundWorkspace, type WorkspaceCoordinator } from './background-workspace.js';
 import { CaptureService } from './capture/index.js';
 import { BackgroundChatService } from './chat/index.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import type { InferenceProvider, InferenceRequest, InferenceResult } from './inference.js';
-import { OpenRouterClient } from './inference.js';
-import { InferenceAuth } from './inference-auth.js';
+import type { OwnerAuth } from './http-error.js';
+import {
+  TinfoilEhbpProvider,
+  TinfoilEhbpTransport,
+  type InferenceProvider,
+  type InferenceRequest,
+  type InferenceResult,
+} from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { MicroAppService } from './microapps/index.js';
 import {
   allowAllSafety,
@@ -348,77 +353,95 @@ test('#6: isCompoundMultiStepRequest stays silent on simple turns and pauses onl
   }
 });
 
-test('#6: OpenRouterClient injects mid-flight steering between rounds and emits steering events', async () => {
+test('#6: TinfoilEhbpProvider injects mid-flight steering between rounds and emits steering events', async () => {
   let round = 0;
   let queued = ['Keep it under two sentences.'];
   const seenUserMessages: string[] = [];
   const emitted: string[] = [];
 
-  const client = new OpenRouterClient({
-    apiKey: 'test-key',
-    model: 'fixture-model',
-    fetch: async (_url, init) => {
-      round += 1;
-      const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
-      seenUserMessages.push(...body.messages.filter(m => m.role === 'user').map(m => String(m.content)));
-      const sse =
-        round === 1
-          ? [
-              {
-                choices: [
-                  {
-                    delta: {
-                      tool_calls: [{ index: 0, id: 'call_1', function: { name: 'noop_read', arguments: '{}' } }],
+  const server = await LocalEhbpMockServer.start({
+    expectedProxyToken: 'worker-steer-test-token',
+    behavior: {
+      handle: async req => {
+        round += 1;
+        const messages = (req.json?.messages ?? []) as Array<{ role: string; content: string }>;
+        seenUserMessages.push(...messages.filter(m => m.role === 'user').map(m => String(m.content)));
+        const sse =
+          round === 1
+            ? [
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [{ index: 0, id: 'call_1', function: { name: 'noop_read', arguments: '{}' } }],
+                      },
+                      finish_reason: 'tool_calls',
                     },
-                    finish_reason: 'tool_calls',
-                  },
-                ],
-              },
-            ]
-          : [{ choices: [{ delta: { content: 'Short steered reply.' }, finish_reason: 'stop' }] }];
-      return new Response(sse.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n', {
-        status: 200,
-        headers: { 'Content-Type': 'text/event-stream' },
-      });
+                  ],
+                },
+              ]
+            : [{ choices: [{ delta: { content: 'Short steered reply.' }, finish_reason: 'stop' }] }];
+        return {
+          status: 200,
+          contentType: 'text/event-stream',
+          body: sse.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n',
+        };
+      },
     },
   });
 
-  const result = await client.run({
-    execution: 'background',
-    messages: [{ role: 'user', content: 'Look up my info.' }],
-    pollSteering: () => {
-      if (round === 1 && queued.length) {
-        const out = queued;
-        queued = [];
-        return out;
-      }
-      return [];
-    },
-    onEvent: event => {
-      if (event.type === 'steering') emitted.push(event.text);
-    },
-    tools: [
+  try {
+    const transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
       {
-        definition: {
-          type: 'function',
-          function: {
-            name: 'noop_read',
-            description: 'Read fixture.',
-            parameters: { type: 'object', properties: {}, additionalProperties: false },
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-steer-test-token',
+        mode: 'router-ehbp',
+        allowLoopbackProxyForTests: true,
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const client = new TinfoilEhbpProvider(transport);
+
+    const result = await client.run({
+      execution: 'background',
+      messages: [{ role: 'user', content: 'Look up my info.' }],
+      pollSteering: () => {
+        if (round === 1 && queued.length) {
+          const out = queued;
+          queued = [];
+          return out;
+        }
+        return [];
+      },
+      onEvent: event => {
+        if (event.type === 'steering') emitted.push(event.text);
+      },
+      tools: [
+        {
+          definition: {
+            type: 'function',
+            function: {
+              name: 'noop_read',
+              description: 'Read fixture.',
+              parameters: { type: 'object', properties: {}, additionalProperties: false },
+            },
+          },
+          async execute() {
+            return { result: { ok: true } };
           },
         },
-        async execute() {
-          return { result: { ok: true } };
-        },
-      },
-    ],
-  });
+      ],
+    });
 
-  assert.equal(result.content, 'Short steered reply.');
-  assert.deepEqual(emitted, ['Keep it under two sentences.']);
-  assert.ok(
-    seenUserMessages.some(msg => msg.includes('Mid-turn steering') && msg.includes('Keep it under two sentences.')),
-  );
+    assert.equal(result.content, 'Short steered reply.');
+    assert.deepEqual(emitted, ['Keep it under two sentences.']);
+    assert.ok(
+      seenUserMessages.some(msg => msg.includes('Mid-turn steering') && msg.includes('Keep it under two sentences.')),
+    );
+  } finally {
+    await server.stop();
+  }
 });
 
 test('#7: CaptureService gates uncertainFields/keepOriginalFiles and auto-links bills.bill.document without pre-approval promotion', async () => {
@@ -613,7 +636,7 @@ test('#6 & #6b: MicroAppService consumes post-verify steering and restores verif
           }
           return { appId: 'app-steer-test', versionId: c.versionId, digest: 'd'.repeat(64), files: [] };
         },
-      } as unknown as CloudCoordinator,
+      } as unknown as WorkspaceCoordinator,
       {
         inference: makeFakeInference({
           run: async () =>
@@ -690,7 +713,7 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
   const runner = new BackgroundJobRunner(ledger);
   let lastInferenceReq: InferenceRequest | undefined;
   const workspace = new BackgroundWorkspace(
-    { jobs: ledger, jobRunner: runner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
+    { jobs: ledger, jobRunner: runner, executeBackgroundData: mem.exec } as unknown as WorkspaceCoordinator,
     {
       inference: makeFakeInference({
         async run(req) {
@@ -751,16 +774,16 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   const runner = new BackgroundJobRunner(ledger);
   const workspace = new BackgroundWorkspace(
-    { jobs: ledger, jobRunner: runner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
+    { jobs: ledger, jobRunner: runner, executeBackgroundData: mem.exec } as unknown as WorkspaceCoordinator,
     { inference: makeFakeInference({}) },
   );
-  const auth = {
+  const auth: OwnerAuth = {
     account: () => OWNER,
     principal: () => OWNER,
     async requireManagement() {
       return OWNER;
     },
-  } as unknown as InferenceAuth;
+  };
   const app = express();
   app.use(express.json());
   app.use('/api/background', createBackgroundRouter({ auth, workspace }));
@@ -815,7 +838,7 @@ test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps wit
   let passCount = 0;
 
   const workspace = new BackgroundWorkspace(
-    { jobs: ledger, jobRunner: fakeRunner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
+    { jobs: ledger, jobRunner: fakeRunner, executeBackgroundData: mem.exec } as unknown as WorkspaceCoordinator,
     {
       safety: allowAllSafety(),
       inference: makeFakeInference({

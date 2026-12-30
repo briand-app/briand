@@ -13,8 +13,7 @@ import { buildExecutionLanes, orderParentCandidates } from './capture/lanes.js';
 import type { CaptureCheckpoint } from './capture/types.js';
 import { chatModuleDirectory } from './chat/index.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
-import { createDefaultLocalConnectorEntry } from './test-support/mcp-http-harness.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createDefaultLocalConnectorEntry, InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -203,8 +202,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     dwnMode: 'worker-runtime',
     autoSeal: false,
   });
-  const { f, owner, ledger, sealSession } = env;
-  const runtime = env.runtime!;
+  const { f, owner, ledger, sealSession, coordinator } = env;
   const BELONGINGS = findModule('belongings')!.bundle;
   const DEVICES = findModule('devices')!.bundle;
   const deviceUri = DEVICES.definition.module;
@@ -213,7 +211,10 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
   try {
     await sealSession([], ['read', 'write'], { includeModuleRequests: true });
     const capture = new CaptureService({
-      data: (_owner, op, context) => runtime.executeBackgroundData(op, context?.lease.expiresAt ?? Date.now() + 30_000),
+      data: (reqOwner, op, context) =>
+        coordinator.executeBackgroundData(reqOwner, op, {
+          expiresAt: () => context?.lease.expiresAt ?? Date.now() + 30_000,
+        }),
     });
 
     const executeCapture = async (jobId: string, directRequest: boolean) => {

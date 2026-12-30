@@ -7,6 +7,14 @@
     },
     "build": {
       "dependsOn": ["^build"],
+      "env": [
+        "VITE_CONFIDENTIAL_*",
+        "VITE_API_ORIGIN",
+        "VITE_PRIVATE_*",
+        "VITE_BUILD_FINGERPRINT",
+        "BUILD_SHA",
+        "ALLOW_UNPINNED_TRUST_ROOTS"
+      ],
       "outputs": ["dist/**"]
     },
     "test": {

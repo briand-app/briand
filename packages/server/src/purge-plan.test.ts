@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computePurgePreview, PURGE_PLAN_ALGORITHM, purgeTargetDigest } from '@briand/shared/purge-plan';
-import { CloudCoordinator } from './cloud-coordinator.js';
-import { FleetLedger } from './fleet-ledger.js';
+import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 
 test('computePurgePreview (inverse-dependency/v1) cascades through evidence citations without deleting newer owner corrections (AE6)', async () => {
   const memories = [
@@ -67,11 +66,17 @@ test('computePurgePreview (inverse-dependency/v1) cascades through evidence cita
   assert.notEqual(d1, d2);
 });
 
-test('CloudCoordinator.purgeOwner forgets matching background jobs and queues worker purge while preserving unrelated jobs', async () => {
-  const fleetLedger = new FleetLedger({ path: ':memory:' });
-  const coordinator = new CloudCoordinator({ fleetLedger, idleTimeoutMs: 60_000 });
+test('ConfidentialWorkerCoordinator.purgeOwner forgets matching background jobs and propagates forgotten IDs while preserving unrelated jobs', async () => {
+  const accountId = 'did:dht:purge-owner';
+  const forgottenCalls: Array<{ recordIds: readonly string[]; jobIds: readonly string[] }> = [];
+  const coordinator = new ConfidentialWorkerCoordinator({
+    ownerDid: accountId,
+    executeDwn: async () => ({}),
+    onForgetSources: (recordIds, jobIds) => {
+      forgottenCalls.push({ recordIds, jobIds });
+    },
+  });
   try {
-    const accountId = 'did:dht:purge-owner';
     const affected = coordinator.jobs.enqueue({
       ownerDid: accountId,
       kind: 'capture.records',
@@ -87,7 +92,7 @@ test('CloudCoordinator.purgeOwner forgets matching background jobs and queues wo
       idempotencyKey: 'purge-test-2',
     });
 
-    const purged = coordinator.purgeOwner(accountId, {
+    const purged = await coordinator.purgeOwner(accountId, {
       recordIds: ['claim-c1', 'derived-d1'],
     });
     assert.equal(purged.ok, true);
@@ -96,9 +101,10 @@ test('CloudCoordinator.purgeOwner forgets matching background jobs and queues wo
     assert.equal(coordinator.jobs.get(accountId, affected.id).stage, 'forgotten');
     assert.equal(coordinator.jobs.get(accountId, unrelated.id).status, 'queued');
     assert.equal(coordinator.jobs.isForgottenSource(accountId, 'claim-c1'), true);
-    assert.equal(fleetLedger.countMachineOps(accountId, 'purge'), 1);
+    assert.equal(forgottenCalls.length, 1);
+    assert.deepEqual(forgottenCalls[0]!.recordIds, ['claim-c1', 'derived-d1']);
+    assert.deepEqual(forgottenCalls[0]!.jobIds, [affected.id]);
   } finally {
     await coordinator.close();
-    fleetLedger.close();
   }
 });

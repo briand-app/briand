@@ -12,28 +12,21 @@ const source: AppDataSource = {
   format: 'json',
   parameters: { symbol: { module: 'https://example.com/watchlist', path: 'item', field: 'symbol', sample: 'EXAMPLE' } },
 };
-test('public source capabilities pin exact sources, escape lookup values, cache reads and reject forgery and SSRF', async () => {
+test('public data sources escape lookup values, cache reads, and reject unexpected params and SSRF', async () => {
   const seen: string[] = [];
   const service = new AppDataSources({
-    secret: 'test-app-source-secret-at-least-32-bytes',
     dnsLookup: async host => [{ address: host === 'private.example' ? '127.0.0.1' : '93.184.216.34', family: 4 }],
     transport: async url => {
       seen.push(url.href);
       return { body: '{"value":12,"currency":"EUR"}', contentType: 'application/json' };
     },
   });
-  const token = service.issue('app-example', [source]);
-  const result = await service.readCapability(token, source.id, { symbol: 'A/B' });
+  const result = await service.read(source, { symbol: 'A/B' });
   assert.deepEqual(result.data, { value: 12, currency: 'EUR' });
   assert.equal(seen[0], 'https://api.example.com/quotes/A%2FB');
-  await service.readCapability(token, source.id, { symbol: 'A/B' });
+  await service.read(source, { symbol: 'A/B' });
   assert.equal(seen.length, 1);
-  await assert.rejects(service.readCapability(token + 'changed', source.id, { symbol: 'EXAMPLE' }), /Invalid/);
-  await assert.rejects(service.readCapability(token, 'other-source', {}), /not authorized/);
-  await assert.rejects(
-    service.readCapability(token, source.id, { symbol: 'EXAMPLE', url: 'https://evil.example' }),
-    /Unexpected/,
-  );
+  await assert.rejects(service.read(source, { symbol: 'EXAMPLE', url: 'https://evil.example' }), /Unexpected/);
   await assert.rejects(service.probe('https://private.example/metadata', 'json'), /Private and local/);
   assert.throws(
     () => expandAppSource({ ...source, url: 'https://api.example.com/?apikey=secret' }, {}),
@@ -66,7 +59,6 @@ test('AppDataSources queues concurrent bursts instead of rejecting with 503 and 
   let peakInFlight = 0;
   const gates: Array<() => void> = [];
   const service = new AppDataSources({
-    secret: 'test-queue-secret-minimum-32-bytes-ok',
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
     transport: async url => {
       inFlight++;
@@ -83,11 +75,10 @@ test('AppDataSources queues concurrent bursts instead of rejecting with 503 and 
     format: 'json',
     parameters: { q: { module: 'https://example.com/places', path: 'place', field: 'name', sample: 'Stop' } },
   };
-  const token = service.issue('app-queue-test', [searchSource]);
 
   const abortController = new AbortController();
   const requests = Array.from({ length: 16 }, (_, i) =>
-    service.readCapability(token, 'search', { q: `stop-${i}` }, i === 12 ? abortController.signal : undefined),
+    service.read(searchSource, { q: `stop-${i}` }, i === 12 ? abortController.signal : undefined),
   );
   // Wait for first 8 slots to enter transport while 8 wait in FIFO queue.
   await new Promise(resolve => setTimeout(resolve, 10));
@@ -113,7 +104,6 @@ test('AppDataSources queues concurrent bursts instead of rejecting with 503 and 
 
 test('probe reports corsDirect', async () => {
   const service = new AppDataSources({
-    secret: 'test-cors-probe-secret-minimum-32-bytes!',
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
     transport: async url => ({
       body: '{"ok":true}',

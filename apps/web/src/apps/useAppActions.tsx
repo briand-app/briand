@@ -1,16 +1,35 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
+import { isPlatformModule } from '@briand/shared/module-directory';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { browserBackground } from '../background-client';
+import type { AppDraft } from '../chat/types';
 import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { browserData } from '../enbox';
 import { describeVerification } from '../job-progress';
 import { Modal } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
-import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
 import AppLiveFrame from './AppLiveFrame';
-import ShareAppDialog, { useShareAppDialog } from './ShareAppDialog';
+
+const AppCreator = lazy(() => import('./AppCreator'));
+
+export function draftFromApp(app: PersonalApp): AppDraft {
+  const allModules = app.manifest.bindings.map(binding => binding.module);
+  const userModules = allModules.filter(uri => !isPlatformModule(uri));
+  const modules = userModules.length ? userModules : allModules;
+  const moduleSet = new Set(modules);
+  const writeModules = app.manifest.bindings
+    .filter(binding => moduleSet.has(binding.module) && binding.permissions.includes('write'))
+    .map(binding => binding.module);
+  return {
+    appId: app.appId,
+    appName: app.name,
+    modules,
+    writeModules,
+    dataSources: app.manifest.dataSources.map(({ id, label, url }) => ({ id, label, url })),
+  };
+}
 
 export function assertOwnerDid(ownerDid: string | undefined): asserts ownerDid is string {
   if (!ownerDid || browserData.getSnapshot().did !== ownerDid) {
@@ -26,40 +45,6 @@ export async function ensureAppsAccess(
   assertOwnerDid(ownerDid);
   await withApprovalReason({ purpose }, () => browserBackground.ensureReady([getActiveBriandProtocolUri()], access));
   assertOwnerDid(ownerDid);
-}
-
-export async function publishPersonalApp({
-  ownerDid,
-  appId,
-  versionId,
-  appName,
-  expectedPublishedVersion,
-  context,
-  requestId,
-}: {
-  ownerDid: string | undefined;
-  appId: string;
-  versionId: string;
-  appName: string;
-  expectedPublishedVersion?: string | null;
-  context?: AppJobContext;
-  requestId?: string;
-}): Promise<BackgroundJob> {
-  await ensureAppsAccess(ownerDid, 'write', `Publish “${appName}” as a live personal app.`);
-  return browserBackground.submit(
-    'apps.publish',
-    {
-      appId,
-      versionId,
-      ...(expectedPublishedVersion !== undefined ? { expectedPublishedVersion } : {}),
-      ...(context ? { context } : {}),
-    },
-    requestId,
-  );
-}
-
-export function isVerificationBlocked(verification?: AppVerificationSummary): boolean {
-  return verification?.status === 'failed' || verification?.status === 'unavailable';
 }
 
 export function AppVerificationNote({ verification }: { verification?: AppVerificationSummary }) {
@@ -83,39 +68,14 @@ export interface AppPreviewModalTarget {
   appId: string;
   versionId?: string;
   appName: string;
-  publishedUrl?: string;
-  versionIsPublished: boolean;
 }
 
-export function useAppActions({
-  ownerDid,
-  apps,
-  appsConfirmed,
-  onError,
-}: {
-  ownerDid: string | undefined;
-  apps: readonly PersonalApp[];
-  appsConfirmed: boolean;
-  onError?: (message: string) => void;
-}) {
-  const { sharingApp, openShare: openShareRaw, closeShare } = useShareAppDialog(ownerDid, apps, appsConfirmed);
+export function useAppActions({ ownerDid }: { ownerDid: string | undefined }) {
   const [editing, setEditing] = useState<AppEditSession | undefined>(undefined);
-  const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
 
   useEffect(() => {
     setEditing(undefined);
   }, [ownerDid]);
-
-  const openShare = useCallback(
-    async (appId: string) => {
-      if (!ownerDid) return undefined;
-      const { app, error } = await openShareRaw(appId);
-      if (error) onErrorRef.current?.(error);
-      return app;
-    },
-    [ownerDid, openShareRaw],
-  );
 
   const openCreate = useCallback((draft: AppDraft, options?: { context?: AppJobContext; intentKey?: string }) => {
     setEditing({ draft, context: options?.context, intentKey: options?.intentKey });
@@ -129,31 +89,14 @@ export function useAppActions({
 
   const closeAll = useCallback(() => {
     setEditing(undefined);
-    closeShare();
-  }, [closeShare]);
-
-  const publish = useCallback(
-    (params: {
-      appId: string;
-      versionId: string;
-      appName: string;
-      expectedPublishedVersion?: string | null;
-      context?: AppJobContext;
-      requestId?: string;
-    }) => publishPersonalApp({ ownerDid, ...params }),
-    [ownerDid],
-  );
+  }, []);
 
   return {
-    sharingApp,
-    openShare,
-    closeShare,
     editing,
     openCreate,
     openEdit,
     closeEdit,
     closeAll,
-    publish,
   };
 }
 
@@ -172,7 +115,7 @@ export function AppActionModals({
   onCreated,
 }: {
   ownerDid?: string;
-  actions: Pick<AppActionsController, 'sharingApp' | 'closeShare' | 'editing' | 'closeEdit'>;
+  actions: Pick<AppActionsController, 'editing' | 'closeEdit'>;
   preview?: AppPreviewModalTarget;
   previewCloseLabel?: string;
   previewCloseDisabled?: boolean;
@@ -199,8 +142,6 @@ export function AppActionModals({
               appId={preview.appId}
               versionId={preview.versionId}
               appName={preview.appName}
-              publishedUrl={preview.publishedUrl}
-              versionIsPublished={preview.versionIsPublished}
               layout="modal"
             />
           ) : (
@@ -213,18 +154,17 @@ export function AppActionModals({
           {previewFooter}
         </Modal>
       )}
-      {ownerDid && actions.sharingApp?.publishedUrl && (
-        <ShareAppDialog ownerDid={ownerDid} app={actions.sharingApp} onClose={actions.closeShare} />
-      )}
       {ownerDid && actions.editing && (
-        <AppCreator
-          owner={ownerDid}
-          draft={actions.editing.draft}
-          context={actions.editing.context}
-          intentKey={actions.editing.intentKey}
-          onClose={actions.closeEdit}
-          onCreated={onCreated}
-        />
+        <Suspense fallback={null}>
+          <AppCreator
+            owner={ownerDid}
+            draft={actions.editing.draft}
+            context={actions.editing.context}
+            intentKey={actions.editing.intentKey}
+            onClose={actions.closeEdit}
+            onCreated={onCreated}
+          />
+        </Suspense>
       )}
     </>
   );

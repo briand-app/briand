@@ -2,19 +2,23 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
-import { findModule } from '@briand/shared/module-directory';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
+import { findModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { BackgroundDwnStore } from '../background-dwn-store.js';
 import { BackgroundJobRunner, JobWaitError } from '../background-job-runner.js';
 import { BackgroundJobLedger } from '../background-jobs.js';
-import { BackgroundWorkspace } from '../background-workspace.js';
-import type { CloudCoordinator } from '../cloud-coordinator.js';
+import { BackgroundWorkspace, type WorkspaceCoordinator } from '../background-workspace.js';
+import { ConfidentialWorkerCoordinator } from '../confidential-worker-coordinator.js';
 import type { InferenceProvider, InferenceRequest, InferenceResult } from '../inference.js';
-import { WorkerMachineRuntime } from '../worker-machine-runtime.js';
+import {
+  DelegatedDwnSessionPool,
+  resolveCatalogBundleFromEnbox,
+  type SealedDelegatedSessionPayload,
+} from '../mcp/stores/index.js';
+import { MemoryMcpError } from '../mcp/server/types.js';
 import { createBackgroundDwnHarness } from './background-dwn-harness.js';
 
 export type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness>>;
@@ -199,6 +203,20 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
   }
 
   const dwnMode = options.dwnMode ?? 'store';
+  let sessionPool: DelegatedDwnSessionPool | undefined;
+  let sealedSession:
+    | { grantGeneration: number; allowedProtocols: string[]; session: SealedDelegatedSessionPayload }
+    | undefined;
+
+  if (dwnMode === 'worker-runtime') {
+    sessionPool = new DelegatedDwnSessionPool({
+      didResolver: f.harness.agent.did,
+      rpcClient: f.rpc,
+      backgroundWrites: true,
+      tempRootDir: join(f.dir, `${prefix}-pool`),
+    });
+  }
+
   const dwn =
     dwnMode === 'store'
       ? new BackgroundDwnStore({
@@ -215,17 +233,36 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
             );
           },
         })
-      : undefined;
-
-  const runtime =
-    dwnMode === 'worker-runtime'
-      ? new WorkerMachineRuntime({
+      : new BackgroundDwnStore({
           ownerDid: owner,
-          machineId: `${prefix}-machine`,
-          dataDir: join(f.dir, `${prefix}-worker`),
-          dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-        })
-      : undefined;
+          path: join(f.dir, `${prefix}-worker-outbox.sqlite`),
+          acquire: async (_op, verify = false) => {
+            if (!sealedSession || !sessionPool) {
+              throw new MemoryMcpError('Delegated DWN session missing.', 401, 'NO_DELEGATED_SESSION');
+            }
+            const handle = await sessionPool.acquireHandle(
+              {
+                ownerDid: owner,
+                contextId: BACKGROUND_CONTEXT_ID,
+                grantGeneration: sealedSession.grantGeneration,
+                allowedProtocols: sealedSession.allowedProtocols,
+                session: sealedSession.session,
+                backgroundWrites: true,
+              },
+              { verify, retain: true },
+            );
+            return {
+              enbox: handle.enbox,
+              allowedModules: sealedSession.allowedProtocols,
+              release: () => sessionPool!.releaseHandle(handle),
+            };
+          },
+          resolveBundle: async (module, enbox) => {
+            const internal = internalWorkspaceBundle(module);
+            if (internal) return internal;
+            return resolveCatalogBundleFromEnbox(enbox, module, true);
+          },
+        });
 
   let sealGeneration = 0;
   const sealSession = async (
@@ -233,35 +270,27 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
     permissions: string[] = ['read', 'write'],
     sealOpts?: { includeModuleRequests?: boolean },
   ) => {
-    if (!runtime) throw new Error('sealSession requires dwnMode: "worker-runtime"');
+    if (!sessionPool) throw new Error('sealSession requires dwnMode: "worker-runtime"');
     sealGeneration += 1;
     const includeModuleRequests = sealOpts?.includeModuleRequests ?? extraBundles.length > 0;
-    const sessionPayload = includeModuleRequests
+    const sessionPayload: SealedDelegatedSessionPayload = includeModuleRequests
       ? {
           ...f.sessionPayload,
           moduleRequests: [
             { module: BriandProtocol.definition, permissions: ['read', 'write', 'delete'] },
             ...extraBundles.map(b => ({ module: b.definition, permissions })),
-          ],
+          ] as SealedDelegatedSessionPayload['moduleRequests'],
         }
-      : f.sessionPayload;
-    const envelope = await sealDelegatedSessionForMachine({
-      ownerDid: owner,
-      contextId: BACKGROUND_CONTEXT_ID,
+      : (f.sessionPayload as SealedDelegatedSessionPayload);
+    await sessionPool.evictForConnector(owner, BACKGROUND_CONTEXT_ID);
+    sealedSession = {
       grantGeneration: sealGeneration,
-      machineId: runtime.machineId,
-      machinePublicKeyJwk: (await runtime.getPublicKeys()).enclavePublicKeyJwk,
-      sessionPayload,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: sealGeneration,
-      allowedProtocols: f.allowedModules,
-      envelope,
-    });
+      allowedProtocols: [...f.allowedModules],
+      session: sessionPayload,
+    };
   };
 
-  if (runtime && options.autoSeal !== false) {
+  if (dwnMode === 'worker-runtime' && options.autoSeal !== false) {
     await sealSession();
   }
 
@@ -278,20 +307,49 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
   let runner = new BackgroundJobRunner(ledger, runnerOptions);
 
   const defaultExecute = (op: BackgroundDataOperation, execOptions?: ExecuteOptions) =>
-    runtime
-      ? runtime.executeBackgroundData(op, execOptions?.expiresAt?.() ?? Date.now() + 60_000)
-      : dwn!.execute(op, execOptions?.assertActive);
+    dwn.execute(op, execOptions?.assertActive);
 
-  const buildCoordinator = (activeLedger: BackgroundJobLedger, activeRunner: BackgroundJobRunner): CloudCoordinator =>
-    ({
+  const buildCoordinator = (
+    activeLedger: BackgroundJobLedger,
+    activeRunner: BackgroundJobRunner,
+  ): WorkspaceCoordinator => {
+    const base = new ConfidentialWorkerCoordinator({
+      ownerDid: owner,
+      executeDwn: (op, assertActive) => defaultExecute(op, { assertActive }),
+      ...(options.now ? { now: options.now } : {}),
+      pollMs: runnerOptions.pollMs,
+    });
+    // Reuse the persistent test ledger/runner (for reopenLedger tests) with ConfidentialWorkerCoordinator's purge/session semantics.
+    void base.close();
+    return {
       jobs: activeLedger,
       jobRunner: activeRunner,
       executeBackgroundData: async (reqOwner: string, op: BackgroundDataOperation, execOptions?: ExecuteOptions) =>
-        options.executeBackgroundData
+        (options.executeBackgroundData
           ? options.executeBackgroundData(reqOwner, op, execOptions, defaultExecute)
-          : defaultExecute(op, execOptions),
+          : defaultExecute(op, execOptions)) as Promise<BackgroundDataResult>,
+      appArtifact: async () => {
+        throw new Error('appArtifact not configured in test coordinator.');
+      },
+      purgeOwner: async (ownerDid, input) => {
+        const cleanRecordIds = [...new Set((input?.recordIds ?? []).filter(Boolean))];
+        const cleanConvIds = [...new Set((input?.conversationIds ?? []).filter(Boolean))];
+        if (cleanRecordIds.length > 0 || cleanConvIds.length > 0) {
+          const jobIds = activeLedger.forgetSources(ownerDid, [...cleanRecordIds, ...cleanConvIds]);
+          for (const id of jobIds) activeRunner.cancel(ownerDid, id);
+          dwn.forget(cleanRecordIds, jobIds);
+          return { ok: true as const, forgottenCount: jobIds.length, forgottenJobIds: jobIds };
+        }
+        const allJobIds = activeLedger.list(ownerDid, { limit: 10_000 }).map(job => job.id);
+        const forgottenJobIds = allJobIds.length ? activeLedger.forgetSources(ownerDid, allJobIds) : [];
+        for (const id of allJobIds) activeRunner.cancel(ownerDid, id);
+        const combinedIds = [...new Set([...allJobIds, ...forgottenJobIds])];
+        dwn.forget([], combinedIds);
+        return { ok: true as const, forgottenCount: combinedIds.length, forgottenJobIds: combinedIds };
+      },
       ...options.coordinatorOverrides,
-    }) as unknown as CloudCoordinator;
+    } as WorkspaceCoordinator;
+  };
 
   let coordinator = buildCoordinator(ledger, runner);
   const workspaceOptions: WorkspaceOptions | undefined =
@@ -304,7 +362,6 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
     f,
     owner,
     dwn,
-    runtime,
     sealSession,
     ledgerPath,
     secret,
@@ -371,8 +428,8 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
     cleanup: async () => {
       await runner.close();
       ledger.close();
-      if (runtime) await runtime.close();
-      if (dwn) dwn.close();
+      if (sessionPool) await sessionPool.close();
+      dwn.close();
       await f.close();
     },
   };

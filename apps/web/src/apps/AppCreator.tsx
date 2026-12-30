@@ -2,11 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import { isPlatformModule, matchesModuleSearch } from '@briand/shared/module-directory';
-import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
+import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { AlertCircle, LoaderCircle, Search, Sparkles, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
-import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
 import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { browserData, browserProtocols } from '../enbox';
 import { formatHost } from '../format';
@@ -24,24 +23,6 @@ type ModuleChoice = {
   authorized?: boolean;
   installed?: boolean;
 };
-
-export function draftFromApp(app: PersonalApp): AppDraft {
-  const allModules = app.manifest.bindings.map(binding => binding.module);
-  const userModules = allModules.filter(uri => !isPlatformModule(uri));
-  const modules = userModules.length ? userModules : allModules;
-  const moduleSet = new Set(modules);
-  const writeModules = app.manifest.bindings
-    .filter(binding => moduleSet.has(binding.module) && binding.permissions.includes('write'))
-    .map(binding => binding.module);
-  return {
-    appId: app.appId,
-    appName: app.name,
-    publishedUrl: app.publishedUrl,
-    modules,
-    writeModules,
-    dataSources: app.manifest.dataSources.map(({ id, label, url }) => ({ id, label, url })),
-  };
-}
 
 function missingParentsFor(option: ModuleChoice, selectedUris: ReadonlySet<string>): string[] {
   if (!option.parentOptions?.length || option.parentOptions.some(group => group.length === 0)) return [];
@@ -85,7 +66,6 @@ export default function AppCreator({
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [request, setRequest] = useState(() => (draft.initialRequest ?? '').slice(0, MAX_APP_REQUEST_LENGTH));
   const [interactive, setInteractive] = useState<boolean | 'auto'>(isEditing ? 'auto' : true);
-  const [publish, setPublish] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const submitting = useRef(false);
@@ -233,7 +213,6 @@ export default function AppCreator({
       const input = {
         modules,
         request: request.trim().slice(0, MAX_APP_REQUEST_LENGTH),
-        publish,
         interactive,
         ...(writeModules !== undefined ? { writeModules } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
@@ -260,16 +239,13 @@ export default function AppCreator({
     }
   }
 
-  const publishedHost = draft.publishedUrl ? formatHost(draft.publishedUrl) : undefined;
   const dialogTitle = isEditing
     ? draft.appName
       ? `Request changes to ${draft.appName}`
       : 'Request changes'
     : 'Create a personal app';
   const dialogSubtitle = isEditing
-    ? publishedHost
-      ? `Creates a private preview first — ${publishedHost} stays unchanged until you publish.`
-      : 'Describe your changes and choose what the app can see or edit.'
+    ? 'Describe your changes and choose what the app can see or edit.'
     : 'Describe what you want and pick the collections this app may read or edit.';
 
   return (
@@ -445,8 +421,8 @@ export default function AppCreator({
             )}
           </fieldset>
 
-          <div className="app-creator-options">
-            {!isEditing && (
+          {!isEditing && (
+            <div className="app-creator-options">
               <label className="app-toggle-row">
                 <input
                   type="checkbox"
@@ -456,28 +432,11 @@ export default function AppCreator({
                 />
                 <span>Ask a few quick questions before building</span>
               </label>
-            )}
-            <label className="app-toggle-row">
-              <input
-                type="checkbox"
-                checked={publish}
-                disabled={busy}
-                onChange={event => setPublish(event.target.checked)}
-              />
-              <span>
-                {publishedHost
-                  ? 'Update live app automatically when the build passes'
-                  : 'Publish automatically when the build passes'}
-              </span>
-            </label>
-          </div>
+            </div>
+          )}
         </div>
 
         <div className="app-creator-footer-wrap">
-          <SharedCollectionWarning
-            moduleUris={selected}
-            labels={Object.fromEntries(options.map(option => [option.protocol, option.label]))}
-          />
           {needsParent && (
             <div className="app-parent-hint" role="status">
               <AlertCircle size={16} aria-hidden="true" className="app-parent-hint-icon" />

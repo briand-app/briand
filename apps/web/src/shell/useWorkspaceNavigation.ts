@@ -69,51 +69,21 @@ function keepViewLocators(prev: UrlLocators, view: WorkspaceView): UrlLocators {
 }
 
 function syncActiveAppPane(pane: ActiveAppPane, jobs: readonly BackgroundJob[]): ActiveAppPane | undefined {
-  const latestOf = (
-    kind: 'apps.build' | 'apps.publish',
-    match: (res: Record<string, unknown>, job: BackgroundJob) => boolean,
-  ) =>
-    jobs
-      .filter(j => j.kind === kind && j.status === 'succeeded' && isRecord(j.result) && match(j.result, j))
-      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
-
-  const latestBuild = latestOf('apps.build', (res, job) => {
-    const app = isRecord(res.app) ? res.app : undefined;
-    return (
-      app?.appId === pane.appId &&
-      typeof res.versionId === 'string' &&
-      Boolean(pane.openedAt && (job.updatedAt || job.createdAt) > pane.openedAt)
-    );
-  });
-  const latestPublish = latestOf('apps.publish', res => {
-    const app = isRecord(res.app) ? res.app : undefined;
-    const pub = isRecord(res.publication) ? res.publication : undefined;
-    const url = typeof app?.publishedUrl === 'string' ? app.publishedUrl : typeof pub?.url === 'string' ? pub.url : '';
-    return (app?.appId === pane.appId || pub?.appId === pane.appId) && url.startsWith('https://');
-  });
+  const latestBuild = jobs
+    .filter(j => {
+      if (j.kind !== 'apps.build' || j.status !== 'succeeded' || !isRecord(j.result)) return false;
+      const app = isRecord(j.result.app) ? j.result.app : undefined;
+      return (
+        app?.appId === pane.appId &&
+        typeof j.result.versionId === 'string' &&
+        Boolean(pane.openedAt && (j.updatedAt || j.createdAt) > pane.openedAt)
+      );
+    })
+    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
 
   const buildRes = latestBuild && isRecord(latestBuild.result) ? latestBuild.result : undefined;
-  const pubRes = latestPublish && isRecord(latestPublish.result) ? latestPublish.result : undefined;
-  const pubApp = pubRes && isRecord(pubRes.app) ? pubRes.app : undefined;
-  const pubInfo = pubRes && isRecord(pubRes.publication) ? pubRes.publication : undefined;
-
   const versionId = typeof buildRes?.versionId === 'string' ? buildRes.versionId : pane.versionId;
-  const publishedUrl =
-    (typeof pubApp?.publishedUrl === 'string' && pubApp.publishedUrl) ||
-    (typeof pubInfo?.url === 'string' && pubInfo.url) ||
-    pane.publishedUrl;
-  const publishedVersion =
-    (typeof pubApp?.publishedVersion === 'string' && pubApp.publishedVersion) ||
-    (typeof pubInfo?.versionId === 'string' && pubInfo.versionId) ||
-    pane.publishedVersion;
-
-  if (
-    versionId === pane.versionId &&
-    publishedUrl === pane.publishedUrl &&
-    publishedVersion === pane.publishedVersion
-  ) {
-    return undefined;
-  }
+  if (versionId === pane.versionId) return undefined;
   const editableApp =
     buildRes && isRecord(buildRes.app) && isRecord(buildRes.app.manifest)
       ? (buildRes.app as unknown as PersonalApp)
@@ -121,8 +91,6 @@ function syncActiveAppPane(pane: ActiveAppPane, jobs: readonly BackgroundJob[]):
   return {
     ...pane,
     versionId,
-    publishedUrl,
-    publishedVersion,
     editableApp,
     ...(latestBuild
       ? { buildJobId: latestBuild.id, openedAt: latestBuild.updatedAt || latestBuild.createdAt || pane.openedAt }

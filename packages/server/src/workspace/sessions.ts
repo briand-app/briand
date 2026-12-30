@@ -3,15 +3,14 @@ import {
   type BackgroundDataOperation,
   type BackgroundDataResult,
 } from '@briand/shared/background-data';
-import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
-import { JobExecutionError, JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
+import { EntitlementError } from '../http-error.js';
 import { BackgroundJobError } from '../jobs/index.js';
 import type { BackgroundWorkspace } from './service.js';
 import type { WorkspaceAccess } from './types.js';
@@ -125,40 +124,6 @@ export async function executeWorkspaceData(
   }
 }
 
-export async function registerWorkspaceSession(
-  host: BackgroundWorkspace,
-  owner: string,
-  input: { grantGeneration: number; allowedProtocols: string[]; envelope: SealedMachineDelegatedSessionEnvelope },
-  onReady?: (owner: string) => void,
-) {
-  if (
-    !Number.isSafeInteger(input.grantGeneration) ||
-    input.grantGeneration < 1 ||
-    input.envelope?.ownerDid !== owner ||
-    input.envelope?.contextId !== BACKGROUND_CONTEXT_ID ||
-    input.envelope?.grantGeneration !== input.grantGeneration ||
-    !Array.isArray(input.allowedProtocols) ||
-    input.allowedProtocols.some(uri => typeof uri !== 'string' || !/^https:\/\//.test(uri) || uri.length > 2048)
-  )
-    throw new JobExecutionError(
-      'INVALID_BACKGROUND_SESSION',
-      'Provide a sealed background session for this account.',
-      false,
-    );
-  await host.coordinator.storeMachineDelegatedSession({
-    ownerDid: owner,
-    contextId: BACKGROUND_CONTEXT_ID,
-    ...input,
-  });
-  const status = await host.data(owner, { operation: 'status' });
-  try {
-    onReady?.(owner);
-  } catch {
-    /* Best-effort schedule setup. */
-  }
-  return status;
-}
-
 export async function authorizeWorkspaceJob(
   host: BackgroundWorkspace,
   owner: string,
@@ -256,13 +221,4 @@ export async function disableWorkspace(host: BackgroundWorkspace, owner: string)
   host.coordinator.jobs.disableSchedules(owner);
   for (const job of host.coordinator.jobs.list(owner, { activeOnly: true, limit: 100 }))
     host.coordinator.jobRunner.cancel(owner, job.id);
-  await host.coordinator.evictMachineDelegatedSession(owner, BACKGROUND_CONTEXT_ID);
-  await host.coordinator.suspendMachine(owner).catch(error =>
-    console.warn(
-      JSON.stringify({
-        event: 'machine_suspend_failed',
-        reason: error instanceof Error ? error.message : 'unknown',
-      }),
-    ),
-  );
 }

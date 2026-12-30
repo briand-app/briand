@@ -3,7 +3,7 @@ import type { JsonData, PurgeTombstoneRecord, RecordType } from '@briand/shared/
 import { sha256Hex, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import { DwnPacers } from '@briand/shared/dwn-pacing';
 import type { ModuleAccess, ModuleAccessRequest, ProtocolBundle } from '@briand/shared/record-schema';
-import type { AnyTraceRecord, FeedbackRecord } from '@briand/shared/traces';
+import type { AnyTraceRecord } from '@briand/shared/traces';
 import type { Conversation, Memory, Message, Run } from '../api';
 import { withBrowserLock } from '../browser-lock';
 import { clearCachedWorkspaceUserKey, getActiveBriandProtocolUri } from '../confidential/vault';
@@ -30,7 +30,6 @@ import {
 import {
   exportDelegatedSessionPayloadForClient,
   mintDedicatedKeyLockerSessionForClient,
-  sealWorkspaceSessionForClient,
   syncRemoteGrantsForClient,
 } from './remote-grants';
 import {
@@ -266,9 +265,6 @@ export class BrowserDataClient {
       if (this.remoteGrantSyncInFlight === inFlight) this.remoteGrantSyncInFlight = undefined;
     }
   }
-  sealWorkspaceSession(machineId: string, machinePublicKeyJwk: JsonWebKey, grantGeneration: number) {
-    return sealWorkspaceSessionForClient(this, machineId, machinePublicKeyJwk, grantGeneration);
-  }
   exportDelegatedSessionPayload(expectedOwner?: string) {
     return exportDelegatedSessionPayloadForClient(this, expectedOwner);
   }
@@ -394,16 +390,6 @@ export class BrowserDataClient {
   }
   async allTraces(owner?: string): Promise<AnyTraceRecord[]> {
     return (await this.list('trace', owner)).sort(byTraceOrder) as unknown as AnyTraceRecord[];
-  }
-  async feedbacks(conversationId: string, owner?: string): Promise<(FeedbackRecord & { id: string })[]> {
-    return (await this.list('feedback', owner))
-      .filter(item => item.conversationId === conversationId)
-      .map(item => item as unknown as FeedbackRecord & { id: string })
-      .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
-  }
-  async saveFeedback(data: FeedbackRecord, owner?: string): Promise<FeedbackRecord & { id: string }> {
-    const expected = owner ?? (await this.localAccess()).connectedDid;
-    return this.createDurable<FeedbackRecord & { id: string }>('feedback', data as unknown as JsonData, expected);
   }
   listBriandPath<T extends Record<string, unknown> = Record<string, unknown>>(
     path: 'review' | 'receipt' | 'app' | 'appVersion' | 'policy' | 'trace' | 'feedback',

@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import {
@@ -20,20 +16,25 @@ import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { BackgroundJobLedger } from './background-jobs.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { MemoryDreamService } from './dream/index.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
+import { TinfoilEhbpTransport } from './inference.js';
 import { resultText } from './mcp/presentation.js';
 import { MemoryMcpError, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/server/index.js';
-import { PersistentMcpStagingStore } from './mcp/stores/index.js';
 import { DelegatedDwnSessionPool, type CachedDelegateHandle } from './mcp/stores/session-pool.js';
-import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
+import {
+  MemorySemanticIndex,
+  TinfoilEhbpEmbeddingProvider,
+  type MemoryEmbeddingProvider,
+} from './memory-embeddings.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createDefaultLocalConnectorEntry,
   createInMemoryMcpTestContext,
   createMockSafety,
   createStubBackgroundWorkspace,
-} from './test-support/mcp-http-harness.js';
+  InMemoryMcpStore,
+} from './test-support/in-memory-mcp-store.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 
 const BELONGINGS_URI = PROTOCOL_CATALOG.find(item => item.id === 'belongings')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(item => item.id === 'tasks')!.definition.module;
@@ -510,69 +511,8 @@ test('Batch memory_propose: canonical digest conflicts, 240-char 20-item & per-i
   }
 });
 
-test('PersistentMcpStagingStore SQLite restart & TTLs, DelegatedDwnSessionPool verify coalescing, concurrent batch reservation, and app job headlines/cancel scope', async () => {
-  // 1. SQLite persistence across restart + dropped legacy tables
-  const dir = await mkdtemp(join(tmpdir(), 'mcp-staging-sqlite-'));
-  const dbPath = join(dir, 'staging.sqlite');
-  const ownerDid = 'did:jwk:staging-owner-1';
-  const actorSpiffeId = 'spiffe://enbox.id/owner/abc/connector/claude-code';
-  try {
-    const db1 = new DatabaseSync(dbPath);
-    const staging1 = new PersistentMcpStagingStore(db1);
-    const first = staging1.checkIdempotencyKey({
-      ownerDid,
-      actorSpiffeId,
-      grantGeneration: 1,
-      operation: 'memory_propose_batch',
-      idempotencyKey: 'idem-batch-1',
-      payloadDigest: 'digest-aaa',
-      result: { status: 'batch-staged', stagedCount: 2 },
-    });
-    assert.equal(first.conflict, false);
-    assert.equal(first.existingResult, undefined);
-    const handle = staging1.putSearchHandle({
-      ownerDid,
-      connectorEntryId: 'conn-1',
-      target: { protocol: 'https://enbox.id/modules/notes/v1', path: 'note', recordId: 'note-1' },
-    });
-    assert.match(handle, /^rec-h:[a-f0-9]{32}$/);
-    db1.close();
-
-    const db2 = new DatabaseSync(dbPath);
-    const staging2 = new PersistentMcpStagingStore(db2);
-    const afterRestart = staging2.checkIdempotencyKey({
-      ownerDid,
-      actorSpiffeId,
-      grantGeneration: 1,
-      operation: 'memory_propose_batch',
-      idempotencyKey: 'idem-batch-1',
-      payloadDigest: 'digest-aaa',
-    });
-    assert.equal(afterRestart.conflict, false);
-    assert.deepEqual(afterRestart.existingResult, { status: 'batch-staged', stagedCount: 2 });
-    assert.equal(
-      staging2.checkIdempotencyKey({
-        ownerDid,
-        actorSpiffeId,
-        grantGeneration: 1,
-        operation: 'memory_propose_batch',
-        idempotencyKey: 'idem-batch-1',
-        payloadDigest: 'digest-bbb',
-      }).conflict,
-      true,
-    );
-    assert.equal(staging2.getSearchHandle({ ownerDid, connectorEntryId: 'conn-1', handle })?.recordId, 'note-1');
-    const tables = (
-      db2.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>
-    ).map(r => r.name);
-    assert.equal(tables.includes('mcp_memory_proposals'), false);
-    assert.equal(tables.includes('mcp_input_continuations'), false);
-    db2.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-
-  // 2. DelegatedDwnSessionPool verify coalescing evicts revoked handle
+test('DelegatedDwnSessionPool verify coalescing, concurrent batch reservation, and app job headlines/cancel scope', async () => {
+  // 1. DelegatedDwnSessionPool verify coalescing evicts revoked handle
   const p2Owner = 'did:dht:mcp-p2-owner';
   const entry = await createDefaultLocalConnectorEntry({ ownerDid: p2Owner, clientId: 'p2-cli' });
   const pool = new DelegatedDwnSessionPool({ production: false });
@@ -722,21 +662,23 @@ test('PersistentMcpStagingStore SQLite restart & TTLs, DelegatedDwnSessionPool v
     await dwnHarness.close();
   }
 
-  // 3. Concurrent in-flight batch reservation, TTL expiration (8d vs 31d), and app job headlines/cancel scope
-  let nowMs = Date.parse('2026-06-01T00:00:00.000Z');
-  const db = new DatabaseSync(':memory:');
-  const staging = new PersistentMcpStagingStore(db, () => nowMs);
+  // 3. Concurrent in-flight batch reservation and app job headlines/cancel scope
   const bg = createStubBackgroundWorkspace();
   let releaseSafety!: () => void;
   const safetyGate = new Promise<void>(r => void (releaseSafety = r));
+  const sharedStore = new InMemoryMcpStore();
   const makeMcp = (gated: boolean) => {
-    const store = new InMemoryMcpStore();
-    store.checkIdempotencyBatch = i => staging.checkIdempotencyKey({ ownerDid: p2Owner, ...i });
     const safety = createMockSafety(async () => {
       if (gated) await safetyGate;
       return false;
     });
-    return new MemoryMcpServer({ ownerDid: p2Owner, connectorEntry: entry, background: bg.workspace, store, safety });
+    return new MemoryMcpServer({
+      ownerDid: p2Owner,
+      connectorEntry: entry,
+      background: bg.workspace,
+      store: sharedStore,
+      safety,
+    });
   };
   try {
     const [s1, mcp] = [makeMcp(true), makeMcp(false)];
@@ -747,32 +689,7 @@ test('PersistentMcpStagingStore SQLite restart & TTLs, DelegatedDwnSessionPool v
     releaseSafety();
     assert.equal(((await p1) as { stagedCount: number }).stagedCount, 1);
 
-    const kBase = {
-      ownerDid: p2Owner,
-      actorSpiffeId: entry.spiffeId,
-      grantGeneration: entry.grantGeneration,
-      operation: 'memory_propose_batch',
-    };
-    const checkKey = (idempotencyKey: string, payloadDigest: string, extra = {}) =>
-      staging.checkIdempotencyKey({ ...kBase, idempotencyKey, payloadDigest, ...extra });
-    checkKey('xk', 'other', { reserve: true });
-    await assert.rejects(() => prop(mcp, 'xk', 'Conflict'), errIs('IDEMPOTENCY_CONFLICT', 409));
-    assert.equal(bg.ledger.list(p2Owner).length, 1);
-
-    const hBase = { ownerDid: p2Owner, connectorEntryId: 'c1' };
-    const oldH = staging.putSearchHandle({ ...hBase, target: { protocol: TASKS_URI, recordId: 'old', path: 'task' } });
-    nowMs += 8 * 86_400_000;
-    assert.ok(!checkKey('xk', 'new').conflict && staging.getSearchHandle({ ...hBase, handle: oldH }));
-    nowMs += 23 * 86_400_000;
-    const freshH = staging.putSearchHandle({
-      ...hBase,
-      target: { protocol: TASKS_URI, recordId: 'new', path: 'task' },
-    });
-    assert.ok(
-      !staging.getSearchHandle({ ...hBase, handle: oldH }) && staging.getSearchHandle({ ...hBase, handle: freshH }),
-    );
-
-    // App job headlines & cancel scope enforcement
+    // App job headline & cancel scope enforcement
     const gen = entry.grantGeneration;
     const origin = { channel: 'mcp' as const, actorId: entry.spiffeId, grantGeneration: gen, lineageGeneration: gen };
     const buildJob = bg.ledger.enqueue({
@@ -783,15 +700,6 @@ test('PersistentMcpStagingStore SQLite restart & TTLs, DelegatedDwnSessionPool v
       origin,
       idempotencyKey: 'kb',
     });
-    const pubJob = bg.ledger.enqueue({
-      ownerDid: p2Owner,
-      kind: 'apps.publish',
-      title: 'p',
-      input: { appId: 'a1', versionId: 'v1' },
-      origin,
-      idempotencyKey: 'kp',
-      parentId: buildJob.id,
-    });
     const appRes = {
       app: { appId: 'a1', name: 'Budget Tracker', status: 'preview', currentVersion: 'v1' },
       versionId: 'v1',
@@ -799,26 +707,18 @@ test('PersistentMcpStagingStore SQLite restart & TTLs, DelegatedDwnSessionPool v
     const origGet = bg.ledger.get.bind(bg.ledger);
     bg.ledger.get = (o, id) => {
       const j = origGet(o, id);
-      if (j.id === buildJob.id) {
-        return {
-          ...j,
-          result: { ...appRes, publicationRequested: true, publicationJobId: pubJob.id },
-          publicationJob: { ...origGet(o, pubJob.id), result: appRes },
-        };
-      }
-      return j.id === pubJob.id ? { ...j, result: appRes } : j;
+      return j.id === buildJob.id ? { ...j, result: appRes } : j;
     };
-    const both = { grantedScopes: ['apps:manage', 'apps:publish'] };
+    const manageOnly = { grantedScopes: ['apps:manage'] };
     const hl = (jobId: string) =>
-      mcp.callTool('job_status', { jobId }, both).then(r => (r as { headline?: string }).headline);
-    assert.deepEqual([await hl(buildJob.id), await hl(pubJob.id)], ['Build Budget Tracker', 'Publish Budget Tracker']);
+      mcp.callTool('job_status', { jobId }, manageOnly).then(r => (r as { headline?: string }).headline);
+    assert.equal(await hl(buildJob.id), 'Build Budget Tracker');
     await assert.rejects(
-      () => mcp.callTool('job_respond', { jobId: buildJob.id, action: 'cancel' }, { grantedScopes: ['apps:manage'] }),
+      () => mcp.callTool('job_respond', { jobId: buildJob.id, action: 'cancel' }, { grantedScopes: ['module:read'] }),
       errIs('INSUFFICIENT_SCOPE', 403),
     );
   } finally {
     bg.close();
-    db.close();
   }
 });
 
@@ -1172,23 +1072,38 @@ test('Temporal validity, stemming recall, coreContext brief, RRF conflict preser
   shouldFail = true;
   assert.deepEqual(await index.rankMemories({ ownerDid: 'did:dht:alice', query: 'airport', memories: semMems }), []);
 
-  const openRouter = new OpenRouterEmbeddingProvider({
-    apiKey: 'sk-test',
-    fetch: async (_url, init) => {
-      assert.equal(new Headers(init?.headers).get('x-enbox-usage-purpose'), 'memory');
-      return new Response(
-        JSON.stringify({
+  const mockEhbp = await LocalEhbpMockServer.start({
+    expectedProxyToken: 'worker-embed-test-token',
+    behavior: {
+      handle: async () => ({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
           data: [
             { index: 1, embedding: [0, 1] },
             { index: 0, embedding: [1, 0] },
           ],
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
+      }),
     },
   });
-  assert.deepEqual(await openRouter.embed(['a', 'b']), [
-    [1, 0],
-    [0, 1],
-  ]);
+  try {
+    const transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: mockEhbp.proxyURL,
+        workerProxyToken: 'worker-embed-test-token',
+        mode: 'router-ehbp',
+        allowLoopbackProxyForTests: true,
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        mockEhbp.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const ehbpEmbed = new TinfoilEhbpEmbeddingProvider({ transport });
+    assert.deepEqual(await ehbpEmbed.embed(['a', 'b']), [
+      [1, 0],
+      [0, 1],
+    ]);
+  } finally {
+    await mockEhbp.stop();
+  }
 });

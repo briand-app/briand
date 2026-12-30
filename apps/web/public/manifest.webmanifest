@@ -1,11 +1,14 @@
 {
   "id": "/",
-  "name": "Briand",
-  "short_name": "Briand",
-  "description": "Your AI sidekick. Memories and data live in your own Enbox Node.",
+  "name": "Private Briand",
+  "short_name": "Private Briand",
+  "description": "Confidential AI workspace on Enbox and verified Intel TDX enclaves.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "launch_handler": {
+    "client_mode": "focus-existing"
+  },
   "background_color": "#fdfbf6",
   "theme_color": "#fdfbf6",
   "categories": ["productivity", "utilities"],
@@ -105,30 +108,5 @@
         "image/webp": [".webp"]
       }
     }
-  ],
-  "share_target": {
-    "action": "/share-target",
-    "method": "POST",
-    "enctype": "multipart/form-data",
-    "params": {
-      "title": "title",
-      "text": "text",
-      "url": "url",
-      "files": [
-        {
-          "name": "files",
-          "accept": [
-            "image/*",
-            "application/pdf",
-            "text/plain",
-            "text/csv",
-            "text/markdown",
-            "application/json",
-            "video/mp4",
-            "video/webm"
-          ]
-        }
-      ]
-    }
-  }
+  ]
 }

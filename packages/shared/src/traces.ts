@@ -128,7 +128,7 @@ export interface AssistantTurnTrace {
   policy?: TracePolicyAudit;
   sources?: WebSource[];
   saves?: Record<string, unknown>;
-  queuedApps?: Array<{ jobId: string; kind?: 'apps.build' | 'apps.publish'; buildJobId?: string }>;
+  queuedApps?: Array<{ jobId: string; kind?: 'apps.build'; buildJobId?: string }>;
   error?: TraceErrorInfo;
   createdAt: string;
   updatedAt?: string;
@@ -197,24 +197,6 @@ export interface AppBuildTrace {
   planningAttempts: AppPlanningAttemptTrace[];
   codeAttempts: AppCodeAttemptTrace[];
   question?: string;
-  error?: TraceErrorInfo;
-  createdAt: string;
-  updatedAt?: string;
-}
-
-export interface AppPublishTrace {
-  schemaVersion: 1;
-  traceId: string;
-  kind: 'apps.publish';
-  conversationId?: string;
-  messageId?: string;
-  parentJobId?: string;
-  appId: string;
-  versionId: string;
-  status: 'completed' | 'waiting_configuration' | 'failed' | 'cancelled';
-  url?: string;
-  deploymentId?: string;
-  durationMs?: number;
   error?: TraceErrorInfo;
   createdAt: string;
   updatedAt?: string;
@@ -296,7 +278,6 @@ export interface MemoryDreamTrace {
 export type AnyTraceRecord = (
   | AssistantTurnTrace
   | AppBuildTrace
-  | AppPublishTrace
   | CaptureTrace
   | MemoryExtractTrace
   | MemoryDreamTrace

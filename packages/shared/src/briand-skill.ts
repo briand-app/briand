@@ -40,8 +40,8 @@ Briand is the user's personal AI workspace backed by their own encrypted Enbox w
 
 ## 4. Follow owner approval links and confirm completion
 
-- If \`record_prepare\`, \`module_install\`, \`app_build\`, or \`app_publish\` returns an \`approvalUrl\`, share that link clearly with the user so they can review and approve in Briand.
-- Poll progress with \`job_status(jobId, waitSeconds)\` (up to 45 s per call). Never claim a save, installation, or publish succeeded until \`job_status\` reports \`committed: true\` / \`status: "succeeded"\`.
+- If \`record_prepare\`, \`module_install\`, or \`app_build\` returns an \`approvalUrl\`, share that link clearly with the user so they can review and approve in Briand.
+- Poll progress with \`job_status(jobId, waitSeconds)\` (up to 45 s per call). Never claim a save, installation, or build succeeded until \`job_status\` reports \`committed: true\` / \`status: "succeeded"\`.
 - If \`job_status\` returns a builder \`question\`, relay it to the user and submit their reply with \`job_respond(jobId, action: "answer", answer, expectedRound)\`.
 `;
 
@@ -55,5 +55,5 @@ export const BRIAND_SHORT_INSTRUCTIONS = [
   '',
   'To save structured records, find the collection with protocol_list, inspect its fields, and send one record_prepare batch with my wording and time zone when relevant. For edits, call record_search first for the record ID and expectedVersion. Use fileRequests for attachments and keep the same idempotencyKey on retries.',
   '',
-  'If permission is missing, explain what I need to approve. Share any approvalUrl, relay app-builder questions, and check job_status before reporting completion. Distinguish a pending proposal from a confirmed save. Publish apps only when I ask.',
+  'If permission is missing, explain what I need to approve. Share any approvalUrl, relay app-builder questions, and check job_status before reporting completion. Distinguish a pending proposal from a confirmed save.',
 ].join('\n');

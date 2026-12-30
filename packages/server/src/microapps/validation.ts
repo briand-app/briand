@@ -56,37 +56,6 @@ function appContext(value: unknown): AppJobContext | undefined {
   return value as AppJobContext;
 }
 
-export function validateAppPublish(value: unknown) {
-  if (
-    !isRecord(value) ||
-    typeof value.appId !== 'string' ||
-    !appIdPattern.test(value.appId) ||
-    typeof value.versionId !== 'string' ||
-    !versionIdPattern.test(value.versionId)
-  ) {
-    throw new JobExecutionError('INVALID_PUBLICATION', 'Choose an app version to publish.', false);
-  }
-  let expectedPublishedVersion: string | null | undefined;
-  if (value.expectedPublishedVersion !== undefined) {
-    if (value.expectedPublishedVersion === null || value.expectedPublishedVersion === '') {
-      expectedPublishedVersion = null;
-    } else if (
-      typeof value.expectedPublishedVersion === 'string' &&
-      versionIdPattern.test(value.expectedPublishedVersion)
-    ) {
-      expectedPublishedVersion = value.expectedPublishedVersion;
-    } else {
-      throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid expectedPublishedVersion.', false);
-    }
-  }
-  return {
-    appId: value.appId,
-    versionId: value.versionId,
-    ...(expectedPublishedVersion !== undefined ? { expectedPublishedVersion } : {}),
-    ...(value.context ? { context: appContext(value.context) } : {}),
-  };
-}
-
 export function validateAppBuild(value: unknown, acceptRecordedApprovals = false): AppBuildInput & { request: string } {
   if (
     !isRecord(value) ||
@@ -104,7 +73,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Use a description of up to 4,000 characters.', false);
   if (
     (value.appId !== undefined && (typeof value.appId !== 'string' || !appIdPattern.test(value.appId))) ||
-    (value.publish !== undefined && typeof value.publish !== 'boolean') ||
     (value.interactive !== undefined && typeof value.interactive !== 'boolean' && value.interactive !== 'auto')
   )
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app build options.', false);
@@ -143,7 +111,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     request,
     modules: [...new Set(value.modules)] as string[],
     ...(value.appId ? { appId: value.appId } : {}),
-    publish: value.publish === true,
     ...(value.interactive === true || value.interactive === false || value.interactive === 'auto'
       ? { interactive: value.interactive }
       : {}),

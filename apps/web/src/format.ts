@@ -15,15 +15,6 @@ export function formatHost(url: string, options?: { includePort?: boolean }): st
   }
 }
 
-export function httpsHostname(url?: string): string | undefined {
-  if (!url || !url.startsWith('https://')) return undefined;
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return undefined;
-  }
-}
-
 export function formatProtocolLabel(protocolUri: string): string {
   try {
     const parsed = new URL(protocolUri);

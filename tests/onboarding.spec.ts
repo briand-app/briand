@@ -187,7 +187,7 @@ test('walks through live wallet opening and workspace setup progress before show
 
   walletGate.resolve();
   await expect(page.getByText('Enbox Wallet connected')).toBeVisible();
-  await expect(page.getByText('Checking your Briand workspace…')).toBeVisible();
+  await expect(page.getByText('Starting your private workspace…')).toBeVisible();
 
   workspaceGate.resolve();
   await expect(page.getByText('Wallet connected.')).toBeVisible();
@@ -325,10 +325,8 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
 
   await expect(page.getByRole('heading', { name: 'Enbox Node Storage' })).toBeVisible();
   await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText(
-    'cf-east.dwn.enbox.id',
+    'Private mode does not inspect your Enbox Node from Cloudflare. Manage storage directly in Enbox Wallet.',
   );
-  await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText('12 MiB');
-  await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText('50 MiB');
   await expect(page.getByRole('link', { name: /Manage storage in Enbox Wallet/ })).toHaveAttribute(
     'href',
     'https://wallet.enbox.id/settings/credits',

@@ -107,6 +107,137 @@ export const retrySignInNow=()=>{};
 `,
     }),
   );
+  await page.route('**/src/confidential/config.ts*', async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(
+      /\blet\s+egressGuardInstalled\s*=\s*(?:false|!1)\b/,
+      'let egressGuardInstalled = true',
+    );
+    await route.fulfill({ response, body });
+  });
+  await page.route('**/src/confidential/transport.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
+import { isPrivateRelayHttpPath } from '/src/confidential/config.ts';
+import { verificationStore } from '/src/confidential/verifier.ts';
+export { isPrivateRelayHttpPath };
+export const isVmFaultAttestationCode = () => false;
+export const readSavedConfidentialSession = () => undefined;
+export const clearSavedConfidentialSession = () => {};
+export const readStoredKeyLockerOptOut = () => false;
+export const writeStoredKeyLockerOptOut = () => {};
+export const subscribeKeyLockerOptOut = () => () => {};
+export const resolveOpaqueWorkspaceId = () => 'ws_test_fixture';
+class FixtureConfidentialTransport {
+  owner = undefined;
+  sessionId = undefined;
+  modules = [];
+  paused = [];
+  authHeadersProvider = () => ({});
+  closeListeners = new Set();
+  pausedListeners = new Set();
+  setAuthHeadersProvider(fn) { this.authHeadersProvider = fn; }
+  isSessionOpen(owner) { return Boolean(this.sessionId && (!owner || this.owner === owner)); }
+  getActiveSessionId() { return this.sessionId; }
+  getAuthorizedModules() { return [...this.modules]; }
+  getPausedCheckpoints() { return this.paused; }
+  clearPausedCheckpoints() { this.paused = []; for (const fn of this.pausedListeners) fn([]); }
+  subscribePausedCheckpoints(fn) { this.pausedListeners.add(fn); return () => this.pausedListeners.delete(fn); }
+  subscribeClose(fn) { this.closeListeners.add(fn); return () => this.closeListeners.delete(fn); }
+  subscribeEvents() { return () => {}; }
+  async ensureSession(owner) {
+    let res = await fetch('/api/background/session', { credentials: 'same-origin', headers: this.authHeadersProvider() });
+    let data = await res.json().catch(() => ({ ready: true, modules: [] }));
+    if (!res.ok) { const err = new Error(data.error || 'Session failed'); err.status = res.status; throw err; }
+    if (data && data.ready === false) {
+      res = await fetch('/api/background/session', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...this.authHeadersProvider() },
+        body: JSON.stringify({}),
+      });
+      data = await res.json().catch(() => ({ ready: true, modules: [] }));
+      if (!res.ok) { const err = new Error(data.error || 'Session failed'); err.status = res.status; throw err; }
+    }
+    this.owner = owner;
+    this.sessionId = 'test-session-1';
+    const mods = Array.isArray(data.modules) ? [...data.modules] : [];
+    if (mods.includes('https://briand.app/modules/briand/v1') && !mods.includes('https://briand.app/modules/briand-private/v1')) {
+      mods.push('https://briand.app/modules/briand-private/v1');
+    }
+    this.modules = mods;
+    verificationStore.publish({ phase: 'active', sessionId: this.sessionId });
+    return { ready: true, modules: [...this.modules] };
+  }
+  async refreshSessionGrants(owner) {
+    const res = await fetch('/api/background/session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...this.authHeadersProvider() },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({ ready: true, modules: this.modules }));
+    this.owner = owner;
+    this.sessionId = this.sessionId || 'test-session-1';
+    if (Array.isArray(data.modules)) {
+      const mods = [...data.modules];
+      if (mods.includes('https://briand.app/modules/briand/v1') && !mods.includes('https://briand.app/modules/briand-private/v1')) {
+        mods.push('https://briand.app/modules/briand-private/v1');
+      }
+      this.modules = mods;
+    }
+    return { ready: true, modules: [...this.modules] };
+  }
+  async encryptedFetch(rawPath, init = {}) {
+    const normalized = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+    const url = normalized.startsWith('/api/') || normalized.startsWith('/v1/') || normalized.startsWith('/confidential/') ? normalized : '/api' + normalized;
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(this.authHeadersProvider())) { if (!headers.has(k)) headers.set(k, v); }
+    return fetch(url, { credentials: 'same-origin', ...init, headers });
+  }
+  async openEncryptedChangeStream(_owner, signal) {
+    return fetch('/api/background/stream', { cache: 'no-store', signal, headers: { Accept: 'text/event-stream', ...this.authHeadersProvider() } });
+  }
+  async relayFetch(apiPath, init = {}) {
+    if (apiPath.startsWith('/v1/queue/jobs')) {
+      return new Response(JSON.stringify({ jobs: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (apiPath === '/v1/queue/purge') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (apiPath === '/v1/account/key-locker-policy') {
+      return new Response(JSON.stringify({ zeroStorageOptOut: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    const normalized = apiPath.startsWith('/') ? apiPath : '/' + apiPath;
+    return fetch(normalized, { credentials: 'same-origin', ...init });
+  }
+  async relayJson(apiPath, init = {}) {
+    const res = await this.relayFetch(apiPath, init);
+    return res.json().catch(() => ({}));
+  }
+  async reconcilePendingCheckpoints() {}
+  async acknowledgeInterruptedCheckpoints() {}
+  async syncKeyLockerOptOut() { return false; }
+  async setKeyLockerOptOut() {}
+  async stopWorker(owner) {
+    await fetch('/api/background/session', { method: 'DELETE', credentials: 'same-origin', headers: this.authHeadersProvider() }).catch(() => {});
+    this.close(true);
+    if (owner) for (const fn of this.closeListeners) fn(owner);
+  }
+  close(notify = false) {
+    const prev = this.owner;
+    this.owner = undefined;
+    this.sessionId = undefined;
+    this.modules = [];
+    if (notify && prev) for (const fn of this.closeListeners) fn(prev);
+  }
+}
+export const ConfidentialTransport = FixtureConfidentialTransport;
+export const confidentialTransport = window.__briandConfidentialTransportFixture ??= new FixtureConfidentialTransport();
+`,
+    }),
+  );
   await page.route('**/src/enbox/index.ts*', route =>
     route.fulfill({
       contentType: 'application/javascript',
@@ -129,10 +260,10 @@ export const browserData=window.__briandWalletFixture??={
  getSnapshot:()=>snapshot,subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},initialize:async()=>snapshot,
  subscribeGrants:()=>()=>{},syncRemoteGrants:async()=>({addedModules:[]}),
  connect:async(bundles=[],_force=false,access='write')=>{const previous=snapshot;publish({...previous,phase:'connecting'});try{await q('/wallet/connect',{modules:bundles.map(bundle=>bundle.definition.module),access});}catch(error){publish(previous);throw error;}return publish({...snapshot,phase:'connected',did:config.did,delegateDid:'did:jwk:browser-delegate',connection:'active'});},renew:async()=>{await q('/wallet/renew',{});return publish({...snapshot,phase:'connected',did:config.did,connection:'active'});},
- sealWorkspaceSession:async(machineId,_key,grantGeneration)=>({grantGeneration,allowedProtocols:['https://briand.app/modules/briand/v1'],envelope:{machineId,ownerDid:snapshot.did,grantGeneration,testCiphertext:'synthetic-only'}}),
+ exportDelegatedSessionPayload:async()=>({ownerDid:snapshot.did,providerDid:snapshot.did,delegatePortableDid:{},delegateGrants:[],sessionRevocations:[],dwnEndpoints:[],scopeProtocols:['https://briand.app/modules/briand-private/v1'],moduleRequests:[],createdAt:new Date().toISOString()}),
  disconnect:async()=>publish({phase:'disconnected'}),
  localAccess,access:localAccess,readLocalState:async(owner,key)=>{await localAccess(owner);return localState.get(owner+':'+key);},writeLocalState:async(owner,key,value)=>{await localAccess(owner);localState.set(owner+':'+key,structuredClone(value));},
- attachmentsAuthorized:async()=>false,approvedBundles:async()=>[],isAuthorized:async()=>true,readCompleteness:()=>true,
+ attachmentsAuthorized:async()=>false,approvedBundles:async()=>[],isAuthorized:async(module,access='read')=>{try{const res=await fetch('/api/background/access?'+new URLSearchParams({module,access}));if(res.ok){const data=await res.json();if(typeof data?.ready==='boolean')return data.ready;}}catch{}return true;},readCompleteness:()=>true,
  subscribeRecords:fn=>{recordListeners.add(fn);return()=>recordListeners.delete(fn);},
  list:async(type,owner)=>{await localAccess(owner);return(await q('/records/'+type)).records;},
  createDurable:async(type,data,owner)=>{await localAccess(owner);return changed(type,(await q('/records/'+type,{data})).record);},
@@ -145,8 +276,6 @@ export const browserData=window.__briandWalletFixture??={
  deleteMessages:async(conversationId,items,owner)=>{await localAccess(owner);for(const item of items){try{await q('/records/message/'+item.id,undefined,'DELETE');}catch(e){if(e?.status!==404)throw e;}changed('message',{id:item.id},true);}},
  runs:async id=>(await q('/conversations/'+id+'/runs')).runs,
  allTraces:async owner=>{await localAccess(owner);try{return(await q('/records/trace')).records;}catch{return[];}},
- feedbacks:async(id,owner)=>{await localAccess(owner);try{return((await q('/records/feedback')).records||[]).filter(item=>item.conversationId===id);}catch{return[];}},
- saveFeedback:async(data,owner)=>{await localAccess(owner);return changed('feedback',(await q('/records/feedback',{data})).record);},
  listBriandPath:async(path,owner)=>{await localAccess(owner);try{return((await q('/records/'+path)).records||[]).map(item=>({id:item.id,contextId:item.contextId,createdAt:item.createdAt||'',updatedAt:item.updatedAt||'',data:item}));}catch{return[];}},
  buildBrowserProvenance:async(owner,originClass='user',coordinatorId='browser-workspace')=>({actorId:'coordinator:'+(await ownerDidHash(owner))+':'+coordinatorId,originClass,recordedAt:new Date().toISOString()}),
  recordPurgeTombstone:async(input)=>{const did=input.expectedOwner||snapshot.did;await localAccess(did);const targetDigest=await purgeTargetDigest(input.targetType,input.targetId);const cascadedDigests=[];for(const m of input.cascadedMemoryIds||[])if(m!==input.targetId)cascadedDigests.push(await purgeTargetDigest('memory',m));for(const msg of input.cascadedMessageIds||[])cascadedDigests.push(await purgeTargetDigest('message',msg));const tombstone={schemaVersion:1,purgeId:crypto.randomUUID(),targetType:input.targetType,targetDigest,cascadedDigests:[...new Set(cascadedDigests)],createdAt:new Date().toISOString()};const prev=localState.get(did+':purge-tombstones')||[];localState.set(did+':purge-tombstones',[...new Set([...prev,targetDigest,...tombstone.cascadedDigests])]);try{await q('/records/purge',{data:tombstone});}catch{}return tombstone;},
@@ -160,7 +289,7 @@ export const browserProtocols={
  appModules:async()=>(await q('/protocols')).protocols.map(({protocol,label,description,parentOptions,authorized})=>({protocol,label,...(description?{description}:{}),...(parentOptions?{parentOptions}:{}),...(authorized!==undefined?{authorized}:{})})),
  list:async()=>(await q('/protocols')).protocols,describe:async id=>(await q('/protocols/'+id)).protocol,bundle:async id=>(await q('/protocols/'+id)).protocol,
  import:async input=>(await q('/protocols/import',input)).protocol,authorize:async id=>q('/protocols/'+id+'/authorize',{}),
- records:async(id,query)=>q('/protocols/'+id+'/records?'+new URLSearchParams(query))
+ records:async(id,query)=>q('/protocols/'+encodeURIComponent(id)+'/records?'+new URLSearchParams(query))
 };
 `,
     }),

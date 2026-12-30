@@ -55,36 +55,14 @@ test('resolveSafeAddress blocks private DNS answers, enforces HTTPS, and returns
   assert.equal(resolved.family, 4);
 });
 
-test('crypto-seal keyed and HKDF envelopes round-trip and reject tampered ciphertext or AAD', async () => {
-  const {
-    deriveHkdfKey,
-    openWithHkdf,
-    packHkdfEnvelope,
-    packKeyedEnvelope,
-    sealWithHkdf,
-    unpackHkdfEnvelope,
-    unpackKeyedEnvelope,
-  } = await import('./crypto-seal.js');
+test('crypto-seal keyed envelopes round-trip and reject tampered ciphertext or AAD', async () => {
+  const { deriveHkdfKey, packKeyedEnvelope, unpackKeyedEnvelope } = await import('./crypto-seal.js');
   const master = Buffer.from('test-master-secret-at-least-32-bytes-long!!');
   const key = deriveHkdfKey(master, 'test-salt', 'test-info');
   const packed = packKeyedEnvelope(key, Buffer.from('hello world'), 'aad-1');
   assert.equal(unpackKeyedEnvelope(key, packed, 'aad-1').toString('utf8'), 'hello world');
   assert.throws(() => unpackKeyedEnvelope(key, packed, 'wrong-aad'));
-
-  const hkdfSealed = sealWithHkdf(master, Buffer.from('secret payload'), { info: 'hkdf-info', aad: 'aad-2' });
-  assert.equal(
-    openWithHkdf(master, hkdfSealed, { info: 'hkdf-info', aad: 'aad-2' }).toString('utf8'),
-    'secret payload',
-  );
-  assert.throws(() => openWithHkdf(master, hkdfSealed, { info: 'wrong-info', aad: 'aad-2' }));
-
-  const magic = Buffer.from('TEST01');
-  const hkdfPacked = packHkdfEnvelope(master, Buffer.from('wire-compat'), { magic, info: 'hkdf-info', aad: 'aad-3' });
-  assert.equal(
-    unpackHkdfEnvelope(master, hkdfPacked, { magic, info: 'hkdf-info', aad: 'aad-3' }).toString('utf8'),
-    'wire-compat',
-  );
-  const tampered = Buffer.from(hkdfPacked);
+  const tampered = Buffer.from(packed);
   tampered[tampered.length - 1] ^= 0xff;
-  assert.throws(() => unpackHkdfEnvelope(master, tampered, { magic, info: 'hkdf-info', aad: 'aad-3' }));
+  assert.throws(() => unpackKeyedEnvelope(key, tampered, 'aad-1'));
 });

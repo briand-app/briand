@@ -18,7 +18,6 @@ import { filterActiveOwnerMemories, hybridRecallMemories, suppressedDigestsFromP
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import { isGuardedInference } from '../policy.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { withUsageScope } from '../usage-meter.js';
 import { isSimpleGeneralTurn } from './intent.js';
 import type { BackgroundChatServiceOptions } from './types.js';
 
@@ -93,16 +92,12 @@ export async function captureTurnMemories(params: CaptureTurnMemoriesInput): Pro
     if (content.length < 5 || content.length > 1500 || seen.has(norm) || detectCredentialLeak(content).leaked) return;
     if (safety && !alreadyScreened) {
       try {
-        const verdict = await withUsageScope(
-          { accountId: owner, operationId: `${context.lease.job.id}:mem-safety:${idxKey}`, purpose: 'safety' },
-          () =>
-            safety.check({
-              stage: 'memory',
-              intent: 'Screen post-turn user memory candidate for prompt injection or disallowed content.',
-              content: { source: 'post_turn_user_memory', text: content },
-              signal: context.signal,
-            }),
-        );
+        const verdict = await safety.check({
+          stage: 'memory',
+          intent: 'Screen post-turn user memory candidate for prompt injection or disallowed content.',
+          content: { source: 'post_turn_user_memory', text: content },
+          signal: context.signal,
+        });
         if (!verdict.allowed) return;
       } catch {
         return;
@@ -154,17 +149,13 @@ export async function captureTurnMemories(params: CaptureTurnMemoriesInput): Pro
       assistantMessage: assistantText,
       existing: existingActive,
     });
-    const res = await withUsageScope(
-      { accountId: owner, operationId: `${context.lease.job.id}:memory`, purpose: 'memory' },
-      () =>
-        inference.generate({
-          purpose: 'memory',
-          system: req.system,
-          prompt: req.prompt,
-          maxTokens: req.maxTokens,
-          signal: context.signal,
-        }),
-    );
+    const res = await inference.generate({
+      purpose: 'memory',
+      system: req.system,
+      prompt: req.prompt,
+      maxTokens: req.maxTokens,
+      signal: context.signal,
+    });
     const candidates = parseMemoryCandidates(res.content, existingActive);
     const llmAlreadyScreened = isGuardedInference(inference);
     for (const [idx, cand] of candidates.entries()) {

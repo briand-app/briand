@@ -6,7 +6,6 @@ import { plural, typeLabel } from '@briand/shared/record-display';
 import { ApiError } from '../api';
 import { browserAttachments } from '../attachment-store';
 import { backgroundApi, browserBackground } from '../background-client';
-import { isConfidentialMode } from '../confidential/config';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { validateReviewUploadFile } from '../review-file-utils';
@@ -301,9 +300,7 @@ export async function submitReviewDecisions({
             : undefined;
       const msg = problem instanceof Error ? problem.message : String(problem ?? '');
       const isStaleConfidentialReview =
-        submittedReviews &&
-        isConfidentialMode() &&
-        (code === 'REVIEW_NOT_FOUND' || /review(?: item)? not found/i.test(msg));
+        submittedReviews && (code === 'REVIEW_NOT_FOUND' || /review(?: item)? not found/i.test(msg));
       const displayError = isStaleConfidentialReview
         ? 'Your private session reset while idle, so this pending save expired — ask Briand to save it again.'
         : errorText(problem);

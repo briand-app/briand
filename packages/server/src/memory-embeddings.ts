@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { detectCredentialLeak, type MemoryRecord } from '@briand/shared/memory';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
@@ -8,12 +8,9 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
+import { readBoundedJson } from './http-utils.js';
 import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
-import { postOpenRouter, readBoundedJson } from './openrouter-http.js';
-import { withUsageScope } from './usage-meter.js';
 
-const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
-const OPENROUTER_EMBEDDINGS_ENDPOINT = 'https://openrouter.ai/api/v1/embeddings';
 const MAX_EMBED_TEXT_CHARS = 1_200;
 const MAX_CANDIDATE_MEMORIES = 150;
 
@@ -81,42 +78,6 @@ export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
     const body = await readBoundedJson<unknown>(response, options?.signal, {
       maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
     });
-    return parseEmbeddingsPayload(body, texts.length);
-  }
-}
-
-export class OpenRouterEmbeddingProvider implements MemoryEmbeddingProvider {
-  readonly model: string;
-  private readonly apiKey: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly endpoint: string;
-
-  constructor(options: {
-    apiKey: string;
-    model?: string;
-    fetch?: typeof fetch;
-    endpoint?: string;
-  }) {
-    this.apiKey = options.apiKey;
-    this.model = options.model || DEFAULT_EMBEDDING_MODEL;
-    this.fetchImpl = options.fetch ?? fetch;
-    this.endpoint = options.endpoint ?? OPENROUTER_EMBEDDINGS_ENDPOINT;
-  }
-
-  async embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
-    if (!texts.length) return [];
-    const response = await postOpenRouter({
-      endpoint: this.endpoint,
-      apiKey: this.apiKey,
-      purpose: 'memory',
-      body: { model: this.model, input: texts },
-      signal: options?.signal,
-      fetch: this.fetchImpl,
-    });
-    if (!response.ok) {
-      throw new Error(`Embeddings provider returned HTTP ${response.status}.`);
-    }
-    const body = await response.json();
     return parseEmbeddingsPayload(body, texts.length);
   }
 }
@@ -280,10 +241,7 @@ export class MemorySemanticIndex {
       const onParentAbort = () => controller.abort();
       input.signal?.addEventListener('abort', onParentAbort, { once: true });
       try {
-        const vectors = await withUsageScope(
-          { accountId: input.ownerDid, operationId: `mcp-embed-${randomUUID()}`, purpose: 'memory' },
-          () => this.provider.embed(textsToEmbed, { signal: controller.signal }),
-        );
+        const vectors = await this.provider.embed(textsToEmbed, { signal: controller.signal });
         if (controller.signal.aborted || vectors.length !== textsToEmbed.length) {
           return [];
         }

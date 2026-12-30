@@ -28,13 +28,15 @@ This repository uses **Bun workspaces** (`bun.lock`, `turbo.json`):
 
 | Path | Package | Role |
 |---|---|---|
-| [`apps/web`](apps/web) | `@briand/web` | Consumer web app (`briand.app`): Chat, Inbox, Memory, Data, Apps, Connected tools, Search, and Settings. |
-| [`packages/server`](packages/server) | `@briand/server` | Workspace runtime, durable DWN capture engine, micro-app builder, MCP server, and OAuth 2.1 bridge. |
-| [`packages/shared`](packages/shared) | `@briand/shared` | Shared Enbox protocol definitions (`BriandProtocol`), record schemas, and auth contracts. |
+| [`apps/web`](apps/web) | `@briand/web` | Confidential web app (`private.briand.app`): Chat, Inbox, Memory, Data, Apps, Connected tools, Search, and Settings. |
+| [`packages/server`](packages/server) | `@briand/server` | Confidential worker runtime, durable DWN capture engine, micro-app builder, and local confidential dev runner. |
+| [`packages/shared`](packages/shared) | `@briand/shared` | Shared `briand-private/v1` protocol definitions, attestation/channel crypto, record schemas, and auth contracts. |
+| [`packages/key-locker`](packages/key-locker) | `@briand/key-locker` | RAM-only Intel TDX Key Locker enclave for unattended background wakes. |
+| [`packages/tdx-verifier`](packages/tdx-verifier) | `@briand/tdx-verifier` | Rust/WASM DCAP TDX quote and CCEL verification engine. |
 | [`packages/modules`](packages/modules) | `@briand/modules` | Canonical Enbox module directory and chat capture index. |
 | [`packages/microapp-runtime`](packages/microapp-runtime) | `@briand/microapp-runtime` | Maintained standalone micro-dapp shell, Enbox runtime, build validator, and JSON Schema validator. |
 | [`plugins/claude-code`](plugins/claude-code) | - | Standalone Claude Code plugin, session hooks, and `SKILL.md` for Briand MCP. |
-| [`docs`](docs) | - | Architecture notes for background workspace execution and protocol safety. |
+| [`docs`](docs) | - | Architecture notes for confidential workspace execution and protocol safety. |
 
 ## Local Development
 
@@ -43,7 +45,8 @@ This repository uses **Bun workspaces** (`bun.lock`, `turbo.json`):
 ```bash
 bun install
 cp .env.example .env
-# Add OPENROUTER_API_KEY in .env for local model calls
+# Optional: add TINFOIL_API_KEY in .env for live confidential model calls
+# (without it, the local confidential dev runner uses a built-in offline stub)
 bun run dev
 ```
 
@@ -58,7 +61,6 @@ bun run check               # Typecheck every workspace package and test suite
 bun run build               # Build workspace packages and apps/web
 bun run build:web           # Build and verify the static web artifact
 bun run test                # Run server unit & integration tests (node --import tsx --test; never bun test)
-bun run test:mcp-conformance # Run MCP 2026-07-28 conformance suite
 bun run test:e2e            # Run Playwright browser E2E suite
 bun run test:microapps      # Run micro-app sandbox isolation tests
 bun run test:sw             # Run service worker lifecycle tests
@@ -68,8 +70,9 @@ bun run smoke:app-export    # Verify clean standalone build of an exported micro
 ## Architecture Highlights
 
 - **Wallet-owned DWN storage:** Records, conversations, attachments, and app metadata live in the user's own DWN under scoped, revocable grants. DWN endpoints come from the wallet, never a Briand allowlist.
+- **Hardware-attested confidential execution:** Production workspaces run inside Intel TDX Confidential VMs (`briand-worker`) with end-to-end encrypted browser channels, attested inference via Tinfoil EHBP, and RAM-only Key Locker wakes.
 - **Per-module consent and undo receipts:** Routine saves run only for modules the user enables. Sensitive writes pause for review and produce undoable receipts.
-- **Sandboxed builds and execution:** Code execution and micro-app builds run in dedicated air-gapped builder containers (with Node `--permission` and process limits; production fails closed when builder URLs are unconfigured, while local development uses isolated child workspaces). Published micro-apps run as standalone wallet-connected apps on isolated per-app origins (`*.on.briand.app`) with maintained runtime/schema validation, while unpublished drafts preview inside a zero-network sandbox iframe (`preview.on.briand.app/sandbox`).
+- **Sandboxed builds and standalone exports:** Code execution and micro-app builds run inside gVisor-isolated sandboxes (or isolated local child workspaces in dev). Micro-apps generate desktop and mobile Playwright screenshots for review and export as standalone wallet-connected ZIP bundles.
 
 ## License
 

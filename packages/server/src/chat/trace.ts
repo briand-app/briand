@@ -11,7 +11,7 @@ import { JobExecutionError, type JobExecutionContext, JobWaitError } from '../ba
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { errorOrigin } from '../error-origin.js';
 import type { InferenceResult } from '../inference.js';
-import { sumUsage } from '../openrouter-http.js';
+import { sumUsage } from '../http-utils.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
 

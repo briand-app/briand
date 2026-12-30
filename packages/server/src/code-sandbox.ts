@@ -234,30 +234,3 @@ export class LocalCodeSandboxRunner implements CodeSandboxRunner {
     return executeCodeLocally(input, { signal });
   }
 }
-
-export class RemoteCodeSandboxRunner implements CodeSandboxRunner {
-  constructor(private readonly options: { remoteUrl: string; fetch?: typeof fetch; timeoutMs?: number }) {}
-
-  async run(input: CodeSandboxInput, signal?: AbortSignal): Promise<CodeSandboxOutput> {
-    const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 25_000);
-    const merged = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const response = await (this.options.fetch ?? fetch)(this.options.remoteUrl, {
-      method: 'POST',
-      signal: merged,
-      redirect: 'error',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    const text = await response.text();
-    let parsed: { ok?: boolean; output?: CodeSandboxOutput; error?: string };
-    try {
-      parsed = JSON.parse(text) as { ok?: boolean; output?: CodeSandboxOutput; error?: string };
-    } catch {
-      throw new Error(`Remote code sandbox returned invalid response (${response.status}).`);
-    }
-    if (!response.ok || !parsed.ok || !parsed.output) {
-      throw new Error(parsed.error || `Remote code sandbox failed (${response.status}).`);
-    }
-    return parsed.output;
-  }
-}

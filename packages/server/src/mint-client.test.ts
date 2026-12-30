@@ -1,9 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { constants, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
+import { constants, createHash, createPrivateKey, privateEncrypt, randomBytes, type KeyObject } from 'node:crypto';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
-import { BriandBlindTokenVerifier, type BlindIssuerJwk } from './blind-token-verifier.js';
-import { EntitlementLedger } from './entitlement-ledger.js';
 import {
   clearMintConfigCache,
   clearPendingBriandTokens,
@@ -27,7 +25,170 @@ import {
   type BlindToken,
   type MintConfigDocument,
 } from '@briand/web/mint-client';
-import { OnboardingStorageHandoffStore } from './onboarding-handoff.js';
+
+interface BlindIssuerJwk {
+  kty: 'RSA';
+  n: string;
+  e: string;
+  alg: 'PS384';
+  use: 'sig';
+  kid: string;
+  aud: string;
+  unit: string;
+  epoch: string;
+  notAfter: string;
+  redeemBefore: string;
+  active: boolean;
+}
+
+interface VerifiedTestToken {
+  kid: string;
+  unit: 'vm-seat-30d' | 'llm-usd1' | 'llm-usd5';
+  nullifier: string;
+}
+
+class InMemoryBlindTokenVerifier {
+  private readonly suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+  constructor(private readonly keys: Map<string, TestIssuerKey>) {}
+  async validateTokens(
+    tokens: readonly BlindToken[],
+  ): Promise<{ isValid: true; verified: VerifiedTestToken[] } | { isValid: false; detail: string }> {
+    const verified: VerifiedTestToken[] = [];
+    for (const tok of tokens) {
+      const key = this.keys.get(tok.kid);
+      if (!key || key.jwk.aud !== 'briand') return { isValid: false, detail: `Unknown kid ${tok.kid}` };
+      const ok = await this.suite.verify(key.publicKey, fromBase64Url(tok.sig), fromBase64Url(tok.msg));
+      if (!ok) return { isValid: false, detail: `Invalid RSA blind signature for ${tok.kid}` };
+      const nullifier = createHash('sha256').update(tok.msg).digest('hex');
+      verified.push({ kid: tok.kid, unit: key.jwk.unit as VerifiedTestToken['unit'], nullifier });
+    }
+    return { isValid: true, verified };
+  }
+}
+
+class InMemoryEntitlementLedger {
+  private readonly spent = new Map<string, { ownerDid: string; batchHash: string }>();
+  private readonly accounts = new Map<string, { vmSeatActive: boolean; llmGrantedMicros: number }>();
+  private readonly receipts = new Map<string, { addedVmDays: number; addedLlmMicros: number }>();
+
+  redeemVerifiedTokens(ownerDid: string, verified: VerifiedTestToken[]) {
+    const batchHash = createHash('sha256')
+      .update(
+        verified
+          .map(v => `${v.kid}:${v.nullifier}`)
+          .sort()
+          .join('|'),
+      )
+      .digest('hex');
+    const receiptKey = `${ownerDid}:${batchHash}`;
+    const existingReceipt = this.receipts.get(receiptKey);
+    if (existingReceipt) return existingReceipt;
+    for (const tok of verified) {
+      const prior = this.spent.get(`${tok.kid}:${tok.nullifier}`);
+      if (prior) {
+        throw Object.assign(new Error('Blind token has already been redeemed.'), {
+          status: 409,
+          code: 'TOKEN_ALREADY_SPENT',
+        });
+      }
+    }
+    let addedVmDays = 0;
+    let addedLlmMicros = 0;
+    const acct = this.accounts.get(ownerDid) ?? { vmSeatActive: false, llmGrantedMicros: 0 };
+    for (const tok of verified) {
+      this.spent.set(`${tok.kid}:${tok.nullifier}`, { ownerDid, batchHash });
+      if (tok.unit === 'vm-seat-30d') {
+        acct.vmSeatActive = true;
+        addedVmDays += 30;
+      } else if (tok.unit === 'llm-usd1') {
+        acct.llmGrantedMicros += 1_000_000;
+        addedLlmMicros += 1_000_000;
+      } else if (tok.unit === 'llm-usd5') {
+        acct.llmGrantedMicros += 5_000_000;
+        addedLlmMicros += 5_000_000;
+      }
+    }
+    this.accounts.set(ownerDid, acct);
+    const result = { addedVmDays, addedLlmMicros };
+    this.receipts.set(receiptKey, result);
+    return result;
+  }
+
+  getAccountStatus(ownerDid: string) {
+    const acct = this.accounts.get(ownerDid) ?? { vmSeatActive: false, llmGrantedMicros: 0 };
+    return {
+      accountId: ownerDid,
+      suspended: false,
+      vmSeatExpiresAt: acct.vmSeatActive ? new Date(Date.now() + 30 * 86_400_000).toISOString() : null,
+      vmSeatActive: acct.vmSeatActive,
+      llmGrantedMicros: acct.llmGrantedMicros,
+      llmSpentMicros: 0,
+      llmRemainingMicros: acct.llmGrantedMicros,
+      entitlementsEnforced: true,
+      notes: null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  close() {}
+}
+
+class InMemoryStorageHandoffStore {
+  private readonly entries = new Map<
+    string,
+    {
+      handoffId: string;
+      reclaimSecret: string;
+      tokens: BlindToken[];
+      credits: number;
+      claimed: boolean;
+      reclaimed: boolean;
+      expiresAt: string;
+    }
+  >();
+  private readonly production: boolean;
+  constructor(options?: { production?: boolean }) {
+    this.production = options?.production ?? true;
+  }
+  create(body: { tokens: BlindToken[]; credits: number }) {
+    const handoffId = `h_${randomBytes(12).toString('base64url')}`;
+    const reclaimSecret = randomBytes(18).toString('base64url');
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    this.entries.set(handoffId, {
+      handoffId,
+      reclaimSecret,
+      tokens: structuredClone(body.tokens),
+      credits: body.credits,
+      claimed: false,
+      reclaimed: false,
+      expiresAt,
+    });
+    return {
+      handoffId,
+      reclaimSecret,
+      expiresAt,
+      token: this.production ? handoffId : `${handoffId}.${reclaimSecret.slice(0, 8)}`,
+    };
+  }
+  peek(handoffId: string) {
+    const e = this.entries.get(handoffId);
+    return e && !e.claimed && !e.reclaimed ? { credits: e.credits, tokens: e.tokens } : undefined;
+  }
+  claim(handoffId: string) {
+    const e = this.entries.get(handoffId);
+    if (!e || e.claimed || e.reclaimed) return undefined;
+    e.claimed = true;
+    return { tokens: structuredClone(e.tokens), credits: e.credits };
+  }
+  reclaim(handoffId: string, reclaimSecret: string) {
+    const e = this.entries.get(handoffId);
+    if (!e) return { found: false, reclaimed: false, claimed: false };
+    if (e.reclaimSecret !== reclaimSecret) throw new Error('Forbidden');
+    if (e.claimed) return { found: true, reclaimed: false, claimed: true };
+    e.reclaimed = true;
+    return { found: true, reclaimed: true, claimed: false, tokens: structuredClone(e.tokens), credits: e.credits };
+  }
+}
 
 const MINT_URL = 'https://mint.example.test';
 const API_BASE = 'https://api.briand.app';
@@ -220,18 +381,26 @@ async function createTestMint() {
     config,
     fetchFn,
     getMintCalls: () => mintCalls,
-    verifier: new BriandBlindTokenVerifier({ staticKeys: config.keys }),
+    verifier: new InMemoryBlindTokenVerifier(keyMap),
   };
 }
 
 type TestMint = Awaited<ReturnType<typeof createTestMint>>;
 
-function makeGatewayRedeemer(mint: TestMint, ledger: EntitlementLedger, ownerDid: string) {
+function makeGatewayRedeemer(mint: TestMint, ledger: InMemoryEntitlementLedger, ownerDid: string) {
   return async (blindTokens: readonly BlindToken[]) => {
     const check = await mint.verifier.validateTokens(blindTokens);
     if (!check.isValid) throw new Error(check.detail);
     const redeemed = ledger.redeemVerifiedTokens(ownerDid, check.verified);
-    return { redeemed, status: ledger.getAccountStatus(ownerDid, 0, true) };
+    const status = ledger.getAccountStatus(ownerDid);
+    return {
+      redeemed: {
+        ...redeemed,
+        vmSeatExpiresAt: status.vmSeatExpiresAt,
+        llmGrantedMicros: status.llmGrantedMicros,
+      },
+      status,
+    };
   };
 }
 
@@ -256,13 +425,13 @@ function createHandoffFetch(
     onDelete?: (
       id: string,
       body: { reclaimSecret: string },
-      store: OnboardingStorageHandoffStore,
+      store: InMemoryStorageHandoffStore,
     ) => Promise<Response | undefined> | Response | undefined;
     beforeExchange?: () => Promise<void> | void;
   } = {},
 ) {
   const apiBase = options.apiBase ?? API_BASE;
-  const store = new OnboardingStorageHandoffStore(
+  const store = new InMemoryStorageHandoffStore(
     options.production === undefined ? undefined : { production: options.production },
   );
   const handoffUrl = `${apiBase}/api/onboarding/storage-handoff`;
@@ -312,7 +481,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
   it('performs real RSA blind claim + swap verified by BriandBlindTokenVerifier and combines saved change', async () => {
     const mint = await createTestMint();
-    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const ledger = new InMemoryEntitlementLedger();
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:alice123';
     const redeemOnGateway = makeGatewayRedeemer(mint, ledger, ownerDid);
@@ -355,7 +524,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
   it('preserves exchanged Briand tokens across transient gateway failures for one-click retry without hitting Mint again', async () => {
     const mint = await createTestMint();
-    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const ledger = new InMemoryEntitlementLedger();
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:bob456';
 
@@ -409,7 +578,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     );
 
     const mint = await createTestMint();
-    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const ledger = new InMemoryEntitlementLedger();
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:starter104';
     const { store, fetchFn } = createHandoffFetch(mint, { production: true });
@@ -588,7 +757,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
   it('preserves pending Briand tokens when a second invite is attempted, reconciles lost replies idempotently, and never discards ambiguous already-spent errors', async () => {
     const mint = await createTestMint();
-    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const ledger = new InMemoryEntitlementLedger();
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:pendingguard';
     const redeemOnGateway = makeGatewayRedeemer(mint, ledger, ownerDid);
@@ -910,7 +1079,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
   it('serializes overlapping owner exchange and onboarding split reconciliation so recovered storage credits are never erased', async () => {
     for (const order of ['exchange-first', 'reconcile-first', 'claimed-split'] as const) {
       const mint = await createTestMint();
-      const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+      const ledger = new InMemoryEntitlementLedger();
       const storage = createMemoryStorage();
       const ownerDid = `did:dht:overlap-${order}`;
       let failDelete = true;
@@ -997,7 +1166,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
   it('acquires owner lock before remote DELETE and recovers from a lost reclaim reply (#4)', async () => {
     const mint = await createTestMint();
-    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const ledger = new InMemoryEntitlementLedger();
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:finding-4-and-6';
     let failDeleteMode: '503' | 'lose-reply-once' | 'ok' = '503';

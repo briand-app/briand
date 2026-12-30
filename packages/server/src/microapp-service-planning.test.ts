@@ -164,7 +164,6 @@ test('a module selection is sufficient to build an app and a blank revision pres
   assert.deepEqual(validateAppBuild({ ...input, request: '  ' }), create);
   assert.equal(create.writeModules, undefined);
   assert.deepEqual(validateAppBuild({ ...input, writeModules: [] }).writeModules, []);
-  assert.equal(create.publish, false);
   assert.match(validateAppBuild({ ...input, appId: 'app-existing123' }).request, /preserve its existing features/i);
   assert.throws(() => validateAppBuild({ modules: [] }), /at least one/);
   const many = Array.from({ length: 100 }, (_, i) => `https://modules.example/${i}`);
@@ -1089,7 +1088,6 @@ test('planning preserves owner-approved pendingPlan across transient source prob
   });
   let [planCalls, probeCalls] = [0, 0];
   const dataSources = new AppDataSources({
-    secret: 'd'.repeat(32),
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 as const }],
     transport: async () => {
       if (++probeCalls === 1) throw new Error('Transient 503');

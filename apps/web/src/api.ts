@@ -1,5 +1,4 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
-export type { UsageMetric, UsageResponse } from '@briand/shared/usage';
 import type { WebSource } from '@briand/shared/web-sources';
 import type { ActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
@@ -18,20 +17,15 @@ export interface ConversationDraftIds {
   assistantMessage: string;
 }
 
-import { assertConfidentialUrlAllowed, isConfidentialMode, PRIVATE_API_ORIGIN } from './confidential/config';
+import { assertConfidentialUrlAllowed, PRIVATE_API_ORIGIN } from './confidential/config';
 
-const rawApiOrigin = import.meta.env
-  ? import.meta.env.VITE_API_ORIGIN || import.meta.env.VITE_PUBLIC_API_ORIGIN
+const rawApiOrigin: unknown = import.meta.env
+  ? import.meta.env.VITE_PRIVATE_API_ORIGIN || import.meta.env.VITE_API_ORIGIN
   : undefined;
-const defaultApiOrigin = isConfidentialMode()
-  ? PRIVATE_API_ORIGIN
-  : typeof window !== 'undefined' &&
-      typeof window.location?.hostname === 'string' &&
-      /(?:^|\.)briand\.app$/i.test(window.location.hostname)
-    ? 'https://api.briand.app'
-    : '';
-export const API_BASE = (rawApiOrigin || defaultApiOrigin || '').trim().replace(/\/+$/, '');
-let activeApiBase = API_BASE;
+const defaultApiOrigin: string = import.meta.env && import.meta.env.DEV ? '' : PRIVATE_API_ORIGIN;
+export const API_BASE = (typeof rawApiOrigin === 'string' && rawApiOrigin ? rawApiOrigin : defaultApiOrigin)
+  .trim()
+  .replace(/\/+$/, '');
 let sessionToken: string | undefined;
 let expectedOwner: (() => string | undefined) | undefined;
 export function setApiOwnerProvider(provider: () => string | undefined): void {
@@ -45,9 +39,6 @@ export function onInferenceSessionReset(listener: () => void): () => void {
     sessionResetListeners.delete(listener);
   };
 }
-export function getInferenceSessionToken(): string | undefined {
-  return sessionToken;
-}
 export function setInferenceSessionToken(token: string | undefined): void {
   sessionToken = token && token.trim() ? token.trim() : undefined;
 }
@@ -55,16 +46,12 @@ export function clearInferenceSessionToken(): void {
   sessionToken = undefined;
   for (const listener of sessionResetListeners) listener();
 }
-export function setApiOriginForTesting(origin?: string): void {
-  activeApiBase = origin === undefined ? API_BASE : origin.trim().replace(/\/+$/, '');
-  for (const listener of sessionResetListeners) listener();
-}
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  return `${activeApiBase}/api${normalized}`;
+  return `${API_BASE}/api${normalized}`;
 }
 export function apiCredentials(): RequestCredentials {
-  return activeApiBase ? 'omit' : 'same-origin';
+  return API_BASE ? 'omit' : 'same-origin';
 }
 export function authHeaders(): Record<string, string> {
   const owner = expectedOwner?.();
@@ -153,7 +140,6 @@ export interface Message {
   savedModules?: string[];
   savedReceipts?: SavedReceiptSummary[];
   appBuildJobIds?: string[];
-  appPublishJobIds?: string[];
   pendingSync?: boolean;
   interrupted?: boolean;
 }
@@ -225,12 +211,8 @@ export interface Run {
   pendingSync?: boolean;
 }
 
-import type {
-  AccountDwnNodeStatus,
-  AccountEntitlementOverview,
-  AccountOverviewResponse,
-} from '@briand/shared/account-overview';
-export type { AccountDwnNodeStatus, AccountEntitlementOverview, AccountOverviewResponse };
+import type { AccountEntitlementOverview, AccountOverviewResponse } from '@briand/shared/account-overview';
+export type { AccountEntitlementOverview, AccountOverviewResponse };
 export interface RedeemEntitlementsResponse {
   redeemed: {
     addedVmDays: number;

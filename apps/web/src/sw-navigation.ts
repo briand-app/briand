@@ -11,11 +11,7 @@ export function resolveNotificationClickUrl(rawUrl: unknown, origin: string): st
   return fallback;
 }
 
-/** Picks in-place postMessage navigation in confidential mode so the live attested enclave session stays open. */
-export function resolveNotificationClickMode(options: {
-  isConfidential: boolean;
-  clientSupportsNavigate: boolean;
-}): 'postMessage' | 'navigate' | 'focusOnly' {
-  if (options.isConfidential) return 'postMessage';
-  return options.clientSupportsNavigate ? 'navigate' : 'focusOnly';
+/** Always picks in-place postMessage navigation so the live attested enclave session stays open. */
+export function resolveNotificationClickMode(): 'postMessage' {
+  return 'postMessage';
 }

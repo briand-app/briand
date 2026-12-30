@@ -59,10 +59,7 @@ function jobUserMessageId(job: BackgroundJob): string | undefined {
 
 function jobAppId(job: BackgroundJob): string | undefined {
   if (!isRecord(job.result)) return undefined;
-  return (
-    (isRecord(job.result.app) ? str(job.result.app.appId) : undefined) ??
-    (isRecord(job.result.publication) ? str(job.result.publication.appId) : undefined)
-  );
+  return isRecord(job.result.app) ? str(job.result.app.appId) : undefined;
 }
 
 function sanitizeMessageForBundle(message: Message): Record<string, unknown> {
@@ -111,7 +108,6 @@ async function collectConversationTraceGraph(
   for (const m of messages) {
     if (m.runId) traceIds.add(m.runId);
     for (const id of m.appBuildJobIds ?? []) traceIds.add(id);
-    for (const id of m.appPublishJobIds ?? []) traceIds.add(id);
   }
 
   const jobMatches = (job: BackgroundJob): boolean => {
@@ -121,13 +117,11 @@ async function collectConversationTraceGraph(
       Boolean(conversationId && jobConversationId(job) === conversationId) ||
       Boolean(jobMsgId && messageIds.has(jobMsgId)) ||
       traceIds.has(job.id) ||
-      Boolean(job.publicationJob?.id && traceIds.has(job.publicationJob.id)) ||
       Boolean(appId && linkedAppIds.has(appId))
     );
   };
   const recordJobLinks = (job: BackgroundJob): void => {
     traceIds.add(job.id);
-    if (job.publicationJob?.id) traceIds.add(job.publicationJob.id);
     const appId = jobAppId(job);
     if (appId) linkedAppIds.add(appId);
   };

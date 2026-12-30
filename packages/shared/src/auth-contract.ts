@@ -1,10 +1,8 @@
-import { BRIAND_PROTOCOL_URI } from './briand-protocol.js';
 import { sha256Hex } from './capability-contract';
 
 /** Inference sign-in binds a browser key to a signed public owner association.
  * No private/decryption key or usable server delegation is transferred. */
 const INFERENCE_AUTH_PURPOSE = 'enbox-inference-session-v2';
-export const ACCOUNT_GRANT_PROTOCOL = BRIAND_PROTOCOL_URI;
 export interface InferenceChallenge {
   id: string;
   nonce: string;
@@ -17,14 +15,6 @@ export interface InferenceProof {
   ownerDid: string;
   grant: unknown;
   signature: string;
-}
-export interface InferenceSessionEstablished {
-  authenticated: true;
-  principal: string;
-  ownerDid: string;
-  expiresAt: string;
-  token: string;
-  canManageWorkspace?: true;
 }
 export type InferenceSessionStatus =
   | { authenticated: false }

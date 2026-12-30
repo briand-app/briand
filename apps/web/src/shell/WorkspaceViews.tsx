@@ -1,7 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { Search } from 'lucide-react';
 import { CollectionApp } from '../apps/ContextApp';
-import MemoryPanel from '../memory/MemoryPanel';
 import { EmptyState, PanelFallback } from '../shared/ui';
 import { LocalSearchPanel } from './LocalSearchPanel';
 import type { WorkspaceAppState } from './useWorkspaceApp';
@@ -9,6 +8,7 @@ import type { WorkspaceAppState } from './useWorkspaceApp';
 const PersonalAppsPanel = lazy(() => import('../apps/PersonalAppsPanel'));
 const DataDirectoryPanel = lazy(() => import('../data/DataDirectoryPanel'));
 const BackgroundActivityPanel = lazy(() => import('../inbox/BackgroundActivityPanel'));
+const MemoryPanel = lazy(() => import('../memory/MemoryPanel'));
 const ConnectorPanel = lazy(() => import('../connectors/ConnectorPanel'));
 const SettingsPage = lazy(() => import('../settings/SettingsPage'));
 
@@ -106,39 +106,41 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
       )}
 
       {nav.workspaceView === 'memory' && (
-        <MemoryPanel
-          key={ownerDid}
-          memories={data.memories}
-          conversations={data.conversations}
-          connected={connected}
-          ownerDid={ownerDid}
-          loading={data.loadingData || (connected && !data.dataSyncedForOwner)}
-          busy={chat.busy}
-          memoryBusy={data.memoryBusy}
-          focusedMemoryId={nav.focusedMemoryId}
-          focusedReviewId={nav.focusedReviewId}
-          onChat={() => nav.navigate('chat')}
-          onSelectMemory={memoryId => {
-            nav.setFocusedMemoryId(memoryId);
-            nav.setFocusedReviewId(undefined);
-            const url = new URL(window.location.href);
-            url.searchParams.set('view', 'memory');
-            url.searchParams.delete('review');
-            if (memoryId) url.searchParams.set('memory', memoryId);
-            else url.searchParams.delete('memory');
-            nav.pushOrReplaceUrl(url, 'push');
-          }}
-          onConnect={onConnect}
-          onConfirm={memory => data.confirmMemory(memory, { rethrow: true })}
-          onEdit={memory => {
-            data.setEditingMemory(memory);
-            data.setEditText(memory.content);
-          }}
-          onHide={memory => void data.hideMemory(memory)}
-          onForget={memory => void data.forgetMemory(memory)}
-          onOpenConversation={onSelectConversation}
-          onMemoriesChanged={onRefreshData}
-        />
+        <Suspense fallback={<PanelFallback label="Loading memory…" />}>
+          <MemoryPanel
+            key={ownerDid}
+            memories={data.memories}
+            conversations={data.conversations}
+            connected={connected}
+            ownerDid={ownerDid}
+            loading={data.loadingData || (connected && !data.dataSyncedForOwner)}
+            busy={chat.busy}
+            memoryBusy={data.memoryBusy}
+            focusedMemoryId={nav.focusedMemoryId}
+            focusedReviewId={nav.focusedReviewId}
+            onChat={() => nav.navigate('chat')}
+            onSelectMemory={memoryId => {
+              nav.setFocusedMemoryId(memoryId);
+              nav.setFocusedReviewId(undefined);
+              const url = new URL(window.location.href);
+              url.searchParams.set('view', 'memory');
+              url.searchParams.delete('review');
+              if (memoryId) url.searchParams.set('memory', memoryId);
+              else url.searchParams.delete('memory');
+              nav.pushOrReplaceUrl(url, 'push');
+            }}
+            onConnect={onConnect}
+            onConfirm={memory => data.confirmMemory(memory, { rethrow: true })}
+            onEdit={memory => {
+              data.setEditingMemory(memory);
+              data.setEditText(memory.content);
+            }}
+            onHide={memory => void data.hideMemory(memory)}
+            onForget={memory => void data.forgetMemory(memory)}
+            onOpenConversation={onSelectConversation}
+            onMemoriesChanged={onRefreshData}
+          />
+        </Suspense>
       )}
 
       {nav.workspaceView === 'connections' && (

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 import { GuardedInferenceProvider } from './policy.js';
 import {
   addUsage,
@@ -483,7 +483,6 @@ test('deterministic background ack tools and catalog-only module_directory skip 
       makeTool('records_delete', { records: [{ recordId: 'r-1', status: 'deleted' }] }),
       makeTool('apps_list', { apps: [] }),
       makeTool('app_build', { status: 'queued', jobId: 'job-1' }),
-      makeTool('app_publish', { status: 'queued', jobId: 'job-2' }),
       makeTool('module_records', { records: [{ id: 'r-1', data: { note: 'user text' } }] }),
       makeTool('module_directory', { modules: [{ label: 'Built-in Events' }] }, true),
     ],

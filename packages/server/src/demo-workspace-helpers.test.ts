@@ -2,15 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { buildShareAppUrls } from '@briand/web/share-app-urls';
 import { deriveReceiptAppIdeas, EVENTS_MODULE_URI, TASKS_MODULE_URI } from '@briand/web/app-ideas';
-import {
-  appBuildSteps,
-  appLibraryStatus,
-  describeVerification,
-  extractPublicationState,
-  jobStep,
-} from '@briand/web/job-progress';
+import { appBuildSteps, appLibraryStatus, describeVerification, jobStep } from '@briand/web/job-progress';
 
 const WATCHLIST_MODULE_URI = 'https://enbox.id/modules/stock-watchlists/v1';
 
@@ -35,46 +28,6 @@ const sampleApp = (overrides: Partial<PersonalApp> = {}): PersonalApp => ({
     dataSources: [],
   },
   ...overrides,
-});
-
-test('buildShareAppUrls enforces canonical HTTPS, preserves base path, appends ?demo=1, and rejects internal/wallet links', () => {
-  const basic = buildShareAppUrls('https://my-app.on.briand.app');
-  assert.deepEqual(basic, {
-    hostname: 'my-app.on.briand.app',
-    ownWalletUrl: 'https://my-app.on.briand.app/',
-    sampleDataUrl: 'https://my-app.on.briand.app/?demo=1',
-  });
-
-  const subPath = buildShareAppUrls('https://apps.briand.app/a/demo-123/?invite=secret&foo=bar#hash');
-  assert.deepEqual(subPath, {
-    hostname: 'apps.briand.app',
-    ownWalletUrl: 'https://apps.briand.app/a/demo-123/',
-    sampleDataUrl: 'https://apps.briand.app/a/demo-123/?demo=1',
-  });
-
-  const noDemo = buildShareAppUrls('https://my-app.on.briand.app', { supportsDemo: false });
-  assert.equal(noDemo?.ownWalletUrl, 'https://my-app.on.briand.app/');
-  assert.equal(noDemo?.sampleDataUrl, undefined);
-
-  const rejected = [
-    undefined,
-    '',
-    'http://my-app.on.briand.app',
-    'https://localhost:5173/app',
-    'https://127.0.0.1/app',
-    'https://wallet.enbox.id/connect',
-    'https://mint.enbox.id/v1/invites/redeem',
-    'https://briand.app/api/background/apps/1/artifact',
-    'https://briand.app/jobs/job-123',
-    'https://briand.app/connect/approve',
-    'https://briand.app/invite/abc',
-    'https://briand.app/invites/abc',
-    'https://user:pass@my-app.on.briand.app/',
-    'javascript:alert(1)',
-  ];
-  for (const url of rejected) {
-    assert.equal(buildShareAppUrls(url), undefined, `Expected rejection for: ${String(url)}`);
-  }
 });
 
 test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas without private values and respects existing apps', () => {
@@ -143,7 +96,7 @@ test('job-progress renders truthful steps, repair attempts, verification badges,
   );
   assert.equal(repairSteps.find(s => s.id === 'repair')?.state, 'current');
   assert.equal(
-    repairSteps.some(s => s.id === 'questions' || s.id === 'sources' || s.id === 'publish'),
+    repairSteps.some(s => s.id === 'questions' || s.id === 'sources'),
     false,
   );
 
@@ -183,20 +136,10 @@ test('job-progress renders truthful steps, repair attempts, verification badges,
   assert.equal(interruptedBadge?.tone, 'warn');
   assert.equal(interruptedBadge?.label, 'Verification timed out');
 
-  const pendingBuild: BackgroundJob = {
-    ...repairingJob,
-    status: 'succeeded',
-    stage: 'completed',
-    progress: { appName: 'My itinerary', publicationState: 'pending' },
-    result: { publicationRequested: true, publicationState: 'pending' },
-  };
-  assert.equal(extractPublicationState(pendingBuild), 'pending');
-  assert.equal(appBuildSteps(pendingBuild).find(s => s.id === 'publish')?.state, 'current');
-
-  // Legacy historical app without verification summary stays clean ("Published")
+  // Legacy historical app without verification summary stays clean ("Preview ready" in confidential-only mode)
   const legacyApp = sampleApp({ verification: undefined });
   assert.equal(describeVerification(legacyApp.verification), undefined);
-  assert.equal(appLibraryStatus(legacyApp, undefined), 'Published');
+  assert.equal(appLibraryStatus(legacyApp, undefined), 'Preview ready');
 
   const previewApp = sampleApp({
     status: 'preview',

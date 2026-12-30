@@ -247,8 +247,7 @@ export function resultText(output: Record<string, unknown>, options?: { uiCard?:
   } else if (typeof output.jobId === 'string' && ['queued', 'running'].includes(String(output.status))) {
     lines.push(`Call job_status with jobId "${output.jobId}" and waitSeconds 30 for the result.`);
   }
-  if (typeof output.publishedUrl === 'string') lines.push(`Published URL: ${output.publishedUrl}`);
-  else if (typeof output.previewUrl === 'string') lines.push(`Preview URL: ${output.previewUrl}`);
+  if (typeof output.previewUrl === 'string') lines.push(`Preview URL: ${output.previewUrl}`);
   if (Array.isArray(output.records) && output.records.length && typeof output.jobId === 'string') {
     // Include compact record results for text-only hosts (e.g. capture.records completion)
     // without echoing the whole job metadata envelope.

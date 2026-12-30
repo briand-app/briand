@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { isConfidentialMode } from '../confidential/config';
 import { confidentialTransport } from '../confidential/transport';
 import { getActiveBriandProtocolUri, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { api, type Status } from '../api';
@@ -253,7 +252,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       syncGrants();
       const snapshot = browserData.getSnapshot();
       if (
-        isConfidentialMode() &&
         navigator.onLine !== false &&
         snapshot.did === owner &&
         snapshot.connection !== 'tenant-inactive' &&

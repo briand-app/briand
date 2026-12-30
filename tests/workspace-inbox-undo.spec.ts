@@ -649,20 +649,20 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
     await expect(page.locator('.inline-save-receipt-card')).toContainText('Trailing Refresh Event');
     expect(receiptsCalls).toBe(2);
 
-    // Open Share dialog, then emit SSE 'apps' removing the app -> open Share dialog MUST close immediately!
+    // Open Preview split pane, then emit SSE 'apps' removing the app -> preview pane closes and buttons disappear!
     const buildCard = page.getByRole('article', { name: 'App build' });
-    await buildCard.getByRole('button', { name: 'Share app', exact: true }).click();
-    const shareDialog = page.getByRole('dialog', { name: 'Share Live Recheck App' });
-    await expect(shareDialog).toBeVisible();
+    await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
+    const previewPane = page.getByRole('complementary', { name: 'Live Recheck App preview' });
+    await expect(previewPane).toBeVisible();
     appsState = [];
     send({ topic: 'apps' });
-    await expect(shareDialog).toBeHidden();
-    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+    await expect(previewPane).toBeHidden();
+    await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
 
     // Restore app, navigate away to conv-stale-b (unsubscribes shared apps), delete app while away, return to conv-stale-a!
     appsState = [liveApp];
     send({ topic: 'apps' });
-    await expect(buildCard.getByRole('button', { name: 'Share app', exact: true })).toBeVisible();
+    await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
 
     await navigation(page);
     await page.getByRole('button', { name: 'Empty chat B', exact: true }).click();
@@ -674,7 +674,7 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
     await page.getByRole('button', { name: 'Stale test A', exact: true }).click();
     await expect(page.getByText('Saved your event and published the app.')).toBeVisible();
     await expect.poll(() => appsCalls).toBeGreaterThan(appsCallsBeforeDelete);
-    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
+    await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
   } finally {
     closeSse();
   }
@@ -863,23 +863,12 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await expect(receiptCard.getByRole('button', { name: 'My itinerary', exact: true })).toHaveCount(0);
     await expect(receiptCard.getByRole('button', { name: 'Event map', exact: true })).toHaveCount(0);
 
-    // 3. Finding I1: Share 503 refuses to open stale QR; unpublished app removes Share, Published, and Open app; deletion closes Preview dialog!
+    // 3. Finding I1: Open Preview split pane then delete app via SSE -> open Preview pane closes AND actions disappear!
     const buildCard = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Recheck Share App' });
-    await expect(buildCard.getByRole('button', { name: 'Share app', exact: true })).toBeVisible();
-    await expect(buildCard.getByRole('link', { name: 'Open app' })).toBeVisible();
-
-    appsRouteMode = '503';
-    await buildCard.getByRole('button', { name: 'Share app', exact: true }).click();
-    await expect(page.getByRole('dialog', { name: /Share/ })).toHaveCount(0);
-    await expect(buildCard.getByRole('alert')).toContainText(/temporarily unavailable/i);
-
-    appsRouteMode = 'unpublished';
-    send({ topic: 'apps' });
-    await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
-    await expect(buildCard.getByRole('link', { name: 'Open app' })).toHaveCount(0);
+    await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
     await expect(buildCard.getByRole('status').first()).toContainText('Preview ready');
 
-    // Open Preview split pane then delete app via SSE -> open Preview pane closes AND sample thumbnail disappears!
+    // Open Preview split pane then delete app via SSE -> open Preview pane closes AND preview/edit disappear!
     await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
     const previewPane = page.getByRole('complementary', { name: 'Recheck Share App preview' });
     await expect(previewPane).toBeVisible();
@@ -889,7 +878,6 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await expect(buildCard.getByRole('button', { name: /Preview Recheck Share App/ })).toHaveCount(0);
     await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
     await expect(buildCard.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
-    await expect(buildCard.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
 
     // 4. Finding H: Start Undo -> evicted while running behind 55 jobs -> exact-ID fetch resolves as failed with NO further SSE -> Retry appears immediately!
     await receiptCard.getByRole('button', { name: 'Undo', exact: true }).click();

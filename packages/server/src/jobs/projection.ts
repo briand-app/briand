@@ -1,11 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
-import type {
-  AppPublicationState,
-  BackgroundJob,
-  JobSteeringNote,
-  TurnPlanPreview,
-} from '@briand/shared/background-jobs';
+import type { BackgroundJob, JobSteeringNote, TurnPlanPreview } from '@briand/shared/background-jobs';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 import { iso, type JobRow } from './types.js';
 
@@ -65,32 +60,6 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
       : undefined;
 
   const result = ctx.unseal(row.owner_did, row.id, 'result', row.result);
-  let publicationJob: BackgroundJob | undefined;
-  let publicationState: AppPublicationState | undefined;
-  if (row.kind === 'apps.build' && row.status === 'succeeded' && result?.app) {
-    const publication = ctx.db
-      .prepare(
-        "SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1",
-      )
-      .get(row.owner_did, row.id) as JobRow | undefined;
-    if (publication) {
-      publicationJob = projectPublicJob(ctx, publication);
-      const s = publicationJob.status;
-      publicationState =
-        s === 'succeeded' ? 'published' : s === 'failed' ? 'failed' : s === 'cancelled' ? 'not_requested' : 'pending';
-      Object.assign(result, {
-        publicationRequested: s !== 'cancelled',
-        publicationJobId: publication.id,
-        publicationState,
-      });
-    } else {
-      const pending = Boolean(
-        payload.input?.publish && result.publicationRequested !== false && result.publicationState !== 'not_requested',
-      );
-      publicationState = pending ? 'pending' : 'not_requested';
-      Object.assign(result, { publicationRequested: pending, publicationState });
-    }
-  }
 
   const verification =
     sanitizeAppVerificationSummary(result?.verification ?? result?.app?.verification) ??
@@ -137,7 +106,6 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
     ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
     ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
     ...(verification ? { verification } : {}),
-    ...(publicationState ? { publicationState } : {}),
   };
   const hasProgress = Boolean(checkpoint || Object.keys(progress).length);
 
@@ -155,10 +123,7 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
     ...(row.completed_at !== null ? { completedAt: iso(row.completed_at) } : {}),
     ...(row.error !== null ? { error: ctx.unseal(row.owner_did, row.id, 'error', row.error) } : {}),
     ...(row.result !== null ? { result } : {}),
-    ...((row.kind === 'apps.build' || row.kind === 'apps.publish') && payload.input?.context
-      ? { appContext: payload.input.context }
-      : {}),
-    ...(publicationJob ? { publicationJob } : {}),
+    ...(row.kind === 'apps.build' && payload.input?.context ? { appContext: payload.input.context } : {}),
     ...(hasProgress ? { progress } : {}),
     ...(payload.origin ? { origin: payload.origin } : {}),
   };

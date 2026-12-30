@@ -7,7 +7,6 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import { buildSourceZip } from '../microapp-artifacts.js';
 import { runAppBuild } from './build.js';
 import { collectRuntimeModuleBundles } from './permissions.js';
-import { runAppPublish } from './publish.js';
 import { hash, type MicroAppServiceOptions, type MutateAppRecordOptions } from './types.js';
 import { appIdPattern } from './validation.js';
 
@@ -203,20 +202,11 @@ export class MicroAppService {
     return { filename: `${version.appId}-${version.versionId}.zip`, zip };
   }
 
-  async unpublish(owner: string, appId: string, signal?: AbortSignal): Promise<void> {
-    if (!appIdPattern.test(appId)) throw new JobExecutionError('APP_NOT_FOUND', 'App not found.', false);
-    await this.options.publisher?.unpublish?.(owner, appId, signal);
-  }
-
   async build(
     raw: unknown,
     context: JobExecutionContext,
     eligibleWriteModules?: readonly string[],
   ): Promise<JobOutcome> {
     return runAppBuild(this, raw, context, eligibleWriteModules);
-  }
-
-  async publish(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
-    return runAppPublish(this, raw, context);
   }
 }

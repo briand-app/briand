@@ -1,6 +1,5 @@
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { gatewayApi } from './approval-service';
-import { isConfidentialMode } from './confidential/config';
 import {
   QUEUE_ENVELOPE_VERSION,
   decryptQueueEnvelope,
@@ -9,8 +8,8 @@ import {
   type QueueEnvelopeField,
 } from './confidential/contracts';
 import { confidentialTransport } from './confidential/transport';
-import { clearCachedWorkspaceUserKey, getCachedWorkspaceUserKey } from './confidential/vault';
-import { clearAllOwnerDrafts, clearSavedDraft } from './chat/draft-storage';
+import { getCachedWorkspaceUserKey } from './confidential/vault';
+import { clearSavedDraft } from './chat/draft-storage';
 import { browserData } from './enbox';
 
 const VALID_QUEUE_JOB_ID_RE = /^[a-zA-Z0-9_-]{8,96}$/;
@@ -170,12 +169,10 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   }
 
   // 3. Remove matching encrypted queue entries (including earlier sessions scanned client-side with K_user)
-  if (isConfidentialMode()) {
-    try {
-      await deleteForgottenConfidentialQueueJobs(owner, plan, forgottenJobIds);
-    } catch {
-      /* Local DWN erasure still completes if the relay queue is offline. */
-    }
+  try {
+    await deleteForgottenConfidentialQueueJobs(owner, plan, forgottenJobIds);
+  } catch {
+    /* Local DWN erasure still completes if the relay queue is offline. */
   }
 
   // 4. Delete derived memories and the primary target from the user's DWN
@@ -185,16 +182,5 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   } else {
     await browserData.deleteConversation(plan.target.id, owner);
     clearSavedDraft(owner, plan.target.id);
-  }
-}
-
-/** Full confidential account queue purge (only for explicit account purge, not single-item Forget). */
-export async function purgeConfidentialAccountQueue(expectedOwner?: string): Promise<void> {
-  const owner = expectedOwner || browserData.getSnapshot().did;
-  if (!owner) throw new Error('Connect your wallet before purging account data.');
-  clearAllOwnerDrafts(owner);
-  if (isConfidentialMode()) {
-    await confidentialTransport.relayJson('/v1/queue/purge', { method: 'POST', body: JSON.stringify({}) }, owner);
-    clearCachedWorkspaceUserKey(owner);
   }
 }

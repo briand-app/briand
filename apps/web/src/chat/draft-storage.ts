@@ -1,5 +1,3 @@
-import { isConfidentialMode } from '../confidential/config';
-
 const DRAFT_PREFIX = 'briand:draft:v1:';
 export const MAX_DRAFT_CHARS = 24_000;
 const MAX_DRAFTS_PER_OWNER = 20;
@@ -12,9 +10,9 @@ interface StoredDraftEntry {
 function defaultStorage(): Storage | undefined {
   if (typeof window === 'undefined') return undefined;
   try {
-    // Confidential mode keeps unsent prompt drafts in sessionStorage so they survive
+    // Keep unsent prompt drafts in sessionStorage so they survive
     // mobile tab reloads/evictions without persisting plaintext across full PWA close.
-    return isConfidentialMode() ? window.sessionStorage : window.localStorage;
+    return window.sessionStorage;
   } catch {
     return undefined;
   }

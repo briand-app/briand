@@ -22,7 +22,6 @@ import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { InferenceError, type InferenceTool, type MemoryContext } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
-import { withUsageScope } from './usage-meter.js';
 import { parseGeneratedJson, readAuthorizedCollectionSnapshots, type CaptureInput } from './capture/index.js';
 import { recallTurnMemories } from './chat/memories.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
@@ -31,7 +30,6 @@ import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import type { WebPushService } from './web-push.js';
 import { isGuardedInference } from './policy.js';
 
-export const MIN_ROUTINE_CREDITS_MICROS = 150_000;
 const MAX_ROUTINE_MODULES = 6;
 const MAX_RECORDS_PER_MODULE = 25;
 const MAX_ROUTINE_COLLECTIONS_CHARS = 31_000;
@@ -90,7 +88,6 @@ export interface RoutineServiceOptions {
   webPush?: WebPushService | (() => WebPushService | undefined);
   searchTools?: () => readonly InferenceTool[];
   webFetchTool?: () => InferenceTool;
-  canRunRoutine?: (ownerDid: string) => boolean;
   now?: () => number;
 }
 
@@ -331,18 +328,6 @@ export class RoutineService {
     };
 
     try {
-      if (trigger === 'schedule' && this.options.canRunRoutine && !this.options.canRunRoutine(owner)) {
-        const nowIso = new Date(this.now()).toISOString();
-        const patched = this.patchRoutineRunStatus(owner, routine.id, {
-          lastRunAt: nowIso,
-          lastStatus: 'skipped',
-          lastSummary: 'Skipped (insufficient credits).',
-        });
-        if (!patched) return { result: { skipped: true, reason: 'routine_deleted' } };
-        this.emitChanged(owner);
-        return { result: { skipped: true, reason: 'insufficient_credits' } };
-      }
-
       if (!this.workspace.inference) {
         throw new JobExecutionError('INFERENCE_UNAVAILABLE', 'Inference service is unavailable.', true);
       }
@@ -429,19 +414,15 @@ export class RoutineService {
 
       let response;
       try {
-        response = await withUsageScope(
-          { accountId: owner, operationId: context.lease.job.id, purpose: 'answer' },
-          () =>
-            this.workspace.inference!.run({
-              systemPrompt: ROUTINE_SYSTEM_PROMPT,
-              messages,
-              memories: memoriesForPrompt,
-              tools,
-              userTimeZone: routine.timeZone ?? 'UTC',
-              research: routine.allowWebSearch,
-              signal: context.signal,
-            }),
-        );
+        response = await this.workspace.inference!.run({
+          systemPrompt: ROUTINE_SYSTEM_PROMPT,
+          messages,
+          memories: memoriesForPrompt,
+          tools,
+          userTimeZone: routine.timeZone ?? 'UTC',
+          research: routine.allowWebSearch,
+          signal: context.signal,
+        });
       } catch (error) {
         if (error instanceof InferenceError && error.status === 403) {
           throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);

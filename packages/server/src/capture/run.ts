@@ -21,7 +21,6 @@ import { suppressedDigestsFromPurgeRows } from '../memory.js';
 import { completeDateTimes } from '../record-repair.js';
 import { validateImportedSchema } from '../schema-validation.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { withUsageScope } from '../usage-meter.js';
 import { resolvePendingParentLink } from './candidate-access.js';
 import { processDeleteCandidate } from './candidate-delete.js';
 import { processSaveCandidate } from './candidate-save.js';
@@ -496,67 +495,60 @@ export async function runCapture(
     );
   const input = validateCaptureInput(raw);
   const owner = context.lease.ownerDid;
-  return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'memory' }, async () => {
-    const captureStartedAt = context.lease.job.createdAt;
-    const captureStartMs = Date.now();
-    const traceId =
-      context.lease.job.kind === 'capture.records'
-        ? context.lease.job.id
-        : `${context.lease.job.id}:capture:${hash(canonicalJson({ sourceId: input.sourceId, candidates: input.candidates ?? null })).slice(0, 12)}`;
-    const state: CaptureRunState = {
-      checkpoint: context.lease.checkpoint as CaptureCheckpoint | undefined,
-    };
-    const persistCaptureTrace = createCaptureTracePersister(
-      host,
-      owner,
-      input,
-      context,
-      captureStartedAt,
-      captureStartMs,
-      traceId,
-      state,
-    );
+  const captureStartedAt = context.lease.job.createdAt;
+  const captureStartMs = Date.now();
+  const traceId =
+    context.lease.job.kind === 'capture.records'
+      ? context.lease.job.id
+      : `${context.lease.job.id}:capture:${hash(canonicalJson({ sourceId: input.sourceId, candidates: input.candidates ?? null })).slice(0, 12)}`;
+  const state: CaptureRunState = {
+    checkpoint: context.lease.checkpoint as CaptureCheckpoint | undefined,
+  };
+  const persistCaptureTrace = createCaptureTracePersister(
+    host,
+    owner,
+    input,
+    context,
+    captureStartedAt,
+    captureStartMs,
+    traceId,
+    state,
+  );
 
-    try {
-      if (await isSourceSuppressed(host, owner, input, options, context)) {
-        await persistCaptureTrace('completed', { outcomes: [{ skipped: 'source-forgotten' }] });
-        return { result: { records: [], skipped: 'source-forgotten' } };
-      }
-      const directory = options.prefetched?.directory ?? (await host.directory(owner, context));
-      const activeCheckpoint = prepareCheckpointCandidates(input, context, state);
-      const exec = createExecutionContext(host, owner, input, options, directory, context, activeCheckpoint);
-      await precheckBatchSafety(exec);
-
-      const save = (candidate: CaptureCandidate, first: boolean) => processCandidate(exec, candidate, first);
-      const parentsOrdered = orderParentCandidates(activeCheckpoint, directory);
-      for (const parentCandidate of parentsOrdered) {
-        await save(parentCandidate, true);
-        exec.invalidateCollection(parentCandidate.module, parentCandidate.path, parentCandidate.parentContextId);
-      }
-      if (parentsOrdered.length) exec.invalidateCollection();
-      const lanes = await buildExecutionLanes(
-        activeCheckpoint,
-        directory,
-        new Set(parentsOrdered),
-        exec.getReviewRecord,
-      );
-      await runLanesWithRetry(lanes, save, context);
-
-      // In the order the records were asked for, whatever order they finished in.
-      const asked = new Map(activeCheckpoint.candidates.map((candidate, index) => [candidate.id, index]));
-      activeCheckpoint.results.sort((a, b) => (asked.get(a.candidateId) ?? 0) - (asked.get(b.candidateId) ?? 0));
-      exec.reviewWaits.sort(
-        (a, b) =>
-          (asked.get(a.reviewId.replace(/^capture-/, '')) ?? 0) - (asked.get(b.reviewId.replace(/^capture-/, '')) ?? 0),
-      );
-      throwAggregatedWaits(directory, exec.permissionModules, exec.reviewWaits);
-
-      const records = activeCheckpoint.results;
-      await persistCaptureTrace('completed', { outcomes: records });
-      return { result: { records } };
-    } catch (error) {
-      await persistCaptureErrorTrace(persistCaptureTrace, context, state, error);
-      throw error;
+  try {
+    if (await isSourceSuppressed(host, owner, input, options, context)) {
+      await persistCaptureTrace('completed', { outcomes: [{ skipped: 'source-forgotten' }] });
+      return { result: { records: [], skipped: 'source-forgotten' } };
     }
-  });
+    const directory = options.prefetched?.directory ?? (await host.directory(owner, context));
+    const activeCheckpoint = prepareCheckpointCandidates(input, context, state);
+    const exec = createExecutionContext(host, owner, input, options, directory, context, activeCheckpoint);
+    await precheckBatchSafety(exec);
+
+    const save = (candidate: CaptureCandidate, first: boolean) => processCandidate(exec, candidate, first);
+    const parentsOrdered = orderParentCandidates(activeCheckpoint, directory);
+    for (const parentCandidate of parentsOrdered) {
+      await save(parentCandidate, true);
+      exec.invalidateCollection(parentCandidate.module, parentCandidate.path, parentCandidate.parentContextId);
+    }
+    if (parentsOrdered.length) exec.invalidateCollection();
+    const lanes = await buildExecutionLanes(activeCheckpoint, directory, new Set(parentsOrdered), exec.getReviewRecord);
+    await runLanesWithRetry(lanes, save, context);
+
+    // In the order the records were asked for, whatever order they finished in.
+    const asked = new Map(activeCheckpoint.candidates.map((candidate, index) => [candidate.id, index]));
+    activeCheckpoint.results.sort((a, b) => (asked.get(a.candidateId) ?? 0) - (asked.get(b.candidateId) ?? 0));
+    exec.reviewWaits.sort(
+      (a, b) =>
+        (asked.get(a.reviewId.replace(/^capture-/, '')) ?? 0) - (asked.get(b.reviewId.replace(/^capture-/, '')) ?? 0),
+    );
+    throwAggregatedWaits(directory, exec.permissionModules, exec.reviewWaits);
+
+    const records = activeCheckpoint.results;
+    await persistCaptureTrace('completed', { outcomes: records });
+    return { result: { records } };
+  } catch (error) {
+    await persistCaptureErrorTrace(persistCaptureTrace, context, state, error);
+    throw error;
+  }
 }

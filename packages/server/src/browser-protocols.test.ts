@@ -11,7 +11,12 @@ import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { EnboxRpcClient } from '@enbox/dwn-clients';
 import { BrowserProtocolService, browserTypedProtocol } from '@briand/web/browser-protocols';
 import { BrowserDataClient } from '@briand/web/enbox-client';
-import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
+import {
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  BriandPrivateProtocol,
+  WORKSPACE_SECRETS_PROTOCOL_URI,
+  WorkspaceSecretsProtocol,
+} from '@briand/shared/briand-private-protocol';
 import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
 import { captureDescriptors, moduleDirectory } from '@briand/shared/module-directory';
@@ -85,7 +90,7 @@ async function harness() {
     label: 'Browser metadata',
     description: '',
     source: 'catalog',
-    definition: BriandProtocol.definition,
+    definition: BriandPrivateProtocol.definition,
     schemas: {},
   });
   const options = {
@@ -305,16 +310,21 @@ test('a fresh connection grants only Briand and Profile as core modules, and ren
         }) as any,
     });
     await assert.rejects(initial.connect(), /Wallet closed for inspection/);
-    assert.equal(requests[0].length, 2, 'Initial connect requests only Briand and Profile');
+    assert.equal(requests[0].length, 3, 'Initial connect requests only Briand Private, Workspace Secrets, and Profile');
     const profile = requests[0].find(entry => entry.definition.module === ProfileDefinition.module);
     assert.ok(
       profile?.definition && authoredModuleDefinitionsEqual(profile.definition as any, ProfileDefinition),
       'The first wallet request must match the released Profile policy definition.',
     );
     assert.deepEqual(
-      requests[0].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions,
+      requests[0].find(entry => entry.definition.module === BRIAND_PRIVATE_PROTOCOL_URI)?.permissions,
       ['read', 'write', 'delete'],
-      'Briand core module grants read/write/delete',
+      'Briand private core module grants read/write/delete',
+    );
+    assert.deepEqual(
+      requests[0].find(entry => entry.definition.module === WORKSPACE_SECRETS_PROTOCOL_URI)?.permissions,
+      ['read', 'write', 'delete'],
+      'Workspace secrets core module grants read/write/delete',
     );
     await h.approveMethods(internalWorkspaceBundle(APPS_PROTOCOL_URI)!, ['read']);
     const owner = h.api.connectedDid;
@@ -331,8 +341,8 @@ test('a fresh connection grants only Briand and Profile as core modules, and ren
     (previous as any).snapshot = { phase: 'connected', did: owner, delegateDid: owner, connection: 'active' };
     (previous as any).initialized = Promise.resolve(previous.getSnapshot());
     await assert.rejects(previous.renew(), /Wallet closed for inspection/);
-    assert.equal(requests[1].length, 2);
-    assert.deepEqual(requests[1].find(entry => entry.definition.module === APPS_PROTOCOL_URI)?.permissions, [
+    assert.equal(requests[1].length, 3);
+    assert.deepEqual(requests[1].find(entry => entry.definition.module === BRIAND_PRIVATE_PROTOCOL_URI)?.permissions, [
       'read',
       'write',
       'delete',
@@ -453,16 +463,24 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
         },
         dwn: {
           modules: {
-            query: async (params: { from?: string }) => {
+            query: async (params: { from?: string; filter?: { module?: string } }) => {
+              const targetModule = params.filter?.module;
+              const matchDef =
+                targetModule === WORKSPACE_SECRETS_PROTOCOL_URI
+                  ? WorkspaceSecretsProtocol.definition
+                  : BriandPrivateProtocol.definition;
               if (params.from) {
+                const hostedMods = (options.hostedStatus.modules ?? []).filter(
+                  m => !targetModule || (m as { definition?: { module?: string } }).definition?.module === targetModule,
+                );
                 return {
                   status: { code: options.hostedStatus.code, detail: options.hostedStatus.detail ?? '' },
-                  modules: options.hostedStatus.modules ?? [],
+                  modules: hostedMods,
                 };
               }
               return {
                 status: { code: 200, detail: 'OK' },
-                modules: [{ definition: BriandProtocol.definition }],
+                modules: [{ definition: matchDef }],
               };
             },
           },
@@ -491,7 +509,7 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
     }
     {
       const { client, fakeEnbox } = makeClient({
-        hostedStatus: { code: 200, modules: [{ definition: BriandProtocol.definition }] },
+        hostedStatus: { code: 200, modules: [{ definition: BriandPrivateProtocol.definition }] },
         hasBriandGrant: false,
       });
       assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'expired');
@@ -507,13 +525,19 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
     }
     {
       const { client, fakeEnbox } = makeClient({
-        hostedStatus: { code: 200, modules: [{ definition: BriandProtocol.definition }] },
+        hostedStatus: {
+          code: 200,
+          modules: [
+            { definition: BriandPrivateProtocol.definition },
+            { definition: WorkspaceSecretsProtocol.definition },
+          ],
+        },
         hasBriandGrant: true,
       });
       assert.equal(await (client as any).coreAccessStatus(fakeEnbox, []), 'ok');
     }
 
-    // 4. Incremental connect(additions) while previous.connection === 'expiring-soon' proactively includes BRIAND_PROTOCOL_URI.
+    // 4. Incremental connect(additions) while previous.connection === 'expiring-soon' proactively includes BRIAND_PRIVATE_PROTOCOL_URI.
     const watchlistBundle = await h.service.bundle('https://enbox.id/modules/stock-watchlists/v1');
     const requestedModules: string[][] = [];
     const mockSession = {
@@ -548,7 +572,7 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
     );
     assert.equal(requestedModules.length, 1);
     assert.ok(
-      requestedModules[0]!.includes(BRIAND_PROTOCOL_URI),
+      requestedModules[0]!.includes(BRIAND_PRIVATE_PROTOCOL_URI),
       'Expected expiring core Briand access to be renewed alongside the new collection.',
     );
     assert.ok(

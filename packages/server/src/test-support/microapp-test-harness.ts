@@ -217,42 +217,6 @@ export function sealArtifactFiles(rawFiles: ReadonlyArray<{ path: string; buf: B
   return { files, digest };
 }
 
-export function makeStubPublisher(
-  options: {
-    onPublish?: (owner: string, artifact: AppArtifact, count: number) => Promise<void> | void;
-    onUnpublish?: (owner: string, appId: string) => Promise<void> | void;
-    publishedAt?: () => string;
-    url?: (artifact: AppArtifact) => string;
-    deploymentId?: (artifact: AppArtifact, count: number) => string;
-  } = {},
-) {
-  let calls = 0;
-  return {
-    configured: true,
-    get calls() {
-      return calls;
-    },
-    publish: async (owner: string, artifact: AppArtifact) => {
-      calls += 1;
-      await options.onPublish?.(owner, artifact, calls);
-      return {
-        url: options.url ? options.url(artifact) : `https://${artifact.appId}.on.briand.app`,
-        deploymentId: options.deploymentId
-          ? options.deploymentId(artifact, calls)
-          : `dep-${artifact.versionId.slice(0, 10)}`,
-        publishedAt: options.publishedAt ? options.publishedAt() : new Date().toISOString(),
-      };
-    },
-    ...(options.onUnpublish
-      ? {
-          unpublish: async (owner: string, appId: string) => {
-            await options.onUnpublish!(owner, appId);
-          },
-        }
-      : {}),
-  };
-}
-
 async function createDeleteEnabledAcquire(
   f: BackgroundDwnHarness,
   options: { grantImmediately?: boolean; appName?: string } = {},

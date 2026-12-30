@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import {
   getBuildFingerprint,
+  getConfidentialApiOrigin,
   getExpectedReleaseChannel,
   getExpectedTrustRootsSha256,
   getImageBuildTimeSeconds,
@@ -11,6 +12,7 @@ import {
 import {
   CLOCK_SKEW_DEFAULT_SECONDS,
   PRODUCTION_MIN_MANIFEST_SIGNATURES,
+  constantTimeEqual,
   verifyAttestationEvidence,
   type AttestationEvidenceBundle,
   type ConfidentialChannelBinding,
@@ -50,6 +52,114 @@ export function setTdxVerifierLoaderForTesting(loader: (() => Promise<TdxVerifie
   loaderOverride = loader;
 }
 
+interface LocalDevAttestationConfig {
+  devMockAttestation: true;
+  channel: 'private-dev';
+  manifestKey: PinnedManifestPublicKey;
+  mrTd: string;
+  mrOwner: string;
+  buildFingerprint: string;
+  imageBuildTimeSeconds: number;
+}
+
+let cachedLocalDevConfig: { origin: string; config: LocalDevAttestationConfig } | undefined;
+
+function bytesToHexLower(bytes: Uint8Array): string {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]' || lower === '::1';
+}
+
+async function fetchLocalDevAttestationConfig(forceRefresh = false): Promise<LocalDevAttestationConfig> {
+  const origin = getConfidentialApiOrigin();
+  const baseOrigin = origin || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+  let resolved: URL;
+  try {
+    resolved = new URL('/api/dev/attestation-config', baseOrigin);
+  } catch {
+    throw new Error('Local dev attestation config requires a loopback origin.');
+  }
+  if (!isLoopbackHost(resolved.hostname)) {
+    throw new Error(`Refusing local dev attestation config from non-loopback host: ${resolved.hostname}`);
+  }
+  if (!forceRefresh && cachedLocalDevConfig && cachedLocalDevConfig.origin === origin) {
+    return cachedLocalDevConfig.config;
+  }
+  const url = origin ? resolved.toString() : '/api/dev/attestation-config';
+  const res = await fetch(url, { credentials: origin ? 'omit' : 'same-origin', cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Local dev attestation config unavailable (${res.status}).`);
+  }
+  const data = (await res.json()) as Partial<LocalDevAttestationConfig>;
+  if (
+    data.devMockAttestation !== true ||
+    data.channel !== 'private-dev' ||
+    !data.manifestKey ||
+    typeof data.manifestKey.keyId !== 'string' ||
+    data.manifestKey.publicKeyJwk?.kty !== 'OKP' ||
+    data.manifestKey.publicKeyJwk?.crv !== 'Ed25519' ||
+    typeof data.manifestKey.publicKeyJwk?.x !== 'string'
+  ) {
+    throw new Error('Malformed local dev attestation config.');
+  }
+  const config = data as LocalDevAttestationConfig;
+  cachedLocalDevConfig = { origin, config };
+  return config;
+}
+
+function createLocalDevMockTdxVerifierBackend(): TdxVerifierBackend {
+  return {
+    async verify(req) {
+      const q = req.quoteBytes;
+      if (q.byteLength < 48 + 584 + 32) {
+        return { ok: false, code: 'INVALID_QUOTE', reason: 'Synthetic dev quote too short.' };
+      }
+      const view = new DataView(q.buffer, q.byteOffset, q.byteLength);
+      if (view.getUint16(0, true) !== 4 || view.getUint32(4, true) !== 0x81) {
+        return { ok: false, code: 'UNSUPPORTED_TEE', reason: 'Expected TDX v4 synthetic dev quote.' };
+      }
+      const bodyEnd = 48 + 584;
+      const expectedTag = new Uint8Array(await crypto.subtle.digest('SHA-256', q.subarray(0, bodyEnd) as BufferSource));
+      const actualTag = q.subarray(bodyEnd, bodyEnd + 32);
+      if (!constantTimeEqual(expectedTag, actualTag)) {
+        return { ok: false, code: 'QUOTE_VERIFICATION_FAILED', reason: 'Synthetic dev quote checksum mismatch.' };
+      }
+      const tdAttributesLow = view.getUint32(48 + 112, true);
+      if ((tdAttributesLow & 1) !== 0) {
+        return { ok: false, code: 'TD_DEBUG_ENABLED', reason: 'Synthetic dev quote has DEBUG enabled.' };
+      }
+      const mrTd = bytesToHexLower(q.subarray(48 + 136, 48 + 184));
+      if (mrTd !== req.expectedMrTd.toLowerCase()) {
+        return { ok: false, code: 'MR_TD_MISMATCH', reason: 'Synthetic dev quote MR_TD mismatch.' };
+      }
+      const mrOwner = bytesToHexLower(q.subarray(48 + 232, 48 + 280));
+      if (req.allowedMrOwners?.length && !req.allowedMrOwners.includes(mrOwner)) {
+        return { ok: false, code: 'MR_OWNER_MISMATCH', reason: 'Synthetic dev quote MR_OWNER mismatch.' };
+      }
+      const reportData = q.subarray(48 + 520, 48 + 584);
+      if (!constantTimeEqual(reportData, req.expectedReportData)) {
+        return { ok: false, code: 'REPORT_DATA_MISMATCH', reason: 'Synthetic dev quote report_data mismatch.' };
+      }
+      const zero48 = '00'.repeat(48);
+      return {
+        ok: true,
+        tcbStatus: 'UpToDate',
+        advisoryIds: [],
+        mrTd,
+        mrOwner,
+        rtMrs: { rtMr0: zero48, rtMr1: zero48, rtMr2: zero48, rtMr3: zero48 },
+        quoteVersion: 4,
+        ccelVerified: false,
+      };
+    },
+  };
+}
+
 /**
  * Loads the reviewed offline Rust/WASM Intel TDX verifier (`@briand/tdx-verifier`).
  * Never hand-rolls quote or X.509 parsing in TypeScript: fails closed if WASM verifier
@@ -61,8 +171,6 @@ export async function loadTdxVerifierBackend(): Promise<TdxVerifierBackend> {
   if (!wasmBackendPromise) {
     wasmBackendPromise = (async () => {
       try {
-        // Dynamic import keeps standard briand.app bundles lazy-split while letting
-        // Vite emit the offline Rust/WASM verifier chunk + .wasm asset into dist-private/.
         const mod = (await import('@briand/tdx-verifier')) as {
           initTdxVerifier?: () => Promise<void>;
           createWasmTdxVerifierBackend?: () => TdxVerifierBackend;
@@ -130,6 +238,79 @@ type AttestationVerificationResult =
     }
   | { ok: false; code: string; reason: string; userMessage: string };
 
+async function verifyLocalDevMockAttestation(
+  params: Parameters<typeof verifyWorkerAttestation>[0],
+  publish: (next: ConfidentialVerificationSnapshot) => void,
+): Promise<AttestationVerificationResult> {
+  const browserTimeSeconds = params.browserTimeSeconds ?? Math.floor(Date.now() / 1000);
+  let cfg: LocalDevAttestationConfig;
+  try {
+    cfg = await fetchLocalDevAttestationConfig(false);
+    if (params.evidence?.manifest?.keyId && cfg.manifestKey.keyId !== params.evidence.manifest.keyId) {
+      cfg = await fetchLocalDevAttestationConfig(true);
+    }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Local dev attestation config unavailable.';
+    const userMessage = 'Local dev workspace verification failed — dev server attestation config unavailable.';
+    publish({
+      phase: 'failed',
+      sessionId: params.sessionId,
+      buildFingerprint: getBuildFingerprint(),
+      error: userMessage,
+      errorCode: 'VERIFIER_UNAVAILABLE',
+    });
+    return { ok: false, code: 'VERIFIER_UNAVAILABLE', reason, userMessage };
+  }
+
+  const expectedRole = params.expectedRole ?? 'worker';
+  const result = await verifyAttestationEvidence(
+    params.evidence,
+    {
+      challengeB: params.challengeB,
+      pkB: params.pkB,
+      sessionId: params.sessionId,
+      expectedRole,
+      expectedManifestRole: expectedRole === 'worker' || expectedRole === 'key-locker' ? expectedRole : undefined,
+      pinnedManifestKeys: [cfg.manifestKey],
+      minSignatures: 1,
+      requireRekorCoolingOff: false,
+      browserTimeSeconds,
+      maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
+      expectedChannel: 'private-dev',
+      expectedTrustRootsSha256: undefined,
+      requireCcel: false,
+    },
+    createLocalDevMockTdxVerifierBackend(),
+  );
+
+  if (!result.ok) {
+    if (!params.suppressFailureCodes?.includes(result.code)) {
+      publish({
+        phase: 'failed',
+        sessionId: params.sessionId,
+        buildFingerprint: getBuildFingerprint(),
+        error: result.userMessage,
+        errorCode: result.code,
+      });
+    }
+    return result;
+  }
+
+  const clockSkewSeconds = params.evidence.guestTimeSeconds - browserTimeSeconds;
+  publish({
+    phase: 'active',
+    sessionId: params.sessionId,
+    quoteHash: result.quoteHash,
+    mrTd: result.mrTd,
+    mrOwner: result.mrOwner,
+    tcbStatus: result.tcbStatus,
+    clockSkewSeconds,
+    verifiedAt: new Date().toISOString(),
+    buildFingerprint: result.verifiedManifest.buildFingerprint ?? cfg.buildFingerprint ?? getBuildFingerprint(),
+  });
+  return { ...result, clockSkewSeconds };
+}
+
 export async function verifyWorkerAttestation(params: {
   evidence: AttestationEvidenceBundle;
   challengeB: string;
@@ -158,6 +339,17 @@ export async function verifyWorkerAttestation(params: {
     sessionId: params.sessionId,
     buildFingerprint: getBuildFingerprint(),
   });
+
+  if (
+    import.meta.env &&
+    import.meta.env.DEV &&
+    import.meta.env.VITE_DEV_MOCK_ATTESTATION === '1' &&
+    !backendOverride &&
+    !loaderOverride &&
+    !params.pinnedManifestKeys
+  ) {
+    return verifyLocalDevMockAttestation(params, publish);
+  }
 
   let backend: TdxVerifierBackend;
   try {

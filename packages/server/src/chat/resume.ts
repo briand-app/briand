@@ -23,7 +23,7 @@ export function buildResumeContext(params: {
     save =>
       save.outcome && (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required',
   );
-  const queuedBuilds = (state.queuedApps ?? []).filter(item => item.kind !== 'apps.publish');
+  const queuedBuilds = state.queuedApps ?? [];
   const buildOutcomes = state.appBuildOutcomes ?? [];
   const hasSettledBuilds = queuedBuilds.length > 0 || buildOutcomes.length > 0;
   const finishing =

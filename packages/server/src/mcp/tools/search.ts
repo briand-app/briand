@@ -6,7 +6,7 @@ import { recordTitle, typeLabel } from '@briand/shared/record-display';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { hybridRecallMemories } from '../../memory.js';
-import { abortable } from '../../openrouter-http.js';
+import { abortable } from '../../http-utils.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { connectorModuleScopes, loadFilteredMemoriesWithCoverage, readConnectedProfile } from '../server/profile.js';

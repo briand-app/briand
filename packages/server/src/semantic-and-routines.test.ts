@@ -18,21 +18,21 @@ import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { hybridSearchRecords, MemorySemanticIndex } from './memory-embeddings.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createDefaultLocalConnectorEntry,
   createInMemoryBackgroundWorkspace,
-} from './test-support/mcp-http-harness.js';
+  InMemoryMcpStore,
+} from './test-support/in-memory-mcp-store.js';
 import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { RoutineService } from './routine-service.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
+import { BackgroundWorkspace, type WorkspaceCoordinator } from './background-workspace.js';
 import { createBackgroundRouter } from './background-routes.js';
-import { InferenceAuth } from './inference-auth.js';
+import { TurnError, type OwnerAuth } from './http-error.js';
 import express from 'express';
-import { OpenRouterClient, type InferenceProvider } from './inference.js';
+import { TinfoilEhbpProvider, TinfoilEhbpTransport, type InferenceProvider } from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { GuardedInferenceProvider } from './policy.js';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
@@ -430,7 +430,6 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
   const runner = new BackgroundJobRunner(jobs);
   const owner = 'did:dht:routine-owner';
   const pushCalls: Array<{ category: string; title: string; body: string }> = [];
-  let canRun = true;
   let watchTriggered = false;
 
   const fakeInference: InferenceProvider = {
@@ -465,7 +464,7 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
   };
 
   const fakeWorkspace = {
-    coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
+    coordinator: { jobs, jobRunner: runner } as unknown as WorkspaceCoordinator,
     inference: fakeInference,
     listingChanges: { emit() {} },
     capture: { records: async () => [] },
@@ -488,7 +487,6 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
 
   const service = new RoutineService(fakeWorkspace, {
     webPush: fakePush,
-    canRunRoutine: () => canRun,
     now: () => friMs,
   });
 
@@ -553,25 +551,6 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
     assert.equal(pushCalls.length, 1);
     assert.equal(pushCalls[0]?.category, 'watch_alert');
 
-    // Credit floor skips scheduled run cleanly
-    canRun = false;
-    const j3 = jobs.enqueue({
-      ownerDid: owner,
-      kind: 'routine.run',
-      title: created.name,
-      input: { trigger: 'schedule', routineId: created.id },
-      idempotencyKey: 'rt-run-3',
-    });
-    const l3 = jobs.claim(30_000, ['routine.run'])!;
-    assert.equal(l3.job.id, j3.id);
-    const out3 = await service.run(l3.input, {
-      lease: l3,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint() {},
-    });
-    assert.equal((out3.result as { reason?: string }).reason, 'insufficient_credits');
-
     // Mark read & delete cleans up schedule
     const brId = service.list(owner).briefings[0]!.id;
     service.markBriefingRead(owner, brId);
@@ -599,12 +578,16 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
   const jobs = new BackgroundJobLedger({ path: join(dir, 'jobs.sqlite'), secret: SECRET });
   const runner = new BackgroundJobRunner(jobs);
   const owner = 'did:dht:http-routine-owner';
-  const auth = new InferenceAuth({
-    audience: 'http://127.0.0.1:5173',
-    secure: false,
-    managementVerifier: async () => true,
-  });
-  const fakeCoordinator = { jobs, jobRunner: runner } as unknown as CloudCoordinator;
+  let authed = false;
+  const auth: OwnerAuth = {
+    account: () => (authed ? owner : undefined),
+    principal: () => (authed ? owner : undefined),
+    requireManagement: async () => {
+      if (!authed) throw new TurnError(401, 'Unauthorized');
+      return owner;
+    },
+  };
+  const fakeCoordinator = { jobs, jobRunner: runner } as unknown as WorkspaceCoordinator;
   const webPush = new WebPushService({
     jobs,
     vapidSecret: SECRET,
@@ -635,12 +618,8 @@ test('#3: HTTP /api/background/routines, /briefings, and /push/* enforce auth, v
     assert.equal((await fetch(`${base}/routines`)).status, 401);
     assert.equal((await fetch(`${base}/push/config`)).status, 401);
 
-    // Issue a session header by stubbing requireManagement/account on the test auth instance
-    Object.assign(auth, {
-      account: () => owner,
-      principal: () => owner,
-      requireManagement: async () => owner,
-    });
+    // Authenticate for the remaining requests
+    authed = true;
 
     // Reject unknown fields via exact(...)
     const badCreate = await fetch(`${base}/routines`, {
@@ -732,24 +711,36 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
   const seenEmbeddedIds: string[] = [];
   let sentBody: { messages: Array<{ role: string; content: string }> } | undefined;
 
-  const client = new OpenRouterClient({
-    apiKey: 'sk-test-routine-key',
-    model: 'fixture-model',
-    fetch: async (_url, init) => {
-      sentBody = JSON.parse(String(init?.body));
-      const payload = JSON.stringify({
-        triggered: true,
-        headline: 'Daily brief',
-        summary: 'Checked upcoming events.',
-        markdown: 'All clear.',
-      });
-      const sse =
-        `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: { content: payload }, finish_reason: null }] })}\n\n` +
-        `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n` +
-        'data: [DONE]\n\n';
-      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  const mockEhbp = await LocalEhbpMockServer.start({
+    expectedProxyToken: 'worker-routine-test-token',
+    behavior: {
+      handle: async req => {
+        sentBody = JSON.parse(req.bodyText);
+        const payload = JSON.stringify({
+          triggered: true,
+          headline: 'Daily brief',
+          summary: 'Checked upcoming events.',
+          markdown: 'All clear.',
+        });
+        const sse =
+          `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: { content: payload }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ id: 'gen-rt-1', model: 'fixture-model', choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n` +
+          'data: [DONE]\n\n';
+        return { status: 200, contentType: 'text/event-stream', body: sse };
+      },
     },
   });
+  const transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+    {
+      proxyURL: mockEhbp.proxyURL,
+      workerProxyToken: 'worker-routine-test-token',
+      mode: 'router-ehbp',
+      allowLoopbackProxyForTests: true,
+    },
+    ({ guardedFetch, proxyHref, verificationCheck }) =>
+      mockEhbp.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+  );
+  const client = new TinfoilEhbpProvider(transport);
   const guarded = new GuardedInferenceProvider(client, {
     async check(input) {
       seenSafetyStages.push({ stage: input.stage, intent: input.intent, content: input.content });
@@ -822,7 +813,7 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
   let extraSafetyCalls = 0;
 
   const fakeWorkspace = {
-    coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
+    coordinator: { jobs, jobRunner: runner } as unknown as WorkspaceCoordinator,
     inference: guarded,
     semanticIndex,
     listingChanges: { emit() {} },
@@ -921,6 +912,7 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
     );
     assert.equal(job.id, lease.job.id);
   } finally {
+    await mockEhbp.stop();
     jobs.close();
     rmSync(dir, { recursive: true, force: true });
   }

@@ -11,12 +11,11 @@ import {
 } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { CaptureRunOptions } from '../capture/index.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
 import { isGuardedInference } from '../policy.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
 import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '../turn-plan.js';
-import { withUsageScope } from '../usage-meter.js';
 import { analyzeTurnAttachments, buildAttachmentCatalog } from './attachments.js';
 import {
   buildConversationMessages,
@@ -553,8 +552,7 @@ export class BackgroundChatService {
       freshSaved,
       hasAppContext: loaded.hasHistoryAppBuilds,
     });
-    const hasSettledOrQueuedBuild =
-      (state.queuedApps ?? []).some(item => item.kind !== 'apps.publish') || Boolean(state.appBuildOutcomes?.length);
+    const hasSettledOrQueuedBuild = Boolean(state.queuedApps?.length) || Boolean(state.appBuildOutcomes?.length);
     const tools = buildChatTools(turnCtx, { finishing, omitAppBuild: finishing && hasSettledOrQueuedBuild });
     const disableReasoning =
       finishing ||
@@ -702,66 +700,64 @@ export class BackgroundChatService {
     const persist = (stage: string) => context.checkpoint(stage, state);
     const noteStep = createStepNotifier(state, context, persist);
 
-    return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'answer' }, async () => {
-      const session: TurnSession = {
+    const session: TurnSession = {
+      owner,
+      input,
+      createdAt,
+      isQuickCapture: false,
+      context,
+      state,
+      prefetched: {},
+      persist,
+      noteStep,
+      ensureUserMessage: () =>
+        state.userMessage
+          ? Promise.resolve(state.userMessage)
+          : writeUserMessage({ workspace: this.workspace, input, createdAt, state, context, persist }),
+      trace: createTurnTraceTracker(context.lease.job.id, createdAt, input, state),
+    };
+    try {
+      const isNewConversation = await ensureConversation({
+        workspace: this.workspace,
         owner,
         input,
         createdAt,
-        isQuickCapture: false,
-        context,
         state,
-        prefetched: {},
-        persist,
+        context,
         noteStep,
-        ensureUserMessage: () =>
-          state.userMessage
-            ? Promise.resolve(state.userMessage)
-            : writeUserMessage({ workspace: this.workspace, input, createdAt, state, context, persist }),
-        trace: createTurnTraceTracker(context.lease.job.id, createdAt, input, state),
-      };
-      try {
-        const isNewConversation = await ensureConversation({
-          workspace: this.workspace,
-          owner,
-          input,
-          createdAt,
-          state,
-          context,
-          noteStep,
-        });
-        await this.ensureAttachments(session);
-        session.isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
+      });
+      await this.ensureAttachments(session);
+      session.isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
 
-        const needsImmediateUserWrite =
-          Object.keys(state.saves ?? {}).length > 0 || Boolean(state.answer) || Boolean(state.plan);
-        if (!state.userMessage && needsImmediateUserWrite) {
-          await session.ensureUserMessage();
-        }
-
-        await this.maybePauseForPlanPreview(inference, session);
-
-        const saveRecords = this.createSaveRecordsFn(session);
-        await this.resumePendingSaves(session, saveRecords);
-
-        if (!state.answer) {
-          await this.runInferencePass(session, inference, isNewConversation, saveRecords);
-        }
-
+      const needsImmediateUserWrite =
+        Object.keys(state.saves ?? {}).length > 0 || Boolean(state.answer) || Boolean(state.plan);
+      if (!state.userMessage && needsImmediateUserWrite) {
         await session.ensureUserMessage();
-        const latestParentRecord = await writeAssistantReplyIfNeeded({
-          workspace: this.workspace,
-          owner,
-          state,
-          context,
-          persist,
-        });
-        await touchConversation({ workspace: this.workspace, owner, state, context, latestParentRecord });
-        persist('conversation_updated');
-
-        return await this.finalizeTurnOutcome(session);
-      } catch (error) {
-        return handleTurnError(this.workspace, session, error);
       }
-    });
+
+      await this.maybePauseForPlanPreview(inference, session);
+
+      const saveRecords = this.createSaveRecordsFn(session);
+      await this.resumePendingSaves(session, saveRecords);
+
+      if (!state.answer) {
+        await this.runInferencePass(session, inference, isNewConversation, saveRecords);
+      }
+
+      await session.ensureUserMessage();
+      const latestParentRecord = await writeAssistantReplyIfNeeded({
+        workspace: this.workspace,
+        owner,
+        state,
+        context,
+        persist,
+      });
+      await touchConversation({ workspace: this.workspace, owner, state, context, latestParentRecord });
+      persist('conversation_updated');
+
+      return await this.finalizeTurnOutcome(session);
+    } catch (error) {
+      return handleTurnError(this.workspace, session, error);
+    }
   }
 }

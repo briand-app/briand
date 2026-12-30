@@ -2,7 +2,6 @@ import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
-import { isTerminalJob } from '@briand/shared/background-jobs';
 import { computeGcpMrOwner } from '@briand/shared/confidential-attestation';
 import { BRIAND_PRIVATE_PROTOCOL_URI, privateInternalWorkspaceBundle } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -22,7 +21,6 @@ import type { AttestationEvidence, WakeReason } from '../../key-locker/src/types
 import { AppDataSources } from './app-data-sources.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import type { BackgroundDwnExecuteHooks } from './background-dwn/types.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
 import {
   buildAttestationEvidenceBundle,
   checkClockSanity,
@@ -64,7 +62,6 @@ import {
   type CheckpointOutboxState,
   type CheckpointReconcileOutcome,
   type ConfidentialChannelBinding,
-  type ConfidentialInferenceAdapter,
   type ConfidentialQueueClient,
   type ConfidentialSessionCredentials,
   type DeviceJoinProof,
@@ -77,7 +74,7 @@ import {
 import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
 import { ConfidentialDwnStateSync } from './confidential-dwn-state.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError } from './http-error.js';
 import type { LedgerStateDomain } from './background-jobs.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
@@ -236,10 +233,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   quoteProvider: TdxQuoteProvider;
   /** Optional GCP PZID metadata reported inside attestation evidence. */
   gcpPzid?: { projectId?: string; projectNumber?: string; zone: string; instanceId: string };
-  /** Pinned Tinfoil EHBP inference adapter — zero OpenRouter fallback. */
-  inference: ConfidentialInferenceAdapter;
-  /** Optional direct `InferenceProvider` override (used by `confidential-worker-main.ts` for lazy `TinfoilEhbpProvider`). */
-  inferenceProvider?: InferenceProvider;
+  /** Pinned Tinfoil EHBP inference provider — zero OpenRouter fallback. */
+  inferenceProvider: InferenceProvider;
   /** Optional confidential attachment analyzer passed into `BackgroundWorkspace`. */
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   /** Optional confidential safety classifier passed into `BackgroundWorkspace`. */
@@ -268,8 +263,6 @@ export interface ConfidentialWorkerRuntimeOptions {
   searchTools?: () => readonly InferenceTool[];
   /** Optional custom web fetch tool (defaults to `createWebFetchTool` sharing GCP outbound NAT IP). */
   webFetchTool?: () => InferenceTool;
-  /** Optional `AppDataSources` secret (ephemeral RAM secret generated if omitted). */
-  appDataSecret?: Uint8Array;
   /** Optional custom DWN backend (defaults to `BackgroundDwnStore` on RAM-only `tmpfs`). */
   dwnBackend?: ConfidentialDwnBackend;
   /** Required when using the default `BackgroundDwnStore` backend without a custom `dwnBackend`. */
@@ -483,86 +476,13 @@ function createHttpQueueClient(input: {
   };
 }
 
-function adaptTinfoilInference(adapter: ConfidentialInferenceAdapter): InferenceProvider {
-  const zeroUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-  const mapMessages = (input: Parameters<InferenceProvider['run']>[0]) => {
-    const msgs: Array<{ role: 'system' | 'user' | 'assistant' | 'tool'; content: string }> = [];
-    if (input.systemPrompt) msgs.push({ role: 'system', content: input.systemPrompt });
-    for (const m of input.messages ?? []) {
-      msgs.push({ role: m.role, content: m.content });
-    }
-    return msgs;
-  };
-  const failClosed = () => {
-    throw new ConfidentialSecurityError(
-      'Confidential Tinfoil EHBP inference is unavailable; refusing any fallback.',
-      'CONFIDENTIAL_INFERENCE_UNAVAILABLE',
-      503,
-    );
-  };
-  const models = {
-    chat: adapter.models?.chat ?? adapter.model,
-    catalog: adapter.models?.catalog ?? adapter.model,
-    appPlanning: adapter.models?.appPlanning ?? adapter.model,
-    appCode: adapter.models?.appCode ?? adapter.model,
-    webSearch: adapter.models?.webSearch ?? adapter.model,
-  };
-  return {
-    model: adapter.model,
-    models,
-    async run(input) {
-      if (adapter.providerId !== 'tinfoil-ehbp') failClosed();
-      await adapter.verifyReady();
-      const started = Date.now();
-      const out = await adapter.runChat({
-        messages: mapMessages(input),
-        tools: input.tools?.map(t => t.definition),
-        signal: input.signal,
-        onDelta: delta => input.onEvent?.({ type: 'delta', content: delta }),
-      });
-      return {
-        content: out.content,
-        reasoningDetails: [],
-        usage: out.usage ?? zeroUsage,
-        model: out.model,
-        durationMs: Math.max(1, Date.now() - started),
-        generationIds: [], // Explicitly stripped: zero operator-correlatable generation IDs.
-        finishReason: out.finishReason,
-        toolRuns: [],
-      };
-    },
-    async generate(input) {
-      if (adapter.providerId !== 'tinfoil-ehbp') failClosed();
-      await adapter.verifyReady();
-      const msgs: Array<{ role: 'system' | 'user' | 'assistant' | 'tool'; content: string }> = [];
-      if (input.system) msgs.push({ role: 'system', content: input.system });
-      msgs.push({ role: 'user', content: input.prompt });
-      const out = await adapter.runChat({ messages: msgs, signal: input.signal });
-      return {
-        content: out.content,
-        reasoningDetails: [],
-        usage: out.usage ?? zeroUsage,
-        finishReason: out.finishReason,
-        model: out.model,
-      };
-    },
-  };
-}
-
-function remapBriandOperation(op: BackgroundDataOperation): {
-  op: BackgroundDataOperation;
-  requestedStandardBriand: boolean;
-} {
-  if ('module' in op && op.module === BRIAND_PROTOCOL_URI) {
-    return {
-      op: { ...op, module: BRIAND_PRIVATE_PROTOCOL_URI },
-      requestedStandardBriand: true,
-    };
-  }
-  return { op, requestedStandardBriand: false };
-}
-
-function remapBriandResult(result: BackgroundDataResult, requestedStandardBriand: boolean): BackgroundDataResult {
+async function withPrivateBriandRemap(
+  op: BackgroundDataOperation,
+  run: (remappedOp: BackgroundDataOperation) => Promise<BackgroundDataResult>,
+): Promise<BackgroundDataResult> {
+  const requestedStandardBriand = 'module' in op && op.module === BRIAND_PROTOCOL_URI;
+  const remappedOp = requestedStandardBriand ? { ...op, module: BRIAND_PRIVATE_PROTOCOL_URI } : op;
+  const result = await run(remappedOp);
   if (!requestedStandardBriand) return result;
   let changed = false;
   let record = result.record;
@@ -617,11 +537,8 @@ export function createRamBackgroundDwnBackend(input: {
       /* session handle owned by acquire() */
     },
     verifyDeviceDelegate: input.verifyDeviceDelegate,
-    execute: async (op, assertActive, hooks) => {
-      const remapped = remapBriandOperation(op);
-      const result = await store.execute(remapped.op, assertActive, undefined, hooks);
-      return remapBriandResult(result, remapped.requestedStandardBriand);
-    },
+    execute: (op, assertActive, hooks) =>
+      withPrivateBriandRemap(op, remappedOp => store.execute(remappedOp, assertActive, undefined, hooks)),
     probeRecordVersion: input.probeRecordVersion,
     forget: (recordIds, jobIds) => {
       store.forget(recordIds, jobIds);
@@ -710,7 +627,6 @@ export class ConfidentialWorkerRuntime {
   private workspace?: BackgroundWorkspace;
   private dwnBackend?: ConfidentialDwnBackend;
   private stateSync?: ConfidentialDwnStateSync;
-  private readonly queueTrackedJobs = new Set<string>();
   private readonly publishedTerminalJobs = new Set<string>();
   private readonly forgottenJobIds = new Set<string>();
   private unsubscribeJobChanges?: () => void;
@@ -754,9 +670,7 @@ export class ConfidentialWorkerRuntime {
     this.wakeFlushTimeoutMs = Math.max(50, options.wakeFlushTimeoutMs ?? 12_000);
     this.queueClient = options.queueClient;
     this.keyLockerClient = options.keyLockerClient;
-    this.appDataSources = new AppDataSources({
-      secret: options.appDataSecret ?? crypto.getRandomValues(new Uint8Array(32)),
-    });
+    this.appDataSources = new AppDataSources();
   }
 
   getKeyLockerClient(): KeyLockerClient | undefined {
@@ -927,10 +841,6 @@ export class ConfidentialWorkerRuntime {
     });
     this.relayClient.connect();
     this.audit('worker_started');
-  }
-
-  getPublicKeyBase64Url(): string | undefined {
-    return this.workerKeys?.publicKeyBase64Url;
   }
 
   getOwnerDid(): string | undefined {
@@ -1923,9 +1833,6 @@ export class ConfidentialWorkerRuntime {
       await this.handleRpcRequestChunk(dev, opened.payload as Record<string, unknown>);
     } else if (opened.type === 'rpc.cancel') {
       this.handleRpcCancel(dev, opened.payload as { requestId?: unknown });
-    } else if (opened.type === 'job_submit') {
-      const env = opened.payload as EncryptedQueueEnvelope;
-      await this.handleEncryptedJobSubmit(dev, env);
     } else if (opened.type === 'reconcile_checkpoints') {
       const { envelopes } = opened.payload as { envelopes: EncryptedQueueEnvelope[] };
       const outcomes = await this.reconcileCheckpoints(envelopes ?? []);
@@ -2471,17 +2378,16 @@ export class ConfidentialWorkerRuntime {
       initializeSession: creds => backend.initializeSession(creds),
       ...(backend.refreshSession ? { refreshSession: creds => backend.refreshSession!(creds) } : {}),
       verifyDeviceDelegate: proof => backend.verifyDeviceDelegate(proof),
-      execute: async (op, assertActive, hooks) => {
-        const remapped = remapBriandOperation(op);
-        if (this.isUnattendedWake) {
-          const check = checkUnattendedWakeDwnOperation(remapped.op);
-          if (!check.allowed) {
-            throw new ConfidentialSecurityError(check.reason, 'UNATTENDED_WRITE_FORBIDDEN', 403);
+      execute: (op, assertActive, hooks) =>
+        withPrivateBriandRemap(op, remappedOp => {
+          if (this.isUnattendedWake) {
+            const check = checkUnattendedWakeDwnOperation(remappedOp);
+            if (!check.allowed) {
+              throw new ConfidentialSecurityError(check.reason, 'UNATTENDED_WRITE_FORBIDDEN', 403);
+            }
           }
-        }
-        const result = await backend.execute(remapped.op, assertActive, hooks);
-        return remapBriandResult(result, remapped.requestedStandardBriand);
-      },
+          return backend.execute(remappedOp, assertActive, hooks);
+        }),
       probeRecordVersion: (mod, path, recordId) => backend.probeRecordVersion(mod, path, recordId),
       ...(backend.forget ? { forget: (recordIds, jobIds) => backend.forget!(recordIds, jobIds) } : {}),
       zeroize: () => backend.zeroize(),
@@ -2512,7 +2418,6 @@ export class ConfidentialWorkerRuntime {
       onForgetSources: (recordIds, jobIds) => {
         for (const id of jobIds) {
           this.forgottenJobIds.add(id);
-          this.queueTrackedJobs.delete(id);
         }
         this.dwnBackend?.forget?.(recordIds, jobIds);
       },
@@ -2541,7 +2446,7 @@ export class ConfidentialWorkerRuntime {
       },
     });
 
-    const baseProvider = this.options.inferenceProvider ?? adaptTinfoilInference(this.options.inference);
+    const baseProvider = this.options.inferenceProvider;
     const inference =
       !isGuardedInference(baseProvider) && this.options.safety
         ? new GuardedInferenceProvider(baseProvider, this.options.safety, () => [
@@ -2552,7 +2457,7 @@ export class ConfidentialWorkerRuntime {
         : baseProvider;
     this.getWebPush();
     const webFetchTool = this.options.webFetchTool ?? (() => createWebFetchTool());
-    this.workspace = new BackgroundWorkspace(this.coordinator as unknown as CloudCoordinator, {
+    this.workspace = new BackgroundWorkspace(this.coordinator, {
       inference,
       ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
       ...(this.options.safety ? { safety: this.options.safety } : {}),
@@ -2585,7 +2490,6 @@ export class ConfidentialWorkerRuntime {
           if (
             (job.status === 'succeeded' || job.status === 'failed') &&
             !this.forgottenJobIds.has(job.id) &&
-            !this.queueTrackedJobs.has(job.id) &&
             !this.publishedTerminalJobs.has(job.id) &&
             this.queueClient &&
             this.kUserBytes &&
@@ -3021,122 +2925,6 @@ export class ConfidentialWorkerRuntime {
     return outcomes;
   }
 
-  private async handleEncryptedJobSubmit(dev: ActiveDeviceSession, env: EncryptedQueueEnvelope): Promise<void> {
-    if (!this.kUserBytes || !this.keyId || !this.ownerDid || !this.opaqueWorkspaceId || !this.workspace) return;
-    let payload: { kind: string; requestId: string; input: unknown };
-    try {
-      payload = await decryptQueueEnvelope(this.kUserBytes, env, {
-        workspace: this.opaqueWorkspaceId,
-        jobId: env.jobId,
-        keyId: this.keyId,
-        field: 'submission',
-        direction: 'browser_to_worker',
-        version: QUEUE_ENVELOPE_VERSION,
-      });
-    } catch (err) {
-      await this.sendToDevice(dev, 'error', {
-        code: err instanceof ConfidentialSecurityError ? err.code : 'QUEUE_DECRYPT_FAILED',
-      });
-      return;
-    }
-
-    this.audit('job_started');
-    try {
-      const job = this.workspace.submit(
-        this.ownerDid,
-        payload.kind as Parameters<BackgroundWorkspace['submit']>[1],
-        payload.input,
-        payload.requestId,
-      );
-      this.queueTrackedJobs.add(job.id);
-      const statusEnv = await encryptQueueEnvelope(
-        this.kUserBytes,
-        {
-          workspace: this.opaqueWorkspaceId,
-          jobId: env.jobId,
-          keyId: this.keyId,
-          field: 'status',
-          direction: 'worker_to_browser',
-        },
-        { jobId: job.id, status: job.status },
-      );
-      await this.queueClient?.postEvent({ jobId: env.jobId, envelope: statusEnv });
-      await this.sendToDevice(dev, 'job_accepted', { jobId: job.id, status: job.status });
-      this.trackJobCompletion(job.id, env.jobId);
-    } catch (err) {
-      const errEnv = await encryptQueueEnvelope(
-        this.kUserBytes,
-        {
-          workspace: this.opaqueWorkspaceId,
-          jobId: env.jobId,
-          keyId: this.keyId,
-          field: 'error',
-          direction: 'worker_to_browser',
-        },
-        {
-          code: err instanceof ConfidentialSecurityError ? err.code : 'JOB_REJECTED',
-        },
-      );
-      await this.queueClient?.putError({ jobId: env.jobId, envelope: errEnv });
-      await this.sendToDevice(dev, 'error', { code: 'JOB_REJECTED' });
-    }
-  }
-
-  /** Publishes encrypted-queue completion even if all browser tabs have closed! */
-  private trackJobCompletion(internalJobId: string, queueJobId: string): void {
-    const check = setInterval(() => {
-      if (
-        this.shuttingDown ||
-        !this.coordinator ||
-        !this.ownerDid ||
-        !this.opaqueWorkspaceId ||
-        !this.kUserBytes ||
-        !this.keyId
-      ) {
-        clearInterval(check);
-        return;
-      }
-      let job: ReturnType<ConfidentialWorkerCoordinator['jobs']['get']>;
-      try {
-        job = this.coordinator.jobs.get(this.ownerDid, internalJobId);
-      } catch {
-        clearInterval(check);
-        return;
-      }
-      if (!isTerminalJob(job.status)) return;
-      clearInterval(check);
-      const kUserCopy = new Uint8Array(this.kUserBytes);
-      const keyId = this.keyId;
-      const workspace = this.opaqueWorkspaceId;
-      const queueClient = this.queueClient;
-      void (async () => {
-        try {
-          const failed = job.status === 'failed';
-          const env = await encryptQueueEnvelope(
-            kUserCopy,
-            {
-              workspace,
-              jobId: queueJobId,
-              keyId,
-              field: failed ? 'error' : 'result',
-              direction: 'worker_to_browser',
-            },
-            { jobId: job.id, status: job.status, result: job.result, error: job.error },
-          );
-          if (failed) await queueClient?.putError({ jobId: queueJobId, envelope: env });
-          else await queueClient?.putResult({ jobId: queueJobId, envelope: env });
-          this.audit(failed ? 'job_failed' : 'job_completed', { code: job.status });
-        } catch {
-          this.audit('job_failed', { code: 'QUEUE_PUBLISH_FAILED' });
-        } finally {
-          kUserCopy.fill(0);
-          this.rescheduleIdleTimer();
-        }
-      })();
-    }, 50);
-    check.unref?.();
-  }
-
   private async handleOwnerPurge(): Promise<void> {
     if (this.ownerDid && this.coordinator) {
       await this.coordinator.purgeOwner(this.ownerDid);
@@ -3144,7 +2932,6 @@ export class ConfidentialWorkerRuntime {
     this.stateSync?.dispose();
     this.stateSync = undefined;
     this.pendingCheckpoints.clear();
-    this.queueTrackedJobs.clear();
     this.publishedTerminalJobs.clear();
     this.forgottenJobIds.clear();
     await this.initiateShutdown('owner_purge');
@@ -3321,7 +3108,6 @@ export class ConfidentialWorkerRuntime {
       this.stateSync.dispose();
       this.stateSync = undefined;
     }
-    this.queueTrackedJobs.clear();
     this.publishedTerminalJobs.clear();
     this.forgottenJobIds.clear();
     this.notifiedPushJobTransitions.clear();

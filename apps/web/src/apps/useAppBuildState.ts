@@ -4,17 +4,16 @@ import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
 import { jobPermission } from '../job-access';
-import { appBuildSteps, extractJobVerification, extractPublicationState, jobStep } from '../job-progress';
+import { appBuildSteps, extractJobVerification, jobStep } from '../job-progress';
 import { errorText } from '../shared/ui';
 import { useBackgroundJobs } from '../use-background-jobs';
 import { ensureFreshSharedApps, useSharedApps } from '../workspace-stores';
-import { hasUnpublishedDraft, isShareableApp } from './ShareAppDialog';
 import { assertOwnerDid, useAppActions } from './useAppActions';
 
 export type JobViewProps = { owner: string; jobs: BackgroundJob[]; reload: () => void };
 
-export function messageAppJobs(message: { appBuildJobIds?: unknown; appPublishJobIds?: unknown }): string[] {
-  const refs = [message.appBuildJobIds, message.appPublishJobIds].flatMap(value => (Array.isArray(value) ? value : []));
+export function messageAppJobs(message: { appBuildJobIds?: unknown }): string[] {
+  const refs = Array.isArray(message.appBuildJobIds) ? message.appBuildJobIds : [];
   return [
     ...new Set(refs.filter((id): id is string => typeof id === 'string' && /^job-[a-zA-Z0-9_-]{1,100}$/.test(id))),
   ].slice(0, 8);
@@ -28,26 +27,14 @@ function waitingReviewLabel(job: BackgroundJob): string {
   return 'Your input is needed';
 }
 
-function stageText(
-  job: BackgroundJob | undefined,
-  publishing: boolean,
-  url?: string,
-  options?: {
-    confirmedDeleted?: boolean;
-    confirmedUnpublished?: boolean;
-  },
-) {
+function stageText(job: BackgroundJob | undefined, options?: { confirmedDeleted?: boolean }) {
   if (options?.confirmedDeleted) return 'App deleted';
-  if (url) return 'Published';
   if (!job || job.status === 'running' || job.status === 'queued') {
     const step = jobStep(job);
-    return step ? step + '…' : publishing ? 'Publishing…' : 'Building your app…';
+    return step ? step + '…' : 'Building your app…';
   }
-  if (job.status === 'cancelled') return publishing ? 'Publication cancelled' : 'Build cancelled';
-  if (job.status === 'succeeded') {
-    if (options?.confirmedUnpublished) return 'Preview ready';
-    return publishing ? 'Waiting for the publication link…' : 'Preview ready';
-  }
+  if (job.status === 'cancelled') return 'Build cancelled';
+  if (job.status === 'succeeded') return 'Preview ready';
   if (job.status === 'waiting_permission') return 'Wallet access needed';
   if (job.status === 'waiting_review') return waitingReviewLabel(job);
   return job.error?.message ?? 'This request needs attention.';
@@ -95,7 +82,6 @@ export function useAppBuildState({
   const recent = jobs.find(job => job.id === activeJobId);
   const lookup = useBackgroundJobs(owner, !recent, activeJobId);
   const build = recent ?? lookup.jobs[0] ?? activeInitial;
-  const [submitted, setSubmitted] = useState<BackgroundJob>();
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -104,28 +90,12 @@ export function useAppBuildState({
   const result = isRecord(build?.result) ? build.result : undefined;
   const app = isRecord(result?.app) ? result.app : undefined;
   const appId = typeof app?.appId === 'string' ? app.appId : undefined;
-  const publication =
-    build?.kind === 'apps.publish'
-      ? build
-      : (build?.publicationJob ??
-        jobs.find(job => job.kind === 'apps.publish' && job.appContext?.buildJobId === activeJobId) ??
-        submitted);
-  const publicationResult = isRecord(publication?.result) ? publication.result : undefined;
-  const deployment = isRecord(publicationResult?.publication) ? publicationResult.publication : undefined;
   const str = (record: Record<string, unknown> | undefined, key: string) =>
     typeof record?.[key] === 'string' && record[key] ? (record[key] as string) : undefined;
-  const version =
-    str(result, 'versionId') ??
-    str(deployment, 'versionId') ??
-    str(app, 'publishedVersion') ??
-    str(app, 'currentVersion');
+  const version = str(result, 'versionId') ?? str(app, 'currentVersion');
   const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
   const moduleLabels = build?.progress?.moduleLabels;
   const description = typeof app?.description === 'string' ? app.description.trim() : '';
-  const jobUrl =
-    publication?.status === 'succeeded' && typeof deployment?.url === 'string' && deployment.url.startsWith('https://')
-      ? deployment.url
-      : undefined;
 
   // Observe SSE-backed owner-scoped apps store directly whenever this card identifies an app.
   const sharedApps = useSharedApps(owner, Boolean(appId));
@@ -162,26 +132,7 @@ export function useAppBuildState({
       sharedApps.completedSeq >= verifiedFor.minSeq,
   );
   const confirmedDeleted = Boolean(appId && appsFreshForApp && !liveAppRecord);
-  const confirmedUnpublished = Boolean(
-    appsStateConfirmed &&
-      liveAppRecord &&
-      (!liveAppRecord.publishedVersion || !liveAppRecord.publishedUrl?.startsWith('https://')),
-  );
-  const url = (() => {
-    if (confirmedDeleted || confirmedUnpublished) return undefined;
-    if (appsStateConfirmed && liveAppRecord?.publishedVersion && liveAppRecord.publishedUrl?.startsWith('https://')) {
-      return liveAppRecord.publishedUrl;
-    }
-    if (sharedApps.error) return undefined;
-    return jobUrl;
-  })();
-  const shareUrl = appsStateConfirmed && isShareableApp(liveAppRecord) ? liveAppRecord.publishedUrl : undefined;
-  const actions = useAppActions({
-    ownerDid: owner,
-    apps: sharedApps.apps,
-    appsConfirmed: appsStateConfirmed,
-    onError: setError,
-  });
+  const actions = useAppActions({ ownerDid: owner });
 
   const onAppDeletedRef = useRef(onAppDeleted);
   onAppDeletedRef.current = onAppDeleted;
@@ -193,30 +144,14 @@ export function useAppBuildState({
     }
   }, [confirmedDeleted, appId, actions.closeAll]);
 
-  const openShareDialog = async () => {
-    if (!appId) return;
-    setError('');
-    await actions.openShare(appId);
-  };
-
   const openEditDialog = () => {
     if (editableApp) actions.openEdit(editableApp, build?.appContext);
   };
 
-  const shareHasNewerDraft = hasUnpublishedDraft(liveAppRecord);
-  const publicationState = extractPublicationState(build, publication);
   const verification = extractJobVerification(build);
-  const active = publication ?? build;
+  const active = build;
   const permission = active && jobPermission(active);
-  const waitingForPublish = build?.status === 'succeeded' && publicationState === 'pending' && !publication;
-  const publishInProgress = Boolean(
-    waitingForPublish ||
-      (publication &&
-        ['queued', 'running', 'waiting_permission', 'waiting_review', 'waiting_configuration'].includes(
-          publication.status,
-        )),
-  );
-  const working = !active || ['queued', 'running'].includes(active.status) || waitingForPublish;
+  const working = !active || ['queued', 'running'].includes(active.status);
 
   const reloadAll = () => {
     reload();
@@ -240,23 +175,7 @@ export function useAppBuildState({
     }
   };
 
-  const publish = () =>
-    action(async () => {
-      if (!appId || !version) return;
-      const job = await actions.publish({
-        appId,
-        versionId: version,
-        appName: name,
-        context: { buildJobId: activeJobId },
-        requestId: `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`,
-      });
-      setSubmitted(job);
-    });
-
-  const status = stageText(active, !!publication || waitingForPublish, url, {
-    confirmedDeleted,
-    confirmedUnpublished,
-  });
+  const status = stageText(active, { confirmedDeleted });
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isRunning = active?.status === 'running';
@@ -289,11 +208,7 @@ export function useAppBuildState({
       isRecord(active?.result) && active.result.sharingApprovals,
     ]);
   const showSteps = active && ['queued', 'running', 'waiting_review'].includes(active.status);
-  const stepsList = showSteps ? appBuildSteps(build, publication) : [];
-  const resolvedPublishedVersion =
-    liveAppRecord?.publishedVersion ??
-    (typeof deployment?.versionId === 'string' ? deployment.versionId : url ? version : undefined);
-  const versionIsPublished = Boolean(url && resolvedPublishedVersion === version);
+  const stepsList = showSteps ? appBuildSteps(build) : [];
 
   const openPreview = () => {
     if (!appId || !version) return;
@@ -302,8 +217,6 @@ export function useAppBuildState({
         appId,
         versionId: version,
         name,
-        publishedUrl: url,
-        publishedVersion: resolvedPublishedVersion,
         buildJobId: build?.kind === 'apps.build' ? build.id : build?.appContext?.buildJobId,
         editableApp,
         openedAt: new Date().toISOString(),
@@ -317,18 +230,13 @@ export function useAppBuildState({
     actions.closeEdit();
     setActiveJobId(nextJob.id);
     setActiveInitial(nextJob);
-    setSubmitted(undefined);
     reload();
   };
 
-  const previewTarget =
-    preview && appId && version
-      ? { appId, versionId: version, appName: name, publishedUrl: url, versionIsPublished }
-      : undefined;
+  const previewTarget = preview && appId && version ? { appId, versionId: version, appName: name } : undefined;
 
   return {
     build,
-    publication,
     active,
     appId,
     version,
@@ -336,13 +244,8 @@ export function useAppBuildState({
     description,
     editableApp,
     confirmedDeleted,
-    confirmedUnpublished,
-    url,
-    shareUrl,
-    shareHasNewerDraft,
     verification,
     permission,
-    publishInProgress,
     working,
     status,
     buildMeta,
@@ -358,9 +261,7 @@ export function useAppBuildState({
     error: error || lookup.error,
     setError,
     action,
-    publish,
     openPreview,
-    openShareDialog,
     reloadAll,
     handleEditCreated,
   };

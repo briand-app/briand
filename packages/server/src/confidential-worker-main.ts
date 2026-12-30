@@ -27,10 +27,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { KeyLockerError } from '../../key-locker/src/types.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { mountSpeechRoutes, type SpeechRouteControl } from './app/speech-routes.js';
-import type { InferenceAuth } from './inference-auth.js';
-import { ChangeFeed } from './change-feed.js';
-import { TurnError } from './http-error.js';
-import { EntitlementError } from './entitlement-ledger.js';
+import { EntitlementError, TurnError, type OwnerAuth } from './http-error.js';
 import {
   resolveTtsVoiceCatalog,
   SpeechSynthesisError,
@@ -50,7 +47,6 @@ import {
 import {
   ConfidentialSecurityError,
   type AuditEvent,
-  type ConfidentialInferenceAdapter,
   type ConfidentialSessionCredentials,
   type SignedReleaseManifest,
 } from './confidential-contracts.js';
@@ -69,13 +65,16 @@ import {
   TinfoilEhbpTransport,
   type InferenceProvider,
 } from './inference/index.js';
-import { DelegatedDwnSessionPool, hasCurrentModuleGrants } from './mcp/stores/index.js';
+import {
+  DelegatedDwnSessionPool,
+  hasCurrentModuleGrants,
+  type SealedDelegatedSessionPayload,
+} from './mcp/stores/index.js';
 import { MemoryMcpError } from './mcp/server/types.js';
 import { TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
-import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 
 const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
 const DEFAULT_RELEASE_MANIFEST_URL = 'https://private.briand.app/.well-known/briand-release-manifest.json';
@@ -398,33 +397,6 @@ export class LazyTinfoilSuite {
     };
   }
 
-  asAdapter(): ConfidentialInferenceAdapter {
-    return {
-      providerId: 'tinfoil-ehbp',
-      routerTransitiveTrust: true,
-      model: DEFAULT_TINFOIL_MODELS.chat,
-      verifyReady: async () => {
-        await this.get();
-      },
-      runChat: async input => {
-        const res = await (await this.get()).provider.generate({
-          system: input.messages.find(m => m.role === 'system')?.content ?? '',
-          prompt: input.messages
-            .filter(m => m.role !== 'system')
-            .map(m => m.content)
-            .join('\n'),
-          signal: input.signal,
-        });
-        return {
-          content: res.content,
-          model: res.model ?? DEFAULT_TINFOIL_MODELS.chat,
-          finishReason: res.finishReason,
-          usage: res.usage,
-        };
-      },
-    };
-  }
-
   asSpeechTranscriber(): Pick<SpeechTranscriptionProvider, 'transcribe'> {
     return {
       transcribe: async (input, opts) => (await this.get()).speechTranscriber.transcribe(input, opts),
@@ -578,9 +550,7 @@ export async function readLoopbackBinaryRpcResponse(
   };
 }
 
-export function createLoopbackAuth(
-  getOwnerDid: () => string | undefined,
-): Pick<InferenceAuth, 'account' | 'principal' | 'requireManagement'> {
+export function createLoopbackAuth(getOwnerDid: () => string | undefined): OwnerAuth {
   const requireOwner = async () => {
     const owner = getOwnerDid();
     if (!owner) {
@@ -743,7 +713,6 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   let innerDwn: ConfidentialDwnBackend | undefined;
   let loopbackServer: HttpServer | undefined;
   let loopbackUrl: string | undefined;
-  const changes = new ChangeFeed();
 
   const resolveScope = (allowed: readonly string[] | undefined, session: Record<string, unknown> | undefined) => {
     if (Array.isArray(allowed) && allowed.length > 0) return [...new Set(allowed)];
@@ -933,7 +902,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       const secret = randomBytes(32).toString('base64url');
       const app = express();
       app.use(createLoopbackSecretMiddleware(secret));
-      const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth;
+      const loopbackAuth = createLoopbackAuth(() => runtime.getOwnerDid());
       // Mount turn-based voice routes BEFORE broad JSON parsing so admitInFlight guards body allocation.
       speechControl = mountSpeechRoutes(app, {
         auth: loopbackAuth,
@@ -947,7 +916,6 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           // `background-routes.ts` invokes only `account`, `principal`, and `requireManagement`.
           auth: loopbackAuth,
           workspace,
-          changes,
           webPush: () => runtime.getWebPush(),
         }),
       );
@@ -1140,7 +1108,6 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       instanceId: meta.instanceId,
       ...(meta.projectNumber ? { projectNumber: meta.projectNumber } : {}),
     },
-    inference: tinfoil.asAdapter(),
     inferenceProvider: tinfoil.asInferenceProvider(),
     attachmentAnalyzer: {
       analyze: async (input, opts) => (await tinfoil.get()).media.analyze(input, opts),
@@ -1239,7 +1206,6 @@ export async function runConfidentialWorkerMain(): Promise<void> {
       await tinfoil.close();
       loopbackServer?.closeAllConnections?.();
       loopbackServer?.close();
-      changes.close();
       resolveShutdown?.();
       // Exiting cleanly lets systemd `ExecStopPost=systemctl poweroff` terminate the TDX VM.
       process.exit(0);

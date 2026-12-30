@@ -4,17 +4,49 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { devServiceWorker } from './scripts/dev-service-worker.ts';
 
+const MIN_CONFIDENTIAL_IMAGE_BUILD_SECONDS = Math.floor(Date.parse('2026-12-01T00:00:00Z') / 1000);
+
 function validateConfidentialManifestPins(): Plugin {
   return {
     name: 'briand-validate-confidential-manifest-pins',
     configResolved(config) {
-      if (config.command !== 'build' || config.mode !== 'production') return;
-      const flag = process.env.VITE_CONFIDENTIAL_MODE;
-      if (flag !== '1' && flag !== 'true') return;
+      if (config.command !== 'build') return;
+      if (process.env.VITE_DEV_MOCK_ATTESTATION?.trim()) {
+        throw new Error(
+          'Confidential web builds must never set VITE_DEV_MOCK_ATTESTATION (dev mock attestation is strictly forbidden in builds).',
+        );
+      }
+      if (
+        !config.isProduction ||
+        config.env?.DEV === true ||
+        (process.env.NODE_ENV && process.env.NODE_ENV !== 'production')
+      ) {
+        throw new Error(
+          'Confidential web builds must run in production mode (NODE_ENV=production and config.isProduction=true).',
+        );
+      }
+      if (process.env.ALLOW_UNPINNED_TRUST_ROOTS === '1') return;
+      const channel = process.env.VITE_CONFIDENTIAL_RELEASE_CHANNEL?.trim();
+      if (channel && channel !== 'private-experimental') {
+        throw new Error(
+          `Production confidential builds only allow VITE_CONFIDENTIAL_RELEASE_CHANNEL="private-experimental" (got "${channel}").`,
+        );
+      }
+      const rawBuildDate = process.env.VITE_CONFIDENTIAL_IMAGE_BUILD_DATE?.trim();
+      if (rawBuildDate) {
+        const parsedDate = /^\d+$/.test(rawBuildDate)
+          ? Number(rawBuildDate)
+          : Math.floor(Date.parse(rawBuildDate) / 1000);
+        if (!Number.isFinite(parsedDate) || parsedDate < MIN_CONFIDENTIAL_IMAGE_BUILD_SECONDS) {
+          throw new Error(
+            `VITE_CONFIDENTIAL_IMAGE_BUILD_DATE ("${rawBuildDate}") must be a valid timestamp >= 2026-12-01T00:00:00Z (${MIN_CONFIDENTIAL_IMAGE_BUILD_SECONDS}).`,
+          );
+        }
+      }
       const raw = process.env.VITE_CONFIDENTIAL_MANIFEST_KEYS?.trim();
       if (!raw) {
         throw new Error(
-          'Production confidential build requires VITE_CONFIDENTIAL_MANIFEST_KEYS with at least one pinned Ed25519 JWK.',
+          'Production confidential build requires VITE_CONFIDENTIAL_MANIFEST_KEYS with at least 2 distinct pinned Ed25519 JWKs (or set ALLOW_UNPINNED_TRUST_ROOTS=1 for local dev).',
         );
       }
       let parsed: unknown;
@@ -52,17 +84,7 @@ function validateConfidentialManifestPins(): Plugin {
   };
 }
 
-const isConfidentialBuild = process.env.VITE_CONFIDENTIAL_MODE === '1' || process.env.VITE_CONFIDENTIAL_MODE === 'true';
-
 export default defineConfig({
-  resolve: {
-    alias:
-      !isConfidentialBuild && !process.env.VITEST
-        ? {
-            '@briand/tdx-verifier': resolve('src/confidential/tdx-verifier-stub.ts'),
-          }
-        : undefined,
-  },
   plugins: [
     validateConfidentialManifestPins(),
     react(),
@@ -73,17 +95,17 @@ export default defineConfig({
       filename: 'sw.ts',
       injectRegister: false,
       registerType: 'prompt',
-      // public/manifest.webmanifest is copied to dist/ (and rewritten in dist-private/ by build-private.mjs)
+      // public/manifest.webmanifest is copied to dist/ (and finalized by build-private.mjs)
       // with Cache-Control: no-cache, so omit it from Workbox precaching to avoid stale revision hashes.
       manifest: false,
       injectManifest: {
-        // The browser Enbox SDK intentionally makes the application chunk larger
-        // than Workbox's default 2 MiB limit. It must be part of the offline shell.
+        // The browser Enbox SDK and offline TDX WASM verifier make the application chunks larger
+        // than Workbox's default 2 MiB limit. They must be part of the offline shell.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: [
           'index.html',
           'theme.js',
-          isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
+          'assets/**/*.{js,css,woff2,svg,wasm}',
           'favicon.svg',
           'icon-192.png',
           'icon-512.png',
@@ -118,7 +140,12 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    proxy: { '/api': 'http://127.0.0.1:3001' },
+    fs: { allow: [resolve('../..')] },
+    proxy: {
+      '/api': 'http://127.0.0.1:3001',
+      '/v1': { target: 'http://127.0.0.1:3001', ws: true },
+      '/healthz': 'http://127.0.0.1:3001',
+    },
     ...(process.env.BRIAND_DISABLE_FORWARD_CONSOLE === '1' ? { forwardConsole: false } : {}),
   },
   build: {

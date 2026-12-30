@@ -6,9 +6,15 @@ async function workspace(page: Page, id: string) {
   const protocol = makeProtocolFixture(id, { authorized: false, writable: false });
   const mock = await mockWorkspace(page, { granted: [protocol.protocol] });
   await page.route('**/__dwn-test/protocols', r => r.fulfill({ json: { protocols: [protocol] } }));
-  await page.route('**/__dwn-test/protocols/**', r => r.fulfill({ json: { protocol } }));
+  await page.route(
+    url => url.pathname.startsWith('/__dwn-test/protocols/') && !url.pathname.endsWith('/records'),
+    r => r.fulfill({ json: { protocol } }),
+  );
   return mock;
 }
+
+const isProtocolRecordsUrl = (url: URL) =>
+  url.pathname.startsWith('/__dwn-test/protocols/') && url.pathname.endsWith('/records');
 
 test('Library follows workspace continuation tokens, totals every page and drops revoked data on focus', async ({
   page,
@@ -16,7 +22,7 @@ test('Library follows workspace continuation tokens, totals every page and drops
   const mock = await workspace(page, 'expenses');
   let revoked = false;
   const pages: string[] = [];
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     if (revoked) return r.fulfill({ status: 403, json: { error: 'Permission revoked' } });
     const token = new URL(r.request().url()).searchParams.get('cursor');
     pages.push(token ?? 'first');
@@ -51,7 +57,7 @@ test('an edited task persists across reload and a second device can reopen it', 
   };
   async function device(p: Page) {
     await workspace(p, 'tasks');
-    await p.route('**/api/background/records?*', r =>
+    await p.route(isProtocolRecordsUrl, r =>
       r.fulfill({ json: { records: new URL(r.request().url()).searchParams.get('path') === 'task' ? [task] : [] } }),
     );
     await p.route('**/api/background/library/task', r => {
@@ -89,7 +95,7 @@ test('an edited task persists across reload and a second device can reopen it', 
 test('a notebook page opens its Markdown body and protects an edit from another writer', async ({ page }) => {
   await workspace(page, 'notebook');
   let text = '# Lisbon\n\nTake the **train**.';
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     const path = new URL(r.request().url()).searchParams.get('path');
     const row =
       path === 'notebook'
@@ -131,7 +137,7 @@ test('a notebook page opens its Markdown body and protects an edit from another 
 test('recurring events respect cancelled and rescheduled dates on home and in Library', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-06-15T08:00:00Z'));
   await workspace(page, 'events');
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     const path = new URL(r.request().url()).searchParams.get('path');
     const records =
       path === 'event'
@@ -162,7 +168,7 @@ test('recurring events respect cancelled and rescheduled dates on home and in Li
 test('a focus burst refreshes once and a temporary failure keeps the task draft mounted', async ({ page }) => {
   await workspace(page, 'tasks');
   let reads = 0;
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     if (new URL(r.request().url()).searchParams.get('path') !== 'task') return r.fulfill({ json: { records: [] } });
     reads++;
     if (reads === 2) return r.fulfill({ status: 503, json: { error: 'Try again later.' } });
@@ -198,7 +204,7 @@ test('the notebook can copy a table and retain draft text across a parent rate l
       json: { text: '# Trip\n\n' + table + '\n\n![photo](https://example.org/photo.png)\n\n<img src="/track">  ' },
     }),
   );
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     const root = new URL(r.request().url()).searchParams.get('path') === 'notebook';
     if (root && fail) return r.fulfill({ status: 429, json: { error: 'Slow down.' } });
     const row = root
@@ -226,7 +232,7 @@ test.describe('half-hour change to daylight saving', () => {
     const mock = await workspace(page, 'tasks');
     const data = { title: 'Pack', description: 'Line 1\n   Keep indentation  ', state: 'todo' };
     const patches: any[] = [];
-    await page.route('**/api/background/records?*', r =>
+    await page.route(isProtocolRecordsUrl, r =>
       r.fulfill({
         json: {
           records:
@@ -277,7 +283,7 @@ test('cancelling task write access leaves the editor open without a write or a s
   await workspace(page, 'tasks');
   let reads = 0,
     writes = 0;
-  await page.route('**/api/background/records?*', r => {
+  await page.route(isProtocolRecordsUrl, r => {
     if (new URL(r.request().url()).searchParams.get('path') !== 'task') return r.fulfill({ json: { records: [] } });
     reads++;
     return r.fulfill({

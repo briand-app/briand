@@ -118,7 +118,10 @@ RUN set -euo pipefail \
       /opt/briand-worker/packages/tdx-verifier/target \
       /opt/briand-worker/packages/tdx-verifier/src/*.rs \
       /opt/briand-worker/packages/tdx-verifier/tests \
+      /opt/briand-worker/packages/shared/src/test-helpers \
       /opt/briand-worker/packages/server/src/test-support \
+      /opt/briand-worker/packages/server/src/confidential-dev-main.ts \
+      /opt/briand-worker/packages/server/src/inference/tinfoil-test-harness.ts \
       /opt/briand-worker/packages/server/scripts \
       /opt/briand-worker/node_modules/@biomejs \
       /opt/briand-worker/node_modules/@turbo \

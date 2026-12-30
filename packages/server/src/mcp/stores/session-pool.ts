@@ -6,8 +6,16 @@ import { Enbox } from '@enbox/api';
 import { EnboxUserAgent, ensureDelegateX25519PrivateKey, HdIdentityVault, InMemorySecretStore } from '@enbox/agent';
 import { AuthManager, MemoryStorage, type ConnectHandler, type ModulePermissionRequest } from '@enbox/auth';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
-import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
+import {
+  DidDht,
+  DidJwk,
+  UniversalResolver,
+  createDidDhtMethod,
+  type DidDhtNetworkConfig,
+  type PortableDid,
+} from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
+import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import { ProfileModule } from '@enbox/modules';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import {
@@ -20,8 +28,27 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../dwn-rpc-client.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../../protocols.js';
-import type { SealedDelegatedSessionPayload } from '../../wallet-oauth/workload-sealer.js';
 import { MemoryMcpError } from '../server/types.js';
+
+export type EnboxConnectGrant = DataEncodedRecordsWriteMessage;
+
+export interface SessionRevocationEntry {
+  grantId: string;
+  revocationGrantId: string;
+}
+
+export interface SealedDelegatedSessionPayload {
+  ownerDid: string;
+  providerDid?: string;
+  delegatePortableDid?: PortableDid;
+  delegateGrants?: EnboxConnectGrant[];
+  sessionRevocations?: SessionRevocationEntry[];
+  dwnEndpoints: string[];
+  scopeProtocols: string[];
+  /** Authored definitions used by the browser's grant request, sealed to the worker. */
+  moduleRequests?: ModulePermissionRequest[];
+  createdAt: string;
+}
 
 export interface DirectDelegatedSessionInput {
   ownerDid: string;

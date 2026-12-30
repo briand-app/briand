@@ -1,18 +1,19 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { AlertTriangle, Check, LoaderCircle, Pencil, Sparkles } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { backgroundApi, steerJob } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
+import type { AppDraft } from '../chat/types';
 import { browserData } from '../enbox';
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import { approveJobAccess, cancelJob, needsRenewal, renewJobAccess } from '../job-access';
 import { errorText } from '../shared/ui';
-import AppCreator, { type AppDraft } from './AppCreator';
 import { AppDecision } from './AppDecision';
-import { PublishedAppLinks } from './ShareAppDialog';
-import { AppActionModals, AppVerificationNote, isVerificationBlocked } from './useAppActions';
+import { AppActionModals, AppVerificationNote } from './useAppActions';
 import './apps.css';
 import { type JobViewProps, useAppBuildState } from './useAppBuildState';
+
+const AppCreator = lazy(() => import('./AppCreator'));
 
 export { messageAppJobs } from './useAppBuildState';
 
@@ -93,8 +94,7 @@ export function AppBuildCard({
 }) {
   const s = useAppBuildState({ owner, jobId, jobs, reload, initialJob, onOpenInPane, onAppDeleted });
 
-  if (s.build && s.build.kind !== 'apps.build' && s.build.kind !== 'apps.publish')
-    return <p role="alert">This request is unavailable.</p>;
+  if (s.build && s.build.kind !== 'apps.build') return <p role="alert">This request is unavailable.</p>;
 
   return (
     <article className="context-app-card" aria-label="App build">
@@ -194,7 +194,7 @@ export function AppBuildCard({
         )}
         {s.appId && s.version && !s.confirmedDeleted && (
           <button type="button" className="button secondary" onClick={s.openPreview}>
-            {onOpenInPane && s.url ? 'Open beside chat' : 'Preview app'}
+            Preview app
           </button>
         )}
         {s.editableApp && s.version && !s.working && !s.confirmedDeleted && (
@@ -202,23 +202,6 @@ export function AppBuildCard({
             <Pencil size={14} /> Edit app
           </button>
         )}
-        {s.appId &&
-          s.version &&
-          !s.confirmedDeleted &&
-          !s.working &&
-          !s.publishInProgress &&
-          (!s.publication || s.publication.status === 'cancelled' || s.confirmedUnpublished) &&
-          !isVerificationBlocked(s.verification) && (
-            <button type="button" className="button primary" disabled={s.busy} onClick={() => void s.publish()}>
-              {s.busy ? 'Publishing…' : 'Publish app'}
-            </button>
-          )}
-        <PublishedAppLinks
-          url={s.url}
-          canShare={Boolean(s.shareUrl)}
-          hasNewerDraft={s.shareHasNewerDraft}
-          onShare={() => void s.openShareDialog()}
-        />
         {restart && s.build?.status === 'succeeded' && !s.working && (
           <button type="button" className="button secondary" disabled={s.busy} onClick={restart}>
             Create another app
@@ -348,17 +331,19 @@ export function CollectionApp({
         </div>
       )}
       {composing && (
-        <AppCreator
-          owner={owner}
-          draft={effectiveDraft}
-          context={context}
-          intentKey={id ? key + ':' + id : key}
-          onClose={() => {
-            setComposing(false);
-            setActiveDraft(undefined);
-          }}
-          onCreated={created}
-        />
+        <Suspense fallback={null}>
+          <AppCreator
+            owner={owner}
+            draft={effectiveDraft}
+            context={context}
+            intentKey={id ? key + ':' + id : key}
+            onClose={() => {
+              setComposing(false);
+              setActiveDraft(undefined);
+            }}
+            onCreated={created}
+          />
+        </Suspense>
       )}
     </>
   );

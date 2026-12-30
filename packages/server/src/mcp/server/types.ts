@@ -283,8 +283,6 @@ export interface McpAppLinks {
   currentVersion?: string;
   previewUrl?: string;
   exportUrl?: string;
-  publishedVersion?: string;
-  publishedUrl?: string;
 }
 
 export type McpServerContext = MemoryMcpServer;

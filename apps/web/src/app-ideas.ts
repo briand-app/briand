@@ -50,7 +50,7 @@ export function deriveReceiptAppIdeas(input: { modules: readonly string[]; apps:
   const existingApp = input.apps.find(
     app =>
       app.status !== 'failed' &&
-      Boolean(app.currentVersion || app.publishedUrl) &&
+      Boolean(app.currentVersion) &&
       uniqueModules.some(uri => app.manifest.bindings.some(binding => binding.module === uri)),
   );
   if (existingApp) {

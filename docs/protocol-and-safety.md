@@ -1,34 +1,34 @@
 # Protocols and Safety
 
-The platform combines a browser-owned Enbox data client, a canonical module directory, a stateless/control-plane Gateway (`briand-api`), isolated per-user Worker Containers (`BriandWorkerDO`), and an `@enbox/connect` OAuth 2.1 / MCP bridge. Primary DWN writes always remain owner-authorized in the browser or via explicitly owner-delegated background sessions; neither the Gateway nor Worker Containers receive owner root keys.
+Briand combines a browser-owned Enbox data client (`apps/web`), a canonical module directory (`packages/modules`), single-tenant Intel TDX Confidential VM workers (`briand-worker`), an optional RAM-only Intel TDX Key Locker enclave (`packages/key-locker`), and hardware-attested inference via Tinfoil EHBP. Primary DWN writes remain owner-authorized in the browser or via explicitly scoped, revocable delegates sealed directly into attested worker RAM; no relay or operator service receives owner root keys or plaintext data.
 
 ## Definitions, Schemas, and the Module Directory
 
-A DWN protocol definition describes valid record paths, formats, relationships, access rules, encryption, tags, and size limits. A type's `schema` value is a URI identifying a separate payload schema. Imported bundles contain `definition` plus a `schemas` map keyed by those URIs, with optional `label` and `description`. Schema resolution uses included documents; arbitrary schema URLs are never fetched.
+A DWN protocol definition describes valid record paths, formats, relationships, access rules, encryption, tags, and size limits. A type's `schema` URI identifies a bundled JSON Schema payload. Imported bundles contain `definition` plus a `schemas` map keyed by those URIs; arbitrary remote schema URLs are never fetched.
 
-The built-in [module directory](../packages/shared/src/module-directory.ts) mirrors the canonical `@enbox/modules` package bundle and capture index in [`packages/modules`](../packages/modules/README.md).
+The built-in [module directory](../packages/shared/src/module-directory.ts) mirrors the canonical `@enbox/modules` snapshot and capture index in [`packages/modules`](../packages/modules/README.md).
 
-Core application protocols use the `briand.app` namespace (defined in [`packages/shared/src/briand-protocol.ts`](../packages/shared/src/briand-protocol.ts)):
+Core confidential protocols (defined in [`packages/shared/src/briand-private-protocol.ts`](../packages/shared/src/briand-private-protocol.ts)):
 
-- `https://briand.app/modules/briand/v1` (`BriandProtocol`) — unified private encrypted module consolidating conversations, messages, memories (with SPIFFE provenance and Clean Forget evidence), traces, feedback, encrypted file attachments, imported module catalogs, Clean Forget `purge` tombstones, background capture `policy`/`review`/`receipt` records, and personal micro-dapp `app`/`appVersion` records under a single consent.
+- `https://briand.app/modules/briand-private/v1` (`BriandPrivateProtocol`) — encrypted private workspace vault consolidating conversations, messages, memories (with provenance and Clean Forget evidence), traces, feedback, encrypted attachments, imported module catalogs, Clean Forget `purge` tombstones, capture `policy`/`review`/`receipt` records, and personal micro-app `app`/`appVersion` records.
+- `https://briand.app/modules/workspace-secrets/v1` (`WorkspaceSecretsProtocol`) — singleton encrypted record holding the owner's 32-byte `K_user` workspace key.
 
 Personal data collections (such as Profile, Files, Events, Tasks, Watchlists, Notes, and Bookmarks) live under their canonical `@enbox/modules` URIs in [`packages/modules`](../packages/modules/README.md).
 
-[RecordEditor](../apps/web/src/data/RecordEditor.tsx) renders objects, arrays, strings, numbers, booleans, enums, defaults, constants, and common date/email/URL inputs. Disposable browser workers validate complete payloads against JSON Schema with bounded execution time.
+[RecordEditor](../apps/web/src/data/RecordEditor.tsx) renders objects, arrays, strings, numbers, booleans, enums, defaults, constants, and common date/email/URL inputs, validating complete payloads against JSON Schema in disposable browser workers with bounded execution time.
 
-## Record, Background Capture, and MCP Confirmation Workflows
+## Execution Isolation and Capture Workflows
 
-1. **Background Capture & Review Workflow:** Explicit record saves and workspace jobs validate payloads against each module's JSON Schema before requesting owner approval. In production, micro-app builds and code execution run inside dedicated air-gapped builder containers (`BRIAND_REMOTE_BUILDER_URL` and `BRIAND_CODE_SANDBOX_URL` are required in production; production entrypoints fail closed rather than falling back to local execution).
-2. **Wallet OAuth 2.1 & MCP Bridge Workflow:**
-   - External MCP connectors authenticate via `@enbox/connect` (`/wallet/connect/*`) with encrypted transaction state, browser wallet approval, and permanent challenge replay tombstones.
-   - Authorized connectors read encrypted DWN modules through delegated grants hydrated in `DelegatedConnectorMcpStore` (`packages/server/src/mcp/stores/connector-store.ts`, via `DelegatedDwnSessionPool` with `localDwnStrategy: 'off'`, `sync: 'off'`). Connector memory proposals (`memory_propose`) write unreviewed memory records directly into the owner's encrypted DWN via the background workspace until confirmed or dismissed by the user in the browser (Inbox or Memory).
+1. **Attested Transport & Credential Sealing:** Before sending credentials or requests, the browser verifies the worker's Intel TDX quote, CCEL event log, and cosigned release manifest (`packages/tdx-verifier` + `packages/shared/src/confidential-attestation.ts`), then binds an X25519 + AES-256-GCM session channel (`packages/shared/src/confidential-channel.ts`) to the attested quote hash.
+2. **Background Capture & Review:** Explicit saves and workspace jobs validate payloads against each module's bundled JSON Schema before writing or staging an Inbox review card. Micro-app builds and code execution run inside gVisor (`runsc`) sandboxes inside the TDX guest, producing desktop/mobile Playwright screenshots and standalone ZIP exports rather than hosted public URLs.
+3. **Unattended Wake Scope Enforcement:** When Key Locker wakes a worker for scheduled routines or memory dreaming, `packages/shared/src/key-locker-scope.ts` enforces read-only access to user collections and restricts mutating writes strictly to `briand-private/v1` paths (`catalog`, `review`, `memory`, `trace`).
 
-## Hosted Inference Safety
+## Confidential Inference and Safety Guardrails
 
-The TypeScript [policy wrapper](../packages/server/src/policy.ts) enforces six safety checkpoints using `ENBOX_SAFETY_MODEL` (`openai/gpt-oss-safeguard-20b`): current input, recalled history/memory, proposed tools and specialist tasks, tool results, generated output, and assistant-generated memory.
+All production chat, planning, codegen, embeddings, media analysis, speech, and safety classification execute over Tinfoil's Encrypted HTTP Body Protocol (EHBP) (`packages/server/src/inference/tinfoil-ehbp-provider.ts`) with fail-closed enclave attestation — there is no OpenRouter or non-confidential fallback.
 
-Transient classifier transport errors, rate limits, and upstream server errors receive bounded retries within a 30-second deadline; denied or malformed verdicts never retry and always fail closed. Operational `safety-check-failed` logs exclude inspected content, credentials, generation IDs, and raw provider payloads.
+The [policy wrapper](../packages/server/src/policy.ts) (`GuardedInferenceProvider`) enforces six safety checkpoints using the Tinfoil safety classifier: current input, recalled history/memory, proposed tools and specialist tasks, tool results, generated output, and assistant-generated memory. Transient transport errors receive bounded retries within a 30-second deadline; denied or malformed verdicts fail closed and never retry. Operational logs exclude inspected content, credentials, and raw payloads.
 
 ## Public Web Retrieval
 
-The Gateway-owned `web_search` capability (`ENBOX_WEB_SEARCH=on`) executes an isolated OpenRouter completion with the pinned Exa engine, `max_uses: 1`, `max_tool_calls: 1`, and bounded excerpts. It receives only the policy-approved query—never private DWN records, conversation history, or credentials. Returned citations pass the tool-result and output safety gates before reaching the user or browser DWN.
+Public web search (`packages/server/src/confidential-web-search.ts` via Brave Search) and URL fetching (`packages/server/src/web-fetch.ts`) execute with pinned DNS egress guards (`packages/server/src/egress-guard.ts`) that block private/loopback/metadata IPs and disallow redirects. Search queries contain only the policy-approved lookup terms — never private DWN records, conversation history, or credentials — and returned excerpts pass the tool-result and output safety gates before reaching the user or DWN.

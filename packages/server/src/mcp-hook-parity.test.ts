@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -13,14 +14,11 @@ import {
   extractHookMemoryMarkers,
   normalizeSlotKey,
 } from '@briand/shared/memory-extraction-rules';
+import { executeMcpJsonRpcBody } from './mcp/routes/mcp-dispatch.js';
 import type { MemoryMcpServer } from './mcp/server/index.js';
 import { getToolSchemaValidator } from './mcp/tool-contracts.js';
 import { until } from './test-support/background-workspace-harness.js';
-import {
-  createInMemoryMcpTestContext,
-  createMockSafety,
-  startMcpHttpTestServer,
-} from './test-support/mcp-http-harness.js';
+import { createInMemoryMcpTestContext, createMockSafety } from './test-support/in-memory-mcp-store.js';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
@@ -174,8 +172,8 @@ test('Claude Code plugin metadata, hooks.json, tarball files, memory_propose sch
   assert.ok(pluginJson.author?.name);
   assert.equal(pluginJson.icon, './.claude-plugin/icon.png');
   assert.equal(pluginJson.mcpServers, './.mcp.json');
-  assert.deepEqual(pluginJson.network?.hosts, ['api.briand.app']);
-  assert.equal(readJson('plugins/claude-code/.mcp.json').mcpServers.briand.url, 'https://api.briand.app/mcp');
+  assert.deepEqual(pluginJson.network?.hosts, ['private-mcp.briand.app']);
+  assert.equal(readJson('plugins/claude-code/.mcp.json').mcpServers.briand.url, 'https://private-mcp.briand.app/mcp');
 
   const hooksJson = readJson('plugins/claude-code/hooks/hooks.json').hooks as Record<
     string,
@@ -287,7 +285,7 @@ test('Real MemoryMcpServer hook integration: interrupted regrouping, HTTP 200 er
     const regroupCtx = await createInMemoryMcpTestContext({
       ownerDid: 'did:example:hook-regroup',
       clientId: 'hook-regroup',
-      withIssuer: true,
+      withRegistry: true,
       background: 'stub',
       grantedScopes: ['memory:read', 'memory:propose'],
       maxWritesPerMinute: 100,
@@ -330,7 +328,7 @@ test('Real MemoryMcpServer hook integration: interrupted regrouping, HTTP 200 er
     const prefCtx = await createInMemoryMcpTestContext({
       ownerDid: 'did:example:hook-err',
       clientId: 'hook-pref',
-      withIssuer: true,
+      withRegistry: true,
       background: 'stub',
       allowedMemoryScopes: ['preference'],
       grantedScopes: ['memory:read', 'memory:propose'],
@@ -342,7 +340,7 @@ test('Real MemoryMcpServer hook integration: interrupted regrouping, HTTP 200 er
     const jevCtx = await createInMemoryMcpTestContext({
       ownerDid: 'did:example:hook-err',
       clientId: 'hook-jev',
-      withIssuer: true,
+      withRegistry: true,
       background: 'stub',
       grantedScopes: ['memory:read', 'memory:propose'],
       maxWritesPerMinute: 100,
@@ -427,7 +425,7 @@ test('Real MemoryMcpServer hook integration: interrupted regrouping, HTTP 200 er
       const rlCtx = await createInMemoryMcpTestContext({
         ownerDid: 'did:example:hook-rl',
         clientId: `rl-${name}`,
-        withIssuer: true,
+        withRegistry: true,
         background: 'stub',
         grantedScopes: ['memory:read', 'memory:propose'],
         now: () => clockMs,
@@ -460,16 +458,36 @@ test('Real MemoryMcpServer hook integration: interrupted regrouping, HTTP 200 er
 
 test('Real HTTP /mcp integration: briand-hooks CLI is off by default and detached SessionEnd stages proposal and drains state', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'briand-hook-http-'));
-  const srv = await startMcpHttpTestServer();
-  try {
-    const owner = 'did:example:hooks-http-owner';
-    const { entry, access_token } = await srv.enrollConnector({
-      ownerDid: owner,
-      clientId: 'briand-hooks-cli',
-      displayName: 'Briand Hooks CLI',
+  const owner = 'did:example:hooks-http-owner';
+  const ctx = await createInMemoryMcpTestContext({
+    ownerDid: owner,
+    clientId: 'briand-hooks-cli',
+    displayName: 'Briand Hooks CLI',
+    grantedScopes: ['memory:read', 'memory:propose'],
+    background: 'stub',
+  });
+  let baseUrl = '';
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/mcp') {
+      res.writeHead(404).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const result = await executeMcpJsonRpcBody({
+      mcpServer: ctx.mcp,
+      body,
+      baseUrl,
       grantedScopes: ['memory:read', 'memory:propose'],
-      scope: 'memory:read memory:propose',
+      connectorEntry: ctx.entry,
     });
+    res.writeHead(result.status, { 'Content-Type': 'application/json', ...(result.headers ?? {}) });
+    res.end(result.body ? JSON.stringify(result.body) : '');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
     const cliStateDir = join(tmpDir, 'cli-state');
     const binPath = join(REPO_ROOT, 'plugins/claude-code/bin/briand-hooks.mjs');
     const runCli = (cmd: string) => execFileAsync(process.execPath, [binPath, cmd, '--state-dir', cliStateDir]);
@@ -486,12 +504,12 @@ test('Real HTTP /mcp integration: briand-hooks CLI is off by default and detache
     writeFileSync(
       join(cliStateDir, 'auth.json'),
       JSON.stringify({
-        mcpUrl: `${srv.baseUrl}/mcp`,
-        clientId: entry.clientId,
-        accessToken: access_token,
+        mcpUrl: `${baseUrl}/mcp`,
+        clientId: ctx.entry.clientId,
+        accessToken: 'test-hook-token',
         ownerDid: owner,
-        connectorEntryId: entry.entryId,
-        grantGeneration: entry.grantGeneration,
+        connectorEntryId: ctx.entry.entryId,
+        grantGeneration: ctx.entry.grantGeneration,
       }),
       { mode: 0o600 },
     );
@@ -515,11 +533,7 @@ test('Real HTTP /mcp integration: briand-hooks CLI is off by default and detache
     assert.ok(Date.now() - t0 < 1500, 'SessionEnd parent exits quickly after detaching worker');
 
     await until(
-      () =>
-        (
-          (srv.app.locals.backgroundWorkspace?.coordinator?.jobs?.list(owner, { kind: 'memory.propose' }) ??
-            []) as Array<{ kind: string }>
-        ).some(j => j.kind === 'memory.propose'),
+      () => ctx.bg!.ledger.list(owner, { kind: 'memory.propose' }).some(j => j.kind === 'memory.propose'),
       () => 'detached SessionEnd worker stages memory.propose job',
       8_000,
     );
@@ -543,7 +557,9 @@ test('Real HTTP /mcp integration: briand-hooks CLI is off by default and detache
     await runCli('disable');
     await runCli('logout');
   } finally {
-    await srv.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    ctx.close();
     rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

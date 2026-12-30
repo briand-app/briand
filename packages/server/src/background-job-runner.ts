@@ -57,28 +57,25 @@ export interface JobDiagnosticEvent {
   transport?: string[];
 }
 
-/** App work can run for minutes, so it has its own lane: chats and saves never wait behind it. */
-const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build', 'apps.publish'];
-const FAST_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.publish'];
-const BUILD_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
+/** App builds can run for minutes, so they have their own lane: chats and saves never wait behind them. */
+const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
 /** Memory dreaming runs in its own lowest-priority lane (global concurrency 1) so it never blocks interactive work. */
 const DREAM_JOB_KINDS: readonly BackgroundJobKind[] = ['memory.dream'];
 /** Proactive routines & watches run in a dedicated single-concurrency lane. */
 const ROUTINE_JOB_KINDS: readonly BackgroundJobKind[] = ['routine.run'];
-type RunnerLane = 'main' | 'passive' | 'app-fast' | 'app-build' | 'dream' | 'routine';
+type RunnerLane = 'main' | 'passive' | 'app-build' | 'dream' | 'routine';
 
 const DEFAULT_JOB_TIMEOUT_MS = 3 * 60_000;
 const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
   'assistant.turn': 5 * 60_000,
   'capture.records': 4 * 60_000,
   'apps.build': 12 * 60_000,
-  'apps.publish': 2 * 60_000,
   'memory.propose': 2 * 60_000,
   'memory.dream': 6 * 60_000,
   'routine.run': 3 * 60_000,
 };
 
-/** Runs bounded concurrent jobs across accounts in dedicated lanes (interactive/main, fast app ops, and slow app builds),
+/** Runs bounded concurrent jobs across accounts in dedicated lanes (interactive/main, passive, app builds, dream, and routines),
  * with at most one active job per owner in the main lane. Jobs mostly wait on the network, so
  * the limits guard upstream providers rather than this process's CPU.
  * The browser request lifetime is deliberately absent from this executor. */
@@ -139,8 +136,7 @@ export class BackgroundJobRunner {
       );
       const interactiveKinds = mainKinds.filter(kind => kind === 'assistant.turn');
       const passiveKinds = mainKinds.filter(kind => kind !== 'assistant.turn');
-      const fastAppKinds = kinds.filter(kind => FAST_APP_JOB_KINDS.includes(kind));
-      const buildAppKinds = kinds.filter(kind => BUILD_APP_JOB_KINDS.includes(kind));
+      const buildAppKinds = kinds.filter(kind => APP_JOB_KINDS.includes(kind));
       const dreamKinds = kinds.filter(kind => DREAM_JOB_KINDS.includes(kind));
       const routineKinds = kinds.filter(kind => ROUTINE_JOB_KINDS.includes(kind));
       try {
@@ -148,11 +144,6 @@ export class BackgroundJobRunner {
         this.fill(passiveKinds, Math.max(2, Math.floor(this.concurrency / 2)), 'passive', passiveKinds);
       } catch {
         this.options.onDiagnostic?.({ code: 'BACKGROUND_QUEUE_UNAVAILABLE' });
-      }
-      try {
-        this.fill(fastAppKinds, this.appConcurrency, 'app-fast', fastAppKinds);
-      } catch {
-        this.options.onDiagnostic?.({ code: 'BACKGROUND_APP_QUEUE_UNAVAILABLE' });
       }
       try {
         this.fill(buildAppKinds, this.appConcurrency, 'app-build', buildAppKinds);

@@ -5,6 +5,10 @@ import { mockWorkspace, tasks, EVENTS_PROTOCOL_URI } from './workspace-mock';
 
 const task = { id: 'charger', data: { title: 'Pack a charger', state: 'todo', dueOn: '2026-06-14' } };
 const visit = { id: 'visit', data: { title: 'Visit the gallery', startsAt: '2026-06-15T18:00:00Z' } };
+const isProtocolRecordsUrl = (url: URL) =>
+  url.pathname.startsWith('/__dwn-test/protocols/') && url.pathname.endsWith('/records');
+const protocolFromRecordsUrl = (url: URL) =>
+  decodeURIComponent(url.pathname.slice('/__dwn-test/protocols/'.length, -'/records'.length));
 const openSettings = (page: Page) => page.getByRole('button', { name: 'Customize home' }).click();
 const save = (page: Page) => page.getByRole('button', { name: 'Save changes' }).click();
 
@@ -46,9 +50,10 @@ test('only saved upcoming entries appear, with local dates, overdue tasks and ed
 }) => {
   const mock = await mockWorkspace(page, { granted: [tasks.protocol, EVENTS_PROTOCOL_URI] });
   const reads = new Set<string>();
-  await page.route('**/api/background/records?*', route => {
-    const query = new URL(route.request().url()).searchParams;
-    reads.add(query.get('module')!);
+  await page.route(isProtocolRecordsUrl, route => {
+    const url = new URL(route.request().url());
+    const query = url.searchParams;
+    reads.add(protocolFromRecordsUrl(url));
     const records =
       query.get('path') === 'task'
         ? [
@@ -98,7 +103,7 @@ test('loss of access clears the preview without requesting access or reading the
   let granted = true,
     reads = 0;
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: granted } }));
-  await page.route('**/api/background/records?*', route => {
+  await page.route(isProtocolRecordsUrl, route => {
     reads++;
     return route.fulfill({ json: { records: [task] } });
   });
@@ -121,7 +126,7 @@ test('pending reviews show only a count, and minimal home stays private on retur
     { id: 'q', role: 'user', content: 'What do I need?' },
   ]);
   let reads = 0;
-  await page.route('**/api/background/records?*', route => {
+  await page.route(isProtocolRecordsUrl, route => {
     reads++;
     return route.fulfill({ json: { records: [task] } });
   });
@@ -151,7 +156,7 @@ test('a refresh after a recurring deadline keeps it overdue, and all-day events 
   page,
 }) => {
   await mockWorkspace(page, { granted: [tasks.protocol, EVENTS_PROTOCOL_URI] });
-  await page.route('**/api/background/records?*', route => {
+  await page.route(isProtocolRecordsUrl, route => {
     const records =
       new URL(route.request().url()).searchParams.get('path') === 'task'
         ? ['todo', 'done', 'cancelled'].map(state => ({

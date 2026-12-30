@@ -1,18 +1,42 @@
 import { createHash } from 'node:crypto';
+import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import type { AppDataSources } from '../app-data-sources.js';
-import { JobExecutionError } from '../background-job-runner.js';
+import { JobExecutionError, type BackgroundJobRunner } from '../background-job-runner.js';
+import type { BackgroundJobLedger } from '../background-jobs.js';
 import type { CodeSandboxRunner } from '../code-sandbox.js';
 import type { ImageGenerator } from '../image-generation.js';
 import type { InferenceProvider, InferenceTool } from '../inference.js';
 import type { toMcpRecordDto } from '../mcp/server/index.js';
 import type { AttachmentAnalyzer } from '../media-analysis.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
-import type { AppPublisher } from '../microapps/index.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import type { WebPushService } from '../web-push.js';
+
+export interface WorkspaceCoordinator {
+  readonly jobs: BackgroundJobLedger;
+  readonly jobRunner: BackgroundJobRunner;
+  executeBackgroundData(
+    ownerDid: string,
+    request: BackgroundDataOperation,
+    context?: { signal?: AbortSignal; assertActive?: () => void; expiresAt?: () => number },
+  ): Promise<BackgroundDataResult>;
+  appArtifact(
+    ownerDid?: string,
+    request?:
+      | { operation: 'build'; package: AppBuildPackage; versionId?: string; expectedDigest?: string }
+      | { operation: 'read'; appId: string; versionId: string },
+    signal?: AbortSignal,
+  ): Promise<AppArtifact>;
+  deleteAppArtifact?(ownerDid?: string, appId?: string): Promise<void>;
+  purgeOwner(
+    ownerDid: string,
+    input?: { recordIds?: readonly string[]; conversationIds?: readonly string[] },
+  ): Promise<{ ok: true; forgottenCount: number; forgottenJobIds: string[] }>;
+}
 
 export type WorkspaceAccess = 'read' | 'write';
 export type WorkspaceOrigin = BackgroundJob['origin'];
@@ -64,12 +88,8 @@ export interface BackgroundWorkspaceOptions {
   webFetchTool?: () => InferenceTool;
   searchTools?: () => readonly InferenceTool[];
   geocodeFetch?: typeof fetch;
-  publisher?: AppPublisher;
   dataSources?: AppDataSources;
-  dataSourceUrl?: string;
   requireSafety?: boolean;
-  canRunDream?: (ownerDid: string) => boolean;
-  canRunRoutine?: (ownerDid: string) => boolean;
 }
 
 export interface RecordCursorState {

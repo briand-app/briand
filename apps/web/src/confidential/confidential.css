@@ -120,47 +120,6 @@
   color: var(--ink-2);
 }
 
-.shared-collection-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--warn-line);
-  border-radius: var(--radius-sm);
-  background: var(--warn-soft);
-  color: var(--warn-ink);
-  font-size: 13px;
-  line-height: 1.4;
-}
-
-.shared-collection-warning svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-.shared-collection-warning-body {
-  display: grid;
-  gap: 4px;
-}
-
-.shared-collection-warning-body a {
-  color: inherit;
-  font-weight: 600;
-  text-decoration: underline;
-  width: fit-content;
-}
-
-.private-preview-notice {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--accent-softer);
-  color: var(--accent-ink);
-  font-size: 12px;
-}
-
 .private-published-card {
   display: grid;
   justify-items: center;

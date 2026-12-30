@@ -20,7 +20,6 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       ...process.env,
-      VITE_CONFIDENTIAL_MODE: '1',
       VITE_API_ORIGIN: 'https://private-api.briand.app',
       VITE_BUILD_FINGERPRINT: 'sha256:playwright-test',
       BRIAND_DISABLE_FORWARD_CONSOLE: '1',

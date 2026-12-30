@@ -26,7 +26,6 @@ export const JOB_STATUS_OUTPUT_SCHEMA = {
     question: { type: 'string' },
     questionRound: { type: 'integer' },
     previewUrl: { type: 'string' },
-    publishedUrl: { type: 'string' },
   },
   required: ['status', 'message'],
   additionalProperties: true,
@@ -156,7 +155,7 @@ const TOOL_SPECS: readonly ToolSpec[] = [
     name: 'app_list',
     title: 'List apps',
     description:
-      'List personal apps for this connection with versions and schema status. Use this before revising, publishing, or inspecting existing personal apps.',
+      'List personal apps for this connection with versions and schema status. Use this before revising or inspecting existing personal apps.',
     annotations: READ_HINTS,
     scope: 'apps:manage',
     backgroundOnly: true,
@@ -165,7 +164,7 @@ const TOOL_SPECS: readonly ToolSpec[] = [
     name: 'app_build',
     title: 'Build an app',
     description:
-      'Build or revise a wallet-connected personal app from one or more module URIs (publish only when asked). Use this when the user wants a custom interactive view or mini-app over their collections.',
+      'Build or revise a wallet-connected personal app preview from one or more module URIs. Use this when the user wants a custom interactive view or mini-app over their collections.',
     annotations: OPEN_WRITE_HINTS,
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
     scope: 'apps:manage',
@@ -176,24 +175,10 @@ const TOOL_SPECS: readonly ToolSpec[] = [
     backgroundOnly: true,
   },
   {
-    name: 'app_publish',
-    title: 'Publish an app',
-    description:
-      'Publish or roll back an app version (code only; personal records stay private in the wallet). Use this when the user asks to publish a verified preview or revert a published app.',
-    annotations: OPEN_WRITE_HINTS,
-    outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    scope: { allOf: ['apps:manage', 'apps:publish'] },
-    uiResourceUri: SAVE_CARD_URI,
-    saveCard: true,
-    invocation: { invoking: 'Publishing Briand app…', invoked: 'App publish updated' },
-    writeRateLimited: true,
-    backgroundOnly: true,
-  },
-  {
     name: 'job_status',
     title: 'Check a request',
     description:
-      'Check a background job by jobId with optional waitSeconds up to 45. Use this after record_prepare, module_install, conversation_sync, app_build, or app_publish to track progress and confirm completion.',
+      'Check a background job by jobId with optional waitSeconds up to 45. Use this after record_prepare, module_install, conversation_sync, or app_build to track progress and confirm completion.',
     annotations: READ_HINTS,
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
     scope: [
@@ -204,7 +189,6 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       'module:read',
       'module:prepare',
       'apps:manage',
-      'apps:publish',
     ],
     uiResourceUri: SAVE_CARD_URI,
     saveCard: true,
@@ -219,7 +203,7 @@ const TOOL_SPECS: readonly ToolSpec[] = [
       'Answer an app-builder question, cancel a job, or retry an eligible failed job (owner wallet decisions stay in Briand). Use this when job_status returns a builder question or the user asks to cancel or retry.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     outputSchema: JOB_STATUS_OUTPUT_SCHEMA,
-    scope: ['memory:propose', 'conversation:sync', 'module:read', 'module:prepare', 'apps:manage', 'apps:publish'],
+    scope: ['memory:propose', 'conversation:sync', 'module:read', 'module:prepare', 'apps:manage'],
     uiResourceUri: SAVE_CARD_URI,
     saveCard: true,
     widgetCallable: true,

@@ -522,11 +522,30 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         },
         async zeroize() {},
       },
-      inference: {
-        async chat() {
-          return { text: 'ok' };
+      inferenceProvider: {
+        model: 'tinfoil/test-model',
+        async run() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'tinfoil/test-model',
+            durationMs: 1,
+            generationIds: [],
+            finishReason: 'stop',
+            toolRuns: [],
+          };
         },
-      } as any,
+        async generate() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            finishReason: 'stop',
+            model: 'tinfoil/test-model',
+          };
+        },
+      },
       webSocketCtor: DummyWs as unknown as new (
         url: string,
         opts?: string | string[] | { headers?: Record<string, string> },

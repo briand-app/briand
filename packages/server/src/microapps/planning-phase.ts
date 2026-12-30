@@ -9,7 +9,7 @@ import type { AppPlanningAttemptTrace } from '@briand/shared/traces';
 import { expandAppSource } from '../app-data-sources.js';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { parseGeneratedJson } from '../capture/index.js';
-import { EntitlementError } from '../entitlement-ledger.js';
+import { EntitlementError } from '../http-error.js';
 import type { InferenceResult, InferenceTool } from '../inference.js';
 import { MAP_GEOCODING_RULE, MAP_TILES_RULE, PUBLIC_SERVICES_REF } from './instructions.js';
 import { ensureFilesModuleBundle } from './permissions.js';
@@ -494,7 +494,6 @@ function finalizePlannedManifest(
       });
     }
   }
-  const needsProxy = sources.some(source => !source.corsDirect);
   ctx.state.workflow = workflow;
   if (design) ctx.state.design = design;
   ctx.state.manifest = {
@@ -505,14 +504,6 @@ function finalizePlannedManifest(
     runtimeVersion: PERSONAL_APP_RUNTIME_VERSION,
     bindings: plannedBindings,
     dataSources: sources,
-    ...(needsProxy && ctx.options.dataSourceUrl && ctx.options.dataSources
-      ? {
-          services: {
-            dataSources: ctx.options.dataSourceUrl,
-            sourceToken: ctx.options.dataSources.issue(ctx.state.appId, sources),
-          },
-        }
-      : {}),
   };
   ctx.state.pendingPlan = undefined;
   recordPlanningAttempt(ctx, attemptState, approvedPlan, 'planned');

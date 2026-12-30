@@ -354,7 +354,7 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       'no publication job when preview requested',
     );
     await env.untilJob(children1[0].id, 'succeeded', 20_000);
-    assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, false);
+    assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, undefined);
     assert.equal(observedResumes[0].research, false);
     assert.equal(observedResumes[0].lastUserMsg, userPrompt, 'original user prompt preserved as last message');
     assert.equal(observedResumes[0].toolNames.includes('app_build'), false, 'Pass 2 omits app_build when build queued');

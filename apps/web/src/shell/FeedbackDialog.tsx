@@ -1,27 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  CheckCircle2,
-  Download,
-  LoaderCircle,
-  MessageSquare,
-  Send,
-  ShieldAlert,
-  ThumbsDown,
-  ThumbsUp,
-} from 'lucide-react';
+import { Download, MessageSquare, ThumbsDown, ThumbsUp } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { sha256Hex } from '@briand/shared/capability-contract';
-import type { FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
+import type { FeedbackFailureContext, FeedbackRating } from '@briand/shared/traces';
 import type { Conversation, Message } from '../api';
-import { gatewayApi } from '../approval-service';
-import { browserData } from '../enbox';
 import { formatBytes } from '../format';
 import { downloadBlob } from '../shared/browser-utils';
 import { buildConversationBundle, fetchConversationBundleData, type ConversationBundleSources } from '../trace-bundle';
 import { Modal, errorText } from '../shared/ui';
 
 const EMPTY_MESSAGES: Message[] = [];
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 export interface FeedbackDialogProps {
   owner: string;
@@ -33,7 +20,6 @@ export interface FeedbackDialogProps {
   targetMessageId?: string;
   targetTraceId?: string;
   failure?: FeedbackFailureContext;
-  onSubmitted?: (record: FeedbackRecord & { id?: string }) => void;
   onClose: () => void;
 }
 
@@ -47,7 +33,6 @@ export default function FeedbackDialog({
   targetMessageId,
   targetTraceId,
   failure,
-  onSubmitted,
   onClose,
 }: FeedbackDialogProps) {
   const [rating, setRating] = useState<FeedbackRating>(initialRating);
@@ -55,9 +40,8 @@ export default function FeedbackDialog({
   const [attachDiagnostics, setAttachDiagnostics] = useState(true);
   const [sources, setSources] = useState<ConversationBundleSources | null>(null);
   const [loadingBundle, setLoadingBundle] = useState(true);
-  const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
-  const [receipt, setReceipt] = useState<(FeedbackRecord & { id?: string }) | null>(null);
+  const [exported, setExported] = useState(false);
   const [feedbackMeta] = useState(() => ({
     feedbackId: `fb-${crypto.randomUUID()}`,
     submittedAt: new Date().toISOString(),
@@ -111,99 +95,23 @@ export default function FeedbackDialog({
     });
   }, [sources, briandVersion, rating, note, targetMessageId, targetTraceId, failure, attachDiagnostics, feedbackMeta]);
 
-  const tooLarge = (assembled?.bytes ?? 0) > MAX_UPLOAD_BYTES;
-
   const downloadJson = () => {
     if (!assembled) return;
     const slug = conversationKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'bundle';
-    downloadBlob(new Blob([assembled.json], { type: 'application/json' }), `briand-feedback-${slug}.json`);
+    downloadBlob(new Blob([assembled.json], { type: 'application/json' }), `briand-diagnostics-${slug}.json`);
+    setExported(true);
   };
-
-  const send = async () => {
-    if (!assembled || sending || tooLarge) return;
-    setSending(true);
-    setError('');
-    try {
-      const digest = await sha256Hex(assembled.json);
-      const response = await gatewayApi<{
-        submissionId: string;
-        feedbackId: string;
-        createdAt: string;
-        bytes: number;
-      }>(
-        '/feedback',
-        { method: 'POST', body: JSON.stringify(assembled.bundle) },
-        {
-          expectedOwner: owner,
-          requireConnectedPhase: false,
-          retrySignIn: true,
-          fallbackError: 'Unable to send feedback.',
-        },
-      );
-      const record: FeedbackRecord = {
-        schemaVersion: 1,
-        feedbackId: response.feedbackId || assembled.bundle.feedbackId,
-        serverSubmissionId: response.submissionId,
-        conversationId: conversationKey,
-        ...(targetMessageId ? { targetMessageId } : {}),
-        ...(targetTraceId ? { targetTraceId } : {}),
-        rating,
-        ...(note.trim() ? { note: note.trim().slice(0, 4000) } : {}),
-        includedSections: assembled.bundle.includedSections,
-        summary: assembled.bundle.summary,
-        bundleDigest: digest,
-        bytes: response.bytes ?? assembled.bytes,
-        createdAt: response.createdAt || assembled.bundle.submittedAt,
-      };
-      const saved = await browserData.saveFeedback(record, owner).catch(() => record);
-      setReceipt(saved);
-      onSubmitted?.(saved);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setSending(false);
-    }
-  };
-
-  if (receipt) {
-    return (
-      <Modal
-        title="Feedback sent"
-        description="Your feedback was shared with Briand. A receipt is saved in your Enbox Node."
-        onClose={onClose}
-      >
-        <div className="feedback-receipt" role="status">
-          <CheckCircle2 size={20} />
-          <div>
-            <strong>Submission {receipt.serverSubmissionId || receipt.feedbackId}</strong>
-            <p className="field-hint">
-              {formatBytes(receipt.bytes)} shared · {receipt.summary.traceCount} traces · {receipt.summary.messageCount}{' '}
-              messages
-            </p>
-          </div>
-        </div>
-        <div className="modal-actions">
-          <button type="button" className="button secondary" onClick={downloadJson}>
-            <Download size={15} /> Download JSON
-          </button>
-          <button type="button" className="button primary" onClick={onClose}>
-            Done
-          </button>
-        </div>
-      </Modal>
-    );
-  }
 
   const summary = assembled?.bundle.summary;
 
   return (
     <Modal
       wide
-      title={failure ? 'Report an issue' : 'Share conversation & traces'}
+      title={failure ? 'Export issue diagnostics' : 'Export diagnostics JSON'}
       description={
         failure
-          ? 'Share this failure and diagnostics with Briand, along with any optional notes.'
-          : 'Choose what to share with Briand. You can also download a copy for yourself.'
+          ? 'Download failure details and diagnostics as a local JSON file. Nothing is uploaded to Briand.'
+          : 'Download this conversation and its diagnostics as a local JSON file. Nothing is uploaded to Briand.'
       }
       onClose={onClose}
     >
@@ -258,14 +166,14 @@ export default function FeedbackDialog({
         </div>
 
         <label className="feedback-label" htmlFor="feedback-note-input">
-          What happened or what did you expect?
+          Optional note to include in export
         </label>
         <textarea
           id="feedback-note-input"
           className="feedback-note"
           rows={3}
           maxLength={4000}
-          placeholder="Tell us what you tried and what happened…"
+          placeholder="Describe what you tried and what happened…"
           value={note}
           onChange={e => setNote(e.target.value)}
         />
@@ -285,15 +193,14 @@ export default function FeedbackDialog({
         </div>
 
         <p className="feedback-privacy">
-          Diagnostics include your messages, a log of Briand’s actions, related apps, and receipts. Briand receives this
-          information encrypted for troubleshooting. Attached files are excluded.
+          Diagnostics stay strictly on this device and are never uploaded automatically. Attached files are excluded
+          from exported JSON bundles.
         </p>
 
-        {tooLarge && (
-          <div className="feedback-warn" role="alert">
-            <ShieldAlert size={16} />
-            <span>This bundle exceeds the 10 MB upload limit. Turn off diagnostics or download JSON locally.</span>
-          </div>
+        {exported && (
+          <p className="inline-notice" role="status">
+            Diagnostics JSON downloaded to your device.
+          </p>
         )}
 
         {error && (
@@ -303,25 +210,16 @@ export default function FeedbackDialog({
         )}
 
         <div className="modal-actions">
-          <button
-            type="button"
-            className="button secondary"
-            disabled={!assembled || loadingBundle}
-            onClick={downloadJson}
-          >
-            <Download size={15} /> Download JSON
-          </button>
-          <button type="button" className="button ghost" onClick={onClose} disabled={sending}>
-            Cancel
+          <button type="button" className="button ghost" onClick={onClose}>
+            Close
           </button>
           <button
             type="button"
             className="button primary"
-            disabled={!assembled || loadingBundle || sending || tooLarge}
-            onClick={() => void send()}
+            disabled={!assembled || loadingBundle}
+            onClick={downloadJson}
           >
-            {sending ? <LoaderCircle size={15} className="spin" /> : <Send size={15} />}
-            {sending ? 'Sending…' : 'Send to Briand'}
+            <Download size={15} /> Export diagnostics JSON
           </button>
         </div>
       </div>

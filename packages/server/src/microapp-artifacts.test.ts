@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
@@ -20,7 +19,6 @@ import {
 } from '@briand/shared/public-services';
 import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { AppDataSources } from './app-data-sources.js';
-import { startBuilderServer } from './builder-machine-main.js';
 import {
   buildSourceFiles,
   buildSourceZip,
@@ -1123,9 +1121,8 @@ test('artifact size budget aligns with the 16 MiB hosting ceiling on remote inte
   });
 });
 
-test('remote builder server leaves zero retained artifact bytes on disk across distinct builds and coalesces concurrent identical builds', async () => {
+test('ephemeral MicroAppArtifactStore leaves zero retained artifact bytes on disk and coalesces concurrent identical builds', async () => {
   await withTempDir('briand-builder-disk-budget-', async dir => {
-    const builderRoot = join(dir, 'builder');
     const countDiskBytes = async (root: string): Promise<{ files: number; bytes: number }> => {
       let [files, bytes] = [0, 0];
       const walk = async (current: string) => {
@@ -1146,55 +1143,27 @@ test('remote builder server leaves zero retained artifact bytes on disk across d
       return { files, bytes };
     };
 
-    const server = await startBuilderServer(
-      { HOST: '127.0.0.1', PORT: '0', ENBOX_CAPTURE_PREVIEWS: 'false' },
-      { rootDir: builderRoot },
-    );
-    try {
-      const port = (server.address() as AddressInfo).port;
-      const buildRemote = async (pkg: AppBuildPackage) => {
-        const res = await fetch(`http://127.0.0.1:${port}/build`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(pkg),
-        });
-        assert.equal(res.status, 200);
-        const body = (await res.json()) as {
-          ok: boolean;
-          artifact: { versionId: string; digest: string; files: any[] };
-        };
-        assert.equal(body.ok, true);
-        assert.equal(body.artifact.files.length, 10);
-        return body.artifact;
-      };
-      const makeDistinctPkg = (idx: number): AppBuildPackage => {
-        const pkg = sampleAppPackage();
-        pkg.manifest = { ...pkg.manifest, appId: `app-builder-bound-${idx}` };
-        pkg.source = { ...pkg.source, tsx: pkg.source.tsx.replace('My watchlist', `Watchlist Build ${idx}`) };
-        return pkg;
-      };
+    const makeDistinctPkg = (idx: number): AppBuildPackage => {
+      const pkg = sampleAppPackage();
+      pkg.manifest = { ...pkg.manifest, appId: `app-builder-bound-${idx}` };
+      pkg.source = { ...pkg.source, tsx: pkg.source.tsx.replace('My watchlist', `Watchlist Build ${idx}`) };
+      return pkg;
+    };
 
-      const versions = new Set<string>();
-      for (let i = 1; i <= 3; i++) {
-        versions.add((await buildRemote(makeDistinctPkg(i))).versionId);
-        assert.deepEqual(await countDiskBytes(builderRoot), { files: 0, bytes: 0 });
-      }
-      assert.equal(versions.size, 3);
-
-      const sharedPkg = makeDistinctPkg(99);
-      const [a, b] = await Promise.all([buildRemote(sharedPkg), buildRemote(sharedPkg)]);
-      assert.deepEqual([a.versionId, a.digest], [b.versionId, b.digest]);
-      assert.deepEqual(await countDiskBytes(builderRoot), { files: 0, bytes: 0 });
-
-      const ephemeralRoot = join(dir, 'ephemeral-apps');
-      const ephemeralStore = makeStore(ephemeralRoot, { ephemeralArtifacts: true });
-      const [c1, c2] = await Promise.all([ephemeralStore.build(sharedPkg), ephemeralStore.build(sharedPkg)]);
-      assert.equal(c1, c2, 'concurrent identical builds must coalesce into a single build result');
-      assert.equal(c1.digest, c2.digest);
+    const ephemeralRoot = join(dir, 'ephemeral-apps');
+    const ephemeralStore = makeStore(ephemeralRoot, { ephemeralArtifacts: true });
+    const versions = new Set<string>();
+    for (let i = 1; i <= 3; i++) {
+      versions.add((await ephemeralStore.build(makeDistinctPkg(i))).versionId);
       assert.deepEqual(await countDiskBytes(ephemeralRoot), { files: 0, bytes: 0 });
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()));
     }
+    assert.equal(versions.size, 3);
+
+    const sharedPkg = makeDistinctPkg(99);
+    const [c1, c2] = await Promise.all([ephemeralStore.build(sharedPkg), ephemeralStore.build(sharedPkg)]);
+    assert.equal(c1, c2, 'concurrent identical builds must coalesce into a single build result');
+    assert.equal(c1.digest, c2.digest);
+    assert.deepEqual(await countDiskBytes(ephemeralRoot), { files: 0, bytes: 0 });
   });
 });
 
@@ -1563,7 +1532,6 @@ test('PR #41 regressions: in-bundle validator, snapshot cap, lazy watch, singlet
     const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 as const }];
     await assertCoal(w => {
       const ds = new AppDataSources({
-        secret: 's'.repeat(32),
         dnsLookup,
         transport: async (u: URL, s?: AbortSignal) => (
           await w(s), { body: JSON.stringify({ ok: u.pathname }), contentType: 'application/json' }

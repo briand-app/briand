@@ -46,7 +46,7 @@ import {
 
 export { stripInjectedMemoryContext };
 
-const DEFAULT_MCP_URL = 'https://api.briand.app/mcp';
+const DEFAULT_MCP_URL = 'https://private-mcp.briand.app/mcp';
 const DEFAULT_LOGIN_SCOPES = 'memory:read memory:propose offline_access';
 const EXPECTED_SCOPES = ['memory:read', 'memory:propose', 'offline_access'];
 const PROTOCOL_VERSION = '2025-11-25';

@@ -12,7 +12,6 @@ import {
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
-import type { FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, Message, Run } from '../api';
 import { runBackgroundAssistant } from '../background-assistant';
 import { steerJob } from '../background-client';
@@ -130,7 +129,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const [selected, setSelected] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [feedbacks, setFeedbacks] = useState<Array<FeedbackRecord & { id?: string }>>([]);
   const [feedbackModal, setFeedbackModal] = useState<FeedbackModalState | null>(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -223,7 +221,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setSelected(null);
     setMessages([]);
     setRuns([]);
-    setFeedbacks([]);
     setFeedbackModal(null);
     setTurnSteps([]);
     setTurnSteerings([]);
@@ -272,7 +269,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setSelected,
     setMessages,
     setRuns,
-    setFeedbacks,
     setLoadingChat,
     setError,
     onResetForSelection: () => {
@@ -860,8 +856,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     messages,
     setMessages,
     runs,
-    feedbacks,
-    setFeedbacks,
     feedbackModal,
     setFeedbackModal,
     draft,

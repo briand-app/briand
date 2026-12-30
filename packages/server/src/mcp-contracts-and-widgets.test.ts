@@ -26,16 +26,23 @@ import {
   MCP_TOOL_INPUT_SCHEMAS,
   validateMcpToolArguments,
 } from './mcp/tool-contracts.js';
-import { createInMemoryMcpTestContext } from './test-support/mcp-http-harness.js';
+import { createInMemoryMcpTestContext } from './test-support/in-memory-mcp-store.js';
 
 const BILLS_URI = PROTOCOL_CATALOG.find(b => b.id === 'bills')!.definition.module;
 
-test('MCP upfront context budget, 15-tool contract, and permission-discovery securitySchemes', () => {
-  assert.equal(MEMORY_MCP_TOOLS.length, 15, 'keeps the exact 15-tool MCP budget');
+test('MCP upfront context budget, 14-tool contract, and permission-discovery securitySchemes', () => {
+  assert.equal(MEMORY_MCP_TOOLS.length, 14, 'keeps the exact 14-tool MCP budget');
   assert.equal(MEMORY_MCP_TOOLS.length, CANONICAL_MCP_TOOL_NAMES.length);
 
   const names = MEMORY_MCP_TOOLS.map(t => t.name);
-  for (const retired of ['record_get', 'session_checkpoint', 'job_answer', 'job_cancel', 'app_suggest']) {
+  for (const retired of [
+    'record_get',
+    'session_checkpoint',
+    'job_answer',
+    'job_cancel',
+    'app_suggest',
+    'app_publish',
+  ]) {
     assert.equal(names.includes(retired), false, `${retired} stays hidden from tools/list`);
   }
   assert.equal(names.includes('job_respond'), true);
@@ -87,14 +94,7 @@ test('MCP upfront context budget, 15-tool contract, and permission-discovery sec
   );
   assert.ok(hostWireBytes < 30_000, `host-visible wire bytes (${hostWireBytes}) must stay under 30 KB`);
 
-  for (const schemaTool of [
-    'record_prepare',
-    'module_install',
-    'job_status',
-    'job_respond',
-    'app_build',
-    'app_publish',
-  ]) {
+  for (const schemaTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build']) {
     const def = MEMORY_MCP_TOOLS.find(t => t.name === schemaTool) as { outputSchema?: Record<string, unknown> };
     assert.ok(def?.outputSchema, `${schemaTool} advertises a compact outputSchema`);
   }
@@ -111,10 +111,10 @@ test('MCP upfront context budget, 15-tool contract, and permission-discovery sec
       `${tool.name} advertises oauth2 securitySchemes`,
     );
   }
-  const appPublishTool = memoryReadOnly.find(t => t.name === 'app_publish');
+  const appBuildTool = memoryReadOnly.find(t => t.name === 'app_build');
   assert.deepEqual(
-    (appPublishTool?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes,
-    ['apps:manage', 'apps:publish'],
+    (appBuildTool?._meta as { securitySchemes?: Array<{ scopes: string[] }> })?.securitySchemes?.[0]?.scopes,
+    ['apps:manage'],
   );
   for (const anyOfTool of ['protocol_list', 'job_status', 'job_respond', 'search', 'fetch']) {
     const found = memoryReadOnly.find(t => t.name === anyOfTool);
@@ -145,14 +145,7 @@ test('MCP widgets & cards: D6c metadata, intact read fallback, compiled scripts 
   };
   const metaOf = (name: string) => (MEMORY_MCP_TOOLS.find(t => t.name === name) as { _meta?: ToolMeta })?._meta;
 
-  for (const cardTool of [
-    'record_prepare',
-    'module_install',
-    'job_status',
-    'job_respond',
-    'app_build',
-    'app_publish',
-  ]) {
+  for (const cardTool of ['record_prepare', 'module_install', 'job_status', 'job_respond', 'app_build']) {
     const meta = metaOf(cardTool);
     assert.equal(meta?.ui?.resourceUri, SAVE_CARD_URI, `${cardTool} advertises MCP Apps v2 card`);
     assert.equal(meta?.['openai/outputTemplate'], SAVE_CARD_URI, `${cardTool} sets OpenAI outputTemplate`);

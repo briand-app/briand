@@ -1,4 +1,4 @@
-/* Personal micro-apps: library, preview modal, build cards, builder decisions, share QR, and live frame. */
+/* Personal micro-apps: library, preview modal, build cards, builder decisions, and live frame. */
 
 /* Preview modal and version toolbar */
 .modal.app-preview-modal {
@@ -305,15 +305,6 @@
   flex-wrap: wrap;
   gap: 10px;
 }
-.app-published-host {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--ink-3);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 2px 8px;
-}
 .personal-app-row .app-delete-button {
   margin-left: auto;
   color: var(--ink-3);
@@ -402,8 +393,7 @@
   color: var(--success-ink);
 }
 .app-build-steps li.is-warn,
-.app-verification-note.is-warn,
-.share-app-draft-note {
+.app-verification-note.is-warn {
   border-color: var(--warn-line);
   background: var(--amber-soft);
   color: var(--warn-ink);
@@ -600,104 +590,6 @@
   color: var(--ink-2);
 }
 
-/* Share app QR dialog */
-.modal.share-app-modal {
-  width: min(100%, 460px);
-}
-.share-app-body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.share-app-draft-note {
-  margin: 0;
-  padding: 8px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--warn-line);
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-.share-app-body > .segmented {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-}
-.share-app-body > .segmented button {
-  justify-content: center;
-}
-.share-app-explanation {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--ink-2);
-}
-.share-app-qr-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-.share-app-qr-surface {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 14px;
-  border-radius: var(--radius-lg);
-  background: var(--scrim-ink);
-  border: 1px solid var(--line-strong);
-  box-shadow: var(--shadow-sm);
-  max-width: 100%;
-}
-.share-app-qr-surface svg {
-  display: block;
-  max-width: 100%;
-  height: auto;
-}
-.share-app-host-caption {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--ink-3);
-}
-.share-app-link-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.share-app-url-input {
-  flex: 1 0 100%;
-  width: 100%;
-  min-width: 0;
-  padding: 9px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink);
-  font-family: var(--mono);
-  font-size: 12.5px;
-}
-.share-app-link-row > .button {
-  flex: 1 1 0;
-  justify-content: center;
-}
-.share-app-link-row a.button.secondary {
-  background: var(--surface);
-  border-color: var(--line-strong);
-  color: var(--ink);
-  text-decoration: none;
-}
-.share-app-url-input:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-.share-app-copy-fallback {
-  margin: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-
 /* App build steering box */
 .app-steer-box {
   display: flex;
@@ -774,18 +666,6 @@
 .app-live-toolbar .segmented.is-icons button {
   padding: 4px 7px;
 }
-.app-live-notice {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--warn-line);
-  background: var(--amber-soft);
-  color: var(--amber-deep);
-  font-size: 12.5px;
-  flex-shrink: 0;
-}
 .app-live-stage {
   position: relative;
   flex: 1 1 auto;
@@ -797,41 +677,6 @@
 }
 .app-live-frame.is-modal .app-live-stage {
   min-height: min(62vh, 600px);
-}
-.app-live-stage.is-mobile {
-  padding: 14px;
-  overflow-y: auto;
-}
-.app-live-iframe {
-  border: 0;
-  width: 100%;
-  height: 100%;
-  min-height: 360px;
-  background: var(--surface);
-}
-.app-live-stage.is-mobile .app-live-iframe {
-  width: min(390px, 100%);
-  height: min(760px, 100%);
-  border: 1px solid var(--line-strong);
-  border-radius: 18px;
-  box-shadow: var(--shadow-lg);
-}
-.app-live-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 18px;
-  background: var(--surface);
-  color: var(--ink-2);
-  font-size: 13.5px;
-}
-.app-live-overlay.is-error {
-  color: var(--danger);
 }
 .app-live-services-btn {
   display: inline-flex;
@@ -901,24 +746,6 @@
 }
 .app-screenshot-status.is-error {
   color: var(--danger);
-}
-.app-screenshot-published-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-.app-screenshot-published-bar > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 .app-screenshot-tabs {
   display: flex;
@@ -1027,13 +854,5 @@
   .personal-app-row {
     gap: 12px;
     padding: 14px;
-  }
-  .app-published-host {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .share-app-body > .segmented {
-    grid-template-columns: 1fr;
   }
 }

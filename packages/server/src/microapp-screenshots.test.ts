@@ -672,7 +672,10 @@ test('MicroAppArtifactStore captures thorough desktop and mobile dummy-data JPEG
       capturePreviews: true,
       capturePreviewImages: true,
     });
-    const pkg = createMapTabsBuildPackage({ appId: 'app-all-screens-shots', requireWalletUi: true });
+    const pkg = {
+      ...createMapTabsBuildPackage({ appId: 'app-all-screens-shots', requireWalletUi: true }),
+      fixtureDate: '2026-12-29',
+    };
 
     const plain = await plainStore.build(pkg);
     const built = await shotStore.build(pkg);

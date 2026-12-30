@@ -16,7 +16,6 @@ export interface AppDraft {
   appId?: string;
   initialRequest?: string;
   appName?: string;
-  publishedUrl?: string;
   dataSources?: ReadonlyArray<{ id: string; label: string; url: string }>;
 }
 

@@ -1,9 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type {
   BackgroundDataOperation,
@@ -21,27 +16,17 @@ import { matchesSearchQuery } from '@briand/shared/search-match';
 import type { Enbox } from '@enbox/api';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sync.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
+import { BackgroundWorkspace, type WorkspaceCoordinator } from './background-workspace.js';
+import { executeMcpJsonRpcBody } from './mcp/routes/mcp-dispatch.js';
 import { MCP_RESULT_META, MemoryMcpServer } from './mcp/server/index.js';
-import {
-  DelegatedConnectorMcpStore,
-  PersistentMcpStagingStore,
-  paginateModuleRecords,
-  querySessionsPageFromEnbox,
-} from './mcp/stores/index.js';
+import { paginateModuleRecords, querySessionsPageFromEnbox } from './mcp/stores/index.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createDefaultLocalConnectorEntry,
   createInMemoryMcpTestContext,
-  DEFAULT_TEST_MASTER_KEY,
-  issueTestAccessToken,
-  postMcpRpc,
-  startMcpHttpTestServer,
-} from './test-support/mcp-http-harness.js';
-import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
+  InMemoryConnectorRegistry,
+  InMemoryMcpStore,
+} from './test-support/in-memory-mcp-store.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const STOCKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'stock-watchlists')!.definition.module;
@@ -78,13 +63,13 @@ const mkRec = (
 });
 
 async function mkApprovedEntry(
-  issuer: OAuthIssuer,
+  grants: InMemoryConnectorRegistry,
   ownerDid: string,
   clientId: string,
   mods: string[],
   grantedScopes = ['memory:read', 'module:read', 'session:read'],
 ) {
-  const e = await issuer.connectController.upsertConnectorEntry({
+  const e = await grants.upsertConnectorEntry({
     ownerDid,
     clientId,
     displayName: clientId,
@@ -92,8 +77,7 @@ async function mkApprovedEntry(
     allowedMemoryScopes: ['*'],
     grantedScopes,
   });
-  if (mods.length)
-    issuer.connectController.approveConnectorModules(ownerDid, e.spiffeId, e.grantGeneration, mods, 'read');
+  if (mods.length) grants.approveConnectorModules(ownerDid, e.spiffeId, e.grantGeneration, mods, 'read');
   return e;
 }
 
@@ -113,7 +97,7 @@ function makePagedWorkspace(
     jobRunner: runner,
     close: () => runner.close(),
     executeBackgroundData,
-  } as unknown as CloudCoordinator;
+  } as unknown as WorkspaceCoordinator;
   const workspace = new BackgroundWorkspace(coordinator, {
     connectorAccess: { connectorModuleAccess, approveConnectorModules: () => undefined },
   });
@@ -971,57 +955,7 @@ test('Plan 09: delegated, metadata-only & enclave session_search find deep marke
     (e: { code?: string }) => e.code === 'DWN_UNAVAILABLE',
   );
 
-  // Enclave-routed DelegatedConnectorMcpStore parity & purged message exclusion
-  const enclaveStore = new DelegatedConnectorMcpStore({
-    ownerDid: OWNER_DID,
-    getConnectorEntry: () => entry,
-    sealer: {
-      unsealDelegate: async () => ({
-        version: 1,
-        ownerDid: OWNER_DID,
-        entryId: entry.entryId,
-        clientId: entry.clientId,
-        grantGeneration: 1,
-        allowedProtocols: [ASSISTANT_PROTOCOL_URI],
-        allowedMemoryScopes: ['*'],
-        sealedAt: '2026-12-18T00:00:00.000Z',
-        enclaveDelegatedEnvelope: { machineId: 'm-3a', sealedBase64: 'ok' },
-      }),
-    } as never,
-    staging: {} as never,
-    enclaveReadExecutor: {
-      executeDelegatedRead: async ({ request }) =>
-        request.operation === 'querySessionsPage'
-          ? {
-              sessionsPage: await querySessionsPageFromEnbox(enbox, {
-                conversationId: request.conversationId,
-                state: request.state,
-                maxConversations: request.maxConversations,
-              }),
-            }
-          : {},
-    },
-  });
-  const enclaveMcp = new MemoryMcpServer({
-    ownerDid: OWNER_DID,
-    connectorEntry: entry,
-    store: enclaveStore,
-    siteOrigin: 'https://briand.app',
-  });
-  assert.equal(
-    (
-      (await enclaveMcp.callTool('session_search', { query: 'MARKER_AFTER_600' })) as {
-        sessions: Array<{ matchedMessageId?: string }>;
-      }
-    ).sessions[0]?.matchedMessageId,
-    'c1-msg-02',
-  );
-  assert.equal(
-    ((await enclaveMcp.callTool('session_search', { query: 'MARKER_CONV_205' })) as { sessions: Array<{ id: string }> })
-      .sessions[0]?.id,
-    'conv-205',
-  );
-
+  // Purged message exclusion
   const purgedCtx = await createInMemoryMcpTestContext({
     ownerDid: OWNER_DID,
     background: 'none',
@@ -1064,77 +998,71 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
   assert.equal(matchesSearchQuery('café résumé', ['Updated résumé from the café meeting']), true);
   assert.equal(matchesSearchQuery('Tokyo Osaka', ['Tokyo Haneda Hotel Deposit']), false);
 
-  // 1. 9th collection deterministic scan + slow-source partial _meta over REAL HTTP JSON-RPC /mcp
+  // 1. 9th collection deterministic scan + slow-source partial _meta over JSON-RPC dispatch
   const protocols = Array.from(
     { length: 9 },
     (_, i) => `https://example.test/modules/col-${String(i + 1).padStart(2, '0')}/v1`,
   );
   const reversed = [...protocols].reverse();
   const customPaths = Object.fromEntries(protocols.map(p => [p, 'item']));
-  const srv = await startMcpHttpTestServer();
-  try {
-    const owner = 'did:example:pr3-search-owner';
-    const entry = await mkApprovedEntry(srv.issuer, owner, 'pr3-search-client', reversed);
-    const store = new InMemoryMcpStore({
-      moduleRecords: [mkRec('rec-9', protocols[8]!, 'item', { title: 'Tokyo Haneda Hotel Deposit' })],
-    });
-    const mcp = new MemoryMcpServer({
-      ownerDid: owner,
-      connectorEntry: () => srv.grants.getConnectorById(entry.entryId),
-      background: makeMockBackgroundForRecords(store, { customPaths }),
-      store,
-      siteOrigin: 'https://briand.app',
-    });
-    const res = (await mcp.callTool('search', { query: 'Tokyo Hotel' })) as {
-      results: Array<{ title: string }>;
-    } & Record<symbol, { coverage: string; collectionsAuthorized: number; collectionsScanned: number }>;
-    assert.deepEqual(Object.keys(res), ['results']);
-    assert.match(res.results[0]!.title, /Tokyo Haneda Hotel Deposit/);
-    assert.equal(res[MCP_RESULT_META].coverage, 'complete');
-    assert.equal(res[MCP_RESULT_META].collectionsAuthorized, 9);
-    assert.equal(res[MCP_RESULT_META].collectionsScanned, 9);
+  const grants = new InMemoryConnectorRegistry();
+  const owner = 'did:example:pr3-search-owner';
+  const entry = await mkApprovedEntry(grants, owner, 'pr3-search-client', reversed);
+  const store = new InMemoryMcpStore({
+    moduleRecords: [mkRec('rec-9', protocols[8]!, 'item', { title: 'Tokyo Haneda Hotel Deposit' })],
+  });
+  const mcp = new MemoryMcpServer({
+    ownerDid: owner,
+    connectorEntry: () => grants.getConnectorById(entry.entryId),
+    background: makeMockBackgroundForRecords(store, { customPaths }),
+    store,
+    siteOrigin: 'https://briand.app',
+  });
+  const res = (await mcp.callTool('search', { query: 'Tokyo Hotel' })) as {
+    results: Array<{ title: string }>;
+  } & Record<symbol, { coverage: string; collectionsAuthorized: number; collectionsScanned: number }>;
+  assert.deepEqual(Object.keys(res), ['results']);
+  assert.match(res.results[0]!.title, /Tokyo Haneda Hotel Deposit/);
+  assert.equal(res[MCP_RESULT_META].coverage, 'complete');
+  assert.equal(res[MCP_RESULT_META].collectionsAuthorized, 9);
+  assert.equal(res[MCP_RESULT_META].collectionsScanned, 9);
 
-    const slowMcp = new MemoryMcpServer({
-      ownerDid: owner,
-      connectorEntry: () => srv.grants.getConnectorById(entry.entryId),
-      background: makeMockBackgroundForRecords(store, {
-        customPaths,
-        onRead: async input => {
-          if (input.module === protocols[0]) await new Promise(r => setTimeout(r, 500));
-        },
-      }),
-      store,
-      siteOrigin: 'https://briand.app',
-      searchBudgetMs: 80,
-    });
-    const slowRes = (await slowMcp.callTool('search', { query: 'Tokyo Hotel' })) as { results: unknown[] } & Record<
-      symbol,
-      { coverage: string; timedOut: boolean }
-    >;
-    assert.equal(slowRes[MCP_RESULT_META].coverage, 'partial');
-    assert.equal(slowRes[MCP_RESULT_META].timedOut, true);
-    assert.equal(slowRes.results.length, 1);
+  const slowMcp = new MemoryMcpServer({
+    ownerDid: owner,
+    connectorEntry: () => grants.getConnectorById(entry.entryId),
+    background: makeMockBackgroundForRecords(store, {
+      customPaths,
+      onRead: async input => {
+        if (input.module === protocols[0]) await new Promise(r => setTimeout(r, 500));
+      },
+    }),
+    store,
+    siteOrigin: 'https://briand.app',
+    searchBudgetMs: 80,
+  });
+  const slowRes = (await slowMcp.callTool('search', { query: 'Tokyo Hotel' })) as { results: unknown[] } & Record<
+    symbol,
+    { coverage: string; timedOut: boolean }
+  >;
+  assert.equal(slowRes[MCP_RESULT_META].coverage, 'partial');
+  assert.equal(slowRes[MCP_RESULT_META].timedOut, true);
+  assert.equal(slowRes.results.length, 1);
 
-    (srv.app.locals.mcpRegistry as { getServerForConnector: () => Promise<MemoryMcpServer> }).getServerForConnector =
-      async () => slowMcp;
-    const tok = await issueTestAccessToken(srv.issuer, {
-      entry,
-      resource: `${srv.baseUrl}/mcp`,
-      scope: 'memory:read module:read session:read',
-    });
-    const { body } = await postMcpRpc<{
-      result: {
-        content: Array<{ text: string }>;
-        structuredContent: Record<string, unknown>;
-        _meta?: { coverage: string };
-      };
-    }>(srv.baseUrl, tok.access_token, 'tools/call', { name: 'search', arguments: { query: 'Tokyo' } }, { id: 7 });
-    assert.deepEqual(Object.keys(body.result.structuredContent), ['results']);
-    assert.deepEqual(Object.keys(JSON.parse(body.result.content[0]!.text)), ['results']);
-    assert.ok(body.result._meta && ['complete', 'partial'].includes(body.result._meta.coverage));
-  } finally {
-    await srv.close();
-  }
+  const rpcRes = await executeMcpJsonRpcBody({
+    mcpServer: slowMcp,
+    body: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search', arguments: { query: 'Tokyo' } } },
+    baseUrl: 'https://briand.app',
+    grantedScopes: ['memory:read', 'module:read', 'session:read'],
+    connectorEntry: entry,
+  });
+  const rpcResult = rpcRes.body?.result as {
+    content: Array<{ text: string }>;
+    structuredContent: Record<string, unknown>;
+    _meta?: { coverage: string };
+  };
+  assert.deepEqual(Object.keys(rpcResult.structuredContent), ['results']);
+  assert.deepEqual(Object.keys(JSON.parse(rpcResult.content[0]!.text)), ['results']);
+  assert.ok(rpcResult._meta && ['complete', 'partial'].includes(rpcResult._meta.coverage));
 
   // 2. Scope filtering, absolute citation URLs, exact memory-by-id 404, revoked collection 404, sess: 16k/oversized/ID-less
   const msg16k = `${'a'.repeat(13_500)}NEEDLE_SIXTEEN_K${'b'.repeat(16_000 - 13_500 - 'NEEDLE_SIXTEEN_K'.length)}`;
@@ -1142,7 +1070,7 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
   const sfCtx = await createInMemoryMcpTestContext({
     ownerDid: 'did:example:search-fetch-owner',
     clientId: 'deep-research-client',
-    withIssuer: true,
+    withRegistry: true,
     allowedProtocols: [ASSISTANT_PROTOCOL_URI, BILLS_URI],
     moduleAccess: { [BILLS_URI]: 'read' },
     grantedScopes: ['memory:read', 'module:read', 'session:read', 'conversation:sync'],
@@ -1320,28 +1248,7 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
   }
 });
 
-test('Durable rec: / rec-h: search handles across InMemory & SQLite, cross-owner/revoke 404, and encrypted snapshot backup/restore', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-pr3-handles-'));
-  const restoreDir = mkdtempSync(join(tmpdir(), 'briand-pr3-restore-'));
-  const blobs = new Map<string, { data: Buffer; etag: string }>();
-  const mockStateServer = createServer((req, res) => {
-    const key = req.url || '/';
-    if (req.method === 'GET') {
-      const hit = blobs.get(key);
-      return hit ? void res.writeHead(200, { ETag: hit.etag }).end(hit.data) : void res.writeHead(404).end();
-    }
-    if (req.method !== 'PUT') return void res.writeHead(405).end();
-    const chunks: Buffer[] = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      const etag = `"etag-${Date.now()}"`;
-      blobs.set(key, { data: Buffer.concat(chunks), etag });
-      res.writeHead(200, { ETag: etag }).end();
-    });
-  });
-  await new Promise<void>(r => mockStateServer.listen(0, '127.0.0.1', r));
-  const stateUrl = `http://127.0.0.1:${(mockStateServer.address() as { port: number }).port}/state`;
-
+test('rec: / rec-h: search handles, cross-owner/revoke 404, and multibyte URIs', async () => {
   const shortUri = 'https://enbox.id/modules/notes/v1';
   const longAsciiUri = `https://custom.example.test/modules/${'segment/'.repeat(60)}v1`;
   const multibyteUri = `https://custom.example.test/モジュール/${'日本語/'.repeat(40)}v1`;
@@ -1349,143 +1256,82 @@ test('Durable rec: / rec-h: search handles across InMemory & SQLite, cross-owner
   const ownerA = 'did:example:owner-a';
   const ownerB = 'did:example:owner-b';
 
-  try {
-    const issuer = new OAuthIssuer({ dbPath: join(dir, 'oauth.sqlite'), masterKey: DEFAULT_TEST_MASTER_KEY });
-    const mods = [shortUri, longAsciiUri, multibyteUri];
-    const [entryA, entryA2, entryB] = await Promise.all([
-      mkApprovedEntry(issuer, ownerA, 'client-a', mods, ['module:read']),
-      mkApprovedEntry(issuer, ownerA, 'client-a-second', mods, ['module:read']),
-      mkApprovedEntry(issuer, ownerB, 'client-b', mods, ['module:read']),
-    ]);
+  const grants = new InMemoryConnectorRegistry();
+  const mods = [shortUri, longAsciiUri, multibyteUri];
+  const [entryA, entryA2, entryB] = await Promise.all([
+    mkApprovedEntry(grants, ownerA, 'client-a', mods, ['module:read']),
+    mkApprovedEntry(grants, ownerA, 'client-a-second', mods, ['module:read']),
+    mkApprovedEntry(grants, ownerB, 'client-b', mods, ['module:read']),
+  ]);
 
-    let dirtyCalls = 0;
-    const staging = new PersistentMcpStagingStore(issuer.db, Date.now, {
-      handleSecret: issuer.deriveSecret('briand-mcp-search-handles-v1'),
-      onStateDirty: () => {
-        dirtyCalls += 1;
-      },
+  const memStore = new InMemoryMcpStore();
+  const mockBg = makeMockBackgroundForRecords(memStore, {
+    customPaths: { [longAsciiUri]: 'folder/entry', [multibyteUri]: 'folder/entry' },
+  });
+  memStore.moduleRecords.splice(
+    0,
+    memStore.moduleRecords.length,
+    mkRec('short-1', shortUri, 'note', { title: 'Short Match' }),
+    mkRec('long-1', longAsciiUri, 'folder/entry', { title: 'Long ASCII Match' }, { parentContextId: longParentCtx }),
+    mkRec('mb-1', multibyteUri, 'folder/entry', { title: 'Multibyte Match' }, { parentContextId: longParentCtx }),
+  );
+  const mkMcp = (ownerDid: string, entryId: string) =>
+    new MemoryMcpServer({
+      ownerDid,
+      connectorEntry: () => grants.getConnectorById(entryId),
+      background: mockBg,
+      store: memStore,
     });
-    const memStore = new InMemoryMcpStore();
-    const mockBg = makeMockBackgroundForRecords(memStore, {
-      customPaths: { [longAsciiUri]: 'folder/entry', [multibyteUri]: 'folder/entry' },
-    });
-    const sqliteAdapter = Object.assign(Object.create(memStore), {
-      putSearchHandle: (i: Parameters<PersistentMcpStagingStore['putSearchHandle']>[0]) => staging.putSearchHandle(i),
-      getSearchHandle: (i: Parameters<PersistentMcpStagingStore['getSearchHandle']>[0]) => staging.getSearchHandle(i),
-    });
+  const [mcpA, mcpA2, mcpB] = [
+    mkMcp(ownerA, entryA.entryId),
+    mkMcp(ownerA, entryA2.entryId),
+    mkMcp(ownerB, entryB.entryId),
+  ];
 
-    for (const [label, store] of [
-      ['memory', memStore],
-      ['sqlite', sqliteAdapter],
-    ] as const) {
-      memStore.moduleRecords.splice(
-        0,
-        memStore.moduleRecords.length,
-        mkRec('short-1', shortUri, 'note', { title: 'Short Match' }),
-        mkRec(
-          'long-1',
-          longAsciiUri,
-          'folder/entry',
-          { title: 'Long ASCII Match' },
-          { parentContextId: longParentCtx },
-        ),
-        mkRec('mb-1', multibyteUri, 'folder/entry', { title: 'Multibyte Match' }, { parentContextId: longParentCtx }),
-      );
-      const mkMcp = (ownerDid: string, entryId: string) =>
-        new MemoryMcpServer({
-          ownerDid,
-          connectorEntry: () => issuer.connectController.getConnectorById(entryId),
-          background: mockBg,
-          store,
-        });
-      const [mcpA, mcpA2, mcpB] = [
-        mkMcp(ownerA, entryA.entryId),
-        mkMcp(ownerA, entryA2.entryId),
-        mkMcp(ownerB, entryB.entryId),
-      ];
+  const found = (await mcpA.callTool('search', { query: 'Match' })) as {
+    results: Array<{ id: string; title: string }>;
+  };
+  const shortHit = found.results.find(r => r.title.includes('Short Match'))!;
+  const longHit = found.results.find(r => r.title.includes('Long ASCII Match'))!;
+  const mbHit = found.results.find(r => r.title.includes('Multibyte Match'))!;
+  assert.ok(shortHit.id.startsWith('rec:'), 'short stays stateless rec:');
+  assert.match(longHit.id, /^rec-h:[a-f0-9]{32}$/);
+  assert.match(mbHit.id, /^rec-h:[a-f0-9]{32}$/);
 
-      const found = (await mcpA.callTool('search', { query: 'Match' })) as {
-        results: Array<{ id: string; title: string }>;
-      };
-      const shortHit = found.results.find(r => r.title.includes('Short Match'))!;
-      const longHit = found.results.find(r => r.title.includes('Long ASCII Match'))!;
-      const mbHit = found.results.find(r => r.title.includes('Multibyte Match'))!;
-      assert.ok(shortHit.id.startsWith('rec:'), `${label}: short stays stateless rec:`);
-      assert.match(longHit.id, /^rec-h:[a-f0-9]{32}$/);
-      assert.match(mbHit.id, /^rec-h:[a-f0-9]{32}$/);
+  assert.match(((await mcpA.callTool('fetch', { id: shortHit.id })) as { text: string }).text, /Short Match/);
+  assert.match(((await mcpA.callTool('fetch', { id: longHit.id })) as { text: string }).text, /Long ASCII Match/);
+  assert.match(((await mcpA.callTool('fetch', { id: mbHit.id })) as { text: string }).text, /Multibyte Match/);
 
-      assert.match(((await mcpA.callTool('fetch', { id: shortHit.id })) as { text: string }).text, /Short Match/);
-      assert.match(((await mcpA.callTool('fetch', { id: longHit.id })) as { text: string }).text, /Long ASCII Match/);
-      assert.match(((await mcpA.callTool('fetch', { id: mbHit.id })) as { text: string }).text, /Multibyte Match/);
+  // Distinct connection, cross-owner, and removed record all return 404
+  await assert.rejects(
+    () => mcpA2.callTool('fetch', { id: longHit.id }),
+    (e: { status?: number }) => e.status === 404,
+  );
+  await assert.rejects(
+    () => mcpB.callTool('fetch', { id: longHit.id }),
+    (e: { status?: number }) => e.status === 404,
+  );
+  memStore.moduleRecords.splice(
+    memStore.moduleRecords.findIndex(r => r.id === 'mb-1'),
+    1,
+  );
+  await assert.rejects(
+    () => mcpA.callTool('fetch', { id: mbHit.id }),
+    (e: { status?: number }) => e.status === 404,
+  );
 
-      // Distinct connection, cross-owner, and removed record all return 404
-      await assert.rejects(
-        () => mcpA2.callTool('fetch', { id: longHit.id }),
-        (e: { status?: number }) => e.status === 404,
-      );
-      await assert.rejects(
-        () => mcpB.callTool('fetch', { id: longHit.id }),
-        (e: { status?: number }) => e.status === 404,
-      );
-      memStore.moduleRecords.splice(
-        memStore.moduleRecords.findIndex(r => r.id === 'mb-1'),
-        1,
-      );
-      await assert.rejects(
-        () => mcpA.callTool('fetch', { id: mbHit.id }),
-        (e: { status?: number }) => e.status === 404,
-      );
-
-      if (label === 'sqlite') {
-        assert.ok(dirtyCalls >= 2);
-        await backupEncryptedStateDir({
-          dir,
-          url: stateUrl,
-          secretKey: DEFAULT_TEST_MASTER_KEY,
-          context: 'briand-gateway-state-v1',
-        });
-        await restoreEncryptedStateDir({
-          dir: restoreDir,
-          url: stateUrl,
-          secretKey: DEFAULT_TEST_MASTER_KEY,
-          context: 'briand-gateway-state-v1',
-        });
-        const restoredDb = new DatabaseSync(join(restoreDir, 'oauth.sqlite'));
-        const resolved = new PersistentMcpStagingStore(restoredDb, Date.now, {
-          handleSecret: issuer.deriveSecret('briand-mcp-search-handles-v1'),
-        }).getSearchHandle({ ownerDid: ownerA, connectorEntryId: entryA.entryId, handle: longHit.id });
-        assert.equal(resolved?.protocol, longAsciiUri);
-        assert.equal(resolved?.recordId, 'long-1');
-        assert.equal(resolved?.parentContextId, longParentCtx);
-        restoredDb.close();
-      }
-
-      issuer.connectController.revokeConnectorModule(ownerA, entryA.entryId, longAsciiUri);
-      await assert.rejects(
-        () => mcpA.callTool('fetch', { id: longHit.id }),
-        (e: { status?: number }) => e.status === 403 || e.status === 404,
-      );
-      issuer.connectController.approveConnectorModules(
-        ownerA,
-        entryA.spiffeId,
-        entryA.grantGeneration,
-        [longAsciiUri],
-        'read',
-      );
-    }
-    issuer.close();
-  } finally {
-    mockStateServer.closeAllConnections();
-    await new Promise<void>(r => mockStateServer.close(() => r()));
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(restoreDir, { recursive: true, force: true });
-  }
+  grants.revokeConnectorModule(ownerA, entryA.entryId, longAsciiUri);
+  await assert.rejects(
+    () => mcpA.callTool('fetch', { id: longHit.id }),
+    (e: { status?: number }) => e.status === 403 || e.status === 404,
+  );
+  grants.approveConnectorModules(ownerA, entryA.spiffeId, entryA.grantGeneration, [longAsciiUri], 'read');
 });
 
 test('Background search pagination, files/v1 metadata search (blocking file/content), and partial/failed/timed-out coverage aggregation', async () => {
   const owner = 'did:example:pr3-coverage-owner';
   const col = 'https://enbox.id/modules/bookmarks/v1';
-  const issuer = new OAuthIssuer({ masterKey: DEFAULT_TEST_MASTER_KEY });
+  const grants = new InMemoryConnectorRegistry();
   const bgWithReader = (
     reader: (
       o: string,
@@ -1511,250 +1357,246 @@ test('Background search pagination, files/v1 metadata search (blocking file/cont
     collectionsPartial: number;
   };
 
-  try {
-    const entry = await mkApprovedEntry(issuer, owner, 'pr3-cov-client', [col]);
-    const storeWithMem = new InMemoryMcpStore({
-      memories: [mkMem('mem-matcha', 'Owner prefers Kyoto matcha lattes.') as never],
-    });
+  const entry = await mkApprovedEntry(grants, owner, 'pr3-cov-client', [col]);
+  const storeWithMem = new InMemoryMcpStore({
+    memories: [mkMem('mem-matcha', 'Owner prefers Kyoto matcha lattes.') as never],
+  });
 
-    const makeCovMcp = (
-      entryId: string,
-      background: BackgroundWorkspace,
-      store = new InMemoryMcpStore(),
-      searchBudgetMs?: number,
-    ) =>
-      new MemoryMcpServer({
-        ownerDid: owner,
-        connectorEntry: () => issuer.connectController.getConnectorById(entryId),
-        store,
-        background,
-        siteOrigin: 'https://briand.app',
-        ...(searchBudgetMs !== undefined ? { searchBudgetMs } : {}),
-      });
-    const bm = (id: string, title: string, updatedAt = '2026-12-18T10:00:00.000Z') => ({
-      id,
-      protocol: col,
-      path: 'bookmark',
-      data: { title },
-      updatedAt,
+  const makeCovMcp = (
+    entryId: string,
+    background: BackgroundWorkspace,
+    store = new InMemoryMcpStore(),
+    searchBudgetMs?: number,
+  ) =>
+    new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => grants.getConnectorById(entryId),
+      store,
+      background,
+      siteOrigin: 'https://briand.app',
+      ...(searchBudgetMs !== undefined ? { searchBudgetMs } : {}),
     });
+  const bm = (id: string, title: string, updatedAt = '2026-12-18T10:00:00.000Z') => ({
+    id,
+    protocol: col,
+    path: 'bookmark',
+    data: { title },
+    updatedAt,
+  });
 
-    // 1. Multi-page nextCursor pagination -> complete coverage
-    const mcpPaged = makeCovMcp(
-      entry.entryId,
-      bgWithReader(async (_o, _orig, input, _c, opts) => {
-        opts?.onRawPageCoverage?.('complete');
-        return !input.cursor
-          ? { records: [bm('r1', 'Unrelated Alpha')], hasMore: true, coverage: 'partial', nextCursor: 'page-2' }
-          : {
-              records: [bm('r2', 'Needle Page Two Match', '2026-12-18T10:01:00.000Z')],
-              hasMore: false,
-              coverage: 'complete',
-            };
+  // 1. Multi-page nextCursor pagination -> complete coverage
+  const mcpPaged = makeCovMcp(
+    entry.entryId,
+    bgWithReader(async (_o, _orig, input, _c, opts) => {
+      opts?.onRawPageCoverage?.('complete');
+      return !input.cursor
+        ? { records: [bm('r1', 'Unrelated Alpha')], hasMore: true, coverage: 'partial', nextCursor: 'page-2' }
+        : {
+            records: [bm('r2', 'Needle Page Two Match', '2026-12-18T10:01:00.000Z')],
+            hasMore: false,
+            coverage: 'complete',
+          };
+    }),
+  );
+  const pagedRes = (await mcpPaged.callTool('search', { query: 'Needle Page Two' })) as {
+    results: Array<{ title: string }>;
+  } & Record<symbol, SearchMeta>;
+  assert.match(pagedRes.results[0]!.title, /Needle Page Two Match/);
+  assert.equal(pagedRes[MCP_RESULT_META].coverage, 'complete');
+  assert.equal(pagedRes[MCP_RESULT_META].collectionsPartial, 0);
+
+  // 2. Partial page propagation & per-collection 8-hit cap with hasMore: true
+  for (const [label, reader, expectedLen] of [
+    ['partial-page', async () => ({ records: [bm('rp1', 'Partial Hit')], hasMore: false, coverage: 'partial' }), 1],
+    [
+      'cap-8',
+      async () => ({
+        records: Array.from({ length: 8 }, (_, i) => bm(`cap-${i}`, `Partial Hit ${i}`)),
+        hasMore: true,
+        coverage: 'partial',
+        nextCursor: 'p2',
       }),
-    );
-    const pagedRes = (await mcpPaged.callTool('search', { query: 'Needle Page Two' })) as {
-      results: Array<{ title: string }>;
-    } & Record<symbol, SearchMeta>;
-    assert.match(pagedRes.results[0]!.title, /Needle Page Two Match/);
-    assert.equal(pagedRes[MCP_RESULT_META].coverage, 'complete');
-    assert.equal(pagedRes[MCP_RESULT_META].collectionsPartial, 0);
-
-    // 2. Partial page propagation & per-collection 8-hit cap with hasMore: true
-    for (const [label, reader, expectedLen] of [
-      ['partial-page', async () => ({ records: [bm('rp1', 'Partial Hit')], hasMore: false, coverage: 'partial' }), 1],
-      [
-        'cap-8',
-        async () => ({
-          records: Array.from({ length: 8 }, (_, i) => bm(`cap-${i}`, `Partial Hit ${i}`)),
-          hasMore: true,
-          coverage: 'partial',
-          nextCursor: 'p2',
-        }),
-        8,
-      ],
-    ] as const) {
-      const r = (await makeCovMcp(entry.entryId, bgWithReader(reader)).callTool('search', {
-        query: 'Partial Hit',
-      })) as {
-        results: unknown[];
-      } & Record<symbol, SearchMeta>;
-      assert.equal(r.results.length, expectedLen, label);
-      assert.equal(r[MCP_RESULT_META].coverage, 'partial', label);
-      assert.equal(r[MCP_RESULT_META].collectionsPartial, 1, label);
-    }
-
-    // 3. 20 hits fill results before session search runs -> sessionCoverage='partial'
-    const cols4 = ['c1', 'c2', 'c3', 'c4'].map(c => `https://example.test/modules/${c}/v1`);
-    const entryFull = await mkApprovedEntry(issuer, owner, 'pr3-full', cols4);
-    const storeFull = new InMemoryMcpStore({
-      moduleRecords: cols4.flatMap(uri =>
-        Array.from({ length: 6 }, (_, i) =>
-          mkRec(`${uri.split('/').at(-2)}-${i}`, uri, 'item', { title: `Overflow match ${i}` }),
-        ),
-      ),
-    });
-    const fullRes = (await makeCovMcp(entryFull.entryId, makeMockBackgroundForRecords(storeFull)!, storeFull).callTool(
-      'search',
-      { query: 'Overflow' },
-    )) as {
+      8,
+    ],
+  ] as const) {
+    const r = (await makeCovMcp(entry.entryId, bgWithReader(reader)).callTool('search', {
+      query: 'Partial Hit',
+    })) as {
       results: unknown[];
     } & Record<symbol, SearchMeta>;
-    assert.equal(fullRes.results.length, 20);
-    assert.equal(fullRes[MCP_RESULT_META].sessionCoverage, 'partial');
-    assert.equal(fullRes[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(r.results.length, expectedLen, label);
+    assert.equal(r[MCP_RESULT_META].coverage, 'partial', label);
+    assert.equal(r[MCP_RESULT_META].collectionsPartial, 1, label);
+  }
 
-    // 4. Slow & throwing collection reads preserve memory hits with accurate timedOut flag
-    for (const [timedOut, reader] of [
-      [
-        true,
-        async () => {
-          await new Promise(r => setTimeout(r, 250));
-          return { records: [], hasMore: false, coverage: 'complete' };
-        },
-      ],
-      [
-        false,
-        async () => {
-          throw new Error('collection DWN down');
-        },
-      ],
-    ] as const) {
-      const r = (await makeCovMcp(entry.entryId, bgWithReader(reader), storeWithMem, 60).callTool('search', {
-        query: 'Kyoto matcha',
-      })) as {
-        results: Array<{ title: string }>;
-      } & Record<symbol, SearchMeta>;
-      assert.match(r.results[0]!.title, /Kyoto matcha/);
-      assert.equal(r[MCP_RESULT_META].coverage, 'partial');
-      assert.equal(r[MCP_RESULT_META].timedOut, timedOut);
-    }
+  // 3. 20 hits fill results before session search runs -> sessionCoverage='partial'
+  const cols4 = ['c1', 'c2', 'c3', 'c4'].map(c => `https://example.test/modules/${c}/v1`);
+  const entryFull = await mkApprovedEntry(grants, owner, 'pr3-full', cols4);
+  const storeFull = new InMemoryMcpStore({
+    moduleRecords: cols4.flatMap(uri =>
+      Array.from({ length: 6 }, (_, i) =>
+        mkRec(`${uri.split('/').at(-2)}-${i}`, uri, 'item', { title: `Overflow match ${i}` }),
+      ),
+    ),
+  });
+  const fullRes = (await makeCovMcp(entryFull.entryId, makeMockBackgroundForRecords(storeFull)!, storeFull).callTool(
+    'search',
+    { query: 'Overflow' },
+  )) as {
+    results: unknown[];
+  } & Record<symbol, SearchMeta>;
+  assert.equal(fullRes.results.length, 20);
+  assert.equal(fullRes[MCP_RESULT_META].sessionCoverage, 'partial');
+  assert.equal(fullRes[MCP_RESULT_META].coverage, 'partial');
 
-    // 5. files/v1 metadata search & fetch past row 500, >10,000 cap, throw, timeout, while blocking file/content
-    let filesMode: 'ok-501' | 'ok-capped' | 'throw' | 'slow' = 'ok-501';
-    const observedPaths: string[] = [];
-    const makeBgFileRow = (index: number, matchIndex: number): BackgroundDataRecord => ({
-      id: `bg-file-${String(index + 1).padStart(5, '0')}`,
-      module: FILES_PROTOCOL_URI,
-      path: 'file',
-      data: {
-        name: index === matchIndex ? 'espresso-501.pdf' : `filler-doc-${index + 1}.pdf`,
-        mediaType: 'application/pdf',
-        description: index === matchIndex ? 'La Marzocco Linea Micra invoice' : `Generic ${index + 1}`,
+  // 4. Slow & throwing collection reads preserve memory hits with accurate timedOut flag
+  for (const [timedOut, reader] of [
+    [
+      true,
+      async () => {
+        await new Promise(r => setTimeout(r, 250));
+        return { records: [], hasMore: false, coverage: 'complete' };
       },
-      dataCid: `cid-file-${index + 1}`,
-      createdAt: '2026-12-20T00:00:00.000Z',
-      updatedAt: '2026-12-20T00:00:00.000Z',
-    });
-    const filesPaged = makePagedWorkspace(
-      async (_account, op) => {
-        if (op.operation === 'read-record' && op.module === FILES_PROTOCOL_URI) {
-          observedPaths.push(op.path ?? '');
-          return op.recordId === 'bg-file-00501' ? { record: makeBgFileRow(500, 500) } : {};
-        }
-        if (op.operation !== 'query') return { ready: true, modules: [TASKS_URI, FILES_PROTOCOL_URI] };
-        if (op.module === TASKS_URI) {
-          return {
-            records: [
-              {
-                id: 'task-healthy-1',
-                module: TASKS_URI,
-                path: 'task',
-                data: { title: 'Order espresso grinder burrs', state: 'todo' },
-                dataCid: 'cid-t1',
-                createdAt: '2026-12-20T00:00:00.000Z',
-                updatedAt: '2026-12-20T00:00:00.000Z',
-              },
-            ],
-          };
-        }
-        if (op.module === FILES_PROTOCOL_URI) {
-          observedPaths.push(op.path ?? '');
-          assert.equal(op.path, 'file');
-          if (filesMode === 'throw') throw new Error('simulated files DWN outage');
-          if (filesMode === 'slow') {
-            await new Promise(r => setTimeout(r, 400));
-            return { records: [] };
-          }
-          const total = filesMode === 'ok-capped' ? 10_050 : 501;
-          const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
-          const end = Math.min(total, offset + (op.limit ?? 100));
-          return {
-            records: Array.from({ length: end - offset }, (_, k) => makeBgFileRow(offset + k, total - 1)),
-            ...(end < total ? { cursor: { offset: end } } : {}),
-          };
-        }
-        return { records: [] };
+    ],
+    [
+      false,
+      async () => {
+        throw new Error('collection DWN down');
       },
-      (_o, _a, _g, mod) => ({
-        name: 'Files Client',
-        read: mod === FILES_PROTOCOL_URI || mod === TASKS_URI,
-        write: false,
-        grantedScopes: ['memory:read', 'module:read'],
-      }),
-    );
-    const { workspace } = filesPaged;
-    try {
-      const filesEntry = await mkApprovedEntry(
-        issuer,
-        owner,
-        'files-bg-client',
-        [TASKS_URI, FILES_PROTOCOL_URI],
-        ['memory:read', 'module:read'],
-      );
-      const runFilesSearch = (budgetMs?: number) =>
-        makeCovMcp(filesEntry.entryId, workspace, new InMemoryMcpStore(), budgetMs).callTool('search', {
-          query: 'espresso',
-        }) as Promise<{ results: Array<{ id: string; title: string }> } & Record<symbol, SearchMeta>>;
+    ],
+  ] as const) {
+    const r = (await makeCovMcp(entry.entryId, bgWithReader(reader), storeWithMem, 60).callTool('search', {
+      query: 'Kyoto matcha',
+    })) as {
+      results: Array<{ title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.match(r.results[0]!.title, /Kyoto matcha/);
+    assert.equal(r[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(r[MCP_RESULT_META].timedOut, timedOut);
+  }
 
-      const res501 = await runFilesSearch();
-      const fileHit = res501.results.find(r => r.title === 'espresso-501.pdf')!;
-      assert.ok(fileHit && res501.results.some(r => r.title.includes('Order espresso grinder burrs')));
-      assert.equal(res501[MCP_RESULT_META].coverage, 'complete');
-      assert.equal(res501[MCP_RESULT_META].collectionsScanned, 2);
-
-      const bgMcp = makeCovMcp(filesEntry.entryId, workspace);
-      const fetchedFile = (await bgMcp.callTool('fetch', { id: fileHit.id })) as {
-        title: string;
-        text: string;
-        metadata: { protocol: string; path: string };
-      };
-      assert.deepEqual(
-        [fetchedFile.title, fetchedFile.metadata.protocol, fetchedFile.metadata.path],
-        ['espresso-501.pdf', FILES_PROTOCOL_URI, 'file'],
-      );
-      assert.match(fetchedFile.text, /La Marzocco Linea Micra/);
-
-      const craftedContentId = `rec:${encodeURIComponent(FILES_PROTOCOL_URI)}:${encodeURIComponent('file/content')}:bg-file-00501`;
-      await assert.rejects(
-        () => bgMcp.callTool('fetch', { id: craftedContentId }),
-        (e: { status?: number }) => e.status === 404,
-      );
-      await assert.rejects(
-        () => bgMcp.callTool('record_search', { protocol: FILES_PROTOCOL_URI, path: 'file/content' }),
-        (e: { status?: number }) => e.status === 400,
-      );
-      assert.equal(observedPaths.includes('file/content'), false);
-
-      for (const [mode, budget, expected] of [
-        ['ok-capped', undefined, { collectionsPartial: 1, timedOut: false }],
-        ['throw', undefined, { collectionsFailed: 1, timedOut: false }],
-        ['slow', 80, { collectionsTimedOut: 1, timedOut: true }],
-      ] as const) {
-        filesMode = mode;
-        const r = await runFilesSearch(budget);
-        assert.ok(
-          r.results.some(hit => hit.title.includes('Order espresso grinder burrs')),
-          mode,
-        );
-        assert.equal(r[MCP_RESULT_META].coverage, 'partial', mode);
-        for (const [k, v] of Object.entries(expected))
-          assert.equal(r[MCP_RESULT_META][k as keyof SearchMeta], v, `${mode}.${k}`);
+  // 5. files/v1 metadata search & fetch past row 500, >10,000 cap, throw, timeout, while blocking file/content
+  let filesMode: 'ok-501' | 'ok-capped' | 'throw' | 'slow' = 'ok-501';
+  const observedPaths: string[] = [];
+  const makeBgFileRow = (index: number, matchIndex: number): BackgroundDataRecord => ({
+    id: `bg-file-${String(index + 1).padStart(5, '0')}`,
+    module: FILES_PROTOCOL_URI,
+    path: 'file',
+    data: {
+      name: index === matchIndex ? 'espresso-501.pdf' : `filler-doc-${index + 1}.pdf`,
+      mediaType: 'application/pdf',
+      description: index === matchIndex ? 'La Marzocco Linea Micra invoice' : `Generic ${index + 1}`,
+    },
+    dataCid: `cid-file-${index + 1}`,
+    createdAt: '2026-12-20T00:00:00.000Z',
+    updatedAt: '2026-12-20T00:00:00.000Z',
+  });
+  const filesPaged = makePagedWorkspace(
+    async (_account, op) => {
+      if (op.operation === 'read-record' && op.module === FILES_PROTOCOL_URI) {
+        observedPaths.push(op.path ?? '');
+        return op.recordId === 'bg-file-00501' ? { record: makeBgFileRow(500, 500) } : {};
       }
-    } finally {
-      await filesPaged.close();
+      if (op.operation !== 'query') return { ready: true, modules: [TASKS_URI, FILES_PROTOCOL_URI] };
+      if (op.module === TASKS_URI) {
+        return {
+          records: [
+            {
+              id: 'task-healthy-1',
+              module: TASKS_URI,
+              path: 'task',
+              data: { title: 'Order espresso grinder burrs', state: 'todo' },
+              dataCid: 'cid-t1',
+              createdAt: '2026-12-20T00:00:00.000Z',
+              updatedAt: '2026-12-20T00:00:00.000Z',
+            },
+          ],
+        };
+      }
+      if (op.module === FILES_PROTOCOL_URI) {
+        observedPaths.push(op.path ?? '');
+        assert.equal(op.path, 'file');
+        if (filesMode === 'throw') throw new Error('simulated files DWN outage');
+        if (filesMode === 'slow') {
+          await new Promise(r => setTimeout(r, 400));
+          return { records: [] };
+        }
+        const total = filesMode === 'ok-capped' ? 10_050 : 501;
+        const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
+        const end = Math.min(total, offset + (op.limit ?? 100));
+        return {
+          records: Array.from({ length: end - offset }, (_, k) => makeBgFileRow(offset + k, total - 1)),
+          ...(end < total ? { cursor: { offset: end } } : {}),
+        };
+      }
+      return { records: [] };
+    },
+    (_o, _a, _g, mod) => ({
+      name: 'Files Client',
+      read: mod === FILES_PROTOCOL_URI || mod === TASKS_URI,
+      write: false,
+      grantedScopes: ['memory:read', 'module:read'],
+    }),
+  );
+  const { workspace } = filesPaged;
+  try {
+    const filesEntry = await mkApprovedEntry(
+      grants,
+      owner,
+      'files-bg-client',
+      [TASKS_URI, FILES_PROTOCOL_URI],
+      ['memory:read', 'module:read'],
+    );
+    const runFilesSearch = (budgetMs?: number) =>
+      makeCovMcp(filesEntry.entryId, workspace, new InMemoryMcpStore(), budgetMs).callTool('search', {
+        query: 'espresso',
+      }) as Promise<{ results: Array<{ id: string; title: string }> } & Record<symbol, SearchMeta>>;
+
+    const res501 = await runFilesSearch();
+    const fileHit = res501.results.find(r => r.title === 'espresso-501.pdf')!;
+    assert.ok(fileHit && res501.results.some(r => r.title.includes('Order espresso grinder burrs')));
+    assert.equal(res501[MCP_RESULT_META].coverage, 'complete');
+    assert.equal(res501[MCP_RESULT_META].collectionsScanned, 2);
+
+    const bgMcp = makeCovMcp(filesEntry.entryId, workspace);
+    const fetchedFile = (await bgMcp.callTool('fetch', { id: fileHit.id })) as {
+      title: string;
+      text: string;
+      metadata: { protocol: string; path: string };
+    };
+    assert.deepEqual(
+      [fetchedFile.title, fetchedFile.metadata.protocol, fetchedFile.metadata.path],
+      ['espresso-501.pdf', FILES_PROTOCOL_URI, 'file'],
+    );
+    assert.match(fetchedFile.text, /La Marzocco Linea Micra/);
+
+    const craftedContentId = `rec:${encodeURIComponent(FILES_PROTOCOL_URI)}:${encodeURIComponent('file/content')}:bg-file-00501`;
+    await assert.rejects(
+      () => bgMcp.callTool('fetch', { id: craftedContentId }),
+      (e: { status?: number }) => e.status === 404,
+    );
+    await assert.rejects(
+      () => bgMcp.callTool('record_search', { protocol: FILES_PROTOCOL_URI, path: 'file/content' }),
+      (e: { status?: number }) => e.status === 400,
+    );
+    assert.equal(observedPaths.includes('file/content'), false);
+
+    for (const [mode, budget, expected] of [
+      ['ok-capped', undefined, { collectionsPartial: 1, timedOut: false }],
+      ['throw', undefined, { collectionsFailed: 1, timedOut: false }],
+      ['slow', 80, { collectionsTimedOut: 1, timedOut: true }],
+    ] as const) {
+      filesMode = mode;
+      const r = await runFilesSearch(budget);
+      assert.ok(
+        r.results.some(hit => hit.title.includes('Order espresso grinder burrs')),
+        mode,
+      );
+      assert.equal(r[MCP_RESULT_META].coverage, 'partial', mode);
+      for (const [k, v] of Object.entries(expected))
+        assert.equal(r[MCP_RESULT_META][k as keyof SearchMeta], v, `${mode}.${k}`);
     }
   } finally {
-    issuer.close();
+    await filesPaged.close();
   }
 });

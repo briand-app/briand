@@ -69,10 +69,9 @@ export const SAVE_CARD_HTML = renderMcpAppCard({
     $('approve').hidden = !((waiting(s.status) || Boolean(s.error)) && Boolean(ownerLink));
     $('approve').textContent = s.status === 'waiting_permission' ? 'Allow in Briand' : hasQuestion ? 'Answer in Briand' : s.error && !waiting(s.status) ? 'Open in Briand' : 'Review in Briand';
     $('approve').className = hasQuestion ? '' : 'primary';
-    const published = safeUrl(s.publishedUrl);
-    const link = published || safeUrl(s.previewUrl);
+    const link = safeUrl(s.previewUrl);
     $('open').hidden = !link;
-    if (link) { $('open').href = link; $('open').textContent = published ? 'Open app' : 'Open preview'; }
+    if (link) { $('open').href = link; $('open').textContent = 'Open preview'; }
     $('cancel').hidden = !((waiting(s.status) || busy(s.status)) && s.jobId);
     $('cancel').disabled = actionBusy;
     $('continue').hidden = !(reported && (s.status === 'succeeded' || s.status === 'cancelled' || s.status === 'failed'));

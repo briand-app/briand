@@ -5,7 +5,6 @@ import {
   Check,
   CheckSquare,
   Library,
-  ExternalLink,
   LoaderCircle,
   Lock,
   RotateCcw,
@@ -439,26 +438,15 @@ export function InlineSaveReceipt({
           </button>
         )}
 
-        {ideaBundle.existingApp &&
-          onOpenExistingApp &&
-          (ideaBundle.existingApp.publishedUrl?.startsWith('https://') ? (
-            <a
-              className="text-button inline-save-app-open"
-              href={ideaBundle.existingApp.publishedUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <ExternalLink size={12} aria-hidden="true" /> Open {ideaBundle.existingApp.name}
-            </a>
-          ) : (
-            <button
-              type="button"
-              className="text-button inline-save-app-open"
-              onClick={() => onOpenExistingApp(ideaBundle.existingApp!)}
-            >
-              <Sparkles size={12} aria-hidden="true" /> Open {ideaBundle.existingApp.name}
-            </button>
-          ))}
+        {ideaBundle.existingApp && onOpenExistingApp && (
+          <button
+            type="button"
+            className="text-button inline-save-app-open"
+            onClick={() => onOpenExistingApp(ideaBundle.existingApp!)}
+          >
+            <Sparkles size={12} aria-hidden="true" /> Open {ideaBundle.existingApp.name}
+          </button>
+        )}
       </div>
 
       {ideaBundle.ideas.length > 0 && onSelectAppIdea && (

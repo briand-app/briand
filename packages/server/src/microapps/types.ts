@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AppArtifact, AppVerificationSummary, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
+import type { AppVerificationSummary, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import type { AppBuildInput, PersonalApp, PersonalAppBinding, PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
@@ -11,34 +11,8 @@ import { errorOrigin } from '../error-origin.js';
 import type { InferenceTool } from '../inference.js';
 import type { AppDesign, AppWorkflow } from './planning.js';
 
-export interface AppPublication {
-  url: string;
-  deploymentId: string;
-  publishedAt: string;
-  generation?: number;
-}
-
-export interface CurrentAppDeployment {
-  deleted: boolean;
-  generation?: number;
-  deploymentId?: string;
-  versionId?: string;
-  url?: string;
-}
-
-export interface AppPublisher {
-  readonly configured: boolean;
-  publish(ownerDid: string, artifact: AppArtifact, requestId: string, signal?: AbortSignal): Promise<AppPublication>;
-  unpublish?(ownerDid: string, appId: string, signal?: AbortSignal): Promise<void>;
-  isDeleted?(ownerDid: string, appId: string, sinceGeneration?: number): boolean;
-  currentDeployment?(ownerDid: string, appId: string, signal?: AbortSignal): Promise<CurrentAppDeployment | undefined>;
-  close?(): void;
-}
-
 export interface MicroAppServiceOptions {
-  publisher?: AppPublisher;
   dataSources?: AppDataSources;
-  dataSourceUrl?: string;
   searchTools?: () => readonly InferenceTool[];
 }
 

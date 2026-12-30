@@ -19,7 +19,6 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { isConfidentialMode } from '../confidential/config';
 import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
@@ -151,7 +150,7 @@ export function Sidebar({
   const [installDismissed, setInstallDismissed] = useState(() => readBoolPreference(installDismissedKey));
   const pwa = usePwaInstall();
   const showInstallCard = !pwa.isStandalone && !installDismissed && (pwa.canPrompt || pwa.isIosSafari);
-  const installAppTitle = isConfidentialMode() ? 'Install Private Briand' : 'Install Briand';
+  const installAppTitle = 'Install Private Briand';
   function dismissInstallCard() {
     setInstallDismissed(true);
     try {

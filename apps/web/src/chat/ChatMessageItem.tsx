@@ -66,9 +66,6 @@ function AssistantMessageTools({
 }) {
   const { nav, session, chat, voice } = app;
   const ownerDid = session.browser.did;
-  const msgFeedback = chat.feedbacks.filter(f => f.targetMessageId === m.id);
-  const upActive = msgFeedback.some(f => f.rating === 'up');
-  const downActive = msgFeedback.some(f => f.rating === 'down');
   const matchedTrace =
     chat.runs.length > 0
       ? (chat.runs.find(r => (r as AnyTraceRecord).traceId === m.runId || r.id === m.runId) as
@@ -137,20 +134,18 @@ function AssistantMessageTools({
         <>
           <button
             type="button"
-            className={`text-button ${upActive ? 'is-active' : ''}`}
+            className="text-button"
             aria-label="Thumbs up"
             title="Thumbs up"
-            aria-pressed={upActive}
             onClick={() => chat.setFeedbackModal({ rating: 'up', targetMessageId: m.id, targetTraceId: m.runId })}
           >
             <ThumbsUp size={14} />
           </button>
           <button
             type="button"
-            className={`text-button ${downActive ? 'is-active' : ''}`}
+            className="text-button"
             aria-label="Thumbs down"
             title="Thumbs down"
-            aria-pressed={downActive}
             onClick={() => chat.setFeedbackModal({ rating: 'down', targetMessageId: m.id, targetTraceId: m.runId })}
           >
             <ThumbsDown size={14} />

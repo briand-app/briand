@@ -92,11 +92,10 @@ test('detectCredentialLeak catches base64 and hex obfuscated secrets without fla
   assert.equal(detectCredentialLeak('I prefer dark mode and live in Seattle with my dog Maple.').leaked, false);
 });
 
-test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule preservation', async () => {
+test('Phase 0 $0 idle skip and purge-safe recurring schedule preservation', async () => {
   let nowMs = Date.now();
   let workerCalls = 0;
   let llmCalls = 0;
-  let allowCredits = true;
 
   const env = await createWorkspaceTestEnv({
     prefix: 'dream-idle',
@@ -115,7 +114,6 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
         throw new Error('not used');
       },
     }),
-    workspace: { canRunDream: () => allowCredits },
   });
   const { owner, ledger, workspace } = env;
 
@@ -142,16 +140,6 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     assert.equal((ledger.get(owner, skippedIdle.id).result as { skipReason?: string }).skipReason, 'no_new_activity');
     assert.equal(workerCalls, 0, 'idle scheduled dream never wakes worker DWN');
     assert.equal(llmCalls, 0, 'idle scheduled dream makes 0 LLM calls');
-
-    // New activity arrives, but credits are below the $0.15 floor -> skip at $0!
-    nowMs += 60_000;
-    ledger.recordOwnerActivity(owner, nowMs);
-    allowCredits = false;
-    const skippedCredits = workspace.submit(owner, 'memory.dream', { trigger: 'schedule' }, 'sched-credits-1');
-    await env.untilJob(skippedCredits.id, 'succeeded');
-    assert.equal((ledger.get(owner, skippedCredits.id).result as { skipReason?: string }).skipReason, 'low_credits');
-    assert.equal(workerCalls, 0, 'low-credit scheduled dream never wakes worker DWN');
-    assert.equal(llmCalls, 0, 'low-credit scheduled dream makes 0 LLM calls');
   } finally {
     await env.cleanup();
   }

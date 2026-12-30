@@ -1,7 +1,6 @@
 import type { TraceUsage } from '@briand/shared/traces';
 
 export type Usage = TraceUsage;
-export const OPENROUTER_CHAT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 
 export const finite = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -53,34 +52,6 @@ export async function abortable<T>(operation: Promise<T>, signal?: AbortSignal, 
     signal.addEventListener('abort', abort, { once: true });
     operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
-}
-
-export function postOpenRouter(options: {
-  endpoint?: string;
-  apiKey: string;
-  title?: string;
-  purpose: string;
-  headers?: Record<string, string>;
-  body: unknown;
-  signal?: AbortSignal;
-  fetch?: typeof fetch;
-}): Promise<Response> {
-  return abortable(
-    (options.fetch ?? fetch)(options.endpoint ?? OPENROUTER_CHAT_ENDPOINT, {
-      method: 'POST',
-      redirect: 'error',
-      ...(options.signal ? { signal: options.signal } : {}),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${options.apiKey}`,
-        ...(options.title ? { 'X-Title': options.title } : {}),
-        'x-enbox-usage-purpose': options.purpose,
-        ...options.headers,
-      },
-      body: JSON.stringify(options.body),
-    }),
-    options.signal,
-  );
 }
 
 /** Bounds a binary ReadableStream by byte count and AbortSignal, cancelling upstream on overflow or abort. */

@@ -75,7 +75,7 @@ export const BRIAND_DATA_RESOURCES: readonly McpDataResourceSpec[] = [
     uri: BRIAND_APPS_URI,
     name: 'briand-apps',
     title: 'Personal apps',
-    description: 'Personal wallet-connected apps built by this connection, with preview and published links.',
+    description: 'Personal wallet-connected apps built by this connection, with preview links.',
     mimeType: 'application/json',
     requiredScope: 'apps:manage',
     backgroundOnly: true,
@@ -177,9 +177,8 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
     ],
     requiredScope: 'apps:manage',
     backgroundOnly: true,
-    buildMessages: (args, grantedScopes) => {
+    buildMessages: args => {
       const idea = clipArg(args.idea);
-      const canPublish = scopeAllowsRequirement(grantedScopes, { allOf: ['apps:manage', 'apps:publish'] });
       return [
         {
           role: 'user',
@@ -189,7 +188,7 @@ export const BRIAND_MCP_PROMPTS: readonly McpPromptSpec[] = [
               idea
                 ? `Build a personal Briand app for: ${idea}.`
                 : 'Help me build a personal Briand app over my Enbox collections.',
-              `Find the right collections with protocol_list, call app_build with the selected module URIs and requirements, and share previewUrl once ready. ${canPublish ? 'Do not publish unless I explicitly ask.' : 'This connection builds private previews only; publishing happens in Briand.'} If the builder asks a clarifying question, ask me and relay my answer with job_respond.`,
+              'Find the right collections with protocol_list, call app_build with the selected module URIs and requirements, and share previewUrl once ready. If the builder asks a clarifying question, ask me and relay my answer with job_respond.',
             ].join(' '),
           },
         },
@@ -268,7 +267,6 @@ const SCOPE_HUMAN_LABELS: Readonly<Record<string, string>> = {
   'module:read': 'read collections and records (module:read)',
   'module:prepare': 'save records and request collection access (module:prepare)',
   'apps:manage': 'manage and build personal apps (apps:manage)',
-  'apps:publish': 'publish personal apps (apps:publish)',
 };
 
 /** Returns a clear user-facing error description naming missing scope(s) and how to grant them. */

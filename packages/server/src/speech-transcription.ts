@@ -1,22 +1,19 @@
 import { isRecord } from '@briand/shared/record-schema';
-import { hasOnlyKeys } from './app/types.js';
+import { EntitlementError, hasOnlyKeys } from './http-error.js';
+import { readBoundedJson, usageOf, zeroUsage } from './http-utils.js';
 import {
   maybeThrowTinfoilEntitlementError,
   TINFOIL_REALTIME_WS_GATE,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
-
-export { TINFOIL_REALTIME_WS_GATE };
-import { EntitlementError } from './entitlement-ledger.js';
-import { postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
-export const DEFAULT_SPEECH_MODEL = 'mistralai/voxtral-mini-transcribe-3-0';
+export { TINFOIL_REALTIME_WS_GATE };
+
 export const MAX_SPEECH_BYTES = 6 * 1024 * 1024;
 export const MAX_TRANSCRIPT_CHARS = 24_000;
 
-const ENDPOINT = 'https://openrouter.ai/api/v1/audio/transcriptions';
 const MAX_RESPONSE_BYTES = 131_072;
 const FORMATS = new Set(['wav', 'webm', 'mp4', 'm4a', 'ogg', 'mp3'] as const);
 const LANGUAGE_PATTERN = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
@@ -128,94 +125,6 @@ function sanitizeTranscript(raw: string, expandedSecrets: readonly string[]): st
   const cleaned = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
   const redacted = expandedSecrets.length ? redactProtectedSecrets(cleaned, expandedSecrets) : cleaned;
   return redacted.length > MAX_TRANSCRIPT_CHARS ? redacted.slice(0, MAX_TRANSCRIPT_CHARS) : redacted;
-}
-
-export interface OpenRouterSpeechTranscriberOptions {
-  apiKey: string;
-  model?: string;
-  fetch?: typeof fetch;
-  timeoutMs?: number;
-  protectedValues?: readonly string[];
-  endpoint?: string;
-}
-
-/** Transient speech-to-text via OpenRouter's /api/v1/audio/transcriptions.
- * Audio bytes remain strictly in RAM and are never logged or persisted. */
-export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider {
-  readonly model: string;
-  private readonly endpoint: string;
-  private readonly expandedSecrets: string[];
-
-  constructor(private readonly options: OpenRouterSpeechTranscriberOptions) {
-    this.model = options.model?.trim() || DEFAULT_SPEECH_MODEL;
-    this.endpoint = options.endpoint || ENDPOINT;
-    this.expandedSecrets = expandProtectedSecrets([options.apiKey, ...(options.protectedValues ?? [])]);
-  }
-
-  async transcribe(
-    input: SpeechTranscriptionInput,
-    { signal: userSignal }: { signal: AbortSignal },
-  ): Promise<SpeechTranscriptionResult> {
-    if (userSignal.aborted) throw new SpeechTranscriptionError('cancelled');
-    const validated = validateSpeechInput(input);
-    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
-    let usage = zeroUsage();
-
-    try {
-      if (!this.options.apiKey) throw new Error('No speech transcription provider configured');
-      signal.throwIfAborted();
-
-      const providerFormat = validated.format === 'mp4' ? 'm4a' : validated.format;
-      const payload: Record<string, unknown> = {
-        model: this.model,
-        input_audio: {
-          data: input.audio,
-          format: providerFormat,
-        },
-        ...(validated.language ? { language: validated.language.split('-')[0] } : {}),
-      };
-
-      const response = await postOpenRouter({
-        endpoint: this.endpoint,
-        apiKey: this.options.apiKey,
-        title: 'Briand speech dictation',
-        purpose: 'speech',
-        body: payload,
-        signal,
-        fetch: this.options.fetch,
-      });
-
-      const body = await readBoundedJson(response, signal, {
-        maxBytes: MAX_RESPONSE_BYTES,
-        missingBodyError: () => new Error('Missing transcription response body'),
-        tooLargeError: () => new Error('Oversized transcription response'),
-      });
-      signal.throwIfAborted();
-
-      if (!isRecord(body)) throw new Error('Invalid transcription response');
-      usage = usageOf(body.usage);
-      if (!response.ok || body.error || typeof body.text !== 'string') {
-        throw new Error('Transcription provider failed');
-      }
-
-      const text = sanitizeTranscript(body.text, this.expandedSecrets);
-      const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
-      const durationSeconds =
-        typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
-      const actualModel =
-        typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 200) : this.model;
-
-      return {
-        text,
-        model: actualModel,
-        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-        usage,
-      };
-    } catch (error) {
-      if (error instanceof EntitlementError || error instanceof SpeechTranscriptionError) throw error;
-      throw new SpeechTranscriptionError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
-    }
-  }
 }
 
 const AUDIO_MIME_BY_FORMAT: Readonly<Record<SpeechAudioFormat, string>> = Object.freeze({

@@ -3,7 +3,7 @@ import type { DirectoryModule } from '@briand/shared/module-directory';
 import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
-import { requestedAppChange, requestedPublication, requiresSaveBeforeBuild } from '../intent.js';
+import { requestedAppChange, requiresSaveBeforeBuild } from '../intent.js';
 import {
   type ChatCheckpoint,
   type ChatSaveEntry,
@@ -75,7 +75,7 @@ function moduleLabels(uris: readonly string[], dir: readonly DirectoryModule[]):
   return uris.map(uri => dir.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri).join(', ');
 }
 
-function recordQueuedApp(state: ChatCheckpoint, entry: QueuedAppEntry & { kind: 'apps.build' | 'apps.publish' }) {
+function recordQueuedApp(state: ChatCheckpoint, entry: QueuedAppEntry & { kind: 'apps.build' }) {
   const list = (state.queuedApps ??= []);
   if (!list.some(item => item.jobId === entry.jobId)) list.push(entry);
 }
@@ -155,7 +155,6 @@ async function submitAppBuild(
         modules,
         ...(spec.writeModules !== undefined ? { writeModules: spec.writeModules } : {}),
         ...(spec.appId ? { appId: spec.appId } : {}),
-        publish: spec.publish && requestedPublication(ctx.input.text),
         context: {
           conversationId: ctx.state.conversation!.id,
           messageId: ctx.state.userMessage!.id,
@@ -248,7 +247,6 @@ async function executeAppBuild(
     Array.isArray(args.modules) && args.modules.length ? nonEmptyUniqueStrings(args.modules) : undefined;
   const writeModules = Array.isArray(args.writeModules) ? nonEmptyUniqueStrings(args.writeModules) : undefined;
   const reqText = typeof args.request === 'string' ? args.request.slice(0, MAX_APP_REQUEST_LENGTH) : undefined;
-  const publish = args.publish === true && requestedPublication(ctx.input.text);
 
   const dir = await ctx.getDirectory();
   if (explicitModules?.length) {
@@ -268,7 +266,6 @@ async function executeAppBuild(
         explicitModules: explicitModules ? [...explicitModules].sort() : null,
         writeModules: writeModules ? [...writeModules].sort() : null,
         appId: appId ?? null,
-        publish,
       }),
     )
     .digest('hex')
@@ -288,12 +285,7 @@ async function executeAppBuild(
     const targetKey = explicitModules ? moduleKey(appId, explicitModules) : undefined;
     const priorQueued = (ctx.state.queuedApps ?? [])
       .slice(0, priorQueuedCount)
-      .find(
-        item =>
-          item.kind !== 'apps.publish' &&
-          item.appId === appId &&
-          (!targetKey || moduleKey(item.appId, item.modules) === targetKey),
-      );
+      .find(item => item.appId === appId && (!targetKey || moduleKey(item.appId, item.modules) === targetKey));
     if (priorQueued) {
       return {
         result: {
@@ -312,7 +304,6 @@ async function executeAppBuild(
     ...(explicitModules ? { explicitModules } : {}),
     ...(writeModules !== undefined ? { writeModules } : {}),
     ...(appId ? { appId } : {}),
-    publish,
     idempotencyKey: `${ctx.context.lease.job.id}:app:${intentId}`,
   };
 
@@ -354,105 +345,44 @@ async function executeAppBuild(
   return { result: await submitAppBuild(ctx, spec, dir) };
 }
 
-/** Builds personal micro-app tools (`apps_list`, `app_build`, `app_publish`), omitting `app_build` when requested. */
+/** Builds personal micro-app tools (`apps_list`, `app_build`), omitting `app_build` when requested. */
 export function buildAppTools(ctx: ChatTurnContext, options?: { omitAppBuild?: boolean }): InferenceTool[] {
   const priorQueuedCount = (ctx.state.queuedApps ?? []).length;
   const tools: InferenceTool[] = [
-    defineChatTool(
-      'apps_list',
-      'List the user’s personal apps, their current version IDs, and confirmed published URLs.',
-      {},
-      [],
-      async () => {
-        const listing = await ctx.workspace.apps(ctx.owner);
-        return {
-          result: {
-            ...(listing.accessRequired
-              ? {
-                  accessRequired: true,
-                  message: 'Personal apps access is needed in your wallet before existing apps can be listed.',
-                }
-              : {}),
-            apps: listing.apps.map(app => ({
-              appId: app.appId,
-              name: app.name,
-              currentVersion: app.currentVersion,
-              publishedVersion: app.publishedVersion,
-              publishedUrl: app.publishedUrl,
-            })),
-          },
-        };
-      },
-    ),
+    defineChatTool('apps_list', 'List the user’s personal apps and their current version IDs.', {}, [], async () => {
+      const listing = await ctx.workspace.apps(ctx.owner);
+      return {
+        result: {
+          ...(listing.accessRequired
+            ? {
+                accessRequired: true,
+                message: 'Personal apps access is needed in your wallet before existing apps can be listed.',
+              }
+            : {}),
+          apps: listing.apps.map(app => ({
+            appId: app.appId,
+            name: app.name,
+            currentVersion: app.currentVersion,
+          })),
+        },
+      };
+    }),
   ];
   if (!options?.omitAppBuild) {
     tools.push(
       defineChatTool(
         'app_build',
-        'Build a preview that helps the user accomplish a task with their selected collections. The builder can choose the task from the module definitions. Pass any specific requirements the user gave in request. Omit modules to reuse the last confirmed save. Omit writeModules to let the builder choose the minimum access its workflow needs. Use [] if the user wants a read-only app. The app requests access when its user connects a wallet.',
+        'Build a personal app preview that helps the user accomplish a task with their selected collections. The builder can choose the task from the module definitions. Pass any specific requirements the user gave in request. Omit modules to reuse the last confirmed save. Omit writeModules to let the builder choose the minimum access its workflow needs. Use [] if the user wants a read-only app. The app requests access when its user connects a wallet.',
         {
           request: { type: 'string', maxLength: MAX_APP_REQUEST_LENGTH },
           modules: { type: 'array', minItems: 1, items: { type: 'string' } },
           writeModules: { type: 'array', items: { type: 'string' } },
           appId: { type: 'string' },
-          publish: { type: 'boolean' },
         },
         [],
         args => executeAppBuild(ctx, args, priorQueuedCount),
       ),
     );
   }
-  tools.push(
-    defineChatTool(
-      'app_publish',
-      'Publish a finished version when the user explicitly requests publication. Find its identifiers in apps_list. The public URL becomes available when the job succeeds.',
-      { appId: { type: 'string' }, versionId: { type: 'string' } },
-      ['appId', 'versionId'],
-      async args => {
-        if (!requestedPublication(ctx.input.text)) {
-          return { result: { status: 'preview_only', message: 'No publication was requested.' } };
-        }
-        const app = (await ctx.workspace.apps(ctx.owner)).apps.find(item => item.appId === args.appId);
-        if (!app) return { result: { status: 'app_not_found' } };
-        const publishId = createHash('sha256').update(`${args.appId}:${args.versionId}`).digest('hex').slice(0, 16);
-        let buildJobId: string | undefined;
-        if (app.currentVersion === args.versionId && app.buildJobId) {
-          try {
-            const build = ctx.workspace.coordinator.jobs.get(ctx.owner, app.buildJobId);
-            const buildRes = isRecord(build.result) ? build.result : undefined;
-            const buildApp = isRecord(buildRes?.app) ? buildRes.app : undefined;
-            if (
-              build.kind === 'apps.build' &&
-              build.status === 'succeeded' &&
-              buildApp?.appId === args.appId &&
-              buildRes?.versionId === args.versionId
-            ) {
-              buildJobId = build.id;
-            }
-          } catch {
-            /* Build job may have been pruned; publish without linking a stale buildJobId. */
-          }
-        }
-        const job = ctx.workspace.submit(
-          ctx.owner,
-          'apps.publish',
-          {
-            ...args,
-            context: {
-              conversationId: ctx.state.conversation!.id,
-              messageId: ctx.state.userMessage!.id,
-              ...(buildJobId ? { buildJobId } : {}),
-            },
-          },
-          `${ctx.context.lease.job.id}:publish:${publishId}`,
-          ctx.context.lease.job.origin,
-          ctx.context.lease.job.id,
-        );
-        recordQueuedApp(ctx.state, { jobId: job.id, kind: 'apps.publish', buildJobId });
-        ctx.persist('publication_queued');
-        return { result: { status: job.status, jobId: job.id } };
-      },
-    ),
-  );
   return tools;
 }
