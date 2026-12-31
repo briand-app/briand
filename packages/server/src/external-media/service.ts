@@ -2049,38 +2049,56 @@ export class ExternalMediaService {
     conversationId: string,
     pointerIds: ReadonlySet<string>,
   ): Promise<OrphanMediaCandidate[]> {
-    const queried = await this.workspace.data(ownerDid, {
-      operation: 'query',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'message',
-    });
+    const MAX_ORPHAN_SCAN_PAGES = 20;
+    const ORPHAN_SCAN_PAGE_LIMIT = 100;
     const discovered: OrphanMediaCandidate[] = [];
-    for (const record of queried.records ?? []) {
-      if (record.data.conversationId !== conversationId || record.data.role !== 'assistant') continue;
-      const rawOrder = record.data.mediaOrder;
-      if (
-        !isRecord(rawOrder) ||
-        rawOrder.status !== 'pending' ||
-        !isValidMediaPurchaseId(rawOrder.purchaseId) ||
-        (rawOrder.kind !== 'image' && rawOrder.kind !== 'video') ||
-        typeof rawOrder.model !== 'string' ||
-        !rawOrder.model ||
-        typeof rawOrder.filename !== 'string' ||
-        typeof rawOrder.submitDeadlineAtMs !== 'number' ||
-        !Number.isFinite(rawOrder.submitDeadlineAtMs)
-      ) {
-        continue;
-      }
-      if (pointerIds.has(rawOrder.purchaseId)) continue;
-      discovered.push({
-        purchaseId: rawOrder.purchaseId,
-        kind: rawOrder.kind,
-        model: rawOrder.model,
-        filename: rawOrder.filename,
-        conversationId,
-        assistantMessageRecordId: record.id,
-        submitDeadlineAtMs: rawOrder.submitDeadlineAtMs,
+    const seenPurchases = new Set<string>();
+    const seenCursors = new Set<string>();
+    let cursor: unknown;
+
+    for (let page = 0; page < MAX_ORPHAN_SCAN_PAGES; page += 1) {
+      if (this.disposed) break;
+      const queried = await this.workspace.data(ownerDid, {
+        operation: 'query',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'message',
+        dateSort: 'createdDescending',
+        limit: ORPHAN_SCAN_PAGE_LIMIT,
+        ...(cursor !== undefined ? { cursor } : {}),
       });
+      for (const record of queried.records ?? []) {
+        if (record.data.conversationId !== conversationId || record.data.role !== 'assistant') continue;
+        const rawOrder = record.data.mediaOrder;
+        if (
+          !isRecord(rawOrder) ||
+          rawOrder.status !== 'pending' ||
+          !isValidMediaPurchaseId(rawOrder.purchaseId) ||
+          (rawOrder.kind !== 'image' && rawOrder.kind !== 'video') ||
+          typeof rawOrder.model !== 'string' ||
+          !rawOrder.model ||
+          typeof rawOrder.filename !== 'string' ||
+          typeof rawOrder.submitDeadlineAtMs !== 'number' ||
+          !Number.isFinite(rawOrder.submitDeadlineAtMs)
+        ) {
+          continue;
+        }
+        if (pointerIds.has(rawOrder.purchaseId) || seenPurchases.has(rawOrder.purchaseId)) continue;
+        seenPurchases.add(rawOrder.purchaseId);
+        discovered.push({
+          purchaseId: rawOrder.purchaseId,
+          kind: rawOrder.kind,
+          model: rawOrder.model,
+          filename: rawOrder.filename,
+          conversationId,
+          assistantMessageRecordId: record.id,
+          submitDeadlineAtMs: rawOrder.submitDeadlineAtMs,
+        });
+      }
+      if (!queried.cursor) break;
+      const cursorKey = typeof queried.cursor === 'string' ? queried.cursor : JSON.stringify(queried.cursor);
+      if (seenCursors.has(cursorKey)) break;
+      seenCursors.add(cursorKey);
+      cursor = queried.cursor;
     }
     return discovered;
   }

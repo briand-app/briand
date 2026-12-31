@@ -2009,6 +2009,78 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
       assert.match(String(patchedOrphan.data.content), /weren’t charged/);
+
+      // (d) Paginated orphan discovery: verifies dateSort='createdDescending', limit=100, follows page-2 cursor,
+      //     recovers a Step 4->5 orphan on page 2, and stops safely on a repeated cursor.
+      const page2PurchaseId = 'mp_99990000000000000000000000000009';
+      const page2Msg = await env.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'msg-http-orphan-page2',
+        data: {
+          logicalId: 'msg-http-orphan-page2',
+          conversationId: conv.recordId!,
+          role: 'assistant',
+          content: 'Creating your video…',
+          mediaOrder: {
+            purchaseId: page2PurchaseId,
+            kind: 'video',
+            model: 'google/gemini-omni-1.2-flash',
+            filename: 'page2-orphan.mp4',
+            submitDeadlineAtMs: now - 1_000,
+            status: 'pending',
+          },
+          createdAt: new Date(now - 60_000).toISOString(),
+        },
+      });
+      const page2Record = (
+        await env.dwn.execute({
+          operation: 'query',
+          module: BRIAND_PROTOCOL_URI,
+          path: 'message',
+          recordId: page2Msg.recordId!,
+        })
+      ).records![0]!;
+
+      const seenScanQueries: Array<{ dateSort?: string; limit?: number; cursor?: unknown }> = [];
+      const origWorkspaceData = env.workspace.data.bind(env.workspace);
+      env.workspace.data = async (ownerDid, req, ctx) => {
+        if (req.operation === 'query' && req.path === 'message' && !req.recordId) {
+          seenScanQueries.push({ dateSort: req.dateSort, limit: req.limit, cursor: req.cursor });
+          if (req.cursor === undefined) {
+            return { records: [], cursor: 'page-2-tok' };
+          }
+          if (req.cursor === 'page-2-tok') {
+            return { records: [page2Record], cursor: 'page-2-tok' }; // intentionally repeated cursor -> must terminate!
+          }
+          return { records: [] };
+        }
+        return origWorkspaceData(ownerDid, req, ctx);
+      };
+      try {
+        const page2Res = await fetch(
+          `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
+        );
+        assert.equal(page2Res.status, 200);
+      } finally {
+        env.workspace.data = origWorkspaceData;
+      }
+      assert.equal(seenScanQueries.length, 2, 'Must stop on repeated cursor after page 2');
+      assert.deepEqual(seenScanQueries[0], { dateSort: 'createdDescending', limit: 100, cursor: undefined });
+      assert.deepEqual(seenScanQueries[1], { dateSort: 'createdDescending', limit: 100, cursor: 'page-2-tok' });
+      assert.equal(proxy.cancelCalls.at(-1)?.purchaseId, page2PurchaseId);
+      assert.equal(proxy.cancelCalls.at(-1)?.body.suppressIfSubmitted, false);
+      const patchedPage2 = (
+        await env.dwn.execute({
+          operation: 'query',
+          module: BRIAND_PROTOCOL_URI,
+          path: 'message',
+          recordId: page2Msg.recordId!,
+        })
+      ).records![0]!;
+      assert.equal((patchedPage2.data.mediaOrder as MessageMediaOrder).status, 'failed');
+      assert.equal((patchedPage2.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
     } finally {
       await http.close();
       env.workspace.dispose();
