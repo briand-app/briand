@@ -6,7 +6,7 @@ import { EntitlementError } from './http-error.js';
 import {
   addUsage,
   maybeThrowTinfoilEntitlementError,
-  supportsReasoningEffort,
+  resolveReasoningEffort,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
@@ -380,6 +380,7 @@ export async function renderPdfPagesInSandbox(
 export interface TinfoilEhbpAttachmentAnalyzerOptions {
   transport: TinfoilEhbpTransport;
   model?: string;
+  videoModel?: string;
   safety: SafetyChecker;
   timeoutMs?: number;
   maxPdfPages?: number;
@@ -390,14 +391,19 @@ export interface TinfoilEhbpAttachmentAnalyzerOptions {
  * Confidential vision/media analyzer routed exclusively over verified Tinfoil EHBP.
  * Never enables OpenRouter's hosted `file-parser` plugin: PDFs are rendered to page images
  * locally inside the hardened `pdftoppm` sandbox before sending page images over EHBP.
+ * Images and rendered PDF pages use `models.vision` (`inkling-2-small`); video attachments
+ * (`video/mp4`, `video/webm`) route to `models.video` (`gemma4-31b`) unless overridden.
  */
 export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
   readonly model: string;
+  readonly videoModel: string;
   private readonly maxPdfPages: number;
   private readonly pdfRenderer: SandboxPdfRenderer;
 
   constructor(private readonly options: TinfoilEhbpAttachmentAnalyzerOptions) {
     this.model = options.model?.trim() || options.transport.models.vision;
+    this.videoModel =
+      options.videoModel?.trim() || options.model?.trim() || options.transport.models.video?.trim() || this.model;
     this.maxPdfPages = Math.max(
       1,
       Math.min(MAX_PDF_PAGES_HARD_CAP, Math.floor(options.maxPdfPages ?? DEFAULT_MAX_PDF_PAGES)),
@@ -410,11 +416,13 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
     { signal: userSignal }: { signal: AbortSignal },
   ): Promise<AttachmentAnalysisResult> {
     let usage = zeroUsage();
+    const activeModel =
+      typeof input?.mimeType === 'string' && input.mimeType.startsWith('video/') ? this.videoModel : this.model;
     const blocked = (): AttachmentAnalysisResult => ({
       status: 'blocked',
       text: '',
       coverage: 'This attachment analysis was blocked by the hosted safety policy.',
-      model: this.model,
+      model: activeModel,
       usage,
     });
     if (userSignal.aborted) throw new AttachmentAnalysisError('cancelled');
@@ -480,14 +488,15 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
         ];
       }
 
+      const reasoningEffort = resolveReasoningEffort(activeModel, 'low');
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {
-          model: this.model,
+          model: activeModel,
           stream: false,
           temperature: 0,
           max_tokens: 8192,
-          ...(supportsReasoningEffort(this.model) ? { reasoning_effort: 'low' } : {}),
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           messages: [
             { role: 'system', content: INSPECTION_POLICY },
             {
@@ -528,7 +537,7 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
         status: 'ready' as const,
         text: verdict.text,
         coverage: COVERAGE_NOTICE + pdfCoveragePrefix + verdict.coverage,
-        model: this.model,
+        model: activeModel,
       };
       if (
         !(await check('context', {

@@ -4,7 +4,7 @@ import {
   addUsage,
   isSafeguardModel,
   maybeThrowTinfoilEntitlementError,
-  supportsReasoningEffort,
+  resolveReasoningEffort,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
@@ -226,11 +226,10 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
 
     try {
       const useResponseFormat = !isSafeguardModel(this.model);
-      const reasoningEffort = supportsReasoningEffort(this.model)
-        ? UNTRUSTED_CONTENT_SAFETY_STAGES.has(input.stage)
-          ? 'medium'
-          : 'low'
-        : undefined;
+      const reasoningEffort = resolveReasoningEffort(
+        this.model,
+        UNTRUSTED_CONTENT_SAFETY_STAGES.has(input.stage) ? 'medium' : 'low',
+      );
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {

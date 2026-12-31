@@ -50,11 +50,13 @@ export {
   normalizeProxyUrl,
   resolveApprovedProxyPath,
   resolveDisabledReasoningEffort,
+  resolveReasoningEffort,
   sanitizeEhbpJsonBody,
   supportsReasoningEffort,
   type ApprovedBlindProxyPath,
   type SanitizeBodyResult,
   type TinfoilModelAllowlist,
+  type TinfoilReasoningEffort,
   type TinfoilTransportMode,
   type TinfoilTrustDisclosure,
 } from './tinfoil-config.js';

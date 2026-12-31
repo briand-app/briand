@@ -97,6 +97,7 @@ async function searchMemorySource(
   query: string,
   budgetSignal: AbortSignal,
   deadlineMs: number,
+  remainingSemanticMs: () => number,
   pushResult: (item: SearchResultItem) => void,
 ): Promise<{ coverage: McpSearchCoverage; timedOut: boolean }> {
   let coverage: McpSearchCoverage = 'complete';
@@ -115,7 +116,7 @@ async function searchMemorySource(
         nowIso,
         semanticIndex: ctx.options.semanticIndex,
         semanticLimit: 8,
-        semanticTimeoutMs: Math.max(50, Math.min(2_000, deadlineMs - ctx.now())),
+        semanticTimeoutMs: remainingSemanticMs(),
         signal: budgetSignal,
       }),
       budgetSignal,
@@ -156,6 +157,7 @@ async function scanCollection(
   query: string,
   budgetSignal: AbortSignal,
   deadlineMs: number,
+  remainingSemanticMs: () => number,
 ): Promise<CollectionScanOutcome> {
   const { protocol, path, allowFilesMetadata } = target;
   const isFilesMetadata = allowFilesMetadata && protocol === FILES_PROTOCOL_URI;
@@ -191,7 +193,7 @@ async function scanCollection(
           raw => {
             rawPageCoverage = raw;
           },
-          { allowFilesMetadata },
+          { allowFilesMetadata, semanticTimeoutMs: remainingSemanticMs() },
         ),
         budgetSignal,
         budgetExceeded,
@@ -262,6 +264,7 @@ async function searchCollectionsSource(
   query: string,
   budgetSignal: AbortSignal,
   deadlineMs: number,
+  remainingSemanticMs: () => number,
   resultsCount: () => number,
   pushResult: (item: SearchResultItem) => void,
 ) {
@@ -297,7 +300,16 @@ async function searchCollectionsSource(
       const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === target.protocol)?.label ?? '';
       let outcome: CollectionScanOutcome;
       try {
-        outcome = await scanCollection(ctx, call, target, bundleLabel, query, budgetSignal, deadlineMs);
+        outcome = await scanCollection(
+          ctx,
+          call,
+          target,
+          bundleLabel,
+          query,
+          budgetSignal,
+          deadlineMs,
+          remainingSemanticMs,
+        );
       } catch {
         const isTimedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
         outcome = { hits: [], scanned: false, partial: false, failed: !isTimedOut, timedOut: isTimedOut };
@@ -363,7 +375,18 @@ export const handleSearch: McpToolHandler = async (ctx, call, args) => {
   ctx.checkReadRateLimit(entry);
   const query = String(args.query || '').trim();
   const budgetMs = Math.max(50, ctx.options.searchBudgetMs ?? 4_500);
-  const deadlineMs = ctx.now() + budgetMs;
+  const startedAt = ctx.now();
+  const startedWallMs = Date.now();
+  const deadlineMs = startedAt + budgetMs;
+  // Reserve over half of the shared MCP search budget for lexical collection scans and
+  // session search so slow optional embeddings never starve remaining sources or drop exact matches.
+  const semanticBudgetMs = Math.min(2_000, Math.floor(budgetMs * 0.45));
+  const semanticDeadlineMs = startedAt + semanticBudgetMs;
+  const semanticWallDeadlineMs = startedWallMs + semanticBudgetMs;
+  const remainingSemanticMs = () => {
+    const left = Math.min(semanticDeadlineMs - ctx.now(), semanticWallDeadlineMs - Date.now(), deadlineMs - ctx.now());
+    return left >= 50 ? left : 0;
+  };
   const budgetAbort = new AbortController();
   const onParentAbort = () => budgetAbort.abort();
   signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -404,7 +427,15 @@ export const handleSearch: McpToolHandler = async (ctx, call, args) => {
       if (await searchProfileSource(ctx, entry, query, budgetAbort.signal, deadlineMs, pushResult)) timedOut = true;
     }
     if (canReadMemory) {
-      const mem = await searchMemorySource(ctx, entry, query, budgetAbort.signal, deadlineMs, pushResult);
+      const mem = await searchMemorySource(
+        ctx,
+        entry,
+        query,
+        budgetAbort.signal,
+        deadlineMs,
+        remainingSemanticMs,
+        pushResult,
+      );
       memoryCoverage = mem.coverage;
       if (mem.timedOut) timedOut = true;
     }
@@ -415,6 +446,7 @@ export const handleSearch: McpToolHandler = async (ctx, call, args) => {
         query,
         budgetAbort.signal,
         deadlineMs,
+        remainingSemanticMs,
         () => results.length,
         pushResult,
       );

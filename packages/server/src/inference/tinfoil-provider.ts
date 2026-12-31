@@ -13,7 +13,12 @@ import {
   sanitizeToolCallArgs,
   type RoundToolState,
 } from './tool-execution.js';
-import { isSafeguardModel, resolveDisabledReasoningEffort, type TinfoilTrustDisclosure } from './tinfoil-config.js';
+import {
+  isSafeguardModel,
+  resolveReasoningEffort,
+  type TinfoilReasoningEffort,
+  type TinfoilTrustDisclosure,
+} from './tinfoil-config.js';
 import {
   TinfoilEhbpError,
   TinfoilEhbpTransport,
@@ -247,7 +252,11 @@ export class TinfoilEhbpProvider implements InferenceProvider {
           model: runModel,
           tools: definitions,
           maxTokens: input.execution === 'app-planning' ? 32768 : 8192,
-          reasoningEffort: input.disableReasoning ? resolveDisabledReasoningEffort(runModel) : input.reasoningEffort,
+          reasoningEffort: input.disableReasoning
+            ? resolveReasoningEffort(runModel, 'none')
+            : input.reasoningEffort
+              ? resolveReasoningEffort(runModel, input.reasoningEffort)
+              : undefined,
           isolateCache: input.isolateCache,
           signal,
           onDelta: delta => {
@@ -392,7 +401,11 @@ export class TinfoilEhbpProvider implements InferenceProvider {
         model,
         maxTokens,
         jsonObject: useJsonObject,
-        reasoningEffort: shouldDisableReasoning ? resolveDisabledReasoningEffort(model) : input.reasoningEffort,
+        reasoningEffort: shouldDisableReasoning
+          ? resolveReasoningEffort(model, 'none')
+          : input.reasoningEffort
+            ? resolveReasoningEffort(model, input.reasoningEffort)
+            : undefined,
         isolateCache: input.isolateCache,
         signal,
       },
@@ -428,7 +441,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       maxTokens: number;
       tools?: FunctionToolDefinition[];
       jsonObject?: boolean;
-      reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
+      reasoningEffort?: TinfoilReasoningEffort;
       isolateCache?: boolean;
       signal: AbortSignal;
       onDelta?: (text: string) => void;

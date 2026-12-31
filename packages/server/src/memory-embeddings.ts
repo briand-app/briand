@@ -234,6 +234,9 @@ export class MemorySemanticIndex {
     }
 
     if (textsToEmbed.length > 0) {
+      if (input.timeoutMs !== undefined && input.timeoutMs <= 0) {
+        return [];
+      }
       const controller = new AbortController();
       const timeoutMs = Math.max(50, input.timeoutMs ?? this.defaultTimeoutMs);
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -353,6 +356,7 @@ export async function hybridSearchRecords<
     Boolean(options.semanticIndex) &&
     windowed.length > 0 &&
     !options.signal?.aborted &&
+    (options.semanticTimeoutMs === undefined || options.semanticTimeoutMs > 0) &&
     (options.semanticMinLexicalHits === undefined || matched.length < options.semanticMinLexicalHits);
   if (wantSemantic) {
     const items = sortNewestFirst(windowed, row => extractRecordTimestampMs(row.data, row.updatedAt))

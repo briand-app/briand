@@ -20,6 +20,7 @@ import { requestedModule, type RecordCursorState, type WorkspaceOrigin } from '.
 export interface ReadConnectorRecordsOptions {
   signal?: AbortSignal;
   maxScanRows?: number;
+  semanticTimeoutMs?: number;
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
   signVersion?: (row: { id: string; path: string; parentContextId?: string; dataCid?: string }) => string | undefined;
 }
@@ -204,7 +205,8 @@ export async function readConnectorRecords(
         !host.semanticIndex ||
         semanticCandidates.length === 0 ||
         pageRecords.length >= limit ||
-        options?.signal?.aborted
+        options?.signal?.aborted ||
+        (options?.semanticTimeoutMs !== undefined && options.semanticTimeoutMs <= 0)
       ) {
         return;
       }
@@ -220,6 +222,7 @@ export async function readConnectorRecords(
         query,
         limit,
         semanticIndex: host.semanticIndex,
+        ...(options?.semanticTimeoutMs !== undefined ? { semanticTimeoutMs: options.semanticTimeoutMs } : {}),
         signal: options?.signal,
       });
       if (sortCollectAll) {

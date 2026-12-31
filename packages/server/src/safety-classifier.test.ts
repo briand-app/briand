@@ -102,6 +102,27 @@ test('all declared stages accept a valid allow verdict and structured output sch
   const nonReasoningResult = await nonReasoningClassifier.check({ stage: 'context', content: 'Benign.' });
   assert.equal(nonReasoningResult.allowed, true);
   assert.equal(nonReasoningReq.reasoning_effort, undefined);
+
+  // Models that omit `medium` in Tinfoil's supported_efforts resolve untrusted stages to `high` (never 400).
+  for (const overrideModel of ['deepseek-v4-1-flash-1214', 'deepseek-v4-1-flash', 'kimi-k3-1-pro', 'glm-5-3']) {
+    for (const stage of ['input', 'context', 'tool', 'tool-result', 'output', 'memory'] as SafetyStage[]) {
+      let overrideReq: any;
+      const overrideClassifier = new TinfoilEhbpSafetyClassifier({
+        model: overrideModel,
+        transport: mockTransport(async (_path, body) => {
+          overrideReq = body;
+          return Response.json(answer());
+        }),
+      });
+      const res = await overrideClassifier.check({ stage, content: 'Benign.' });
+      assert.equal(res.allowed, true);
+      assert.equal(
+        overrideReq.reasoning_effort,
+        ['context', 'tool', 'tool-result'].includes(stage) ? 'high' : 'low',
+        `${overrideModel} (${stage})`,
+      );
+    }
+  }
 });
 
 test('unknown, contradictory, incomplete, or non-JSON verdicts fail closed with accounting retained', async () => {

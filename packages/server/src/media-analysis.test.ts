@@ -59,7 +59,7 @@ const signal = () => new AbortController().signal;
 
 function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
   return {
-    models: { vision: 'inkling-2-small' },
+    models: { vision: 'inkling-2-small', video: 'gemma4-31b' },
     postJson,
   } as any;
 }
@@ -93,9 +93,10 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    assert.equal(result.model, 'inkling-2-small');
+    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'inkling-2-small';
+    assert.equal(result.model, expectedModel);
     assert.equal(result.usage.totalTokens, 19);
-    assert.equal(sent.model, 'inkling-2-small');
+    assert.equal(sent.model, expectedModel);
     assert.equal(sent.stream, false);
     assert.equal(sent.max_tokens, 8192);
     assert.equal(sent.reasoning_effort, 'low');
@@ -128,6 +129,10 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     safety: check(),
   });
   await customAnalyzer.analyze(input('image/png'), { signal: signal() });
+  assert.equal(nonReasoningBody.model, 'llama3-3-70b');
+  assert.equal(nonReasoningBody.reasoning_effort, undefined);
+  await customAnalyzer.analyze(input('video/mp4'), { signal: signal() });
+  assert.equal(nonReasoningBody.model, 'llama3-3-70b');
   assert.equal(nonReasoningBody.reasoning_effort, undefined);
 });
 
