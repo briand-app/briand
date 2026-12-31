@@ -76,7 +76,12 @@ export async function hybridRecallMemories(options: {
   let detailed = lexical;
   const semanticIds = new Set<string>();
   const wildcard = options.query === '*' || options.query.toLowerCase() === 'all';
-  if (options.semanticIndex && !wildcard && !options.signal?.aborted) {
+  if (
+    options.semanticIndex &&
+    !wildcard &&
+    !options.signal?.aborted &&
+    (options.semanticTimeoutMs === undefined || options.semanticTimeoutMs > 0)
+  ) {
     const candidates = options.memories.filter(
       m =>
         (!options.confirmedOnly || m.status === 'confirmed') &&

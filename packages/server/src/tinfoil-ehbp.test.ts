@@ -16,8 +16,11 @@ import {
   buildTrustDisclosure,
   canonicalTinfoilRouterOrigin,
   isAllowedDefaultTinfoilRouterHost,
+  resolveDisabledReasoningEffort,
+  resolveReasoningEffort,
   sanitizeEhbpJsonBody,
   sanitizeProxyHeaders,
+  supportsReasoningEffort,
   validateEnclaveUrlHeader,
   validateWorkerProxyToken,
   verifyPinnedSdkVersion,
@@ -160,8 +163,9 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.equal(DEFAULT_TINFOIL_MODELS.appCode, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.webSearch, 'deepseek-v4-1-flash');
   assert.equal(DEFAULT_TINFOIL_MODELS.safety, 'gpt-oss-safeguard-120b');
-  assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'nomic-embed-text');
-  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'gemma4-31b');
+  assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'qwen-embed-text');
+  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'inkling-2-small');
+  assert.equal(DEFAULT_TINFOIL_MODELS.video, 'gemma4-31b');
   assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechTranscription, 'whisper-large-v3-turbo');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechSynthesis, 'voxtral-tts');
@@ -169,7 +173,7 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('kimi-k3-1-pro'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('glm-5-3'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('llama3-3-70b'));
-  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen-embed-text'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('nomic-embed-text'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen3-tts'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('voxtral-small-24b'));
   assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
@@ -476,10 +480,14 @@ test('supports post-quantum MLKEM768-X25519 (0x647a) EHBP sealing end-to-end', a
 
 test('safety classifier preserves policy parity across all stages and strips inputBytes/generationId', async () => {
   const diagnostics: Array<Record<string, unknown>> = [];
+  const seenSafetyEfforts: Array<{ stage?: string; effort?: unknown }> = [];
   await withMockServer(
     {
       handle: async req => {
         assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.safety);
+        const sysMsg = String((req.json?.messages as Array<{ content?: unknown }> | undefined)?.[0]?.content ?? '');
+        const stageMatch = /Stage:\s*([a-z-]+)\./.exec(sysMsg);
+        seenSafetyEfforts.push({ stage: stageMatch?.[1], effort: req.json?.reasoning_effort });
         assert.equal(req.json?.tools, undefined);
         assert.equal(req.json?.response_format, undefined, 'safeguard model omits response_format');
         if (req.bodyText.includes('TRIGGER_DENY')) {
@@ -528,6 +536,14 @@ test('safety classifier preserves policy parity across all stages and strips inp
         assert.equal('generationId' in decision, false);
         assert.equal(decision.generationId, undefined);
       }
+      assert.deepEqual(seenSafetyEfforts.slice(0, 6), [
+        { stage: 'input', effort: 'low' },
+        { stage: 'context', effort: 'medium' },
+        { stage: 'tool', effort: 'medium' },
+        { stage: 'tool-result', effort: 'medium' },
+        { stage: 'output', effort: 'low' },
+        { stage: 'memory', effort: 'low' },
+      ]);
 
       const denied = await classifier.check({ stage: 'context', content: 'TRIGGER_DENY' });
       assert.equal(denied.allowed, false);
@@ -581,6 +597,8 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
         }
         if (req.path === '/v1/chat/completions') {
           assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.vision);
+          assert.equal(req.json?.reasoning_effort, 'low');
+          assert.equal(req.json?.max_tokens, 8192);
           assert.equal(req.json?.plugins, undefined, 'no hosted PDF/web plugins');
           return {
             body: JSON.stringify({
@@ -1470,4 +1488,102 @@ test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, 
     await transport?.close().catch(() => {});
     await server.stop();
   }
+});
+
+test('disableReasoning emits model-appropriate reasoning_effort on run() and generate()', async () => {
+  assert.equal(resolveDisabledReasoningEffort('deepseek-v4-1-flash-1214'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('deepseek-v4-1-flash'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('inkling-2-small'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('gemma4-31b'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('kimi-k3-1-pro'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('glm-5-3'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('gpt-oss-120b'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('gpt-oss-safeguard-120b'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('llama3-3-70b'), undefined);
+  assert.equal(resolveDisabledReasoningEffort('custom/test-model'), undefined);
+  assert.equal(supportsReasoningEffort('inkling-2-small'), true);
+  assert.equal(supportsReasoningEffort('gpt-oss-safeguard-120b'), true);
+  assert.equal(supportsReasoningEffort('llama3-3-70b'), false);
+  assert.equal(supportsReasoningEffort('custom/test-model'), false);
+  // Per-model supported_efforts resolution (Tinfoil returns 400 for unsupported `medium`).
+  assert.equal(resolveReasoningEffort('deepseek-v4-1-flash-1214', 'medium'), 'high');
+  assert.equal(resolveReasoningEffort('deepseek-v4-1-flash', 'medium'), 'high');
+  assert.equal(resolveReasoningEffort('kimi-k3-1-pro', 'medium'), 'high');
+  assert.equal(resolveReasoningEffort('glm-5-3', 'medium'), 'high');
+  assert.equal(resolveReasoningEffort('gpt-oss-safeguard-120b', 'medium'), 'medium');
+  assert.equal(resolveReasoningEffort('gpt-oss-120b', 'medium'), 'medium');
+  assert.equal(resolveReasoningEffort('inkling-2-small', 'medium'), 'medium');
+  assert.equal(resolveReasoningEffort('gemma4-31b', 'medium'), 'medium');
+  assert.equal(resolveReasoningEffort('llama3-3-70b', 'medium'), undefined);
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  await withMockServer(
+    {
+      handle: async req => {
+        seenBodies.push((req.json ?? {}) as Record<string, unknown>);
+        return {
+          streamChunks: [
+            sseLine({
+              choices: [{ index: 0, delta: { content: '{"ok":true}' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            'data: [DONE]\n\n',
+          ],
+        };
+      },
+    },
+    async ({ provider }) => {
+      await provider.run({
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.run({
+        modelOverride: 'kimi-k3-1-pro',
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.run({
+        modelOverride: 'llama3-3-70b',
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.run({
+        execution: 'app-planning',
+        reasoningEffort: 'medium',
+        messages: [{ role: 'user', content: 'Plan an app' }],
+      });
+      await provider.generate({
+        purpose: 'memory',
+        system: 'Extract memory JSON.',
+        prompt: 'User prefers tea.',
+      });
+      await provider.generate({
+        purpose: 'capture',
+        system: 'Draft plan JSON.',
+        prompt: 'Plan trip.',
+      });
+      await provider.generate({
+        purpose: 'app-code',
+        reasoningEffort: 'medium',
+        system: 'Generate TSX JSON.',
+        prompt: 'Build app.',
+      });
+    },
+  );
+
+  assert.equal(seenBodies.length, 7);
+  assert.equal(seenBodies[0]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[0]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[1]?.model, 'kimi-k3-1-pro');
+  assert.equal(seenBodies[1]?.reasoning_effort, 'low');
+  assert.equal(seenBodies[2]?.model, 'llama3-3-70b');
+  assert.equal(seenBodies[2]?.reasoning_effort, undefined);
+  assert.equal(seenBodies[3]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[3]?.reasoning_effort, 'high');
+  assert.equal(seenBodies[4]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[4]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[5]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[5]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[6]?.model, 'inkling-2-small');
+  assert.equal(seenBodies[6]?.reasoning_effort, 'medium');
 });

@@ -13,7 +13,12 @@ import {
   sanitizeToolCallArgs,
   type RoundToolState,
 } from './tool-execution.js';
-import { isSafeguardModel, type TinfoilTrustDisclosure } from './tinfoil-config.js';
+import {
+  isSafeguardModel,
+  resolveReasoningEffort,
+  type TinfoilReasoningEffort,
+  type TinfoilTrustDisclosure,
+} from './tinfoil-config.js';
 import {
   TinfoilEhbpError,
   TinfoilEhbpTransport,
@@ -247,7 +252,11 @@ export class TinfoilEhbpProvider implements InferenceProvider {
           model: runModel,
           tools: definitions,
           maxTokens: input.execution === 'app-planning' ? 32768 : 8192,
-          reasoningEffort: input.disableReasoning ? undefined : input.reasoningEffort,
+          reasoningEffort: input.disableReasoning
+            ? resolveReasoningEffort(runModel, 'none')
+            : input.reasoningEffort
+              ? resolveReasoningEffort(runModel, input.reasoningEffort)
+              : undefined,
           isolateCache: input.isolateCache,
           signal,
           onDelta: delta => {
@@ -380,6 +389,9 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     const useJsonObject =
       (input.purpose === 'app-code' || input.purpose === 'capture' || input.purpose === 'memory') &&
       !isSafeguardModel(model);
+    const shouldDisableReasoning =
+      !input.reasoningEffort &&
+      (input.purpose === 'app-code' || input.purpose === 'capture' || input.purpose === 'memory');
     const completion = await this.completeStreamingOnce(
       [
         { role: 'system', content: input.system + '\n' + CONTEXT_BOUNDARY },
@@ -389,7 +401,11 @@ export class TinfoilEhbpProvider implements InferenceProvider {
         model,
         maxTokens,
         jsonObject: useJsonObject,
-        reasoningEffort: input.reasoningEffort,
+        reasoningEffort: shouldDisableReasoning
+          ? resolveReasoningEffort(model, 'none')
+          : input.reasoningEffort
+            ? resolveReasoningEffort(model, input.reasoningEffort)
+            : undefined,
         isolateCache: input.isolateCache,
         signal,
       },
@@ -425,7 +441,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       maxTokens: number;
       tools?: FunctionToolDefinition[];
       jsonObject?: boolean;
-      reasoningEffort?: 'low' | 'medium' | 'high';
+      reasoningEffort?: TinfoilReasoningEffort;
       isolateCache?: boolean;
       signal: AbortSignal;
       onDelta?: (text: string) => void;

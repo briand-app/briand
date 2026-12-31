@@ -267,7 +267,7 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
     nowIso,
     semanticIndex,
     semanticLimit,
-    semanticTimeoutMs: 800,
+    semanticTimeoutMs: 2_000,
     coreLimit: 4,
     signal,
   });

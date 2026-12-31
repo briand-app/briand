@@ -126,6 +126,14 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
   assert.deepEqual(chatRes.generationIds, []);
   console.log(`[smoke] pass chat (${provider.model})`);
 
+  const fastChatRes = await provider.run({
+    messages: [{ role: 'user', content: 'Reply with a single word: ok' }],
+    disableReasoning: true,
+  });
+  assert.ok(fastChatRes.content.trim().length > 0);
+  assert.deepEqual(fastChatRes.generationIds, []);
+  console.log(`[smoke] pass chat-no-reasoning (${provider.model})`);
+
   const appCodeRes = await provider.run({
     modelOverride: provider.models.appCode,
     messages: [{ role: 'user', content: 'Reply with a single word: ok' }],
@@ -205,11 +213,13 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
 async function runLocal() {
   const canary = 'LOCAL_SMOKE_CANARY_42';
   const seenStreamingModels: string[] = [];
+  const seenStreamingEfforts: Array<unknown> = [];
   const server = await LocalEhbpMockServer.start({
     behavior: {
       handle: async req => {
         if (req.path === '/v1/chat/completions' && req.json?.stream === true) {
           seenStreamingModels.push(String(req.json?.model ?? ''));
+          seenStreamingEfforts.push(req.json?.reasoning_effort);
           return {
             streamChunks: [
               `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } })}\n\n`,
@@ -277,9 +287,11 @@ async function runLocal() {
     await runModalities(provider, transport, 'local-ehbp-mock');
     assert.deepEqual(seenStreamingModels, [
       DEFAULT_TINFOIL_MODELS.chat,
+      DEFAULT_TINFOIL_MODELS.chat,
       DEFAULT_TINFOIL_MODELS.appCode,
       DEFAULT_TINFOIL_MODELS.webSearch,
     ]);
+    assert.deepEqual(seenStreamingEfforts, [undefined, 'none', undefined, undefined]);
     for (const hop of server.observedProxyHops) {
       assert.equal(hop.rawBodyText.includes(canary), false);
     }

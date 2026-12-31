@@ -59,6 +59,7 @@ export interface TinfoilModelAllowlist extends ModelRouting {
   safety: string;
   embeddings: string;
   vision: string;
+  video?: string;
   coding: string;
   speechTranscription: string;
   speechSynthesis: string;
@@ -73,8 +74,9 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
   appCode: 'inkling-2-small',
   webSearch: 'deepseek-v4-1-flash',
   safety: 'gpt-oss-safeguard-120b',
-  embeddings: 'nomic-embed-text',
-  vision: 'gemma4-31b',
+  embeddings: 'qwen-embed-text',
+  vision: 'inkling-2-small',
+  video: 'gemma4-31b',
   coding: 'inkling-2-small',
   speechTranscription: 'whisper-large-v3-turbo',
   speechSynthesis: 'voxtral-tts',
@@ -83,7 +85,7 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
     'kimi-k3-1-pro',
     'glm-5-3',
     'llama3-3-70b',
-    'qwen-embed-text',
+    'nomic-embed-text',
     'qwen3-tts',
     'voxtral-small-24b',
   ]),
@@ -281,6 +283,7 @@ export function approvedModelSet(models: Readonly<TinfoilModelAllowlist>): Set<s
     models.safety,
     models.embeddings,
     models.vision,
+    ...(models.video ? [models.video] : []),
     models.coding,
     models.speechTranscription,
     models.speechSynthesis,
@@ -440,4 +443,57 @@ export function sanitizeEhbpJsonBody(
 
 export function isSafeguardModel(model: string): boolean {
   return /^(?:openai\/)?gpt-oss-safeguard\b/i.test(model);
+}
+
+export type TinfoilReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** Exact `supported_efforts` values per Tinfoil model (from `https://api.tinfoil.sh/v1/models`). */
+const TINFOIL_SUPPORTED_REASONING_EFFORTS: Readonly<Record<string, readonly TinfoilReasoningEffort[]>> = Object.freeze({
+  'deepseek-v4-1-flash-1214': Object.freeze(['none', 'low', 'high', 'xhigh', 'max'] as const),
+  'deepseek-v4-1-flash': Object.freeze(['none', 'low', 'high', 'xhigh', 'max'] as const),
+  'inkling-2-small': Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const),
+  'gemma4-31b': Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const),
+  'kimi-k3-1-pro': Object.freeze(['low', 'high', 'max'] as const),
+  'glm-5-3': Object.freeze(['low', 'high', 'max'] as const),
+  'gpt-oss-120b': Object.freeze(['low', 'medium', 'high'] as const),
+  'gpt-oss-safeguard-120b': Object.freeze(['low', 'medium', 'high'] as const),
+});
+
+/**
+ * Resolves a requested reasoning effort (`none` | `low` | `medium` | `high`) to an effort
+ * value accepted by `model` on Tinfoil, or `undefined` for non-reasoning / unknown models.
+ *
+ * - Returns `requested` directly when listed in the model's supported efforts.
+ * - Falls back `'none'` -> `'low'` on always-on reasoning models (`kimi-k3-1-pro`, `glm-5-3`, `gpt-oss-*`).
+ * - Falls back `'medium'` -> `'high'` on models omitting `'medium'` (`deepseek-v4-1-flash*`, `kimi-k3-1-pro`, `glm-5-3`),
+ *   matching Tinfoil's published `effort_map` and preserving strong reasoning on untrusted safety stages & app planning.
+ */
+export function resolveReasoningEffort(
+  model: string,
+  requested: 'none' | 'low' | 'medium' | 'high',
+): TinfoilReasoningEffort | undefined {
+  const supported = TINFOIL_SUPPORTED_REASONING_EFFORTS[model.trim().toLowerCase()];
+  if (!supported?.length) return undefined;
+  if (supported.includes(requested)) return requested;
+  if (requested === 'none') return supported.includes('low') ? 'low' : supported[0];
+  if (requested === 'medium') {
+    return supported.includes('high') ? 'high' : supported.includes('low') ? 'low' : supported[0];
+  }
+  if (requested === 'low') return supported[0];
+  return supported[supported.length - 1];
+}
+
+/**
+ * Resolves the `reasoning_effort` value to send when a caller requests `disableReasoning`.
+ * Returns `"none"` for models that support disabling thinking, `"low"` for always-on reasoning
+ * models whose minimum effort is `"low"`, and `undefined` for non-reasoning or unknown models.
+ */
+export function resolveDisabledReasoningEffort(model: string): 'none' | 'low' | undefined {
+  const resolved = resolveReasoningEffort(model, 'none');
+  return resolved === 'none' || resolved === 'low' ? resolved : undefined;
+}
+
+/** Returns true when `model` is a known Tinfoil reasoning model accepting `reasoning_effort`. */
+export function supportsReasoningEffort(model: string): boolean {
+  return resolveReasoningEffort(model, 'low') !== undefined;
 }

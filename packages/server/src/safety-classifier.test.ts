@@ -52,6 +52,7 @@ test('TinfoilEhbpSafetyClassifier classifies data using separate trusted policy 
   assert.equal(request.tools, undefined);
   assert.equal(request.tool_choice, undefined);
   assert.equal(request.max_tokens, 4096);
+  assert.equal(request.reasoning_effort, 'medium');
   assert.equal(request.messages.length, 2);
   assert.equal(request.messages[0].role, 'system');
   assert.equal(request.messages[1].role, 'user');
@@ -85,8 +86,42 @@ test('all declared stages accept a valid allow verdict and structured output sch
     assert.equal(result.allowed, true);
     assert.deepEqual(result.categories, []);
     assert.equal(result.model, 'gpt-oss-120b');
+    assert.equal(request.reasoning_effort, ['context', 'tool', 'tool-result'].includes(stage) ? 'medium' : 'low');
     assert.equal(request.response_format.type, 'json_schema');
     assert.equal(request.response_format.json_schema.strict, true);
+  }
+
+  let nonReasoningReq: any;
+  const nonReasoningClassifier = new TinfoilEhbpSafetyClassifier({
+    model: 'llama3-3-70b',
+    transport: mockTransport(async (_path, body) => {
+      nonReasoningReq = body;
+      return Response.json(answer());
+    }),
+  });
+  const nonReasoningResult = await nonReasoningClassifier.check({ stage: 'context', content: 'Benign.' });
+  assert.equal(nonReasoningResult.allowed, true);
+  assert.equal(nonReasoningReq.reasoning_effort, undefined);
+
+  // Models that omit `medium` in Tinfoil's supported_efforts resolve untrusted stages to `high` (never 400).
+  for (const overrideModel of ['deepseek-v4-1-flash-1214', 'deepseek-v4-1-flash', 'kimi-k3-1-pro', 'glm-5-3']) {
+    for (const stage of ['input', 'context', 'tool', 'tool-result', 'output', 'memory'] as SafetyStage[]) {
+      let overrideReq: any;
+      const overrideClassifier = new TinfoilEhbpSafetyClassifier({
+        model: overrideModel,
+        transport: mockTransport(async (_path, body) => {
+          overrideReq = body;
+          return Response.json(answer());
+        }),
+      });
+      const res = await overrideClassifier.check({ stage, content: 'Benign.' });
+      assert.equal(res.allowed, true);
+      assert.equal(
+        overrideReq.reasoning_effort,
+        ['context', 'tool', 'tool-result'].includes(stage) ? 'high' : 'low',
+        `${overrideModel} (${stage})`,
+      );
+    }
   }
 });
 

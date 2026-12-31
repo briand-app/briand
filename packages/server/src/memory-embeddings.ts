@@ -140,7 +140,7 @@ export class MemorySemanticIndex {
     this.provider = options.provider;
     this.maxEntries = Math.max(10, options.maxEntries ?? 4_000);
     this.ttlMs = Math.max(1_000, options.ttlMs ?? 30 * 60_000);
-    this.defaultTimeoutMs = Math.max(50, options.defaultTimeoutMs ?? 1_200);
+    this.defaultTimeoutMs = Math.max(50, options.defaultTimeoutMs ?? 2_000);
     this.minCosine = options.minCosine ?? 0.28;
     this.now = options.now ?? Date.now;
   }
@@ -234,6 +234,9 @@ export class MemorySemanticIndex {
     }
 
     if (textsToEmbed.length > 0) {
+      if (input.timeoutMs !== undefined && input.timeoutMs <= 0) {
+        return [];
+      }
       const controller = new AbortController();
       const timeoutMs = Math.max(50, input.timeoutMs ?? this.defaultTimeoutMs);
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -353,6 +356,7 @@ export async function hybridSearchRecords<
     Boolean(options.semanticIndex) &&
     windowed.length > 0 &&
     !options.signal?.aborted &&
+    (options.semanticTimeoutMs === undefined || options.semanticTimeoutMs > 0) &&
     (options.semanticMinLexicalHits === undefined || matched.length < options.semanticMinLexicalHits);
   if (wantSemantic) {
     const items = sortNewestFirst(windowed, row => extractRecordTimestampMs(row.data, row.updatedAt))
@@ -377,7 +381,7 @@ export async function hybridSearchRecords<
           items,
           limit: options.semanticLimit ?? Math.max(options.limit ?? 12, 12),
           minCosine: 0.3,
-          timeoutMs: options.semanticTimeoutMs ?? 800,
+          timeoutMs: options.semanticTimeoutMs ?? 2_000,
           signal: options.signal,
         })
         .catch(() => [] as Array<{ id: string; score: number }>);

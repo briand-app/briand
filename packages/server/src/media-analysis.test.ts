@@ -44,7 +44,7 @@ const verdict = {
 };
 const response = (value: unknown = verdict, changes: Record<string, unknown> = {}) =>
   Response.json({
-    model: 'gemma4-31b',
+    model: 'inkling-2-small',
     choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
     usage: {
       prompt_tokens: 10,
@@ -59,7 +59,7 @@ const signal = () => new AbortController().signal;
 
 function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
   return {
-    models: { vision: 'gemma4-31b' },
+    models: { vision: 'inkling-2-small', video: 'gemma4-31b' },
     postJson,
   } as any;
 }
@@ -93,10 +93,13 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    assert.equal(result.model, 'gemma4-31b');
+    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'inkling-2-small';
+    assert.equal(result.model, expectedModel);
     assert.equal(result.usage.totalTokens, 19);
-    assert.equal(sent.model, 'gemma4-31b');
+    assert.equal(sent.model, expectedModel);
     assert.equal(sent.stream, false);
+    assert.equal(sent.max_tokens, 8192);
+    assert.equal(sent.reasoning_effort, 'low');
     assert.equal(sent.tools, undefined);
     assert.equal(sent.plugins, undefined);
     assert.equal(sent.response_format.json_schema.strict, true);
@@ -115,6 +118,22 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
       'A text classifier must not pretend base64 is visual inspection.',
     );
   }
+
+  let nonReasoningBody: any;
+  const customAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    model: 'llama3-3-70b',
+    transport: mockTransport(async (_path, body) => {
+      nonReasoningBody = body;
+      return response();
+    }),
+    safety: check(),
+  });
+  await customAnalyzer.analyze(input('image/png'), { signal: signal() });
+  assert.equal(nonReasoningBody.model, 'llama3-3-70b');
+  assert.equal(nonReasoningBody.reasoning_effort, undefined);
+  await customAnalyzer.analyze(input('video/mp4'), { signal: signal() });
+  assert.equal(nonReasoningBody.model, 'llama3-3-70b');
+  assert.equal(nonReasoningBody.reasoning_effort, undefined);
 });
 
 test('unsupported, oversized, forged MIME, noncanonical base64 and extra fields fail before any provider call', async () => {
