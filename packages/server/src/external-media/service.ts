@@ -1769,7 +1769,7 @@ export class ExternalMediaService {
             await sleepAbortable((err.retryAfterSec ?? 15) * 1000, context.signal);
             continue;
           }
-          if (err.code === 'MEDIA_CONTENT_NOT_READY' || err.status === 409 || err.status === 503) {
+          if (err.code === 'MEDIA_CONTENT_NOT_READY' || err.status === 409) {
             if (contentNotReadyAttempts >= this.maxContentNotReadyRetries) {
               const failureCode: MediaOrderFailureCode =
                 purchase?.provider === 'expired' || purchase?.billingReason === 'expired'

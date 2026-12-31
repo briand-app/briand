@@ -2415,4 +2415,102 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       await env.cleanup();
     }
   });
+
+  it('keeps retrying transient 503 NO_WORKER_TOKEN / UPSTREAM_DOWNLOAD_FAILED past maxContentNotReadyRetries and delivers video once /content recovers', async () => {
+    const now = 1_800_000_000_000;
+    const proxy = new FakeMediaProxy();
+    const pointers = new InMemoryActiveMediaPointerStore();
+
+    let pollCount = 0;
+    proxy.onGetPurchase = async (purchaseId, poll) => {
+      const p = proxy.purchases.get(purchaseId)!;
+      if (!poll) return { ...p };
+      pollCount += 1;
+      const completed: StoredProxyMediaPurchase = {
+        ...p,
+        provider: 'completed',
+        billing: 'settled',
+        userDebitMicroUsd: 350_000,
+        providerContentUrl: 'https://provider.example/ready-video.mp4',
+      };
+      proxy.purchases.set(purchaseId, completed);
+      return completed;
+    };
+
+    // Inject 8 transient 503 errors (> maxContentNotReadyRetries=3): alternating NO_WORKER_TOKEN & UPSTREAM_DOWNLOAD_FAILED!
+    const transientFailures = 8;
+    let downloadAttempts = 0;
+    proxy.onDownloadVideo = async () => {
+      downloadAttempts += 1;
+      if (downloadAttempts <= transientFailures) {
+        if (downloadAttempts % 2 === 1) {
+          throw new ExternalMediaProxyError(503, 'NO_WORKER_TOKEN', 'Worker proxy token is unavailable.');
+        }
+        throw new ExternalMediaProxyError(503, 'UPSTREAM_DOWNLOAD_FAILED', 'Transient upstream CDN 503.');
+      }
+      return { bytes: TINY_MP4, contentType: 'video/mp4' };
+    };
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-transient-503-download',
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_video', { prompt: 'Time-lapse clouds over mountain ridge' });
+          return inferenceResult('Drafted video.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxy,
+          pointerStore: pointers,
+          nowMs: () => now,
+          pollBackoffMs: [5],
+          contentNotReadyBackoffMs: [5],
+          maxContentNotReadyRetries: 3,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+      const turn = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Generate clouds video', conversationKey: 'conversation-media-transient-503-01' },
+        'req-transient-503-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const wait = await env.untilJob(turn.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, turn.id, buildApproveBody(wait.progress!.pendingMedia!));
+      const doneTurn = await env.untilJob(turn.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg = (doneTurn.result as { assistantMessage: { id: string; mediaOrder: MessageMediaOrder } })
+        .assistantMessage;
+
+      await until(
+        () =>
+          env.ledger
+            .list(env.owner, { kind: 'media.generate' })
+            .some(j => j.progress?.mediaProgress?.purchaseId === msg.mediaOrder.purchaseId && j.status === 'succeeded'),
+        'video job delivers cleanly after 8 transient 503 download errors',
+      );
+
+      assert.equal(downloadAttempts, transientFailures + 1);
+      assert.equal(pollCount, 1, 'Transient 503 download errors must NOT trigger missing-URL ?poll=1 retries');
+      assert.deepEqual(pointers.listActiveMedia(), []);
+
+      const stored = (
+        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msg.id })
+      ).records![0]!;
+      assert.equal((stored.data.mediaOrder as MessageMediaOrder).status, 'delivered');
+      const attachments = stored.data.attachments as Array<{ mimeType: string; size: number }>;
+      assert.equal(attachments.length, 1);
+      assert.equal(attachments[0]!.mimeType, 'video/mp4');
+      assert.equal(attachments[0]!.size, TINY_MP4.byteLength);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
 });
