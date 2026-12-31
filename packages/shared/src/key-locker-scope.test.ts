@@ -6,9 +6,9 @@ import { BRIAND_PROTOCOL_URI } from './briand-protocol.js';
 import {
   ENCRYPTION_PROTOCOL_URI,
   PERMISSIONS_PROTOCOL_URI,
-  assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
   checkUnattendedWakeDwnOperation,
+  filterSessionForKeyLocker,
   isWalletSelfRevocationGrant,
   stripWalletSelfRevocationGrants,
   validateKeyLockerDelegatedScope,
@@ -86,20 +86,7 @@ test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Quer
   const cleaned = stripWalletSelfRevocationGrants(rawWalletSession);
   assert.equal('sessionRevocations' in cleaned, false);
   assert.equal(cleaned.delegateGrants.length, baseGrants.length);
-  assert.deepEqual(
-    assertDedicatedKeyLockerDelegateSession(cleaned, cleaned.scopeProtocols, 'did:jwk:browser-interactive'),
-    { ok: true },
-  );
-
-  // Reusing the interactive browser delegateDid or passing empty interactiveDelegateDid is rejected
-  const sharedRes = assertDedicatedKeyLockerDelegateSession(
-    cleaned,
-    cleaned.scopeProtocols,
-    'did:jwk:key-locker-dedicated',
-  );
-  assert.equal(sharedRes.ok, false);
-  assert.equal(sharedRes.code, 'SHARED_DELEGATE_FORBIDDEN');
-  assert.equal(assertDedicatedKeyLockerDelegateSession(cleaned, cleaned.scopeProtocols, '').ok, false);
+  assert.deepEqual(validateKeyLockerDelegatedScope(cleaned, cleaned.scopeProtocols), { ok: true });
 
   // An unmatched permissions write grant (targeting a foreign grant not in sessionRevocations) is NOT stripped
   const foreignRev = encodeGrant(
@@ -114,8 +101,58 @@ test('buildKeyLockerPermissionScopes emits narrow scopes (including Modules.Quer
   assert.equal(validateKeyLockerDelegatedScope(withForeign, withForeign.scopeProtocols).ok, false);
 });
 
+test('filterSessionForKeyLocker strips forbidden/broad grants from an interactive session while retaining allowed scopes', () => {
+  const interactiveSession = {
+    ownerDid: 'did:dht:alice',
+    delegatePortableDid: { uri: 'did:jwk:alice-interactive' },
+    scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI, TASKS_URI],
+    moduleRequests: [
+      { module: { module: BRIAND_PRIVATE_PROTOCOL_URI }, permissions: ['read', 'write', 'delete'] },
+      { module: { module: WORKSPACE_SECRETS_PROTOCOL_URI }, permissions: ['read', 'write'] },
+      { module: { module: TASKS_URI }, permissions: ['read', 'write', 'delete'] },
+    ],
+    delegateGrants: [
+      encodeGrant({ interface: 'Modules', method: 'Query', module: BRIAND_PRIVATE_PROTOCOL_URI }, 'g-mod-priv'),
+      encodeGrant({ interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI }, 'g-read-priv'),
+      encodeGrant({ interface: 'Records', method: 'Write', module: BRIAND_PRIVATE_PROTOCOL_URI }, 'g-write-priv'),
+      encodeGrant({ interface: 'Records', method: 'Delete', module: BRIAND_PRIVATE_PROTOCOL_URI }, 'g-del-priv'),
+      encodeGrant({ interface: 'Records', method: 'Read', module: WORKSPACE_SECRETS_PROTOCOL_URI }, 'g-sec-read'),
+      encodeGrant({ interface: 'Records', method: 'Write', module: WORKSPACE_SECRETS_PROTOCOL_URI }, 'g-sec-write'),
+      encodeGrant({ interface: 'Records', method: 'Read', module: EncryptionModule.uri }, 'g-enc-read'),
+      encodeGrant({ interface: 'Records', method: 'Read', module: TASKS_URI }, 'g-read-tasks'),
+      encodeGrant({ interface: 'Records', method: 'Write', module: TASKS_URI }, 'g-write-tasks'),
+      encodeGrant({ interface: 'Records', method: 'Delete', module: TASKS_URI }, 'g-del-tasks'),
+      encodeGrant(
+        { interface: 'Records', method: 'Write', module: PERMISSIONS_PROTOCOL_URI, contextId: 'g-read-priv' },
+        'g-self-rev',
+      ),
+    ],
+    sessionRevocations: [{ grantId: 'g-read-priv', revocationGrantId: 'g-self-rev' }],
+  };
+
+  const filtered = filterSessionForKeyLocker(interactiveSession);
+  assert.equal('sessionRevocations' in filtered, false);
+  assert.deepEqual(filtered.scopeProtocols, [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI]);
+  assert.deepEqual(
+    filtered.delegateGrants.map(g => (g as { recordId: string }).recordId),
+    ['g-mod-priv', 'g-read-priv', 'g-write-priv', 'g-read-tasks'],
+  );
+  assert.deepEqual(filtered.moduleRequests, [
+    { module: { module: BRIAND_PRIVATE_PROTOCOL_URI }, permissions: ['read', 'write'] },
+    { module: { module: TASKS_URI }, permissions: ['read'] },
+  ]);
+  assert.deepEqual(validateKeyLockerDelegatedScope(filtered, filtered.scopeProtocols!), { ok: true });
+});
+
 test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every over-privileged or malformed grant class', () => {
   const cases: Array<{ name: string; session: Record<string, unknown>; protocols: string[] }> = [
+    {
+      name: 'missing delegatePortableDid.uri fails closed',
+      session: {
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
     {
       name: 'missing delegateGrants fails closed',
       session: { delegatePortableDid: { uri: 'did:jwk:kl' } },
@@ -123,12 +160,13 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     },
     {
       name: 'empty delegateGrants fails closed',
-      session: { delegateGrants: [] },
+      session: { delegatePortableDid: { uri: 'did:jwk:kl' }, delegateGrants: [] },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
     {
       name: 'workspace-secrets in allowedProtocols',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: BRIAND_PRIVATE_PROTOCOL_URI })],
       },
       protocols: [WORKSPACE_SECRETS_PROTOCOL_URI],
@@ -136,20 +174,15 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'workspace-secrets grant',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: WORKSPACE_SECRETS_PROTOCOL_URI })],
-      },
-      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-    },
-    {
-      name: 'module-wide Records.Write on briand-private (no modulePath)',
-      session: {
-        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: BRIAND_PRIVATE_PROTOCOL_URI })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
     {
       name: 'Records.Write on disallowed briand-private/message path',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [
           encodeGrant({
             interface: 'Records',
@@ -164,18 +197,23 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'Records.Delete on briand-private',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Delete', module: BRIAND_PRIVATE_PROTOCOL_URI })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
     {
       name: 'Records.Write on user tasks collection',
-      session: { delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: TASKS_URI })] },
+      session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: TASKS_URI })],
+      },
       protocols: [TASKS_URI],
     },
     {
       name: 'Records.Delete on permissions module',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Delete', module: PERMISSIONS_PROTOCOL_URI })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
@@ -183,33 +221,47 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'Records.Write on permissions module',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Write', module: PERMISSIONS_PROTOCOL_URI })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
     {
       name: 'Protocols.Configure grant',
-      session: { delegateGrants: [encodeGrant({ interface: 'Protocols', method: 'Configure', module: TASKS_URI })] },
+      session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
+        delegateGrants: [encodeGrant({ interface: 'Protocols', method: 'Configure', module: TASKS_URI })],
+      },
       protocols: [TASKS_URI],
     },
     {
       name: 'Modules.Configure grant',
-      session: { delegateGrants: [encodeGrant({ interface: 'Modules', method: 'Configure', module: TASKS_URI })] },
+      session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
+        delegateGrants: [encodeGrant({ interface: 'Modules', method: 'Configure', module: TASKS_URI })],
+      },
       protocols: [TASKS_URI],
     },
     {
       name: 'unrecognized lowercase interface name',
-      session: { delegateGrants: [encodeGrant({ interface: 'records', method: 'Delete', module: TASKS_URI })] },
+      session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
+        delegateGrants: [encodeGrant({ interface: 'records', method: 'Delete', module: TASKS_URI })],
+      },
       protocols: [TASKS_URI],
     },
     {
       name: 'unreadable grant scope fails closed',
-      session: { delegateGrants: [{ recordId: 'corrupt', encodedData: '!!!not-json!!!' }] },
+      session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
+        delegateGrants: [{ recordId: 'corrupt', encodedData: '!!!not-json!!!' }],
+      },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
     {
       name: 'outer benign scope cannot shadow over-privileged encodedData',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [
           {
             recordId: 'shadowed-1',
@@ -226,6 +278,7 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'trailing-slash workspace-secrets URI rejected via normalization',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [
           encodeGrant({ interface: 'Records', method: 'Read', module: `${WORKSPACE_SECRETS_PROTOCOL_URI}/` }),
         ],
@@ -235,6 +288,7 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'EncryptionModule.uri grant rejected',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: EncryptionModule.uri })],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
@@ -242,6 +296,7 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'legacy dwn/encryption URI grant rejected',
       session: {
+        delegatePortableDid: { uri: 'did:jwk:kl' },
         delegateGrants: [
           encodeGrant({ interface: 'Records', method: 'Read', module: 'https://identity.foundation/dwn/encryption' }),
         ],

@@ -12,6 +12,8 @@ import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
+import { isKeyLockerEnabled } from './confidential/config';
+import { ensureKeyLockerAutoEnrolled } from './confidential/key-locker-client';
 import { confidentialTransport } from './confidential/transport';
 import {
   clearCachedWorkspaceUserKey,
@@ -287,6 +289,9 @@ class BrowserBackgroundClient {
             throw new Error('Some requested permissions weren’t approved in your wallet.');
           }
           markReady(activeModules);
+          if (isKeyLockerEnabled()) {
+            void ensureKeyLockerAutoEnrolled(owner, { forceRefresh: authorizedMissing || forceSync });
+          }
           return;
         } catch (error) {
           if (

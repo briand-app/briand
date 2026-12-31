@@ -221,11 +221,7 @@ export function RoutinesPanel({
         keyLockerReady={keyLockerReady}
         featureLabel="scheduled routines"
         pausedTestId="routines-key-locker-paused"
-        resetTestId="routines-key-locker-reset"
-        setupTestId="routines-key-locker-setup"
         pausedCopy="Background access is paused in Settings. Scheduled routines only run while a Private Briand tab is open."
-        resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect so routines keep running while Briand is closed."
-        setupCopy="Enable background access so scheduled routines keep running while your browser is closed."
       />
 
       {showPushBanner && (

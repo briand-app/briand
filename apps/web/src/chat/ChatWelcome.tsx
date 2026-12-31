@@ -183,7 +183,6 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
           workspaceError={session.backgroundConnection.error}
           workspaceErrorCode={session.backgroundConnection.errorCode}
           loadingData={data.loadingData}
-          keyLockerReady={session.status?.keyLockerReady}
           cancelledNote={session.connectNote}
           justConnected={session.justConnected}
           pendingInviteCode={invite.pendingInviteCode}

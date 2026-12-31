@@ -26,8 +26,8 @@ export interface KeyLockerOwnerStatus {
   updatedAt?: number;
 }
 
-const KEY_LOCKER_WAS_ENROLLED_PREFIX = 'briand.keyLocker.wasEnrolled.';
-const keyLockerWasEnrolledState = new Map<string, boolean>();
+const DEFAULT_WAKE_REASONS: KeyLockerWakeReason[] = ['routine', 'memory.dream', 'push', 'mcp'];
+
 interface KeyLockerOwnerEntry {
   cached?: {
     status: KeyLockerOwnerStatus;
@@ -37,6 +37,14 @@ interface KeyLockerOwnerEntry {
   inFlight?: {
     sessionId?: string;
     promise: Promise<KeyLockerOwnerStatus | null>;
+  };
+  autoEnrollInFlight?: {
+    sessionId?: string;
+    promise: Promise<KeyLockerOwnerStatus | null>;
+  };
+  autoEnrollError?: {
+    sessionId?: string;
+    message: string;
   };
   epoch: number;
 }
@@ -58,23 +66,25 @@ function notifyKeyLockerStatus(): void {
 }
 
 function invalidateOwnerEntry(entry: KeyLockerOwnerEntry, options: { clearCached: boolean }): boolean {
-  const hadCached = Boolean(entry.cached);
+  const hadState = Boolean(entry.cached || entry.autoEnrollInFlight || entry.autoEnrollError);
   entry.epoch += 1;
   entry.inFlight = undefined;
+  entry.autoEnrollInFlight = undefined;
+  entry.autoEnrollError = undefined;
   if (options.clearCached) {
     entry.cached = undefined;
   }
-  return hadCached;
+  return hadState;
 }
 
 function clearAllCachedKeyLockerStatus(): void {
-  let hadAnyCached = false;
+  let hadAny = false;
   for (const entry of keyLockerOwnerEntries.values()) {
     if (invalidateOwnerEntry(entry, { clearCached: true })) {
-      hadAnyCached = true;
+      hadAny = true;
     }
   }
-  if (hadAnyCached) notifyKeyLockerStatus();
+  if (hadAny) notifyKeyLockerStatus();
 }
 
 function ensureTransportCloseSubscription(): void {
@@ -105,33 +115,6 @@ export function subscribeKeyLockerStatus(listener: () => void): () => void {
   };
 }
 
-export function readKeyLockerWasEnrolled(ownerDid?: string): boolean {
-  if (!ownerDid) return false;
-  if (keyLockerWasEnrolledState.has(ownerDid)) return keyLockerWasEnrolledState.get(ownerDid)!;
-  try {
-    const raw =
-      typeof localStorage !== 'undefined' ? localStorage.getItem(KEY_LOCKER_WAS_ENROLLED_PREFIX + ownerDid) : null;
-    const value = raw === '1';
-    keyLockerWasEnrolledState.set(ownerDid, value);
-    return value;
-  } catch {
-    return false;
-  }
-}
-
-export function writeKeyLockerWasEnrolled(ownerDid: string, wasEnrolled: boolean): void {
-  keyLockerWasEnrolledState.set(ownerDid, wasEnrolled);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (wasEnrolled) localStorage.setItem(KEY_LOCKER_WAS_ENROLLED_PREFIX + ownerDid, '1');
-      else localStorage.removeItem(KEY_LOCKER_WAS_ENROLLED_PREFIX + ownerDid);
-    }
-  } catch {
-    /* ignore storage quota / private-browsing errors */
-  }
-  notifyKeyLockerStatus();
-}
-
 export function getCachedKeyLockerStatus(ownerDid?: string): KeyLockerOwnerStatus | null {
   if (!ownerDid) return null;
   const cached = keyLockerOwnerEntries.get(ownerDid)?.cached;
@@ -143,22 +126,18 @@ export function getCachedKeyLockerStatus(ownerDid?: string): KeyLockerOwnerStatu
   return cached.status;
 }
 
-function syncKeyLockerWasEnrolled(
-  ownerDid: string,
-  status: KeyLockerOwnerStatus,
-  options?: { clearWasEnrolled?: boolean; notifyIfUnchanged?: boolean },
-): void {
-  if (options?.clearWasEnrolled || (status.available && status.zeroStorageOptOut)) {
-    writeKeyLockerWasEnrolled(ownerDid, false);
-    return;
-  }
-  if (status.available && status.enrolled) {
-    writeKeyLockerWasEnrolled(ownerDid, true);
-    return;
-  }
-  if (options?.notifyIfUnchanged) {
-    notifyKeyLockerStatus();
-  }
+export function isKeyLockerAutoEnrolling(ownerDid?: string): boolean {
+  if (!ownerDid) return false;
+  const inflight = keyLockerOwnerEntries.get(ownerDid)?.autoEnrollInFlight;
+  if (!inflight) return false;
+  return inflight.sessionId === confidentialTransport.getActiveSessionId();
+}
+
+export function getKeyLockerAutoEnrollError(ownerDid?: string): string {
+  if (!ownerDid) return '';
+  const err = keyLockerOwnerEntries.get(ownerDid)?.autoEnrollError;
+  if (!err) return '';
+  return err.sessionId === confidentialTransport.getActiveSessionId() ? err.message : '';
 }
 
 export function normalizeActionStatus(
@@ -176,26 +155,26 @@ export function normalizeActionStatus(
 function updateCachedKeyLockerStatus(
   ownerDid: string,
   status: KeyLockerOwnerStatus,
-  options?: { clearWasEnrolled?: boolean; sessionId?: string; advanceEpoch?: boolean },
+  options?: { sessionId?: string; advanceEpoch?: boolean },
 ): void {
   ensureTransportCloseSubscription();
   const entry = getOrCreateOwnerEntry(ownerDid);
   if (options?.advanceEpoch) {
-    invalidateOwnerEntry(entry, { clearCached: false });
+    entry.epoch += 1;
+    entry.inFlight = undefined;
   }
   entry.cached = {
     status,
     sessionId: options?.sessionId ?? confidentialTransport.getActiveSessionId(),
     fetchedAtMs: Date.now(),
   };
-  syncKeyLockerWasEnrolled(ownerDid, status, {
-    clearWasEnrolled: options?.clearWasEnrolled,
-    notifyIfUnchanged: true,
-  });
+  if (status.enrolled || status.zeroStorageOptOut) {
+    entry.autoEnrollError = undefined;
+  }
+  notifyKeyLockerStatus();
 }
 
 export function resetKeyLockerStatusCacheForTesting(): void {
-  keyLockerWasEnrolledState.clear();
   keyLockerOwnerEntries.clear();
   notifyKeyLockerStatus();
 }
@@ -272,7 +251,6 @@ type BrowserKeyLockerActionPayload =
         expiresAt: number;
         permittedWakeReasons: KeyLockerWakeReason[];
       };
-      interactiveDelegateDid: string;
     }
   | {
       action: 'set_opt_out';
@@ -321,11 +299,13 @@ async function runSealedOwnerAction(
   action: BrowserKeyLockerActionPayload,
 ): Promise<{
   startSessionId: string | undefined;
+  startEpoch: number;
   res: { status?: Omit<KeyLockerOwnerStatus, 'available'>; [key: string]: unknown };
 }> {
   const startSessionId = confidentialTransport.getActiveSessionId();
+  const startEpoch = getOrCreateOwnerEntry(ownerDid).epoch;
   try {
-    return { startSessionId, res: await sendSealedKeyLockerAction(action) };
+    return { startSessionId, startEpoch, res: await sendSealedKeyLockerAction(action) };
   } catch (err) {
     maybeRefreshOnAmbiguousActionError(ownerDid, err);
     throw err;
@@ -335,23 +315,26 @@ async function runSealedOwnerAction(
 function applyActionStatusIfSessionUnchanged(
   ownerDid: string,
   startSessionId: string | undefined,
+  startEpoch: number,
   status: KeyLockerOwnerStatus,
-  options?: { clearWasEnrolled?: boolean },
 ): void {
-  if (confidentialTransport.isSessionOpen(ownerDid) && confidentialTransport.getActiveSessionId() === startSessionId) {
+  const entry = getOrCreateOwnerEntry(ownerDid);
+  if (
+    entry.epoch === startEpoch &&
+    confidentialTransport.isSessionOpen(ownerDid) &&
+    confidentialTransport.getActiveSessionId() === startSessionId
+  ) {
     updateCachedKeyLockerStatus(ownerDid, status, {
       sessionId: startSessionId,
       advanceEpoch: true,
-      ...(options?.clearWasEnrolled ? { clearWasEnrolled: true } : {}),
     });
     return;
   }
-  const entry = getOrCreateOwnerEntry(ownerDid);
-  const hadCached = invalidateOwnerEntry(entry, { clearCached: true });
-  syncKeyLockerWasEnrolled(ownerDid, status, {
-    clearWasEnrolled: options?.clearWasEnrolled,
-    notifyIfUnchanged: hadCached,
-  });
+  if (entry.epoch !== startEpoch) {
+    return;
+  }
+  const hadState = invalidateOwnerEntry(entry, { clearCached: true });
+  if (hadState) notifyKeyLockerStatus();
   if (confidentialTransport.isSessionOpen(ownerDid)) {
     void refreshKeyLockerStatus(ownerDid);
   }
@@ -429,23 +412,32 @@ export async function sendSealedKeyLockerAction(
 }
 
 /**
- * Mints a dedicated narrow Key Locker delegate via the user's Enbox wallet, attests Key Locker offline
- * in WASM, and HPKE-seals the static `{ delegatedDwnSession, K_user }` bundle directly to Key Locker.
+ * Exports the active wallet session in memory (zero extra wallet prompts), filters it to the
+ * Key Locker allowlist, attests Key Locker offline in WASM, and HPKE-seals the static
+ * `{ delegatedDwnSession, K_user }` bundle directly to Key Locker RAM.
  */
 export async function enrollKeyLocker(
   ownerDid: string,
   options?: {
     grantGeneration?: number;
     permittedWakeReasons?: KeyLockerWakeReason[];
+    currentStatus?: KeyLockerOwnerStatus;
+    /** Clear an existing zero-storage opt-out before enrolling (only for explicit Settings actions). */
+    clearOptOut?: boolean;
   },
 ): Promise<KeyLockerOwnerStatus> {
   if (!confidentialTransport.isSessionOpen(ownerDid)) {
     throw new Error('Wait for your private workspace to finish connecting before enabling background wakes.');
   }
-  const currentStatus = await getKeyLockerStatus();
+  const currentStatus = options?.currentStatus ?? (await getKeyLockerStatus());
   if (!currentStatus.available) {
     throw new Error('Key Locker is currently unavailable for this workspace.');
   }
+  const isOptedOut = currentStatus.zeroStorageOptOut || readStoredKeyLockerOptOut(ownerDid);
+  if (isOptedOut && !options?.clearOptOut) {
+    return currentStatus;
+  }
+
   const nextGen = Math.max(
     1,
     options?.grantGeneration ?? 1,
@@ -455,45 +447,48 @@ export async function enrollKeyLocker(
 
   const api = await browserData.access(ownerDid);
   const { record: userKey } = await ensureWorkspaceUserKey(api, ownerDid);
-  const minted = await browserData.mintDedicatedKeyLockerSession(ownerDid);
+  const prepared = await browserData.exportKeyLockerSessionPayload(ownerDid);
   if (!confidentialTransport.isSessionOpen(ownerDid)) {
-    throw new Error('Your private workspace disconnected during wallet approval. Retry once reconnected.');
+    throw new Error('Your private workspace disconnected before background access could be synced.');
   }
 
-  // Only clear opt-out when actually set (avoids an unnecessary extra TDX attestation + HPKE round-trip
-  // and avoids clearing opt-out prematurely if the user cancels the wallet approval dialog).
-  if (currentStatus.zeroStorageOptOut || readStoredKeyLockerOptOut(ownerDid)) {
+  if (isOptedOut && options?.clearOptOut) {
     await setKeyLockerOptOutSealed(ownerDid, false);
     if (!confidentialTransport.isSessionOpen(ownerDid)) {
       throw new Error(
         'Your private workspace disconnected while updating Key Locker settings. Retry once reconnected.',
       );
     }
+  } else if (!options?.clearOptOut && readStoredKeyLockerOptOut(ownerDid)) {
+    return currentStatus;
   }
 
   const now = Date.now();
-  const { startSessionId, res } = await runSealedOwnerAction(ownerDid, {
+  const { startSessionId, startEpoch, res } = await runSealedOwnerAction(ownerDid, {
     action: 'put_bundle',
-    interactiveDelegateDid: minted.interactiveDelegateDid,
     bundle: {
-      ownerDid: minted.ownerDid,
+      ownerDid: prepared.ownerDid,
       keyId: userKey.keyId,
       kUser: userKey.kUser,
-      delegatedDwnSession: minted.delegatedDwnSession,
-      allowedProtocols: minted.allowedProtocols,
+      delegatedDwnSession: prepared.delegatedDwnSession,
+      allowedProtocols: prepared.allowedProtocols,
       grantGeneration: nextGen,
       issuedAt: now,
-      expiresAt: minted.expiresAt,
-      permittedWakeReasons: options?.permittedWakeReasons ?? ['routine', 'memory.dream', 'push', 'mcp'],
+      expiresAt: prepared.expiresAt,
+      permittedWakeReasons: options?.permittedWakeReasons ?? DEFAULT_WAKE_REASONS,
     },
   });
   if (res.stored !== true) {
+    const fallbackOptOut = res.reason === 'zero_storage_opt_out';
+    const nextStatus = normalizeActionStatus(res.status, {
+      enrolled: false,
+      zeroStorageOptOut: fallbackOptOut,
+    });
     if (res.status && typeof res.status === 'object') {
-      applyActionStatusIfSessionUnchanged(
-        ownerDid,
-        startSessionId,
-        normalizeActionStatus(res.status, { enrolled: false, zeroStorageOptOut: false }),
-      );
+      applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, startEpoch, nextStatus);
+    }
+    if (fallbackOptOut && !options?.clearOptOut) {
+      return nextStatus;
     }
     throw new Error(
       typeof res.reason === 'string' && res.reason
@@ -502,8 +497,116 @@ export async function enrollKeyLocker(
     );
   }
   const status = normalizeActionStatus(res.status, { enrolled: true, zeroStorageOptOut: false });
-  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, status);
+  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, startEpoch, status);
   return status;
+}
+
+function hasAllDefaultWakeReasons(status: KeyLockerOwnerStatus): boolean {
+  if (!Array.isArray(status.permittedWakeReasons)) return false;
+  return DEFAULT_WAKE_REASONS.every(reason => status.permittedWakeReasons!.includes(reason));
+}
+
+function needsAutoEnrollmentForStatus(status: KeyLockerOwnerStatus, options?: { forceRefresh?: boolean }): boolean {
+  if (!status.available || status.zeroStorageOptOut) return false;
+  if (!status.enrolled) return true;
+  if (!hasAllDefaultWakeReasons(status)) return true;
+  if (options?.forceRefresh) return true;
+  const sessionExpiresRaw = browserData.getSnapshot().expiresAt;
+  const sessionExpiresMs = typeof sessionExpiresRaw === 'string' ? Date.parse(sessionExpiresRaw) : Number.NaN;
+  if (Number.isFinite(sessionExpiresMs) && status.expiresAt && sessionExpiresMs > status.expiresAt + 60_000) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Silently ensures the owner's filtered wallet session is sealed in Key Locker RAM whenever
+ * background access is not paused in Settings. Deduplicates concurrent runs per session,
+ * gracefully recovers from multi-tab generation races, and never throws to disrupt chat.
+ */
+export async function ensureKeyLockerAutoEnrolled(
+  ownerDid: string,
+  options?: { forceRefresh?: boolean; currentStatus?: KeyLockerOwnerStatus | null },
+): Promise<KeyLockerOwnerStatus | null> {
+  ensureTransportCloseSubscription();
+  if (!ownerDid || !confidentialTransport.isSessionOpen(ownerDid) || readStoredKeyLockerOptOut(ownerDid)) {
+    return null;
+  }
+  const activeSessionId = confidentialTransport.getActiveSessionId();
+  const entry = getOrCreateOwnerEntry(ownerDid);
+  if (entry.autoEnrollInFlight && entry.autoEnrollInFlight.sessionId === activeSessionId) {
+    if (!options?.forceRefresh) {
+      return entry.autoEnrollInFlight.promise;
+    }
+    await entry.autoEnrollInFlight.promise.catch(() => null);
+    if (
+      !confidentialTransport.isSessionOpen(ownerDid) ||
+      confidentialTransport.getActiveSessionId() !== activeSessionId
+    ) {
+      return null;
+    }
+    if (readStoredKeyLockerOptOut(ownerDid)) return null;
+  }
+
+  const startEpoch = entry.epoch;
+  const work = (async (): Promise<KeyLockerOwnerStatus | null> => {
+    const status = options?.currentStatus ?? (await refreshKeyLockerStatus(ownerDid));
+    if (
+      !status ||
+      entry.epoch !== startEpoch ||
+      !confidentialTransport.isSessionOpen(ownerDid) ||
+      confidentialTransport.getActiveSessionId() !== activeSessionId
+    ) {
+      return status;
+    }
+    if (!needsAutoEnrollmentForStatus(status, options)) {
+      if (entry.autoEnrollError) {
+        entry.autoEnrollError = undefined;
+        notifyKeyLockerStatus();
+      }
+      return status;
+    }
+    try {
+      return await enrollKeyLocker(ownerDid, { currentStatus: status });
+    } catch (err) {
+      const code = (err as { code?: unknown } | undefined)?.code;
+      const httpStatus = (err as { status?: unknown } | undefined)?.status;
+      if (code === 'STALE_GRANT_GENERATION' || httpStatus === 409) {
+        const refreshed = await refreshKeyLockerStatus(ownerDid);
+        if (refreshed?.enrolled && !options?.forceRefresh) {
+          return refreshed;
+        }
+        if (refreshed && needsAutoEnrollmentForStatus(refreshed, options)) {
+          try {
+            return await enrollKeyLocker(ownerDid, { currentStatus: refreshed });
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
+      }
+      if (
+        confidentialTransport.isSessionOpen(ownerDid) &&
+        confidentialTransport.getActiveSessionId() === activeSessionId &&
+        !readStoredKeyLockerOptOut(ownerDid)
+      ) {
+        entry.autoEnrollError = {
+          sessionId: activeSessionId,
+          message: err instanceof Error ? err.message : 'Could not sync background access right now.',
+        };
+        notifyKeyLockerStatus();
+      }
+      return null;
+    }
+  })().finally(() => {
+    if (entry.autoEnrollInFlight?.promise === work) {
+      entry.autoEnrollInFlight = undefined;
+      notifyKeyLockerStatus();
+    }
+  });
+
+  entry.autoEnrollInFlight = { sessionId: activeSessionId, promise: work };
+  notifyKeyLockerStatus();
+  return work;
 }
 
 /**
@@ -519,14 +622,14 @@ export async function setKeyLockerOptOutSealed(ownerDid: string, optOut: boolean
         : 'Wait for your private workspace to finish connecting before updating Key Locker settings.',
     );
   }
-  const { startSessionId, res } = await runSealedOwnerAction(ownerDid, {
+  const { startSessionId, startEpoch, res } = await runSealedOwnerAction(ownerDid, {
     action: 'set_opt_out',
     ownerDid,
     optOut,
   });
   const status = normalizeActionStatus(res.status, { enrolled: false, zeroStorageOptOut: optOut });
   // Update cached live Key Locker status immediately after Key Locker confirms (even if relay mirror fails transiently).
-  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, status, { clearWasEnrolled: optOut });
+  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, startEpoch, status);
   await confidentialTransport.setKeyLockerOptOut(ownerDid, optOut);
   return status;
 }
@@ -536,27 +639,12 @@ export async function purgeKeyLockerBundle(ownerDid: string): Promise<KeyLockerO
   if (!confidentialTransport.isSessionOpen(ownerDid)) {
     throw new Error('Wait for your private workspace to finish connecting before removing background permission.');
   }
-  const { startSessionId, res } = await runSealedOwnerAction(ownerDid, {
+  const { startSessionId, startEpoch, res } = await runSealedOwnerAction(ownerDid, {
     action: 'purge',
     ownerDid,
     shredNow: true,
   });
   const status = normalizeActionStatus(res.status, { enrolled: false, zeroStorageOptOut: false });
-  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, status, { clearWasEnrolled: true });
+  applyActionStatusIfSessionUnchanged(ownerDid, startSessionId, startEpoch, status);
   return status;
-}
-
-/** Returns true when Key Locker wakes are enabled and not yet configured for `'mcp'`. */
-export function needsKeyLockerMcpWake(opts: {
-  keyLockerEnabled: boolean;
-  optOut: boolean;
-  status: KeyLockerOwnerStatus | null;
-}): boolean {
-  if (!opts.keyLockerEnabled) return false;
-  if (opts.optOut) return true;
-  if (!opts.status || !opts.status.available) return false;
-  return (
-    !opts.status.enrolled ||
-    (opts.status.permittedWakeReasons !== undefined && !opts.status.permittedWakeReasons.includes('mcp'))
-  );
 }

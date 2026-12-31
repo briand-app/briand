@@ -720,26 +720,16 @@ export class KeyLockerService {
   }
 
   /** Updates the static bundle on wallet connect, grant refresh, or key rotation (never on idle teardown). */
-  async putBundle(
-    bundle: StaticCredentialBundle,
-    options: { interactiveDelegateDid: string },
-  ): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
-    const { status: _status, ...result } = await this.putBundleWithStatus(bundle, options);
+  async putBundle(bundle: StaticCredentialBundle): Promise<{ stored: boolean; reason?: string; keyVersion?: number }> {
+    const { status: _status, ...result } = await this.putBundleWithStatus(bundle);
     return result;
   }
 
   private async putBundleWithStatus(
     bundle: StaticCredentialBundle,
-    options: { interactiveDelegateDid: string },
   ): Promise<{ stored: boolean; reason?: string; keyVersion?: number; status: KeyLockerOwnerStatus }> {
     this.assertControlPlaneWritable();
-    const interactiveDelegateDid =
-      typeof options?.interactiveDelegateDid === 'string' ? options.interactiveDelegateDid.trim() : '';
-    assertValidDid(
-      interactiveDelegateDid,
-      'interactiveDelegateDid must be provided as a valid DID to enforce dedicated Key Locker delegate separation.',
-    );
-    const encoded = assertStaticCredentialBundle(bundle, interactiveDelegateDid);
+    const encoded = assertStaticCredentialBundle(bundle);
     try {
       return await this.commitWithOwnerStatus<{ stored: boolean; reason?: string; keyVersion?: number }>(
         bundle.ownerDid,
@@ -1023,9 +1013,7 @@ export class KeyLockerService {
     };
     if (action.action === 'put_bundle') {
       assertOwnerMatch(action.bundle?.ownerDid);
-      const result = await this.putBundleWithStatus(action.bundle, {
-        interactiveDelegateDid: action.interactiveDelegateDid,
-      });
+      const result = await this.putBundleWithStatus(action.bundle);
       return { action: 'put_bundle', ...result };
     }
     if (action.action === 'set_opt_out') {

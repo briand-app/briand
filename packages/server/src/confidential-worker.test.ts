@@ -5867,24 +5867,21 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const keyId = await deriveUserKeyId(kUser);
     const relayKeys = await generateX25519RawKeyPair();
     const kl = await startTestKeyLockerServer({ sessionId: 'kl-wake-test' });
-    await kl.klService.putBundle(
-      {
-        ownerDid,
-        keyId,
-        kUser: encodeBase64Url(kUser),
-        delegatedDwnSession: {
-          delegatePortableDid: { uri: 'did:jwk:kl-dedicated-wake' },
-          delegateGrants: makeNarrowWakeGrants('grant-wake'),
-          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-        },
-        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-        grantGeneration: 1,
-        issuedAt: NOW_MS - 1_000,
-        expiresAt: NOW_MS + 3_600_000,
-        permittedWakeReasons: ['routine', 'memory.dream'],
+    await kl.klService.putBundle({
+      ownerDid,
+      keyId,
+      kUser: encodeBase64Url(kUser),
+      delegatedDwnSession: {
+        delegatePortableDid: { uri: 'did:jwk:kl-dedicated-wake' },
+        delegateGrants: makeNarrowWakeGrants('grant-wake'),
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
       },
-      { interactiveDelegateDid: 'did:jwk:interactive-browser-tab' },
-    );
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+      grantGeneration: 1,
+      issuedAt: NOW_MS - 1_000,
+      expiresAt: NOW_MS + 3_600_000,
+      permittedWakeReasons: ['routine', 'memory.dream'],
+    });
 
     const wakeSchedulesPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
     const audits: AuditEvent[] = [];
@@ -5951,24 +5948,21 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const relayKeys = await generateX25519RawKeyPair();
     const narrowGrants = makeNarrowWakeGrants('grant-takeover');
     const kl = await startTestKeyLockerServer({ sessionId: 'kl-takeover-test', quoteSeed: 'kl-quote-takeover' });
-    await kl.klService.putBundle(
-      {
-        ownerDid,
-        keyId,
-        kUser: encodeBase64Url(kUser),
-        delegatedDwnSession: {
-          delegatePortableDid: { uri: 'did:jwk:kl-takeover-wake' },
-          delegateGrants: narrowGrants,
-          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-        },
-        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-        grantGeneration: 1,
-        issuedAt: NOW_MS - 1_000,
-        expiresAt: NOW_MS + 3_600_000,
-        permittedWakeReasons: ['routine'],
+    await kl.klService.putBundle({
+      ownerDid,
+      keyId,
+      kUser: encodeBase64Url(kUser),
+      delegatedDwnSession: {
+        delegatePortableDid: { uri: 'did:jwk:kl-takeover-wake' },
+        delegateGrants: narrowGrants,
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
       },
-      { interactiveDelegateDid: 'did:jwk:interactive-takeover-tab' },
-    );
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+      grantGeneration: 1,
+      issuedAt: NOW_MS - 1_000,
+      expiresAt: NOW_MS + 3_600_000,
+      permittedWakeReasons: ['routine'],
+    });
     const runtimes: ConfidentialWorkerRuntime[] = [];
 
     try {
@@ -6016,24 +6010,21 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rtA.initiateShutdown('explicit_stop');
 
       // Part 2: Fenced `lease_expiring` shutdown skips putWakeSchedule & releaseLease and leaves lease-deadline intact.
-      await kl.klService.putBundle(
-        {
-          ownerDid,
-          keyId,
-          kUser: encodeBase64Url(kUser),
-          delegatedDwnSession: {
-            delegatePortableDid: { uri: 'did:jwk:kl-fenced-wake' },
-            delegateGrants: narrowGrants,
-            scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-          },
-          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-          grantGeneration: 2,
-          issuedAt: NOW_MS - 1_000,
-          expiresAt: NOW_MS + 3_600_000,
-          permittedWakeReasons: ['routine'],
+      await kl.klService.putBundle({
+        ownerDid,
+        keyId,
+        kUser: encodeBase64Url(kUser),
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:kl-fenced-wake' },
+          delegateGrants: narrowGrants,
+          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
         },
-        { interactiveDelegateDid: 'did:jwk:interactive-takeover-tab' },
-      );
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        grantGeneration: 2,
+        issuedAt: NOW_MS - 1_000,
+        expiresAt: NOW_MS + 3_600_000,
+        permittedWakeReasons: ['routine'],
+      });
       let wakePuts = 0;
       const { harness: harnessB, runtime: rtB } = await createTestWakeRuntime({
         sessionId: 'sess-takeover-b',
@@ -6238,24 +6229,21 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       assert.equal(enrollPublished.length, 2, 'clean shutdown while unenrolled must not re-publish');
 
       // 3. Enroll owner, then verify COOLING_OFF_PERIOD_NOT_ELAPSED does NOT clear relay wake schedule.
-      await kl.klService.putBundle(
-        {
-          ownerDid,
-          keyId,
-          kUser: encodeBase64Url(kUser),
-          delegatedDwnSession: {
-            delegatePortableDid: { uri: 'did:jwk:kl-fixes-wake' },
-            delegateGrants: narrowGrants,
-            scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-          },
-          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
-          grantGeneration: 1,
-          issuedAt: NOW_MS - 1_000,
-          expiresAt: NOW_MS + 3_600_000,
-          permittedWakeReasons: ['routine', 'memory.dream'],
+      await kl.klService.putBundle({
+        ownerDid,
+        keyId,
+        kUser: encodeBase64Url(kUser),
+        delegatedDwnSession: {
+          delegatePortableDid: { uri: 'did:jwk:kl-fixes-wake' },
+          delegateGrants: narrowGrants,
+          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
         },
-        { interactiveDelegateDid: 'did:jwk:interactive-enroll-tab' },
-      );
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        grantGeneration: 1,
+        issuedAt: NOW_MS - 1_000,
+        expiresAt: NOW_MS + 3_600_000,
+        permittedWakeReasons: ['routine', 'memory.dream'],
+      });
       coolingOffReject = true;
       const coolPublished: Array<{ nextWakeAtMs: number | null; wakeReason?: string }> = [];
       let coolPoweroff: ShutdownReason | undefined;

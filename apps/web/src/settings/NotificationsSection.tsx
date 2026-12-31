@@ -113,11 +113,7 @@ export function NotificationsSection({
               keyLockerReady={keyLockerReady}
               featureLabel="overnight routine alerts"
               pausedTestId="notifications-key-locker-paused"
-              resetTestId="notifications-key-locker-reset"
-              setupTestId="notifications-key-locker-setup"
               pausedCopy="Background access is paused below. Routine briefings and background alerts will only fire while a Private Briand tab is open."
-              resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume overnight routine alerts."
-              setupCopy="Enable background access so scheduled briefings and alerts can be delivered while your browser is closed."
             />
             {pushError && <p className="inline-error">{pushError}</p>}
             {pushNotice && <p className="field-hint">{pushNotice}</p>}

@@ -13,7 +13,7 @@ import {
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { getConfidentialMcpOrigin, isKeyLockerEnabled } from './config';
-import { enrollKeyLocker, needsKeyLockerMcpWake } from './key-locker-client';
+import { enrollKeyLocker } from './key-locker-client';
 import { useKeyLockerLiveStatus } from './KeyLockerSettingsSection';
 import {
   clearPendingConfidentialOAuthConsent,
@@ -106,12 +106,8 @@ export function ConfidentialOAuthConsentView({
   const [selectedModules, setSelectedModules] = useState<Record<string, 'read' | 'write'>>({});
 
   const klEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
-  const { optOut: klOptOut, status: klStatus } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
-  const showMcpWakeNotice = needsKeyLockerMcpWake({
-    keyLockerEnabled: klEnabled,
-    optOut: klOptOut,
-    status: klStatus,
-  });
+  const { optOut: klOptOut, syncError: klSyncError } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const showMcpWakeNotice = klEnabled && (klOptOut || Boolean(klSyncError));
 
   useEffect(() => {
     let active = true;
@@ -400,8 +396,8 @@ export function ConfidentialOAuthConsentView({
                 <span>
                   <LockKeyhole size={15} />{' '}
                   {klOptOut
-                    ? `Background wakes are turned off — ${tx.clientName} will work while this tab is open.`
-                    : `Enable 24/7 wakes so ${tx.clientName} works while closed, or approve now for while-open access.`}
+                    ? `Background access is paused in Settings — ${tx.clientName} will only work while this tab is open.`
+                    : `Couldn’t sync 24/7 background access automatically (${klSyncError}).`}
                 </span>
                 {!klOptOut && (
                   <button
@@ -414,14 +410,13 @@ export function ConfidentialOAuthConsentView({
                       setKlNote('');
                       void browserBackground
                         .ensureReady()
-                        .then(() => enrollKeyLocker(ownerDid))
-                        .then(() => setKlNote('24/7 background wakes enabled for connected tools.'))
+                        .then(() => enrollKeyLocker(ownerDid, { clearOptOut: true }))
+                        .then(() => setKlNote('24/7 background access synced for connected tools.'))
                         .catch(err => setError(errorText(err)))
                         .finally(() => setEnrollingKl(false));
                     }}
                   >
-                    {enrollingKl ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />} Enable 24/7
-                    wakes
+                    {enrollingKl ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />} Retry sync
                   </button>
                 )}
               </div>
