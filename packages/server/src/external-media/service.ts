@@ -1985,10 +1985,11 @@ export class ExternalMediaService {
    * - Skips any purchase owned by worker RAM (`pendingHandoff` / `inFlightTurnOwned`) or active local jobs.
    * - Runs Steps A (message exists?) -> B (`find-attachment-by-upload-id`) -> C (`GET /purchases/:id`).
    * - Only recovers orphan placeholders when `hasHydratedMedia() === true`, unowned locally, AND `nowMs > submitDeadlineAtMs`.
+   * - When `conversationId` is provided, inspects trusted DWN `message` records for that conversation on the worker side.
    */
   reconcileActiveMedia(
     ownerDid: string,
-    options?: { orphanCandidates?: readonly OrphanMediaCandidate[] },
+    options?: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string },
   ): Promise<ReconcileMediaReport> {
     if (this.disposed) {
       return Promise.resolve({
@@ -2006,7 +2007,7 @@ export class ExternalMediaService {
     if (existing) {
       this.reconcileDirty.add(ownerDid);
       return existing.then(() => {
-        if (options?.orphanCandidates?.length) {
+        if (options?.orphanCandidates?.length || options?.conversationId) {
           return this.reconcileActiveMedia(ownerDid, options);
         }
         return this.reconcileInFlight.get(ownerDid) ?? existing;
@@ -2024,11 +2025,12 @@ export class ExternalMediaService {
         skippedOwned: 0,
         errors: 0,
       };
-      let pendingOrphans = options?.orphanCandidates;
+      let pendingOptions: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string } | undefined =
+        options;
       do {
         this.reconcileDirty.delete(ownerDid);
-        lastReport = await this.executeReconcileSweep(ownerDid, pendingOrphans);
-        pendingOrphans = undefined;
+        lastReport = await this.executeReconcileSweep(ownerDid, pendingOptions);
+        pendingOptions = undefined;
       } while (this.reconcileDirty.has(ownerDid) && !this.disposed);
       return lastReport;
     })();
@@ -2042,9 +2044,50 @@ export class ExternalMediaService {
     });
   }
 
+  private async discoverConversationOrphans(
+    ownerDid: string,
+    conversationId: string,
+    pointerIds: ReadonlySet<string>,
+  ): Promise<OrphanMediaCandidate[]> {
+    const queried = await this.workspace.data(ownerDid, {
+      operation: 'query',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'message',
+    });
+    const discovered: OrphanMediaCandidate[] = [];
+    for (const record of queried.records ?? []) {
+      if (record.data.conversationId !== conversationId || record.data.role !== 'assistant') continue;
+      const rawOrder = record.data.mediaOrder;
+      if (
+        !isRecord(rawOrder) ||
+        rawOrder.status !== 'pending' ||
+        !isValidMediaPurchaseId(rawOrder.purchaseId) ||
+        (rawOrder.kind !== 'image' && rawOrder.kind !== 'video') ||
+        typeof rawOrder.model !== 'string' ||
+        !rawOrder.model ||
+        typeof rawOrder.filename !== 'string' ||
+        typeof rawOrder.submitDeadlineAtMs !== 'number' ||
+        !Number.isFinite(rawOrder.submitDeadlineAtMs)
+      ) {
+        continue;
+      }
+      if (pointerIds.has(rawOrder.purchaseId)) continue;
+      discovered.push({
+        purchaseId: rawOrder.purchaseId,
+        kind: rawOrder.kind,
+        model: rawOrder.model,
+        filename: rawOrder.filename,
+        conversationId,
+        assistantMessageRecordId: record.id,
+        submitDeadlineAtMs: rawOrder.submitDeadlineAtMs,
+      });
+    }
+    return discovered;
+  }
+
   private async executeReconcileSweep(
     ownerDid: string,
-    orphanCandidates?: readonly OrphanMediaCandidate[],
+    options?: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string },
   ): Promise<ReconcileMediaReport> {
     const report: ReconcileMediaReport = {
       checkedPointers: 0,
@@ -2075,8 +2118,24 @@ export class ExternalMediaService {
     }
 
     // Orphan placeholder recovery ONLY when `briand-state:media:v1` hydrated cleanly AND past `submitDeadlineAtMs`.
-    if (orphanCandidates?.length && this.pointerStore.hasHydratedMedia()) {
-      for (const candidate of orphanCandidates) {
+    if ((options?.orphanCandidates?.length || options?.conversationId) && this.pointerStore.hasHydratedMedia()) {
+      const candidateByPurchase = new Map<string, OrphanMediaCandidate>();
+      if (options?.conversationId) {
+        try {
+          const fromDwn = await this.discoverConversationOrphans(ownerDid, options.conversationId, pointerIds);
+          for (const item of fromDwn) {
+            candidateByPurchase.set(item.purchaseId, item);
+          }
+        } catch {
+          report.errors += 1;
+        }
+      }
+      for (const item of options?.orphanCandidates ?? []) {
+        if (!candidateByPurchase.has(item.purchaseId)) {
+          candidateByPurchase.set(item.purchaseId, item);
+        }
+      }
+      for (const candidate of candidateByPurchase.values()) {
         if (this.disposed) break;
         if (!isValidMediaPurchaseId(candidate.purchaseId)) continue;
         if (pointerIds.has(candidate.purchaseId)) continue;

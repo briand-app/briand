@@ -94,6 +94,7 @@ async function smokeImageModel(
     n: quote.n ?? 1,
     response_format: 'b64_json',
     aspect_ratio: quote.aspectRatio,
+    resolution: quote.resolution,
     provider: {
       only: quote.providerOnly,
       data_collection: quote.dataCollection,
@@ -169,7 +170,7 @@ async function smokeVideoModel(
     aspect_ratio: quote.aspectRatio,
     resolution: quote.resolution,
     duration: quote.durationSeconds,
-    generate_audio: quote.generateAudio,
+    ...(spec.audioToggleSupported ? { generate_audio: quote.generateAudio } : {}),
     ...(spec.pinnedQuality ? { quality: spec.pinnedQuality } : {}),
     provider: {
       only: quote.providerOnly,

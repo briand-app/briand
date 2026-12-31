@@ -337,6 +337,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       );
       const waiting = await env.untilJob(job.id, 'waiting_review');
       assert.equal(waiting.error?.code, MEDIA_GENERATION_APPROVAL_WAIT_CODE);
+      assert.ok(waiting.progress?.userMessage?.id, 'User message must be persisted & projected before media wait');
       assert.equal(proxy.imageCalls.length, 0, 'Drafting must NEVER contact proxy');
 
       const pending1 = waiting.progress?.pendingMedia;
@@ -1861,6 +1862,155 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal(proxy.getPurchaseCalls.length, getCountBefore, 'Must NEVER call proxy after failed DWN Step B read');
       assert.equal(pointers.listActiveMedia().length, 1, 'Pointer MUST remain for next retryable sweep');
     } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('recovers Step 4->5 crashed orphan over HTTP GET /media-orders?reconcile=1&conversationId=... and preserves finishing cancel resumeContext on "Update..." prompts', async () => {
+    let now = 1_800_000_000_000;
+    const proxy = new FakeMediaProxy();
+    const pointers = new InMemoryActiveMediaPointerStore();
+    let passCount = 0;
+    let pass2Tools: string[] = [];
+    let pass2ResumeSummary: string | undefined;
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-http-orphan-update',
+      approveModules: ['tasks'],
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          passCount += 1;
+          if (passCount === 1) {
+            await execTool(input, 'generate_image', { prompt: 'Kyoto rainy wallpaper' });
+            return inferenceResult('Drafted your wallpaper image.');
+          }
+          pass2Tools = (input.tools ?? []).map(t => t.definition.function.name);
+          pass2ResumeSummary = input.resumeContext?.settlementSummary;
+          return inferenceResult('Okay, canceled the wallpaper generation.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: { getProxyClient: () => proxy, pointerStore: pointers, nowMs: () => now },
+      },
+    });
+    const http = await mountBackgroundHttpServer(env.workspace, env.owner);
+
+    try {
+      env.workspace.start();
+
+      // Part 1 (Bug 3 & Bug 4): "Update..." prompt + media draft -> userMessage persisted on initial wait,
+      // and cancel triggers finishing Pass 2 with cancel resumeContext and NO mutation/media tools!
+      const job = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Update my wallpaper with a generated Kyoto image', conversationKey: 'conversation-media-update-01' },
+        'req-update-cancel-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const waiting = await env.untilJob(job.id, 'waiting_review');
+      assert.equal(waiting.error?.code, MEDIA_GENERATION_APPROVAL_WAIT_CODE);
+      assert.ok(waiting.progress?.userMessage?.id, 'userMessage must be persisted before pausing on media approval');
+      const pending = waiting.progress!.pendingMedia!;
+
+      const cancelRes = await fetch(`${http.baseUrl}/jobs/${job.id}/media-approval`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: pending.requestId, revision: pending.revision, action: 'cancel' }),
+      });
+      assert.equal(cancelRes.status, 202);
+      await env.untilJob(job.id, 'succeeded', { failOnUnexpectedWaiting: true });
+
+      assert.equal(passCount, 2);
+      assert.ok(pass2ResumeSummary && /canceled the proposed image generation/i.test(pass2ResumeSummary));
+      for (const forbidden of [
+        'records_save',
+        'records_update',
+        'records_delete',
+        'notebook_write',
+        'generate_image',
+        'generate_video',
+      ]) {
+        assert.equal(pass2Tools.includes(forbidden), false, `Pass 2 after cancel must omit ${forbidden}`);
+      }
+
+      // Part 2 (Bug 2): HTTP GET /media-orders?reconcile=1&conversationId=<id> recovers Step 4->5 orphan from DWN!
+      const conv = await env.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'conversation',
+        operationId: 'conv-http-orphan',
+        data: {
+          logicalId: 'conv-http-orphan',
+          title: 'HTTP Orphan',
+          createdAt: new Date(now).toISOString(),
+          updatedAt: new Date(now).toISOString(),
+        },
+      });
+      const orphanPurchaseId = 'mp_88880000000000000000000000000008';
+      const orphanMsg = await env.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'msg-http-orphan',
+        data: {
+          logicalId: 'msg-http-orphan',
+          conversationId: conv.recordId!,
+          role: 'assistant',
+          content: 'Creating your video…',
+          mediaOrder: {
+            purchaseId: orphanPurchaseId,
+            kind: 'video',
+            model: 'google/gemini-omni-1.2-flash',
+            filename: 'http-orphan.mp4',
+            submitDeadlineAtMs: now + 60_000,
+            status: 'pending',
+          },
+          createdAt: new Date(now).toISOString(),
+        },
+      });
+
+      // (a) Passive GET without reconcile=1 NEVER touches orphan even past deadline!
+      now += 120_000;
+      const passiveRes = await fetch(
+        `${http.baseUrl}/media-orders?conversationId=${encodeURIComponent(conv.recordId!)}`,
+      );
+      assert.equal(passiveRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 0);
+
+      // (b) Explicit reconcile=1 BEFORE submitDeadlineAtMs leaves orphan untouched!
+      now -= 120_000;
+      const beforeDeadlineRes = await fetch(
+        `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
+      );
+      assert.equal(beforeDeadlineRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 0);
+
+      // (c) Explicit reconcile=1 AFTER submitDeadlineAtMs recovers orphan from trusted DWN state!
+      now += 120_000;
+      const recoverRes = await fetch(
+        `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
+      );
+      assert.equal(recoverRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 1);
+      assert.equal(proxy.cancelCalls[0]!.purchaseId, orphanPurchaseId);
+      assert.equal(proxy.cancelCalls[0]!.body.suppressIfSubmitted, false);
+
+      const patchedOrphan = (
+        await env.dwn.execute({
+          operation: 'query',
+          module: BRIAND_PROTOCOL_URI,
+          path: 'message',
+          recordId: orphanMsg.recordId!,
+        })
+      ).records![0]!;
+      assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).status, 'failed');
+      assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
+      assert.match(String(patchedOrphan.data.content), /weren’t charged/);
+    } finally {
+      await http.close();
       env.workspace.dispose();
       await env.cleanup();
     }

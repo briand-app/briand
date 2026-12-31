@@ -191,7 +191,11 @@ export function createBackgroundRouter(options: {
   router.get('/media-orders', async (req, res) => {
     const id = owner(req);
     if (req.query.reconcile === '1' || req.query.reconcile === 'true') {
-      await workspace.externalMedia.reconcileActiveMedia(id).catch(() => {});
+      const conversationId =
+        req.query.conversationId !== undefined ? string(req.query.conversationId, 'conversation ID', 240) : undefined;
+      await workspace.externalMedia
+        .reconcileActiveMedia(id, conversationId ? { conversationId } : undefined)
+        .catch(() => {});
     }
     const orders = workspace.externalMedia.listActiveOrders(id);
     res.json({

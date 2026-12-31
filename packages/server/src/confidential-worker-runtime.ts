@@ -1037,15 +1037,12 @@ export class ConfidentialWorkerRuntime {
         });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
-        // Handle interactive `session.seal` arriving before `relay_ready`: initialize WebPush, wake schedule & media reconciliation now.
+        // Handle interactive `session.seal` arriving before `relay_ready`: initialize WebPush, wake schedule & interactive media reconciliation now.
         if (this.ownerDid && this.coordinator) {
           this.getWebPush();
           if (this.stateSync?.isHydrated()) {
             void this.syncWakeScheduleToRelay();
-            if (this.workspace && this.stateSync.listActiveMedia().length > 0) {
-              this.workspace.externalMedia.syncReconcileTimer(this.ownerDid);
-              void this.workspace.externalMedia.reconcileActiveMedia(this.ownerDid).catch(() => {});
-            }
+            this.maybeStartInteractiveMediaReconciliation();
           }
         }
         if (this.pendingWake && !this.ownerDid && !this.wakeInFlight) {
@@ -1618,6 +1615,7 @@ export class ConfidentialWorkerRuntime {
             // Interactive browser delegate now owns this VM: release the Key Locker wake lease cleanly
             // so purging/opting-out Key Locker in Settings never kills this active interactive session.
             await this.releaseKeyLockerLeaseOnInteractiveTakeover();
+            this.maybeStartInteractiveMediaReconciliation();
           }
           dev.verifiedOwner = true;
           dev.delegateDid = auth.delegateDid;
@@ -1801,6 +1799,7 @@ export class ConfidentialWorkerRuntime {
             this.unattendedWakeReason = undefined;
             this.servedMcpInWake = false;
             await this.releaseKeyLockerLeaseOnInteractiveTakeover();
+            this.maybeStartInteractiveMediaReconciliation();
           }
         } catch (err) {
           const code = err instanceof ConfidentialSecurityError ? err.code : 'REFRESH_FAILED';
@@ -1899,6 +1898,7 @@ export class ConfidentialWorkerRuntime {
           this.unattendedWakeReason = undefined;
           this.servedMcpInWake = false;
           await this.releaseKeyLockerLeaseOnInteractiveTakeover();
+          this.maybeStartInteractiveMediaReconciliation();
         }
         dev.delegateDid = auth.delegateDid;
         this.audit('join_accepted');
@@ -2565,7 +2565,9 @@ export class ConfidentialWorkerRuntime {
         replaceAll: entries => this.connectorStore?.replaceAll(entries),
       },
       onMediaChange: pointers => {
-        this.workspace?.externalMedia.syncReconcileTimer(boundOwnerDid);
+        if (!this.isUnattendedWake) {
+          this.workspace?.externalMedia.syncReconcileTimer(boundOwnerDid);
+        }
         void this.emitEncryptedEvent('media', { activeCount: pointers.length });
       },
       getKUser: () => this.kUserBytes,
@@ -2723,12 +2725,7 @@ export class ConfidentialWorkerRuntime {
     const hydrated = await this.stateSync.hydrate();
     this.workspace.start();
     if (hydrated) {
-      if (this.ownerDid && this.stateSync.listActiveMedia().length > 0) {
-        this.workspace.externalMedia.syncReconcileTimer(this.ownerDid);
-        if (this.options.externalMediaProxy || (this.proxyBaseUrl && this.workerProxyToken)) {
-          void this.workspace.externalMedia.reconcileActiveMedia(this.ownerDid).catch(() => {});
-        }
-      }
+      this.maybeStartInteractiveMediaReconciliation();
       if (unattended) {
         await this.syncWakeScheduleToRelay();
       } else {
@@ -2749,6 +2746,26 @@ export class ConfidentialWorkerRuntime {
     }
 
     this.audit('credentials_unsealed');
+  }
+
+  private maybeStartInteractiveMediaReconciliation(): void {
+    if (
+      this.shuttingDown ||
+      this.isUnattendedWake ||
+      !this.ownerDid ||
+      !this.workspace ||
+      !this.stateSync?.isHydrated()
+    ) {
+      return;
+    }
+    if (this.stateSync.listActiveMedia().length === 0) {
+      this.workspace.externalMedia.stopReconcileTimer();
+      return;
+    }
+    this.workspace.externalMedia.syncReconcileTimer(this.ownerDid);
+    if (this.options.externalMediaProxy || (this.proxyBaseUrl && this.workerProxyToken)) {
+      void this.workspace.externalMedia.reconcileActiveMedia(this.ownerDid).catch(() => {});
+    }
   }
 
   private clearLeaseTimers(): void {
