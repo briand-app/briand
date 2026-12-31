@@ -1,6 +1,7 @@
 import { isSafeInlineImageMime, isSafeInlineVideoMime } from './files-protocol.js';
 
 export const MAX_ATTACHMENTS = 4;
+export const MAX_ASSISTANT_ATTACHMENTS = 16;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_BACKGROUND_ATTACHMENT_BYTES = 12 * 1024 * 1024;
 export const MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -280,53 +281,69 @@ export function attachmentRecordIds(value: unknown): string[] {
       ]
     : [];
 }
-/** Durable messages contain references and bounded analysis, never payloads,
- * object URLs, external URLs, or caller-selected DWN destinations. */
-export function sanitizeAttachmentRefs(value: unknown): AttachmentRef[] {
-  if (!Array.isArray(value)) return [];
+function sanitizeSingleAttachmentRef(item: unknown): AttachmentRef | undefined {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  const entry = item as Record<string, unknown>;
+  if (
+    !validAttachmentId(entry.recordId) ||
+    typeof entry.filename !== 'string' ||
+    typeof entry.mimeType !== 'string' ||
+    typeof entry.size !== 'number' ||
+    !Number.isSafeInteger(entry.size) ||
+    entry.size < 0 ||
+    entry.size > MAX_ATTACHMENT_BYTES
+  )
+    return undefined;
+  const ref: AttachmentRef = {
+    recordId: entry.recordId,
+    filename: attachmentFilename(entry.filename),
+    mimeType: attachmentMimeType(entry.mimeType),
+    size: entry.size,
+  };
+  if (typeof entry.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(entry.sha256))
+    ref.sha256 = entry.sha256.toLowerCase();
+  if (typeof entry.pendingSync === 'boolean') ref.pendingSync = entry.pendingSync;
+  if (entry.analysis && typeof entry.analysis === 'object' && !Array.isArray(entry.analysis)) {
+    const analysis = entry.analysis as Record<string, unknown>;
+    if (['ready', 'blocked', 'unsupported', 'failed'].includes(String(analysis.status))) {
+      ref.analysis = { status: analysis.status as AttachmentAnalysis['status'] };
+      if (analysis.status === 'ready' && typeof analysis.text === 'string')
+        ref.analysis.text = analysis.text.slice(0, MAX_ATTACHMENT_TEXT_CHARS);
+      if (typeof analysis.coverage === 'string') ref.analysis.coverage = analysis.coverage.slice(0, 500);
+      if (typeof analysis.model === 'string') ref.analysis.model = analysis.model.slice(0, 200);
+    }
+  }
+  return ref;
+}
+
+function sanitizeAttachmentRefsBounded(value: unknown, maxCount: number, maxScan?: number): AttachmentRef[] {
+  if (!Array.isArray(value) || !value.length || maxCount <= 0) return [];
   const result: AttachmentRef[] = [];
   const seen = new Set<string>();
   let total = 0;
-  for (const item of value.slice(0, 20)) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const entry = item as Record<string, unknown>;
-    if (
-      !validAttachmentId(entry.recordId) ||
-      seen.has(entry.recordId) ||
-      typeof entry.filename !== 'string' ||
-      typeof entry.mimeType !== 'string' ||
-      typeof entry.size !== 'number' ||
-      !Number.isSafeInteger(entry.size) ||
-      entry.size < 0 ||
-      entry.size > MAX_ATTACHMENT_BYTES ||
-      total + entry.size > MAX_ATTACHMENTS_TOTAL_BYTES
-    )
-      continue;
-    const ref: AttachmentRef = {
-      recordId: entry.recordId,
-      filename: attachmentFilename(entry.filename),
-      mimeType: attachmentMimeType(entry.mimeType),
-      size: entry.size,
-    };
-    if (typeof entry.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(entry.sha256))
-      ref.sha256 = entry.sha256.toLowerCase();
-    if (typeof entry.pendingSync === 'boolean') ref.pendingSync = entry.pendingSync;
-    if (entry.analysis && typeof entry.analysis === 'object' && !Array.isArray(entry.analysis)) {
-      const analysis = entry.analysis as Record<string, unknown>;
-      if (['ready', 'blocked', 'unsupported', 'failed'].includes(String(analysis.status))) {
-        ref.analysis = { status: analysis.status as AttachmentAnalysis['status'] };
-        if (analysis.status === 'ready' && typeof analysis.text === 'string')
-          ref.analysis.text = analysis.text.slice(0, MAX_ATTACHMENT_TEXT_CHARS);
-        if (typeof analysis.coverage === 'string') ref.analysis.coverage = analysis.coverage.slice(0, 500);
-        if (typeof analysis.model === 'string') ref.analysis.model = analysis.model.slice(0, 200);
-      }
-    }
+  const items = maxScan !== undefined ? value.slice(0, maxScan) : value;
+  for (const item of items) {
+    const ref = sanitizeSingleAttachmentRef(item);
+    if (!ref || seen.has(ref.recordId) || total + ref.size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
     result.push(ref);
     seen.add(ref.recordId);
     total += ref.size;
-    if (result.length === MAX_ATTACHMENTS) break;
+    if (result.length >= maxCount) break;
   }
   return result;
+}
+
+/** Durable messages contain references and bounded analysis, never payloads,
+ * object URLs, external URLs, or caller-selected DWN destinations. */
+export function sanitizeAttachmentRefs(value: unknown): AttachmentRef[] {
+  return sanitizeAttachmentRefsBounded(value, MAX_ATTACHMENTS, 20);
+}
+
+/** Sanitizes assistant/message attachments up to `MAX_ASSISTANT_ATTACHMENTS` (16)
+ * without truncating files 5–16, while preserving the 30 MiB per-message aggregate cap. */
+export function sanitizeAssistantAttachmentRefs(value: unknown, maxCount = MAX_ASSISTANT_ATTACHMENTS): AttachmentRef[] {
+  const limit = Number.isFinite(maxCount) ? Math.max(0, Math.floor(maxCount)) : MAX_ASSISTANT_ATTACHMENTS;
+  return sanitizeAttachmentRefsBounded(value, limit, Math.max(64, limit * 4));
 }
 export function validateAttachmentBatch(files: readonly { size: number }[]): void {
   if (files.length > MAX_ATTACHMENTS) throw new Error(`Attach at most ${MAX_ATTACHMENTS} files to a message.`);

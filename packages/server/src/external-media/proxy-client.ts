@@ -86,6 +86,11 @@ export type ImageGenerateProxyResponse =
       purchase: StoredProxyMediaPurchase;
     };
 
+export interface AckImageDeliveryResult {
+  purchase: StoredProxyMediaPurchase;
+  settlement?: 'deferred_to_cron';
+}
+
 export interface VideoSubmitProxyRequest {
   purchaseId: string;
   approvalDigest: string;
@@ -136,7 +141,7 @@ export interface ExternalMediaProxy {
     req: ImageGenerateProxyRequest,
     options?: { signal?: AbortSignal },
   ): Promise<ImageGenerateProxyResponse>;
-  ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<void>;
+  ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<AckImageDeliveryResult>;
   submitVideo(req: VideoSubmitProxyRequest, options?: { signal?: AbortSignal }): Promise<VideoSubmitProxyResponse>;
   getPurchase(
     purchaseId: string,
@@ -276,7 +281,7 @@ function assertStoredPurchase(value: unknown): StoredProxyMediaPurchase {
     typeof value.purchaseId !== 'string' ||
     (value.kind !== 'image' && value.kind !== 'video') ||
     typeof value.model !== 'string' ||
-    typeof value.billing !== 'string' ||
+    (value.billing !== 'reserved' && value.billing !== 'settled' && value.billing !== 'released') ||
     typeof value.provider !== 'string'
   ) {
     throw new ExternalMediaProxyError(502, 'INVALID_PROXY_RESPONSE', 'Malformed media purchase payload from proxy.');
@@ -402,7 +407,7 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
    * and persisted the encrypted image attachment in DWN. Retries bounded times on transient
    * network/5xx errors without ever re-submitting `POST /v1/external-media/images`.
    */
-  async ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<void> {
+  async ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<AckImageDeliveryResult> {
     const maxAttempts = this.ackRetryBackoffMs.length + 1;
     let lastError: unknown;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -425,8 +430,12 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
             'Malformed image delivery acknowledgment response from proxy.',
           );
         }
-        assertStoredPurchase(payload.purchase);
-        return;
+        const purchase = assertStoredPurchase(payload.purchase);
+        const settlement = payload.settlement === 'deferred_to_cron' ? 'deferred_to_cron' : undefined;
+        return {
+          purchase,
+          ...(settlement ? { settlement } : {}),
+        };
       } catch (err) {
         lastError = err;
         if (attempt + 1 >= maxAttempts || !isRetryableAckError(err, options?.signal)) {

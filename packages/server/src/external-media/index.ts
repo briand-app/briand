@@ -2,6 +2,7 @@ export {
   ExternalMediaProxyClient,
   ExternalMediaProxyError,
   MAX_IMAGE_PROXY_RESPONSE_BYTES,
+  type AckImageDeliveryResult,
   type CancelPurchaseProxyRequest,
   type CancelPurchaseProxyResponse,
   type ExternalMediaProxy,

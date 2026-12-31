@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { MAX_ASSISTANT_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL_BYTES, type AttachmentRef } from '@briand/shared/attachments';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   EXTERNAL_MEDIA_CATALOG,
@@ -27,6 +28,7 @@ import {
   externalMediaOperationId,
   externalMediaUploadId,
   patchMediaResultOntoMessage,
+  type AckImageDeliveryResult,
   type CancelPurchaseProxyRequest,
   type CancelPurchaseProxyResponse,
   type ExternalMediaProxy,
@@ -94,7 +96,7 @@ class FakeMediaProxy implements ExternalMediaProxy {
   readonly cancelCalls: Array<{ purchaseId: string; body: CancelPurchaseProxyRequest }> = [];
 
   onGenerateImage?: (req: ImageGenerateProxyRequest) => Promise<ImageGenerateProxyResponse>;
-  onAckImageDelivery?: (purchaseId: string) => Promise<void>;
+  onAckImageDelivery?: (purchaseId: string) => Promise<AckImageDeliveryResult>;
   onSubmitVideo?: (req: VideoSubmitProxyRequest) => Promise<VideoSubmitProxyResponse>;
   onGetPurchase?: (purchaseId: string, poll?: boolean, signal?: AbortSignal) => Promise<StoredProxyMediaPurchase>;
   onDownloadVideo?: (purchaseId: string) => Promise<{ bytes: Uint8Array; contentType?: string }>;
@@ -130,17 +132,38 @@ class FakeMediaProxy implements ExternalMediaProxy {
     };
   }
 
-  async ackImageDelivery(purchaseId: string): Promise<void> {
+  async ackImageDelivery(purchaseId: string): Promise<AckImageDeliveryResult> {
     this.ackCalls.push(purchaseId);
     if (this.onAckImageDelivery) return this.onAckImageDelivery(purchaseId);
     const existing = this.purchases.get(purchaseId);
     if (existing && existing.kind === 'image' && existing.billing === 'reserved') {
-      this.purchases.set(purchaseId, {
+      const settled: StoredProxyMediaPurchase = {
         ...existing,
         billing: 'settled',
         billingReason: 'completed',
-      });
+      };
+      this.purchases.set(purchaseId, settled);
+      return { purchase: settled };
     }
+    if (existing) {
+      return { purchase: { ...existing } };
+    }
+    const synthetic: StoredProxyMediaPurchase = {
+      purchaseId,
+      kind: 'image',
+      model: EXTERNAL_MEDIA_CATALOG.defaultImageModel,
+      catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+      providerOnly: ['google-vertex', 'google-ai-studio'],
+      dataCollection: 'deny',
+      submitDeadlineAtMs: Date.now() + 300_000,
+      ceilingMicroUsd: 150_000,
+      estimatedMicroUsd: 50_000,
+      billing: 'settled',
+      billingReason: 'completed',
+      userDebitMicroUsd: 48_000,
+      provider: 'completed',
+    };
+    return { purchase: synthetic };
   }
 
   async submitVideo(req: VideoSubmitProxyRequest): Promise<VideoSubmitProxyResponse> {
@@ -3207,6 +3230,436 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     } finally {
       env1.workspace.dispose();
       await env1.cleanup();
+    }
+  });
+
+  it('merges generated image after 3 and 4 prior code-tool files (up to 16 assistant attachments) and rejects at 16 files or 30 MiB BEFORE provider submission ($0 spent)', async () => {
+    const now = 1_800_000_000_000;
+    const proxy = new FakeMediaProxy();
+    const pointers = new InMemoryActiveMediaPointerStore();
+
+    type Scenario = {
+      name: string;
+      priorFiles: number;
+      mediaKind: 'image' | 'video';
+      fileSizeBytes?: number;
+    };
+    let activeScenario: Scenario = { name: 'three-files', priorFiles: 3, mediaKind: 'image' };
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-code-files-cap',
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          const perCall = activeScenario.fileSizeBytes ? activeScenario.priorFiles : 4;
+          const totalRuns = Math.ceil(activeScenario.priorFiles / perCall);
+          for (let runIdx = 0; runIdx < totalRuns; runIdx += 1) {
+            const remaining = activeScenario.priorFiles - runIdx * perCall;
+            const count = Math.min(perCall, remaining);
+            const res = await execTool(input, 'run_code', {
+              code: `// generate ${count} files`,
+              purpose: `Generate batch ${runIdx + 1}`,
+              params: { batch: runIdx, count, fileSizeBytes: activeScenario.fileSizeBytes ?? 0 },
+            });
+            assert.equal((res.result as { status?: string }).status, 'ok');
+          }
+          const draft = await execTool(
+            input,
+            activeScenario.mediaKind === 'image' ? 'generate_image' : 'generate_video',
+            { prompt: `Create ${activeScenario.mediaKind} for ${activeScenario.name}` },
+          );
+          assert.equal((draft.result as { status?: string }).status, 'waiting_review');
+          return inferenceResult('Drafted media after code files.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        codeSandbox: {
+          run: async input => {
+            const params = (input.data?.params ?? {}) as { batch?: number; count?: number; fileSizeBytes?: number };
+            const batch = params.batch ?? 0;
+            const count = params.count ?? 0;
+            const fileSizeBytes = params.fileSizeBytes ?? 0;
+            const files = Array.from({ length: count }, (_, idx) => {
+              const globalIdx = batch * 4 + idx + 1;
+              let raw: string;
+              if (fileSizeBytes > 0) {
+                const head = `{"i":${globalIdx},"pad":"`;
+                const tail = '"}';
+                raw = `${head}${'a'.repeat(Math.max(0, fileSizeBytes - head.length - tail.length))}${tail}`;
+              } else {
+                raw = JSON.stringify({ file: globalIdx, ok: true });
+              }
+              const buf = Buffer.from(raw, 'utf8');
+              return {
+                filename: `data-${globalIdx}.json`,
+                mimeType: 'application/json',
+                data: buf.toString('base64'),
+                size: buf.byteLength,
+              };
+            });
+            return { ok: true, stdout: '', stderr: '', files, durationMs: 1 };
+          },
+        },
+        externalMedia: {
+          getProxyClient: () => proxy,
+          pointerStore: pointers,
+          nowMs: () => now,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      // 1. 3 prior code-tool JSON files -> 4th attachment (PNG) merged & delivered cleanly.
+      activeScenario = { name: 'three-files', priorFiles: 3, mediaKind: 'image' };
+      const j3 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Make 3 files and an image', conversationKey: 'conv-codefiles-3' },
+        'req-codefiles-3',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w3 = await env.untilJob(j3.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, j3.id, buildApproveBody(w3.progress!.pendingMedia!));
+      const d3 = await env.untilJob(j3.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg3 = (d3.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal(proxy.imageCalls.length, 1);
+      assert.equal((msg3.mediaOrder as MessageMediaOrder).status, 'delivered');
+      const att3 = msg3.attachments as AttachmentRef[];
+      assert.equal(att3.length, 4);
+      assert.equal(att3.filter(a => a.mimeType === 'application/json').length, 3);
+      assert.equal(att3.filter(a => a.mimeType === 'image/png').length, 1);
+
+      // 2. 4 prior code-tool JSON files -> 5th attachment (PNG) merged & delivered cleanly (fixes round-4 P2!).
+      activeScenario = { name: 'four-files', priorFiles: 4, mediaKind: 'image' };
+      const j4 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Make 4 files and an image', conversationKey: 'conv-codefiles-4' },
+        'req-codefiles-4',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w4 = await env.untilJob(j4.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, j4.id, buildApproveBody(w4.progress!.pendingMedia!));
+      const d4 = await env.untilJob(j4.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg4 = (d4.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal(proxy.imageCalls.length, 2);
+      assert.equal((msg4.mediaOrder as MessageMediaOrder).status, 'delivered');
+      const att4 = msg4.attachments as AttachmentRef[];
+      assert.equal(att4.length, 5, '4 code files + 5th generated PNG must all be attached');
+      assert.equal(att4.filter(a => a.mimeType === 'application/json').length, 4);
+      assert.equal(att4.filter(a => a.mimeType === 'image/png').length, 1);
+
+      // 3. 16 (MAX_ASSISTANT_ATTACHMENTS) prior code-tool JSON files -> rejected cleanly BEFORE provider call ($0)!
+      activeScenario = { name: 'sixteen-files-image', priorFiles: MAX_ASSISTANT_ATTACHMENTS, mediaKind: 'image' };
+      const j16 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Make 16 files and an image', conversationKey: 'conv-codefiles-16-img' },
+        'req-codefiles-16-img',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w16 = await env.untilJob(j16.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, j16.id, buildApproveBody(w16.progress!.pendingMedia!));
+      const d16 = await env.untilJob(j16.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg16 = (d16.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal(proxy.imageCalls.length, 2, '16 prior files MUST reject BEFORE calling proxy.generateImage');
+      assert.equal(proxy.ackCalls.length, 2, 'No ack-delivery when rejected before spend');
+      assert.deepEqual(pointers.listActiveMedia(), []);
+      assert.equal(msg16.mediaOrder, undefined, 'No mediaOrder placeholder should be created when rejected pre-spend');
+      assert.match(String(msg16.content), /maximum of 16 attached files/i);
+      assert.match(String(msg16.content), /you weren’t charged/i);
+      const att16 = msg16.attachments as AttachmentRef[];
+      assert.equal(att16.length, MAX_ASSISTANT_ATTACHMENTS, 'All 16 prior code files must remain attached');
+
+      // 4. 16 prior code-tool JSON files before an approved VIDEO -> also rejected cleanly BEFORE provider call ($0)!
+      activeScenario = { name: 'sixteen-files-video', priorFiles: MAX_ASSISTANT_ATTACHMENTS, mediaKind: 'video' };
+      const j16v = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Make 16 files and a video', conversationKey: 'conv-codefiles-16-vid' },
+        'req-codefiles-16-vid',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w16v = await env.untilJob(j16v.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, j16v.id, buildApproveBody(w16v.progress!.pendingMedia!));
+      const d16v = await env.untilJob(j16v.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg16v = (d16v.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal(proxy.videoSubmitCalls.length, 0, '16 prior files MUST reject BEFORE submitting video');
+      assert.equal(env.ledger.list(env.owner, { kind: 'media.generate' }).length, 0, 'No media.generate job enqueued');
+      assert.deepEqual(pointers.listActiveMedia(), []);
+      assert.equal(msg16v.mediaOrder, undefined);
+      assert.match(String(msg16v.content), /maximum of 16 attached files/i);
+      assert.match(String(msg16v.content), /you weren’t charged/i);
+      assert.equal((msg16v.attachments as AttachmentRef[]).length, MAX_ASSISTANT_ATTACHMENTS);
+
+      // 5. Prior files already at 30 MiB (MAX_ATTACHMENTS_TOTAL_BYTES) -> rejected cleanly BEFORE provider call ($0)!
+      activeScenario = {
+        name: 'thirty-mib-image',
+        priorFiles: 3,
+        mediaKind: 'image',
+        fileSizeBytes: 10 * 1024 * 1024, // 3 * 10 MiB = 30 MiB (=== MAX_ATTACHMENTS_TOTAL_BYTES)
+      };
+      const j30 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Make 30 MiB of files and an image', conversationKey: 'conv-codefiles-30mib' },
+        'req-codefiles-30mib',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w30 = await env.untilJob(j30.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, j30.id, buildApproveBody(w30.progress!.pendingMedia!));
+      const d30 = await env.untilJob(j30.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg30 = (d30.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal(proxy.imageCalls.length, 2, '30 MiB full message MUST reject BEFORE calling proxy.generateImage');
+      assert.equal(msg30.mediaOrder, undefined);
+      assert.match(String(msg30.content), /30 MiB attachment size limit/i);
+      assert.match(String(msg30.content), /you weren’t charged/i);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('derives authoritative billing copy from ackImageDelivery on output_too_large merge failures (settled, released, deferred_to_cron, unreachable 503) without guessing settled or resubmitting', async () => {
+    const now = 1_800_000_000_000;
+    const pointers = new InMemoryActiveMediaPointerStore();
+    type AckMode = 'settled' | 'released' | 'deferred' | 'unreachable';
+    let ackMode: AckMode = 'settled';
+    let imageSubmits = 0;
+    let ackAttempts = 0;
+
+    const makePurchase = (
+      purchaseId: string,
+      overrides: Partial<StoredProxyMediaPurchase>,
+    ): StoredProxyMediaPurchase => ({
+      purchaseId,
+      kind: 'image',
+      model: 'google/gemini-nano-banana-3',
+      catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+      providerOnly: ['google-vertex', 'google-ai-studio'],
+      dataCollection: 'deny',
+      submitDeadlineAtMs: now + 300_000,
+      ceilingMicroUsd: 150_000,
+      estimatedMicroUsd: 50_000,
+      billing: 'settled',
+      billingReason: 'completed',
+      userDebitMicroUsd: 50_000,
+      provider: 'completed',
+      ...overrides,
+    });
+
+    const proxyClient = new ExternalMediaProxyClient({
+      baseUrl: 'https://private-api.briand.app',
+      sessionId: '0123456789abcdef0123456789abcdef',
+      getToken: () => 'tok-worker-auth-ack',
+      ackRetryBackoffMs: [5, 10],
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        if (u === 'https://private-api.briand.app/v1/external-media/images') {
+          imageSubmits += 1;
+          return new Response(
+            JSON.stringify({
+              outcome: 'completed',
+              purchaseId: body!.purchaseId,
+              model: body!.model,
+              b64Json: TINY_PNG_BASE64,
+              ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+              userDebitMicroUsd: 50_000,
+              settlement: 'pending_ack',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/ack-delivery')) {
+          ackAttempts += 1;
+          const purchaseId = decodeURIComponent(u.split('/purchases/')[1]!.replace('/ack-delivery', ''));
+          if (ackMode === 'settled') {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                purchase: makePurchase(purchaseId, {
+                  billing: 'settled',
+                  billingReason: 'completed',
+                  userDebitMicroUsd: 50_000,
+                }),
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (ackMode === 'released') {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                purchase: makePurchase(purchaseId, {
+                  billing: 'released',
+                  billingReason: 'stream_interrupted',
+                  userDebitMicroUsd: 0,
+                }),
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (ackMode === 'deferred') {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                settlement: 'deferred_to_cron',
+                purchase: makePurchase(purchaseId, {
+                  billing: 'reserved',
+                  userDebitMicroUsd: 50_000,
+                }),
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ code: 'TEMPORARY_UNAVAILABLE', error: 'Proxy down' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${u}`);
+      },
+    });
+
+    // Direct client verification: ackImageDelivery returns authoritative { purchase, settlement? }.
+    ackMode = 'settled';
+    const directSettled = await proxyClient.ackImageDelivery('mp_11111111111111111111111111111111');
+    assert.equal(directSettled.purchase.billing, 'settled');
+    assert.equal(directSettled.purchase.userDebitMicroUsd, 50_000);
+    assert.equal(directSettled.settlement, undefined);
+
+    ackMode = 'released';
+    const directReleased = await proxyClient.ackImageDelivery('mp_22222222222222222222222222222222');
+    assert.equal(directReleased.purchase.billing, 'released');
+    assert.equal(directReleased.purchase.userDebitMicroUsd, 0);
+
+    ackMode = 'deferred';
+    const directDeferred = await proxyClient.ackImageDelivery('mp_33333333333333333333333333333333');
+    assert.equal(directDeferred.purchase.billing, 'reserved');
+    assert.equal(directDeferred.settlement, 'deferred_to_cron');
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-ack-billing-outcomes',
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_image', { prompt: 'Full-message billing outcome verification image' });
+          return inferenceResult('Drafted image.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxyClient,
+          pointerStore: pointers,
+          nowMs: () => now,
+          // Fill the committed placeholder message right to (30 MiB - 10 bytes) so merging TINY_PNG (68 bytes)
+          // deterministically fails with `output_too_large` AFTER write-attachment & ackImageDelivery!
+          onAfterPlaceholderBeforePointerCommit: async purchaseId => {
+            const messages = (
+              await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message' })
+            ).records!;
+            const target = messages.find(
+              m =>
+                m.data.role === 'assistant' &&
+                (m.data.mediaOrder as MessageMediaOrder | undefined)?.purchaseId === purchaseId,
+            );
+            assert.ok(target, 'Placeholder message must exist');
+            const half = MAX_ATTACHMENTS_TOTAL_BYTES / 2;
+            await env.dwn.execute({
+              operation: 'commit',
+              module: BRIAND_PROTOCOL_URI,
+              path: 'message',
+              recordId: target.id,
+              expectedDataCid: target.dataCid,
+              operationId: `fill-30mib:${purchaseId}`,
+              data: {
+                ...target.data,
+                attachments: [
+                  {
+                    recordId: `fill-a-${purchaseId}`,
+                    filename: 'part-a.bin',
+                    mimeType: 'application/octet-stream',
+                    size: half,
+                  },
+                  {
+                    recordId: `fill-b-${purchaseId}`,
+                    filename: 'part-b.bin',
+                    mimeType: 'application/octet-stream',
+                    size: half - 10,
+                  },
+                ],
+              },
+            });
+          },
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      const runCase = async (mode: AckMode, idx: number) => {
+        ackMode = mode;
+        imageSubmits = 0;
+        ackAttempts = 0;
+        const job = env.workspace.submit(
+          env.owner,
+          'assistant.turn',
+          { text: `Run ack outcome ${mode}`, conversationKey: `conv-ack-outcome-${idx}` },
+          `req-ack-outcome-${idx}`,
+          { channel: 'site', actorId: env.owner },
+        );
+        const wait = await env.untilJob(job.id, 'waiting_review');
+        env.workspace.decideMediaApproval(env.owner, job.id, buildApproveBody(wait.progress!.pendingMedia!));
+        const done = await env.untilJob(job.id, 'succeeded', { failOnUnexpectedWaiting: true });
+        const assistant = (done.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+        const order = assistant.mediaOrder as MessageMediaOrder;
+        assert.equal(order.status, 'failed');
+        assert.equal(order.failureCode, 'output_too_large');
+        assert.equal(imageSubmits, 1, `${mode}: must submit image exactly once (zero resubmission)`);
+        assert.deepEqual(pointers.listActiveMedia(), [], `${mode}: pointer must be cleared`);
+        // Saved attachment MUST remain in DWN for every outcome!
+        const saved = await env.dwn.execute({
+          operation: 'find-attachment-by-upload-id',
+          uploadId: externalMediaUploadId(order.purchaseId),
+        });
+        assert.ok(saved.attachmentRef?.recordId, `${mode}: saved PNG must be retained in DWN`);
+        assert.equal(saved.attachmentRef.mimeType, 'image/png');
+        return { content: String(assistant.content), ackAttempts };
+      };
+
+      // 1. Settled ($0.05) -> reports exact "charged $0.05".
+      const settled = await runCase('settled', 1);
+      assert.equal(settled.ackAttempts, 1);
+      assert.match(settled.content, /charged \$0\.05/);
+
+      // 2. Released (cron released before late receipt) -> reports "you weren’t charged" (NEVER "charged $0.05"!).
+      const released = await runCase('released', 2);
+      assert.equal(released.ackAttempts, 1);
+      assert.match(released.content, /you weren’t charged/i);
+      assert.doesNotMatch(released.content, /charged \$0\.05/i);
+
+      // 3. Deferred to cron (billing: 'reserved', settlement: 'deferred_to_cron') -> neutral copy!
+      const deferred = await runCase('deferred', 3);
+      assert.equal(deferred.ackAttempts, 1);
+      assert.doesNotMatch(deferred.content, /charged \$0\.05/i);
+      assert.doesNotMatch(deferred.content, /weren’t charged/i);
+      assert.match(deferred.content, /attachment size limit/i);
+
+      // 4. All 3 ack attempts return 503 (unreachable) -> neutral copy, 3 ack retries, zero resubmission!
+      const unreachable = await runCase('unreachable', 4);
+      assert.equal(unreachable.ackAttempts, 3);
+      assert.doesNotMatch(unreachable.content, /charged \$0\.05/i);
+      assert.doesNotMatch(unreachable.content, /weren’t charged/i);
+      assert.match(unreachable.content, /attachment size limit/i);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
     }
   });
 });

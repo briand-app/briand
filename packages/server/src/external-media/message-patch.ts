@@ -1,8 +1,8 @@
 import {
+  MAX_ASSISTANT_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENTS,
   MAX_ATTACHMENTS_TOTAL_BYTES,
-  sanitizeAttachmentRefs,
+  sanitizeAssistantAttachmentRefs,
   type AttachmentRef,
 } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
@@ -73,7 +73,7 @@ export function formatMediaStatusCopy(params: {
       if (params.billing === 'settled' && billedAmount) {
         return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message (charged ${billedAmount}).`;
       }
-      if (params.billing === 'released' || params.userDebitMicroUsd === 0) {
+      if (params.billing === 'released' || (params.billing !== 'reserved' && params.userDebitMicroUsd === 0)) {
         return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message — you weren’t charged.`;
       }
       return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message.`;
@@ -136,11 +136,11 @@ function mergeAttachmentWithCap(
   if (!Number.isSafeInteger(incoming.size) || incoming.size < 0 || incoming.size > MAX_ATTACHMENT_BYTES) {
     return { ok: false };
   }
-  const current = sanitizeAttachmentRefs(existingRaw);
+  const current = sanitizeAssistantAttachmentRefs(existingRaw);
   const existingIdx = current.findIndex(item => item.recordId === incoming.recordId);
   const next =
     existingIdx >= 0 ? current.map((item, i) => (i === existingIdx ? incoming : item)) : [...current, incoming];
-  if (next.length > MAX_ATTACHMENTS) return { ok: false };
+  if (next.length > MAX_ASSISTANT_ATTACHMENTS) return { ok: false };
   const totalBytes = next.reduce((sum, item) => sum + item.size, 0);
   if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) return { ok: false };
   return { ok: true, attachments: next };

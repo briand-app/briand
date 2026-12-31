@@ -4,11 +4,18 @@ import { BrowserDataClient } from '@briand/web/enbox-client';
 import { BrowserAttachmentStore, inspectAttachmentMimeType } from '@briand/web/attachment-store';
 import { BriandPrivateProtocol, BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import {
+  MAX_ASSISTANT_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
   MAX_ATTACHMENTS_TOTAL_BYTES,
+  sanitizeAssistantAttachmentRefs,
   sanitizeAttachmentRefs,
   validateAttachmentBatch,
 } from '@briand/shared/attachments';
+import {
+  MAX_ASSISTANT_ATTACHMENTS as SERVER_MAX_ASSISTANT_ATTACHMENTS,
+  sanitizeAssistantAttachmentRefs as serverSanitizeAssistantAttachmentRefs,
+} from './chat/attachments.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -183,6 +190,55 @@ test('durable refs are bounded projections and blocked analyses never become rea
       ]),
     /30 MiB/,
   );
+});
+
+test('shared sanitizeAssistantAttachmentRefs preserves up to 16 assistant attachments and 30 MiB aggregate cap while keeping user uploads at 4', () => {
+  assert.equal(MAX_ATTACHMENTS, 4);
+  assert.equal(MAX_ASSISTANT_ATTACHMENTS, 16);
+  assert.equal(SERVER_MAX_ASSISTANT_ATTACHMENTS, MAX_ASSISTANT_ATTACHMENTS);
+  assert.equal(serverSanitizeAssistantAttachmentRefs, sanitizeAssistantAttachmentRefs);
+
+  const makeRefs = (count: number, size = 128) =>
+    Array.from({ length: count }, (_, i) => ({
+      recordId: `rec_${i + 1}`,
+      filename: `file-${i + 1}.json`,
+      mimeType: 'application/json',
+      size,
+    }));
+
+  // User sanitizer caps at 4; assistant sanitizer preserves 5 through 16 and caps at 16.
+  assert.equal(sanitizeAttachmentRefs(makeRefs(5)).length, 4);
+  assert.equal(sanitizeAssistantAttachmentRefs(makeRefs(3)).length, 3);
+  assert.equal(sanitizeAssistantAttachmentRefs(makeRefs(4)).length, 4);
+  assert.equal(sanitizeAssistantAttachmentRefs(makeRefs(5)).length, 5);
+  assert.equal(sanitizeAssistantAttachmentRefs(makeRefs(16)).length, 16);
+  assert.equal(sanitizeAssistantAttachmentRefs(makeRefs(20)).length, 16);
+
+  // Deduplicates and skips malformed entries before hitting 16.
+  const mixed = [
+    ...makeRefs(4),
+    { recordId: 'rec_1', filename: 'dup.json', mimeType: 'application/json', size: 64 },
+    { recordId: 'bad id!', filename: 'invalid.json', mimeType: 'application/json', size: 64 },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      recordId: `rec_${i + 5}`,
+      filename: `file-${i + 5}.json`,
+      mimeType: 'application/json',
+      size: 128,
+    })),
+  ];
+  const cleaned = sanitizeAssistantAttachmentRefs(mixed);
+  assert.equal(cleaned.length, 16);
+  assert.equal(cleaned[4]!.recordId, 'rec_5');
+  assert.equal(cleaned[15]!.recordId, 'rec_16');
+
+  // Aggregate 30 MiB cap still applies across assistant attachments.
+  const heavy = Array.from({ length: 6 }, (_, i) => ({
+    recordId: `heavy_${i + 1}`,
+    filename: `chunk-${i + 1}.bin`,
+    mimeType: 'application/octet-stream',
+    size: 8 * 1024 * 1024, // 3 * 8 MiB = 24 MiB <= 30 MiB; 4th would be 32 MiB > 30 MiB
+  }));
+  assert.equal(sanitizeAssistantAttachmentRefs(heavy).length, 3);
 });
 
 test('signature inspection never renders HTML or SVG as a claimed raster image', async () => {

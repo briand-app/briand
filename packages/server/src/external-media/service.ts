@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
+  MAX_ASSISTANT_ATTACHMENTS,
+  MAX_ATTACHMENTS_TOTAL_BYTES,
   MAX_BACKGROUND_ATTACHMENT_BYTES,
   MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES,
+  sanitizeAssistantAttachmentRefs,
   sniffImageMimeType,
   sniffVideoMimeType,
   type AttachmentRef,
@@ -44,7 +47,12 @@ import {
   patchMediaResultOntoMessage,
   type MediaMessagePatchUpdate,
 } from './message-patch.js';
-import { ExternalMediaProxyError, type ExternalMediaProxy, type StoredProxyMediaPurchase } from './proxy-client.js';
+import {
+  ExternalMediaProxyError,
+  type AckImageDeliveryResult,
+  type ExternalMediaProxy,
+  type StoredProxyMediaPurchase,
+} from './proxy-client.js';
 
 const DEFAULT_POLL_BACKOFF_MS: readonly number[] = [10_000, 15_000, 20_000, 30_000];
 const DEFAULT_CONTENT_NOT_READY_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
@@ -431,6 +439,32 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
   return undefined;
 }
 
+function resolveAuthoritativeImageBilling(params: {
+  acked?: AckImageDeliveryResult;
+  fallbackBilling?: 'reserved' | 'settled' | 'released';
+  fallbackDebitMicroUsd?: number;
+}): { billing: 'reserved' | 'settled' | 'released'; userDebitMicroUsd?: number } {
+  const { acked, fallbackBilling, fallbackDebitMicroUsd } = params;
+  if (acked) {
+    if (acked.settlement === 'deferred_to_cron' || acked.purchase.billing === 'reserved') {
+      return { billing: 'reserved', userDebitMicroUsd: undefined };
+    }
+    if (acked.purchase.billing === 'settled') {
+      return { billing: 'settled', userDebitMicroUsd: acked.purchase.userDebitMicroUsd };
+    }
+    if (acked.purchase.billing === 'released') {
+      return { billing: 'released', userDebitMicroUsd: 0 };
+    }
+  }
+  if (fallbackBilling === 'settled') {
+    return { billing: 'settled', userDebitMicroUsd: fallbackDebitMicroUsd };
+  }
+  if (fallbackBilling === 'released') {
+    return { billing: 'released', userDebitMicroUsd: 0 };
+  }
+  return { billing: 'reserved', userDebitMicroUsd: undefined };
+}
+
 /**
  * Coordinates user-approved external media generation across:
  * - Unified pre-spend sequence (safety -> placeholder -> ActiveMediaPointer -> dispatch)
@@ -449,7 +483,13 @@ export class ExternalMediaService {
   private readonly pendingHandoff = new Map<string, PendingMediaHandoffEntry>();
   private readonly pendingImageBytes = new Map<
     string,
-    { bytes: Uint8Array; mimeType: string; filename: string; userDebitMicroUsd?: number }
+    {
+      bytes: Uint8Array;
+      mimeType: string;
+      filename: string;
+      billing: 'reserved' | 'settled';
+      userDebitMicroUsd?: number;
+    }
   >();
   private readonly inFlightTurnOwned = new Set<string>();
   private readonly abandonedPurchases = new Set<string>();
@@ -488,11 +528,14 @@ export class ExternalMediaService {
     return proxy;
   }
 
-  private async bestEffortAckImageDelivery(purchaseId: string, signal?: AbortSignal): Promise<void> {
+  private async bestEffortAckImageDelivery(
+    purchaseId: string,
+    signal?: AbortSignal,
+  ): Promise<AckImageDeliveryResult | undefined> {
     const proxy = this.options.getProxyClient?.();
-    if (!proxy) return;
+    if (!proxy) return undefined;
     try {
-      await proxy.ackImageDelivery(purchaseId, signal ? { signal } : undefined);
+      return await proxy.ackImageDelivery(purchaseId, signal ? { signal } : undefined);
     } catch (err) {
       console.warn(
         JSON.stringify({
@@ -501,6 +544,7 @@ export class ExternalMediaService {
           ...(err instanceof ExternalMediaProxyError ? { status: err.status, code: err.code } : {}),
         }),
       );
+      return undefined;
     }
   }
 
@@ -794,6 +838,29 @@ export class ExternalMediaService {
       return;
     }
 
+    // Step 2b: Verify the target assistant message still has attachment capacity BEFORE creating placeholder or spending.
+    if (!state.assistantMessage) {
+      const existingAttachments = sanitizeAssistantAttachmentRefs(state.generatedAttachments);
+      const existingTotalBytes = existingAttachments.reduce((sum, item) => sum + item.size, 0);
+      if (
+        existingAttachments.length >= MAX_ASSISTANT_ATTACHMENTS ||
+        existingTotalBytes >= MAX_ATTACHMENTS_TOTAL_BYTES
+      ) {
+        const mediaNoun = kind === 'image' ? 'image' : 'video';
+        const limitContent =
+          existingAttachments.length >= MAX_ASSISTANT_ATTACHMENTS
+            ? `This reply already has the maximum of ${MAX_ASSISTANT_ATTACHMENTS} attached files, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`
+            : `This reply already reached Briand’s 30 MiB attachment size limit, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`;
+        noteStep('media-placeholder', 'Attachment limit reached', 'failed', 'answer_generated');
+        state.answer = makeMediaAnswer(limitContent, model);
+        state.partialText = limitContent;
+        state.answerReady = true;
+        state.answerCreatedAt = nextAnswerCreatedAt(state);
+        persist('answer_generated');
+        return;
+      }
+    }
+
     // Step 3: Register in RAM handoff & turn ownership BEFORE writing placeholder (prevents reconciler races!).
     const handoff: PendingMediaHandoffEntry = {
       ownerDid: owner,
@@ -1052,7 +1119,7 @@ export class ExternalMediaService {
     // Resume optimization: if bytes are already buffered in RAM from a prior permission pause, write directly without calling proxy again.
     let buffered = this.pendingImageBytes.get(purchaseId);
     let userDebitMicroUsd: number | undefined = buffered?.userDebitMicroUsd;
-    let billing: 'reserved' | 'settled' | 'released' | undefined = buffered ? 'settled' : undefined;
+    let billing: 'reserved' | 'settled' | 'released' | undefined = buffered?.billing;
 
     if (!buffered) {
       if (this.abandonedPurchases.has(purchaseId)) {
@@ -1203,15 +1270,15 @@ export class ExternalMediaService {
         return;
       }
 
-      userDebitMicroUsd = response.userDebitMicroUsd;
       const alreadySettled = response.settlement === 'settled';
-      billing = 'settled';
+      billing = alreadySettled ? 'settled' : 'reserved';
+      userDebitMicroUsd = alreadySettled ? response.userDebitMicroUsd : undefined;
       const bytes = Buffer.from(response.b64Json, 'base64');
       const detectedMime = bytes.byteLength > 0 ? sniffImageMimeType(bytes) : undefined;
       if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES || !detectedMime) {
         const failureCode: MediaOrderFailureCode =
           bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES ? 'output_too_large' : 'provider_failed';
-        const failureDebit = alreadySettled ? userDebitMicroUsd : 0;
+        const failureDebit = alreadySettled ? response.userDebitMicroUsd : 0;
         const failureBilling: 'settled' | 'released' = alreadySettled ? 'settled' : 'released';
         const patched = await patchMediaResultOntoMessage({
           workspace: this.workspace,
@@ -1258,7 +1325,8 @@ export class ExternalMediaService {
         bytes: new Uint8Array(bytes),
         mimeType: detectedMime,
         filename: normalizeFilenameWithMime(filename, 'image', detectedMime),
-        userDebitMicroUsd,
+        billing,
+        ...(alreadySettled ? { userDebitMicroUsd: response.userDebitMicroUsd } : {}),
       };
       this.pendingImageBytes.set(purchaseId, buffered);
     }
@@ -1342,7 +1410,12 @@ export class ExternalMediaService {
   ): Promise<void> {
     // ONLY AFTER the complete usable image is parsed, validated, and saved to DWN, send the idempotent delivery receipt.
     // Transient post-save ack errors are logged safely without discarding the already-saved image.
-    await this.bestEffortAckImageDelivery(handoff.purchaseId, context.signal);
+    const acked = await this.bestEffortAckImageDelivery(handoff.purchaseId, context.signal);
+    const resolvedBilling = resolveAuthoritativeImageBilling({
+      acked,
+      fallbackBilling: billing,
+      fallbackDebitMicroUsd: userDebitMicroUsd,
+    });
     const patched = await patchMediaResultOntoMessage({
       workspace: this.workspace,
       owner,
@@ -1356,8 +1429,8 @@ export class ExternalMediaService {
       update: {
         status: 'delivered',
         attachment: ref,
-        userDebitMicroUsd,
-        billing,
+        userDebitMicroUsd: resolvedBilling.userDebitMicroUsd,
+        billing: resolvedBilling.billing,
       },
       nowMs: this.nowMs,
       context,
@@ -1442,6 +1515,8 @@ export class ExternalMediaService {
       const existingAttachment = await this.findSavedAttachmentInDwn(owner, purchaseId, context);
       if (existingAttachment) {
         this.pendingHandoff.delete(purchaseId);
+        const acked = kind === 'image' ? await this.bestEffortAckImageDelivery(purchaseId, context.signal) : undefined;
+        const resolvedBilling = kind === 'image' ? resolveAuthoritativeImageBilling({ acked }) : undefined;
         const patched = await patchMediaResultOntoMessage({
           workspace: this.workspace,
           owner,
@@ -1452,13 +1527,16 @@ export class ExternalMediaService {
           model,
           filename: existingAttachment.filename,
           submitDeadlineAtMs,
-          update: { status: 'delivered', attachment: existingAttachment },
+          update: {
+            status: 'delivered',
+            attachment: existingAttachment,
+            ...(resolvedBilling
+              ? { userDebitMicroUsd: resolvedBilling.userDebitMicroUsd, billing: resolvedBilling.billing }
+              : {}),
+          },
           nowMs: this.nowMs,
           context,
         });
-        if (kind === 'image') {
-          await this.bestEffortAckImageDelivery(purchaseId, context.signal);
-        }
         await this.removeActivePointer(owner, purchaseId, conversationId);
         return {
           result: {
@@ -2432,6 +2510,8 @@ export class ExternalMediaService {
       // Step B: Check saved bytes via typed binary `find-attachment-by-upload-id` (throws on DWN failure — never infers absence!).
       const savedAttachment = await this.findSavedAttachmentInDwn(ownerDid, pointer.purchaseId);
       if (savedAttachment) {
+        const acked = pointer.kind === 'image' ? await this.bestEffortAckImageDelivery(pointer.purchaseId) : undefined;
+        const resolvedBilling = pointer.kind === 'image' ? resolveAuthoritativeImageBilling({ acked }) : undefined;
         await patchMediaResultOntoMessage({
           workspace: this.workspace,
           owner: ownerDid,
@@ -2442,12 +2522,15 @@ export class ExternalMediaService {
           model: pointer.model,
           filename: savedAttachment.filename,
           submitDeadlineAtMs: pointer.submitDeadlineAtMs,
-          update: { status: 'delivered', attachment: savedAttachment },
+          update: {
+            status: 'delivered',
+            attachment: savedAttachment,
+            ...(resolvedBilling
+              ? { userDebitMicroUsd: resolvedBilling.userDebitMicroUsd, billing: resolvedBilling.billing }
+              : {}),
+          },
           nowMs: this.nowMs,
         });
-        if (pointer.kind === 'image') {
-          await this.bestEffortAckImageDelivery(pointer.purchaseId);
-        }
         await this.removeActivePointer(ownerDid, pointer.purchaseId, pointer.conversationId);
         report.recoveredFromDwn += 1;
         return;
@@ -2526,6 +2609,9 @@ export class ExternalMediaService {
 
       const savedAttachment = await this.findSavedAttachmentInDwn(ownerDid, candidate.purchaseId);
       if (savedAttachment) {
+        const acked =
+          candidate.kind === 'image' ? await this.bestEffortAckImageDelivery(candidate.purchaseId) : undefined;
+        const resolvedBilling = candidate.kind === 'image' ? resolveAuthoritativeImageBilling({ acked }) : undefined;
         await patchMediaResultOntoMessage({
           workspace: this.workspace,
           owner: ownerDid,
@@ -2536,12 +2622,15 @@ export class ExternalMediaService {
           model: candidate.model,
           filename: savedAttachment.filename,
           submitDeadlineAtMs: candidate.submitDeadlineAtMs,
-          update: { status: 'delivered', attachment: savedAttachment },
+          update: {
+            status: 'delivered',
+            attachment: savedAttachment,
+            ...(resolvedBilling
+              ? { userDebitMicroUsd: resolvedBilling.userDebitMicroUsd, billing: resolvedBilling.billing }
+              : {}),
+          },
           nowMs: this.nowMs,
         });
-        if (candidate.kind === 'image') {
-          await this.bestEffortAckImageDelivery(candidate.purchaseId);
-        }
         report.recoveredFromDwn += 1;
         return;
       }
