@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
-import { clearInferenceSessionToken } from './api';
+import { ApiError, clearInferenceSessionToken } from './api';
 import {
   gatewayApi,
+  gatewayFetch,
   setConfidentialAutoConnectGuard,
   setConfidentialEnsureReady,
   WORKSPACE_STOPPED_MESSAGE,
@@ -10,8 +11,14 @@ import {
 } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
-import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
+import { isRecord, requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
+import {
+  MAX_MEDIA_RECONCILE_CANDIDATES,
+  type ActiveMediaPointer,
+  type PendingMediaProjection,
+  type VisibleMediaReconcileCandidate,
+} from '@briand/shared/external-media';
 import { isKeyLockerEnabled } from './confidential/config';
 import { ensureKeyLockerAutoEnrolled } from './confidential/key-locker-client';
 import { confidentialTransport } from './confidential/transport';
@@ -400,6 +407,156 @@ export async function decideTurnPlan(
     body: JSON.stringify(decision),
   });
 }
+
+export type MediaApprovalPayload =
+  | {
+      requestId: string;
+      revision: number;
+      action: 'cancel';
+    }
+  | {
+      requestId: string;
+      revision: number;
+      action: 'approve';
+      prompt: string;
+      model: string;
+      aspectRatio: string;
+      resolution?: string;
+      durationSeconds?: number;
+      generateAudio?: boolean;
+      filename?: string;
+      expectedCatalogVersion: string;
+      expectedCeilingMicroUsd: number;
+      expectedProviderOnly: string[];
+      expectedDataCollection: 'deny';
+    };
+
+export type MediaApprovalApiResult =
+  | { outcome: 'decided'; job: BackgroundJob; replayed: boolean }
+  | { outcome: 'stale_quote'; error: string; pendingMedia: PendingMediaProjection; job?: BackgroundJob };
+
+export interface ActiveMediaOrderView extends ActiveMediaPointer {
+  jobId?: string;
+  jobStatus?: BackgroundJob['status'];
+  stage?: string;
+  mode?: 'submit_and_deliver' | 'deliver_only';
+}
+
+export interface MediaOrdersResponse {
+  orders: ActiveMediaOrderView[];
+  activeCount: number;
+  externalMediaEnabled: boolean;
+}
+
+export interface StopWaitingMediaResult {
+  purchaseId: string;
+  outcome: 'closed_unsubmitted' | 'already_reserved' | 'already_delivered' | 'already_abandoned';
+  billedMayApply: boolean;
+  message: string;
+}
+
+/**
+ * Parses the worker HTTP response from `POST /api/background/jobs/:id/media-approval`,
+ * returning a typed `stale_quote` refresh on `409 STALE_MEDIA_QUOTE` or throwing `ApiError`
+ * on other non-2xx responses (such as `409 STALE_MEDIA_APPROVAL` or `422 MEDIA_PROMPT_CREDENTIAL_BLOCKED`).
+ */
+export async function parseMediaApprovalResponse(response: Response): Promise<MediaApprovalApiResult> {
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (response.ok) {
+    return {
+      outcome: 'decided',
+      job: body.job as BackgroundJob,
+      replayed: body.replayed === true,
+    };
+  }
+  if (response.status === 409 && body.code === 'STALE_MEDIA_QUOTE' && isRecord(body.pendingMedia)) {
+    return {
+      outcome: 'stale_quote',
+      error:
+        typeof body.error === 'string' && body.error
+          ? body.error
+          : 'Pricing or provider terms updated. Review the refreshed quote before approving.',
+      pendingMedia: body.pendingMedia as unknown as PendingMediaProjection,
+      ...(isRecord(body.job) ? { job: body.job as unknown as BackgroundJob } : {}),
+    };
+  }
+  throw new ApiError(
+    (typeof body.error === 'string' && body.error) || `Request failed (${response.status}). Please try again.`,
+    response.status,
+    [],
+    typeof body.code === 'string' ? body.code : undefined,
+  );
+}
+
+export async function decideMediaApproval(
+  jobId: string,
+  request: MediaApprovalPayload,
+): Promise<MediaApprovalApiResult> {
+  const response = await gatewayFetch(
+    `/background/jobs/${encodeURIComponent(jobId)}/media-approval`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    },
+    {
+      timeoutMs: 120_000,
+      friendlyNetworkError: true,
+      requireConnectedPhase: false,
+    },
+  );
+  return parseMediaApprovalResponse(response);
+}
+
+export async function stopWaitingMediaOrder(
+  purchaseId: string,
+  hint?: { conversationId?: string; assistantMessageRecordId?: string },
+): Promise<StopWaitingMediaResult> {
+  return backgroundApi<StopWaitingMediaResult>(`/media-orders/${encodeURIComponent(purchaseId)}/stop-waiting`, {
+    method: 'POST',
+    body: JSON.stringify(hint ?? {}),
+  });
+}
+
+export function buildMediaOrdersPath(options?: { reconcile?: boolean; conversationId?: string }): string {
+  const params = new URLSearchParams();
+  if (options?.reconcile) params.set('reconcile', '1');
+  if (options?.conversationId) params.set('conversationId', options.conversationId);
+  const query = params.toString();
+  return `/media-orders${query ? `?${query}` : ''}`;
+}
+
+export function buildMediaReconcilePayload(options?: {
+  conversationId?: string;
+  candidates?: readonly VisibleMediaReconcileCandidate[];
+}): { conversationId?: string; candidates?: VisibleMediaReconcileCandidate[] } {
+  const conversationId = options?.conversationId?.trim();
+  const candidates = (options?.candidates ?? [])
+    .slice(0, MAX_MEDIA_RECONCILE_CANDIDATES)
+    .map(c => ({ assistantMessageRecordId: c.assistantMessageRecordId, purchaseId: c.purchaseId }));
+  return {
+    ...(conversationId ? { conversationId } : {}),
+    ...(conversationId && candidates.length > 0 ? { candidates } : {}),
+  };
+}
+
+export async function listMediaOrders(options?: {
+  reconcile?: boolean;
+  conversationId?: string;
+}): Promise<MediaOrdersResponse> {
+  return backgroundApi<MediaOrdersResponse>(buildMediaOrdersPath(options));
+}
+
+export async function reconcileMediaOrders(options?: {
+  conversationId?: string;
+  candidates?: readonly VisibleMediaReconcileCandidate[];
+}): Promise<MediaOrdersResponse> {
+  return backgroundApi<MediaOrdersResponse>('/media-orders/reconcile', {
+    method: 'POST',
+    body: JSON.stringify(buildMediaReconcilePayload(options)),
+  });
+}
+
 export function useBackgroundConnection(): BackgroundConnection {
   return useSyncExternalStore(browserBackground.subscribe, browserBackground.getSnapshot);
 }

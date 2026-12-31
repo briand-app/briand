@@ -11,7 +11,7 @@ import {
   Volume2,
   Info,
 } from 'lucide-react';
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { sanitizeAssistantAttachmentRefs, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
@@ -24,6 +24,8 @@ import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import '../voice/voice-mode.css';
 import { ChatThinking } from './ChatThinking';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
+import MediaGenerationCard from './MediaGenerationCard';
+import { extractMessageMediaOrder, shouldShowPendingMediaCard } from './media-helpers';
 import { MessageSources } from './MessageSources';
 import MessageAttachments from './MessageAttachments';
 
@@ -185,7 +187,8 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
   const jobs = data.backgroundWork.jobs;
   const isAssistant = m.role === 'assistant';
   const time = new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const hasAttachments = sanitizeAttachmentRefs(m.attachments).length > 0;
+  const hasAttachments =
+    (isAssistant ? sanitizeAssistantAttachmentRefs(m.attachments) : sanitizeAttachmentRefs(m.attachments)).length > 0;
   const isEditingThis = !isAssistant && chat.editingMessageId === m.id;
   const isLastUser = !isAssistant && m.id === chat.lastUserMessageId;
   const isLastAssistant = isAssistant && m.id === chat.lastAssistantMessageId;
@@ -197,6 +200,10 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
       (m.id === nav.focusedMessageId || (Boolean(m.logicalId) && m.logicalId === nav.focusedMessageId)),
   );
   const appJobIds = isAssistant ? messageAppJobs(m) : [];
+  const mediaOrder = isAssistant ? extractMessageMediaOrder(m) : undefined;
+  const showPendingMediaCard = shouldShowPendingMediaCard(m, ownerDid);
+  const hideBareMediaPlaceholder =
+    showPendingMediaCard && (m.content === 'Creating your video…' || m.content === 'Creating your image…');
   const collectionModules = isAssistant && ownerDid && !appJobIds.length ? resolveCollectionModules(m) : null;
 
   return (
@@ -263,6 +270,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             </div>
           </div>
         ) : (
+          !hideBareMediaPlaceholder &&
           (m.content || isAssistant || !hasAttachments) && (
             <div className="markdown">
               {m.content ? (
@@ -281,6 +289,20 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             </div>
           )
         )}
+        {showPendingMediaCard && mediaOrder && (
+          <MediaGenerationCard
+            key={mediaOrder.purchaseId}
+            order={mediaOrder}
+            activeOrder={chat.activeMediaOrders.find(item => item.purchaseId === mediaOrder.purchaseId)}
+            message={m}
+            jobs={jobs}
+            onChanged={() => {
+              data.backgroundWork.reload();
+              void chat.refreshConversation();
+            }}
+            onOpenActivity={jobId => nav.openActivity(jobId)}
+          />
+        )}
         {ownerDid && hasAttachments && (
           <MessageAttachments
             key={`${ownerDid}:${m.id}`}
@@ -288,6 +310,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             ownerDid={ownerDid}
             enabled={attachments.attachmentsAllowed}
             autoPreview={isAssistant}
+            isAssistant={isAssistant}
           />
         )}
         {isAssistant && <MessageSources sources={m.sources} />}
@@ -352,7 +375,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             onExternalDraftHandled={() => chat.setPendingAppIdea(cur => (cur?.messageId === m.id ? null : cur))}
           />
         )}
-        {isAssistant && m.content && !m.id.startsWith('stream-') && (
+        {isAssistant && m.content && !m.id.startsWith('stream-') && !showPendingMediaCard && (
           <AssistantMessageTools
             app={app}
             message={m}

@@ -1,4 +1,5 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
+import type { MessageMediaOrder } from '@briand/shared/external-media';
 import type { WebSource } from '@briand/shared/web-sources';
 import type { ActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
@@ -142,6 +143,7 @@ export interface Message {
   savedModules?: string[];
   savedReceipts?: SavedReceiptSummary[];
   appBuildJobIds?: string[];
+  mediaOrder?: MessageMediaOrder;
   pendingSync?: boolean;
   interrupted?: boolean;
 }

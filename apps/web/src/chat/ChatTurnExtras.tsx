@@ -13,6 +13,8 @@ import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { buildJobFailureContext } from '../trace-bundle';
 import { ChatThinking } from './ChatThinking';
+import MediaApprovalCard, { jobPendingMedia } from './MediaApprovalCard';
+import { shouldRenderConversationWorkJob } from './media-helpers';
 import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
@@ -180,6 +182,16 @@ function WaitingTurnItem({
     );
   } else if (jobPlanPreview(job)) {
     waitCard = <TurnPlanCard job={job} onChanged={data.backgroundWork.reload} />;
+  } else if (jobPendingMedia(job)) {
+    waitCard = (
+      <MediaApprovalCard
+        job={job}
+        onChanged={() => {
+          data.backgroundWork.reload();
+          void chat.refreshConversation();
+        }}
+      />
+    );
   } else if (jobReviews.length) {
     waitCard = <ReviewRequest inChat reviews={jobReviews} onDecided={onReviewsDecided} />;
   } else if (job.status === 'waiting_review' && session.backgroundConnection.phase === 'connecting') {
@@ -223,28 +235,30 @@ export function ChatTurnExtras({ app }: { app: WorkspaceAppState }) {
     <>
       {/* A turn back at work after its approval: what it is doing, and its reply as it is written. */}
       {!chat.busy &&
-        chat.conversationWork.map(job => (
-          <article key={job.id} className="message message-assistant" aria-label="Briand is working">
-            <div className="message-avatar">
-              <BriandMark thinking />
-            </div>
-            <div className="message-body">
-              <div className="message-author">Briand</div>
-              <div className="markdown">
-                {job.progress?.text ? (
-                  <MarkdownContent>{job.progress.text}</MarkdownContent>
-                ) : (
-                  <ChatThinking
-                    label={turnStep(job)}
-                    steps={job.progress?.steps ?? []}
-                    showElapsed={false}
-                    steerings={job.progress?.steerings ?? []}
-                  />
-                )}
+        chat.conversationWork
+          .filter(job => shouldRenderConversationWorkJob(job, chat.shownMessages))
+          .map(job => (
+            <article key={job.id} className="message message-assistant" aria-label="Briand is working">
+              <div className="message-avatar">
+                <BriandMark thinking />
               </div>
-            </div>
-          </article>
-        ))}
+              <div className="message-body">
+                <div className="message-author">Briand</div>
+                <div className="markdown">
+                  {job.progress?.text ? (
+                    <MarkdownContent>{job.progress.text}</MarkdownContent>
+                  ) : (
+                    <ChatThinking
+                      label={turnStep(job)}
+                      steps={job.progress?.steps ?? []}
+                      showElapsed={false}
+                      steerings={job.progress?.steerings ?? []}
+                    />
+                  )}
+                </div>
+              </div>
+            </article>
+          ))}
 
       {chat.conversationFailed && !chat.editingMessageId && (
         <FailedTurnBanner app={app} job={chat.conversationFailed} />

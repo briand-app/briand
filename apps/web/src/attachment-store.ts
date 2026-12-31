@@ -6,6 +6,7 @@ import {
   attachmentMimeType,
   isTextAttachment,
   MAX_ATTACHMENT_BYTES,
+  sniffVideoMimeType,
   validAttachmentId,
   type AttachmentRef,
 } from '@briand/shared/attachments';
@@ -49,25 +50,14 @@ export async function inspectAttachmentMimeType(blob: Blob, filename = ''): Prom
   if (ascii.startsWith('GIF87a') || ascii.startsWith('GIF89a')) return 'image/gif';
   if (ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP') return 'image/webp';
   if (ascii.startsWith('%PDF-')) return 'application/pdf';
+  const sniffedVideo = sniffVideoMimeType(bytes);
+  if (sniffedVideo) return sniffedVideo;
   if (ascii.slice(4, 8) === 'ftyp' && bytes.length >= 16) {
     const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, false);
-    const videoBrands = new Set([
-      'isom',
-      'iso2',
-      'iso4',
-      'iso5',
-      'iso6',
-      'avc1',
-      'mp41',
-      'mp42',
-      'M4V ',
-      'M4VH',
-      'MSNV',
-      'dash',
-    ]);
+    const legacyVideoBrands = new Set(['M4VH', 'MSNV']);
     if (size >= 16 && size <= bytes.length) {
       for (let offset = 8; offset < size; offset += 4) {
-        if (offset !== 12 && videoBrands.has(ascii.slice(offset, offset + 4))) return 'video/mp4';
+        if (offset !== 12 && legacyVideoBrands.has(ascii.slice(offset, offset + 4))) return 'video/mp4';
       }
     }
   }

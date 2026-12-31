@@ -1,6 +1,6 @@
 import { Fragment } from 'react';
 import { chatDayLabel, dayNumber } from './chat-dates';
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { sanitizeAssistantAttachmentRefs, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { BriandMark } from '../shared/BriandMark';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatComposer } from './ChatComposer';
@@ -27,7 +27,13 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
     !chat.busy &&
     !app.attachments.draftAttachments.length &&
     app.voice.voice.phase === 'idle';
-  const hasMessageAttachments = chat.messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0);
+  const hasMessageAttachments = chat.messages.some(
+    message =>
+      (message.role === 'assistant'
+        ? sanitizeAssistantAttachmentRefs(message.attachments)
+        : sanitizeAttachmentRefs(message.attachments)
+      ).length > 0,
+  );
 
   return (
     <div className="workspace" hidden={nav.workspaceView !== 'chat'}>
