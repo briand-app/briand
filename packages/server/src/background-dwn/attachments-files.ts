@@ -160,7 +160,17 @@ export async function findAttachmentByUploadId(
       for (const record of page.records) {
         if (record.deleted || record.rawMessage?.descriptor?.method !== 'Write') continue;
         if (record.tags?.uploadId !== op.uploadId) continue;
-        const decoded = await record.value();
+        // Fetch each matched record via explicit `RecordsRead` (binding a `RecordsRead` grant and
+        // raising real `DwnResponseError` on 401/403 even when payload exceeds the inline query threshold).
+        const fullRecord = await readAttachmentRecord(enbox, record.id, usePrivate);
+        if (!fullRecord || fullRecord.deleted || fullRecord.rawMessage?.descriptor?.method !== 'Write') {
+          throw new BackgroundDwnError(
+            'Attachment record could not be read after query. Retry reconciliation before concluding absence.',
+            'DWN_UNAVAILABLE',
+            503,
+          );
+        }
+        const decoded = await fullRecord.value();
         if (!decoded?.blob) {
           throw new BackgroundDwnError('Incomplete attachment payload returned by DWN.', 'DWN_UNAVAILABLE', 503);
         }
@@ -169,10 +179,11 @@ export async function findAttachmentByUploadId(
           throw new BackgroundDwnError('Incomplete attachment bytes returned by DWN.', 'DWN_UNAVAILABLE', 503);
         }
         const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+        const resolvedDataCid = fullRecord.dataCid ?? record.dataCid;
         candidates.push({
-          recordId: record.id,
-          ...(record.dataCid ? { dataCid: record.dataCid } : {}),
-          dateCreated: record.dateCreated ?? '',
+          recordId: fullRecord.id,
+          ...(resolvedDataCid ? { dataCid: resolvedDataCid } : {}),
+          dateCreated: fullRecord.dateCreated ?? record.dateCreated ?? '',
           filename: attachmentFilename(decoded.filename || 'attachment'),
           mimeType: attachmentMimeType(decoded.mimeType || 'application/octet-stream'),
           size: rawBytes.byteLength,
@@ -404,7 +415,10 @@ export async function handleWriteOrPromoteFile(
     if (!record) throw new BackgroundDwnError('Attachment not found.', 'ATTACHMENT_NOT_FOUND', 404);
     const att = await record.value();
     name = attachmentFilename(op.name || att.filename || 'file');
-    mediaType = att.mimeType || 'application/octet-stream';
+    mediaType =
+      typeof att.mimeType === 'string' && att.mimeType.trim()
+        ? att.mimeType.split(';')[0].trim()
+        : 'application/octet-stream';
     bytes = Buffer.from(await att.blob.arrayBuffer());
   } else {
     if (typeof op.data !== 'string' || !op.data.length) {
@@ -422,7 +436,14 @@ export async function handleWriteOrPromoteFile(
     op.operation === 'promote-attachment-to-file' &&
     isSafeInlineVideoMime(normalizedMediaType) &&
     sniffVideoMimeType(bytes) === normalizedMediaType;
-  const maxFileBytes = isValidatedPromotedVideo ? MAX_PROMOTED_VIDEO_FILE_BYTES : MAX_BACKGROUND_FILE_BYTES;
+  const hardMaxFileBytes = isValidatedPromotedVideo ? MAX_PROMOTED_VIDEO_FILE_BYTES : MAX_BACKGROUND_FILE_BYTES;
+  const maxFileBytes =
+    op.operation === 'promote-attachment-to-file' &&
+    typeof op.maxBytes === 'number' &&
+    Number.isFinite(op.maxBytes) &&
+    op.maxBytes > 0
+      ? Math.min(Math.floor(op.maxBytes), hardMaxFileBytes)
+      : hardMaxFileBytes;
   if (!bytes.byteLength || bytes.byteLength > maxFileBytes) {
     throw new BackgroundDwnError('File exceeds the background binary size limit.', 'INVALID_FILE_DATA', 422);
   }

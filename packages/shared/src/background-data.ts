@@ -35,6 +35,7 @@ export type BackgroundDataOperation = (
       attachmentRecordId: string;
       name?: string;
       description?: string;
+      maxBytes?: number;
     }
   | { operation: 'read-file'; recordId: string; maxBytes?: number }
   | { operation: 'notebook-read'; pageContextId: string }

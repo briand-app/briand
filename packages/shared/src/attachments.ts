@@ -114,9 +114,13 @@ function readEbmlVint(
   }
   if (length > 8 || offset + length > bytes.byteLength) return undefined;
   let value = maskLeadingBit ? first & (mask - 1) : first;
+  let allOnes = maskLeadingBit && (first & (mask - 1)) === mask - 1;
   for (let i = 1; i < length; i += 1) {
-    value = value * 256 + bytes[offset + i];
+    const byte = bytes[offset + i];
+    if (allOnes && byte !== 0xff) allOnes = false;
+    value = value * 256 + byte;
   }
+  if (maskLeadingBit && allOnes) return undefined;
   return Number.isSafeInteger(value) ? { value, length } : undefined;
 }
 
@@ -139,8 +143,9 @@ function isWebmVideo(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 12) return false;
   if (bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) return false;
   const headerSize = readEbmlVint(bytes, 4, true);
-  if (!headerSize || headerSize.value <= 0) return false;
-  const headerEnd = Math.min(bytes.byteLength, 4 + headerSize.length + headerSize.value, 4096);
+  if (!headerSize || headerSize.value <= 0 || headerSize.value > 4096) return false;
+  const headerEnd = 4 + headerSize.length + headerSize.value;
+  if (headerEnd > bytes.byteLength) return false;
   let pos = 4 + headerSize.length;
   while (pos < headerEnd) {
     const id = readEbmlVint(bytes, pos, false);

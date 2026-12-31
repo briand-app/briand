@@ -30,7 +30,7 @@ import { readNotebookPage } from './background-dwn/notebook.js';
 import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundSyncService } from './background-sync.js';
-import { verifyAndPromoteFileRef } from './capture/files.js';
+import { promoteKeepOriginalFiles, verifyAndPromoteFileRef } from './capture/files.js';
 import { validateCaptureInput } from './capture/validation.js';
 import { authorizeWorkspaceJob, disableWorkspace } from './workspace/sessions.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
@@ -1453,7 +1453,18 @@ test('scoped 25 MiB video write + promote + read works while non-video, write-fi
     assert.ok(readVideo.file?.data);
     assert.equal(createHash('sha256').update(Buffer.from(readVideo.file!.data!, 'base64')).digest('hex'), mp4Sha);
 
-    // 2. Capture & review still strictly enforce 16 MiB (MAX_BACKGROUND_FILE_BYTES).
+    // 2. Capture & review still strictly enforce 16 MiB (MAX_BACKGROUND_FILE_BYTES) with ZERO orphaned files/v1 writes.
+    const countFilesRecords = async () =>
+      (
+        await store.execute({
+          operation: 'query',
+          module: FILES_PROTOCOL_URI,
+          path: 'file',
+          limit: 50,
+        })
+      ).records?.length ?? 0;
+    const filesCountBeforeCapture = await countFilesRecords();
+
     const readWithCaptureCap = await store.execute({
       operation: 'read-file',
       recordId: promotedMp4.fileRef!.recordId,
@@ -1470,6 +1481,74 @@ test('scoped 25 MiB video write + promote + read works while non-video, write-fi
         }),
       (err: unknown) => err instanceof Error && /16 MiB/i.test(err.message),
     );
+    await assert.rejects(
+      () =>
+        verifyAndPromoteFileRef(async (_owner, op) => store.execute(op), f.owner.did.uri, {
+          kind: 'attachment',
+          recordId: writtenMp4.recordId!,
+          promote: true,
+          operationId: 'capture-promote-link-18m-mp4',
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'FILE_TOO_LARGE' && /16 MiB/i.test(err.message),
+    );
+    assert.equal(
+      await countFilesRecords(),
+      filesCountBeforeCapture,
+      'capture verifyAndPromoteFileRef must not create an orphaned files/v1 record for >16 MiB video',
+    );
+
+    const keepOrigExec = {
+      owner: f.owner.did.uri,
+      host: { options: { data: async (_owner: string, op: any) => store.execute(op) } },
+      context: { checkpoint: () => {} },
+      checkpoint: {},
+      addPermissionWait: () => {},
+    } as any;
+    await assert.rejects(
+      () =>
+        promoteKeepOriginalFiles(
+          keepOrigExec,
+          {
+            id: 'cand-keep-18m',
+            module: 'https://enbox.id/modules/receipts/v1',
+            path: 'receipt',
+            data: {},
+            keepOriginalFiles: true,
+            sourceAttachments: [{ recordId: writtenMp4.recordId!, filename: 'kyoto-alley.mp4', mimeType: 'video/mp4' }],
+          } as any,
+          { status: 'approved' } as any,
+          { modules: [BRIAND_PROTOCOL_URI, FILES_PROTOCOL_URI] },
+          undefined,
+          [],
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'FILE_TOO_LARGE' && /16 MiB/i.test(err.message),
+    );
+    assert.equal(
+      await countFilesRecords(),
+      filesCountBeforeCapture,
+      'capture promoteKeepOriginalFiles must not promote >16 MiB video into files/v1',
+    );
+
+    // 2b. Attachments carrying MIME parameters (e.g. `video/mp4; codecs=avc1`) still promote cleanly.
+    const codecMp4Bytes = makeMp4Buffer(2048, 0x62);
+    const paramRecord = await f.ownerEnbox.using(BriandProtocol).records.create('attachment', {
+      data: {
+        filename: 'codecs.mp4',
+        mimeType: 'video/mp4; codecs=avc1.42E01E',
+        blob: new Blob([new Uint8Array(codecMp4Bytes)], { type: 'video/mp4' }),
+      },
+      tags: { uploadId: 'bg-paramtest0123456789abcdef0123' },
+    });
+    const promotedWithParams = await store.execute({
+      operation: 'promote-attachment-to-file',
+      operationId: 'promote-video-with-mime-params',
+      attachmentRecordId: paramRecord.id,
+    });
+    assert.equal(promotedWithParams.committed, true);
+    assert.equal(promotedWithParams.fileRef?.mediaType, 'video/mp4');
+    assert.equal(promotedWithParams.fileRef?.byteLength, codecMp4Bytes.byteLength);
     assert.throws(
       () =>
         validateCaptureInput({
@@ -1634,11 +1713,12 @@ test('find-attachment-by-upload-id handles 0, 1 (with empty fresh outbox), ident
     assert.equal(zeroResult.attachmentRef, undefined);
     assert.equal(zeroResult.recordId, undefined);
 
-    // 2. 1 record written by Store A, then recovered by fresh Store B with EMPTY local outbox SQLite.
+    // 2. 1 record > 30 KiB (above DWN inline query threshold, forcing RecordsRead!) written by Store A,
+    //    then recovered by fresh Store B with EMPTY local outbox SQLite.
     const purchaseId = 'mp_11112222333344445555666677778888';
     const opId = externalMediaOperationId(purchaseId);
     const uploadId = await externalMediaUploadId(purchaseId);
-    const videoBytes = makeMp4Buffer(4096, 0x67);
+    const videoBytes = makeMp4Buffer(200 * 1024, 0x67);
     const written = await storeA.execute({
       operation: 'write-attachment',
       operationId: opId,
@@ -1746,24 +1826,24 @@ test('find-attachment-by-upload-id handles 0, 1 (with empty fresh outbox), ident
       (err: unknown) => err instanceof BackgroundDwnError && err.code === 'DWN_UNAVAILABLE' && err.status === 503,
     );
 
+    const incompleteRecord = {
+      id: 'rec-incomplete-1',
+      deleted: false,
+      rawMessage: { descriptor: { method: 'Write' } },
+      tags: { uploadId },
+      value: async () => {
+        throw new Error('stream aborted mid-download');
+      },
+    };
     const incompleteReadEnbox = {
       connectedDid: f.owner.did.uri,
       using: () => ({
         records: {
           query: async () => ({
-            records: [
-              {
-                id: 'rec-incomplete-1',
-                deleted: false,
-                rawMessage: { descriptor: { method: 'Write' } },
-                tags: { uploadId },
-                value: async () => {
-                  throw new Error('stream aborted mid-download');
-                },
-              },
-            ],
+            records: [incompleteRecord],
             next: async () => undefined,
           }),
+          read: async () => incompleteRecord,
         },
       }),
     } as unknown as typeof f.ownerEnbox;
@@ -1775,22 +1855,42 @@ test('find-attachment-by-upload-id handles 0, 1 (with empty fresh outbox), ident
       (err: unknown) => err instanceof BackgroundDwnError && err.code === 'DWN_UNAVAILABLE' && err.status === 503,
     );
 
+    const vanishedAfterQueryEnbox = {
+      connectedDid: f.owner.did.uri,
+      using: () => ({
+        records: {
+          query: async () => ({
+            records: [incompleteRecord],
+            next: async () => undefined,
+          }),
+          read: async () => undefined,
+        },
+      }),
+    } as unknown as typeof f.ownerEnbox;
+    await assert.rejects(
+      () =>
+        findAttachmentByUploadId(vanishedAfterQueryEnbox, { operation: 'find-attachment-by-upload-id', uploadId }, [
+          BRIAND_PROTOCOL_URI,
+        ]),
+      (err: unknown) => err instanceof BackgroundDwnError && err.code === 'DWN_UNAVAILABLE' && err.status === 503,
+    );
+
+    const emptyRecord = {
+      id: 'rec-empty-1',
+      deleted: false,
+      rawMessage: { descriptor: { method: 'Write' } },
+      tags: { uploadId },
+      value: async () => ({ filename: 'empty.mp4', mimeType: 'video/mp4', blob: new Blob([]) }),
+    };
     const zeroByteReadEnbox = {
       connectedDid: f.owner.did.uri,
       using: () => ({
         records: {
           query: async () => ({
-            records: [
-              {
-                id: 'rec-empty-1',
-                deleted: false,
-                rawMessage: { descriptor: { method: 'Write' } },
-                tags: { uploadId },
-                value: async () => ({ filename: 'empty.mp4', mimeType: 'video/mp4', blob: new Blob([]) }),
-              },
-            ],
+            records: [emptyRecord],
             next: async () => undefined,
           }),
+          read: async () => emptyRecord,
         },
       }),
     } as unknown as typeof f.ownerEnbox;
@@ -1805,41 +1905,44 @@ test('find-attachment-by-upload-id handles 0, 1 (with empty fresh outbox), ident
     // 7. Identical-timestamp duplicates tie-break deterministically on lexicographic recordId.
     const sameTsUploadId = await externalMediaUploadId('mp_55555555444444443333333322222222');
     const sameTsPayload = makeMp4Buffer(128, 0x55);
+    const sameTsRecords = [
+      {
+        id: 'rec-zzz',
+        dataCid: 'cid-zzz',
+        dateCreated: '2026-12-31T10:00:00.000Z',
+        deleted: false,
+        rawMessage: { descriptor: { method: 'Write' } },
+        tags: { uploadId: sameTsUploadId },
+        value: async () => ({
+          filename: 'clip.mp4',
+          mimeType: 'video/mp4',
+          blob: new Blob([new Uint8Array(sameTsPayload)], { type: 'video/mp4' }),
+        }),
+      },
+      {
+        id: 'rec-aaa',
+        dataCid: 'cid-aaa',
+        dateCreated: '2026-12-31T10:00:00.000Z',
+        deleted: false,
+        rawMessage: { descriptor: { method: 'Write' } },
+        tags: { uploadId: sameTsUploadId },
+        value: async () => ({
+          filename: 'clip.mp4',
+          mimeType: 'video/mp4',
+          blob: new Blob([new Uint8Array(sameTsPayload)], { type: 'video/mp4' }),
+        }),
+      },
+    ];
     const sameTsEnbox = {
       connectedDid: f.owner.did.uri,
       using: () => ({
         records: {
           query: async () => ({
-            records: [
-              {
-                id: 'rec-zzz',
-                dataCid: 'cid-zzz',
-                dateCreated: '2026-12-31T10:00:00.000Z',
-                deleted: false,
-                rawMessage: { descriptor: { method: 'Write' } },
-                tags: { uploadId: sameTsUploadId },
-                value: async () => ({
-                  filename: 'clip.mp4',
-                  mimeType: 'video/mp4',
-                  blob: new Blob([new Uint8Array(sameTsPayload)], { type: 'video/mp4' }),
-                }),
-              },
-              {
-                id: 'rec-aaa',
-                dataCid: 'cid-aaa',
-                dateCreated: '2026-12-31T10:00:00.000Z',
-                deleted: false,
-                rawMessage: { descriptor: { method: 'Write' } },
-                tags: { uploadId: sameTsUploadId },
-                value: async () => ({
-                  filename: 'clip.mp4',
-                  mimeType: 'video/mp4',
-                  blob: new Blob([new Uint8Array(sameTsPayload)], { type: 'video/mp4' }),
-                }),
-              },
-            ],
+            records: sameTsRecords,
             next: async () => undefined,
           }),
+          read: async (_path: string, req: { filter: { recordId: string } }) =>
+            sameTsRecords.find(r => r.id === req.filter.recordId),
         },
       }),
     } as unknown as typeof f.ownerEnbox;
@@ -1851,42 +1954,61 @@ test('find-attachment-by-upload-id handles 0, 1 (with empty fresh outbox), ident
     assert.equal(tiedWinner.recordId, 'rec-aaa');
     assert.equal(tiedWinner.dataCid, 'cid-aaa');
 
-    // 8. 401 refusal on find-attachment-by-upload-id fails over to backup session in BackgroundDwnStore.
-    let refusedOnce = false;
-    const failoverStore = new BackgroundDwnStore({
-      ownerDid: f.owner.did.uri,
-      path: join(f.dir, 'upload-lookup-failover.sqlite'),
-      acquire: async (_op, verify = false) => {
-        const session = await f.acquire();
-        if (!verify && !refusedOnce) {
-          refusedOnce = true;
-          return {
-            ...session,
-            enbox: through(session.enbox, (key, value) =>
-              key === 'using'
-                ? () => ({
-                    records: {
-                      query: async () => {
-                        throw new DwnResponseError('RecordsQuery', { code: 401, detail: 'revoked delegate' });
-                      },
-                    },
-                  })
-                : value,
-            ),
-          };
-        }
-        return session;
-      },
-      resolveBundle: async module => internalWorkspaceBundle(module),
-    });
+    // 8. Real 401 refusal on DWN RecordsRead (after RecordsQuery succeeds on the 200 KiB >30 KiB attachment!)
+    //    classifies as refused 403 BACKGROUND_PERMISSION_REQUIRED AND fails over to a backup session.
+    const originalRpcSend = f.rpc.sendDwnRequest.bind(f.rpc);
+    let failNextRecordsReads = 0;
+    let recordsReadRefusals = 0;
+    f.rpc.sendDwnRequest = async req => {
+      const descriptor = (req.message as { descriptor?: { interface?: string; method?: string } })?.descriptor;
+      if (descriptor?.interface === 'Records' && descriptor?.method === 'Read' && failNextRecordsReads > 0) {
+        failNextRecordsReads -= 1;
+        recordsReadRefusals += 1;
+        return { status: { code: 401, detail: 'RecordsRead grant revoked' } };
+      }
+      return originalRpcSend(req);
+    };
     try {
-      const recoveredAfterFailover = await failoverStore.execute({
-        operation: 'find-attachment-by-upload-id',
-        uploadId,
+      const staleReadSession = await f.acquire();
+      failNextRecordsReads = 1;
+      await assert.rejects(
+        () =>
+          findAttachmentByUploadId(staleReadSession.enbox, { operation: 'find-attachment-by-upload-id', uploadId }, [
+            BRIAND_PROTOCOL_URI,
+          ]),
+        (err: unknown) =>
+          err instanceof BackgroundDwnError &&
+          err.code === 'BACKGROUND_PERMISSION_REQUIRED' &&
+          err.status === 403 &&
+          (err as { refused?: boolean }).refused === true,
+      );
+      assert.equal(recordsReadRefusals, 1, 'real DWN RecordsRead must have been hit and refused with 401');
+
+      const verifyFlags: boolean[] = [];
+      failNextRecordsReads = 1;
+      const failoverStore = new BackgroundDwnStore({
+        ownerDid: f.owner.did.uri,
+        path: join(f.dir, 'upload-lookup-failover.sqlite'),
+        acquire: async (_op, verify = false) => {
+          verifyFlags.push(verify);
+          return f.acquire();
+        },
+        resolveBundle: async module => internalWorkspaceBundle(module),
       });
-      assert.equal(recoveredAfterFailover.recordId, written.recordId);
+      try {
+        const recoveredAfterFailover = await failoverStore.execute({
+          operation: 'find-attachment-by-upload-id',
+          uploadId,
+        });
+        assert.equal(recordsReadRefusals, 2);
+        assert.deepEqual(verifyFlags, [false, true], '401 RecordsRead refusal must trigger backup-session failover');
+        assert.equal(recoveredAfterFailover.recordId, written.recordId);
+        assert.deepEqual(recoveredAfterFailover.attachmentRef, written.attachmentRef);
+      } finally {
+        failoverStore.close();
+      }
     } finally {
-      failoverStore.close();
+      f.rpc.sendDwnRequest = originalRpcSend;
     }
 
     // 9. Confidential BriandPrivateProtocol path works cleanly when only BRIAND_PRIVATE_PROTOCOL_URI is authorized.

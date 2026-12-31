@@ -76,6 +76,25 @@ test('sniffVideoMimeType accepts valid MP4 and WebM containers and rejects non-v
   badSizeMp4[3] = 0x00;
   assert.equal(sniffVideoMimeType(badSizeMp4), undefined);
 
+  // Corrupted / truncated / oversized / unknown-size WebM EBML header sizes are rejected
+  const truncatedWebm = makeEbmlHeader('webm');
+  truncatedWebm[4] = 0x80 | 64; // declares 64-byte EBML header in a 20-byte buffer
+  assert.equal(sniffVideoMimeType(truncatedWebm), undefined);
+
+  const unknownSizeWebm = makeEbmlHeader('webm');
+  unknownSizeWebm[4] = 0xff; // 1-byte EBML unknown-size all-ones VINT sentinel
+  assert.equal(sniffVideoMimeType(unknownSizeWebm), undefined);
+
+  const zeroSizeWebm = makeEbmlHeader('webm');
+  zeroSizeWebm[4] = 0x80; // 0-byte EBML header
+  assert.equal(sniffVideoMimeType(zeroSizeWebm), undefined);
+
+  const oversizedHeaderWebm = new Uint8Array(5000);
+  const validWebm = makeEbmlHeader('webm');
+  oversizedHeaderWebm.set([0x1a, 0x45, 0xdf, 0xa3, 0x50, 0x01], 0); // 2-byte VINT = 4097 (> 4096)
+  oversizedHeaderWebm.set(validWebm.subarray(5), 6);
+  assert.equal(sniffVideoMimeType(oversizedHeaderWebm), undefined);
+
   // Safe inline video MIME checks
   assert.equal(isSafeInlineVideoMime('video/mp4'), true);
   assert.equal(isSafeInlineVideoMime('video/webm; codecs=vp9'), true);
