@@ -54,6 +54,7 @@ export class BackgroundWorkspace {
   readonly routines: RoutineService;
   readonly semanticIndex?: MemorySemanticIndex;
   private readonly safety?: SafetyChecker;
+  private readonly resolveExternalMediaEnabled: () => boolean;
   /** @internal */ readonly connectorAccess?: ConnectorAccess;
   /** @internal */ readonly decidedGraceMs: number;
   /** @internal */ readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
@@ -67,6 +68,10 @@ export class BackgroundWorkspace {
     this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: options.now, ttlMs: options.cursorTtlMs });
     this.connectorAccess = options.connectorAccess;
     this.safety = options.safety;
+    this.resolveExternalMediaEnabled =
+      typeof options.externalMediaEnabled === 'function'
+        ? options.externalMediaEnabled
+        : () => options.externalMediaEnabled === true;
     this.semanticIndex = options.semanticIndex;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
     const provider = options.inference;
@@ -344,6 +349,10 @@ export class BackgroundWorkspace {
 
   apps(owner: string): Promise<{ apps: PersonalApp[]; accessRequired?: boolean }> {
     return workspaceApps.listOwnerApps(this, owner);
+  }
+
+  isExternalMediaEnabled(): boolean {
+    return this.resolveExternalMediaEnabled();
   }
 
   deleteApp(owner: string, appId: string): Promise<{ deleted: true; appId: string }> {

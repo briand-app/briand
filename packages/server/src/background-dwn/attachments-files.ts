@@ -3,12 +3,15 @@ import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError, type Enbox } from '@enbox/api';
 import {
   attachmentFilename,
+  attachmentMimeType,
   isTextAttachment,
   MAX_ATTACHMENT_ANALYSIS_BYTES,
   MAX_ATTACHMENT_TEXT_CHARS,
   MAX_BACKGROUND_ATTACHMENT_BYTES,
+  MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES,
   MAX_CODE_TEXT_ATTACHMENT_BYTES,
   sniffImageMimeType,
+  sniffVideoMimeType,
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
@@ -18,7 +21,13 @@ import {
   privateInternalWorkspaceBundle,
 } from '@briand/shared/briand-private-protocol';
 import { BriandProtocol, BRIAND_PROTOCOL_URI, attachmentCodec } from '@briand/shared/briand-protocol';
-import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, type PortableFileRef } from '@briand/shared/files-protocol';
+import {
+  FILES_PROTOCOL_URI,
+  isSafeInlineVideoMime,
+  MAX_BACKGROUND_FILE_BYTES,
+  MAX_PROMOTED_VIDEO_FILE_BYTES,
+  type PortableFileRef,
+} from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -91,6 +100,138 @@ export async function readAttachment(
   return { attachment: { ...base, data: Buffer.from(await file.blob.arrayBuffer()).toString('base64') } };
 }
 
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const MAX_UPLOAD_ID_LOOKUP_PAGES = 4;
+const UPLOAD_ID_LOOKUP_PAGE_SIZE = 16;
+
+function mapLookupReadError(error: unknown): BackgroundDwnError {
+  if (error instanceof BackgroundDwnError) return error;
+  if (error instanceof DwnResponseError) return remoteError(error.status.code);
+  return new BackgroundDwnError(
+    'Failed to read attachment record from DWN. Retry reconciliation before concluding absence.',
+    'DWN_UNAVAILABLE',
+    503,
+  );
+}
+
+/**
+ * Owner-scoped typed binary attachment lookup by deterministic `uploadId` tag.
+ * Bypasses JSON-only `records.ts`, handles 0, 1, multiple identical (deterministic
+ * oldest-then-id match), and multiple conflicting digests (fail-closed 409), and
+ * throws a retryable error on any failed or incomplete DWN read (never inferring absence).
+ */
+export async function findAttachmentByUploadId(
+  enbox: Enbox,
+  op: Extract<BackgroundDataOperation, { operation: 'find-attachment-by-upload-id' }>,
+  allowedModules: readonly string[],
+): Promise<BackgroundDataResult> {
+  const hasStandard = allowedModules.includes(BRIAND_PROTOCOL_URI);
+  const usePrivate = !hasStandard && allowedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI);
+  if (!hasStandard && !usePrivate) {
+    throw new BackgroundDwnError('Authorize attachment access in your wallet.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
+  }
+  if (typeof op.uploadId !== 'string' || !UPLOAD_ID_RE.test(op.uploadId)) {
+    throw new BackgroundDwnError('Provide a valid attachment uploadId.', 'INVALID_UPLOAD_ID', 400);
+  }
+  const queryParams = {
+    from: enbox.connectedDid,
+    filter: { tags: { uploadId: op.uploadId } },
+    pagination: { limit: UPLOAD_ID_LOOKUP_PAGE_SIZE },
+  };
+
+  type MatchedAttachment = {
+    recordId: string;
+    dataCid?: string;
+    dateCreated: string;
+    filename: string;
+    mimeType: string;
+    size: number;
+    sha256: string;
+  };
+  const candidates: MatchedAttachment[] = [];
+
+  try {
+    let page = usePrivate
+      ? await enbox.using(BriandPrivateProtocol).records.query('attachment', queryParams)
+      : await enbox.using(BriandProtocol).records.query('attachment', queryParams);
+    let pageCount = 0;
+    while (page) {
+      pageCount += 1;
+      for (const record of page.records) {
+        if (record.deleted || record.rawMessage?.descriptor?.method !== 'Write') continue;
+        if (record.tags?.uploadId !== op.uploadId) continue;
+        const decoded = await record.value();
+        if (!decoded?.blob) {
+          throw new BackgroundDwnError('Incomplete attachment payload returned by DWN.', 'DWN_UNAVAILABLE', 503);
+        }
+        const rawBytes = Buffer.from(await decoded.blob.arrayBuffer());
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength !== decoded.blob.size) {
+          throw new BackgroundDwnError('Incomplete attachment bytes returned by DWN.', 'DWN_UNAVAILABLE', 503);
+        }
+        const sha256 = createHash('sha256').update(rawBytes).digest('hex');
+        candidates.push({
+          recordId: record.id,
+          ...(record.dataCid ? { dataCid: record.dataCid } : {}),
+          dateCreated: record.dateCreated ?? '',
+          filename: attachmentFilename(decoded.filename || 'attachment'),
+          mimeType: attachmentMimeType(decoded.mimeType || 'application/octet-stream'),
+          size: rawBytes.byteLength,
+          sha256,
+        });
+      }
+      const nextPage = await page.next();
+      if (!nextPage) break;
+      if (pageCount >= MAX_UPLOAD_ID_LOOKUP_PAGES) {
+        throw new BackgroundDwnError(
+          'Too many attachment records matched the same uploadId.',
+          'ATTACHMENT_UPLOAD_ID_CONFLICT',
+          409,
+        );
+      }
+      page = nextPage;
+    }
+  } catch (error) {
+    throw mapLookupReadError(error);
+  }
+
+  if (candidates.length === 0) return {};
+
+  const expectedSha256 = candidates[0].sha256;
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].sha256 !== expectedSha256) {
+      throw new BackgroundDwnError(
+        'Multiple conflicting attachments exist for the same uploadId.',
+        'ATTACHMENT_UPLOAD_ID_CONFLICT',
+        409,
+      );
+    }
+  }
+
+  candidates.sort((a, b) => {
+    const aTs = Date.parse(a.dateCreated);
+    const bTs = Date.parse(b.dateCreated);
+    const aTime = Number.isFinite(aTs) ? aTs : Number.POSITIVE_INFINITY;
+    const bTime = Number.isFinite(bTs) ? bTs : Number.POSITIVE_INFINITY;
+    if (aTime !== bTime) return aTime - bTime;
+    if (a.dateCreated !== b.dateCreated) return a.dateCreated < b.dateCreated ? -1 : 1;
+    return a.recordId < b.recordId ? -1 : a.recordId > b.recordId ? 1 : 0;
+  });
+
+  const winner = candidates[0];
+  return {
+    recordId: winner.recordId,
+    ...(winner.dataCid ? { dataCid: winner.dataCid } : {}),
+    attachmentRef: {
+      recordId: winner.recordId,
+      ...(winner.dataCid ? { dataCid: winner.dataCid } : {}),
+      filename: winner.filename,
+      mimeType: winner.mimeType,
+      size: winner.size,
+      sha256: winner.sha256,
+    },
+  };
+}
+
 export async function handleWriteAttachment(
   ctx: OutboxContext,
   enbox: Enbox,
@@ -110,13 +251,22 @@ export async function handleWriteAttachment(
     throw new BackgroundDwnError('Invalid attachment write operation.', 'INVALID_BACKGROUND_WRITE');
   }
   const bytes = Buffer.from(op.data, 'base64');
-  if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES) {
+  if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES) {
     throw new BackgroundDwnError('The attachment exceeds the background size limit.', 'INVALID_ATTACHMENT_DATA', 422);
   }
-  const detectedMime = sniffImageMimeType(bytes) ?? validateBackgroundTextAttachment(bytes, op.mimeType, op.filename);
+  const videoMime = sniffVideoMimeType(bytes);
+  let detectedMime: string | undefined;
+  if (videoMime) {
+    detectedMime = videoMime;
+  } else {
+    if (bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES) {
+      throw new BackgroundDwnError('The attachment exceeds the background size limit.', 'INVALID_ATTACHMENT_DATA', 422);
+    }
+    detectedMime = sniffImageMimeType(bytes) ?? validateBackgroundTextAttachment(bytes, op.mimeType, op.filename);
+  }
   if (!detectedMime) {
     throw new BackgroundDwnError(
-      'Only valid PNG, JPEG, WebP, or GIF images or UTF-8 CSV, JSON, Markdown, ICS, or plain text files can be saved.',
+      'Only valid PNG, JPEG, WebP, or GIF images, MP4 or WebM videos, or UTF-8 CSV, JSON, Markdown, ICS, or plain text files can be saved.',
       'INVALID_ATTACHMENT_DATA',
       422,
     );
@@ -267,7 +417,13 @@ export async function handleWriteOrPromoteFile(
   if (!/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(mediaType)) {
     throw new BackgroundDwnError('Invalid file media type.', 'INVALID_FILE_DATA', 422);
   }
-  if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+  const normalizedMediaType = mediaType.split(';')[0].trim().toLowerCase();
+  const isValidatedPromotedVideo =
+    op.operation === 'promote-attachment-to-file' &&
+    isSafeInlineVideoMime(normalizedMediaType) &&
+    sniffVideoMimeType(bytes) === normalizedMediaType;
+  const maxFileBytes = isValidatedPromotedVideo ? MAX_PROMOTED_VIDEO_FILE_BYTES : MAX_BACKGROUND_FILE_BYTES;
+  if (!bytes.byteLength || bytes.byteLength > maxFileBytes) {
     throw new BackgroundDwnError('File exceeds the background binary size limit.', 'INVALID_FILE_DATA', 422);
   }
   return ctx.runSingleFlight(`file:${op.operationId}`, () =>
@@ -401,7 +557,6 @@ export async function readPortableFile(
   if (!op.recordId || op.recordId.length > 256) {
     throw new BackgroundDwnError('Provide a file recordId.', 'INVALID_RECORD_ID', 400);
   }
-  const maxBytes = op.maxBytes ?? MAX_BACKGROUND_FILE_BYTES;
   const fileRead = await enbox.dwn.records.read({
     from: enbox.connectedDid,
     filter: { recordId: op.recordId, module: FILES_PROTOCOL_URI, modulePath: 'file' },
@@ -417,6 +572,13 @@ export async function readPortableFile(
   if (!isRecord(meta) || typeof meta.name !== 'string' || typeof meta.mediaType !== 'string') {
     throw new BackgroundDwnError('Stored file metadata is invalid.', 'INVALID_RECORD_DATA', 422);
   }
+  const normalizedMetaType = meta.mediaType.split(';')[0].trim().toLowerCase();
+  const metaIsVideo = isSafeInlineVideoMime(normalizedMetaType);
+  const hardCap = metaIsVideo ? MAX_PROMOTED_VIDEO_FILE_BYTES : MAX_BACKGROUND_FILE_BYTES;
+  const maxBytes =
+    typeof op.maxBytes === 'number' && Number.isFinite(op.maxBytes) && op.maxBytes > 0
+      ? Math.min(Math.floor(op.maxBytes), hardCap)
+      : hardCap;
   let contentRecordId =
     isRecord(meta.currentContent) && typeof meta.currentContent.recordId === 'string'
       ? meta.currentContent.recordId
@@ -450,7 +612,10 @@ export async function readPortableFile(
     const blob = await contentRead.record.data.blob();
     byteLength = blob.size;
     if (blob.size <= maxBytes) {
-      dataBase64 = Buffer.from(await blob.arrayBuffer()).toString('base64');
+      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      if (rawBytes.byteLength <= MAX_BACKGROUND_FILE_BYTES || sniffVideoMimeType(rawBytes) === normalizedMetaType) {
+        dataBase64 = Buffer.from(rawBytes).toString('base64');
+      }
     }
   }
   return {

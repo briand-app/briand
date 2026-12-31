@@ -53,6 +53,7 @@ import {
   ConfidentialSecurityError,
   type AuditEvent,
   type ConfidentialSessionCredentials,
+  type RelayReadyMessage,
   type SignedReleaseManifest,
 } from './confidential-contracts.js';
 import { fetchIntelPcsCollateralForQuote } from './confidential-pcs-collateral.js';
@@ -554,6 +555,31 @@ export function resolveConfidentialArtifactRootDir(sessionId: string): string {
   return join(process.env.BRIAND_SANDBOX_TMPFS_DIR || '/var/lib/briand', 'microapps', sessionId);
 }
 
+export interface WorkerRelayRuntimeConfig {
+  braveApiKey?: string;
+  vapidSecret?: string;
+  externalMediaEnabled: boolean;
+}
+
+/**
+ * Updates worker relay runtime configuration from a verified `relay_ready` frame.
+ * Preserves RAM-only secret keys when omitted on reconnect while always taking the
+ * relay's latest `externalMediaEnabled` capability decision (defaulting to `false`
+ * when omitted by an older or rolled-back relay).
+ */
+export function applyRelayReadyToWorkerConfig(
+  current: WorkerRelayRuntimeConfig,
+  ready: Pick<RelayReadyMessage, 'braveApiKey' | 'vapidSecret' | 'externalMediaEnabled'>,
+): WorkerRelayRuntimeConfig {
+  const nextBraveKey = ready.braveApiKey?.trim();
+  const nextVapidSecret = ready.vapidSecret?.trim();
+  return {
+    braveApiKey: nextBraveKey || current.braveApiKey,
+    vapidSecret: nextVapidSecret || current.vapidSecret,
+    externalMediaEnabled: ready.externalMediaEnabled === true,
+  };
+}
+
 export async function runConfidentialWorkerMain(): Promise<void> {
   process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
   const meta = loadGuestInstanceMetadata(process.env.BRIAND_INSTANCE_METADATA_PATH || DEFAULT_INSTANCE_METADATA_PATH);
@@ -613,11 +639,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     return;
   }
 
-  let braveApiKey: string | undefined;
-  let vapidSecret: string | undefined;
-  const tinfoil = new LazyTinfoilSuite(meta.sessionId, () => [braveApiKey, vapidSecret]);
+  let relayConfig: WorkerRelayRuntimeConfig = { externalMediaEnabled: false };
+  const tinfoil = new LazyTinfoilSuite(meta.sessionId, () => [relayConfig.braveApiKey, relayConfig.vapidSecret]);
   const braveSearch = new ConfidentialBraveWebSearch({
-    getApiKey: () => braveApiKey,
+    getApiKey: () => relayConfig.braveApiKey,
   });
   const semanticIndex = new MemorySemanticIndex({
     provider: {
@@ -1115,14 +1140,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     },
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
-      const nextBraveKey = ready.braveApiKey?.trim();
-      if (nextBraveKey) {
-        braveApiKey = nextBraveKey;
-      }
-      const nextVapidSecret = ready.vapidSecret?.trim();
-      if (nextVapidSecret) {
-        vapidSecret = nextVapidSecret;
-      }
+      relayConfig = applyRelayReadyToWorkerConfig(relayConfig, ready);
     },
     getAuthorizedModules: () => currentAllowed,
     onEncryptedRpc: async (req: EncryptedRpcRequest, rpcSignal?: AbortSignal): Promise<EncryptedRpcResponse> => {
@@ -1194,8 +1212,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     onAudit: logAudit,
     poweroff: async () => {
       clearInterval(keepAliveTimer);
-      braveApiKey = undefined;
-      vapidSecret = undefined;
+      relayConfig = { externalMediaEnabled: false };
       loopbackSecret = undefined;
       speechControl?.abortAll();
       await tinfoil.close();

@@ -57,6 +57,10 @@ export const DEFAULT_MAX_GUEST_LIFETIME_MS = 4 * 60 * 60_000;
 export const DEFAULT_MAX_RELAY_DISCONNECT_MS = 90_000;
 export const DEFAULT_LEASE_SAFETY_MARGIN_MS = 2_000;
 
+/** Canonical worker WebSocket subprotocol and optional capability tokens offered in `Sec-WebSocket-Protocol`. */
+export const WORKER_RELAY_PROTOCOL = 'briand-worker-v1';
+export const WORKER_EXTERNAL_MEDIA_CAPABILITY_PROTOCOL = 'briand-cap.external-media-v1';
+
 /** Static credential bundle sealed from browser or Key Locker to an attested worker VM. */
 export interface ConfidentialSessionCredentials {
   ownerDid: string;
@@ -200,6 +204,20 @@ export type WorkerToRelayMessage =
       ts: number;
     };
 
+export type RelayReadyMessage = {
+  type: 'relay_ready';
+  v: 1;
+  sessionId: string;
+  workerProxyToken: string;
+  proxyBaseUrl: string;
+  maxSpendMicroUsd: number;
+  leaseExpiresAtMs: number;
+  braveApiKey?: string;
+  keyLockerUrl?: string;
+  vapidSecret?: string;
+  externalMediaEnabled?: boolean;
+};
+
 /**
  * Exact `RelayToWorkerMessage` union matching `ConfidentialSessionDO`.
  * All variants carry `v: 1`.
@@ -211,18 +229,7 @@ export type RelayToWorkerMessage =
       sessionId: string;
       workerReconnectToken: string;
     }
-  | {
-      type: 'relay_ready';
-      v: 1;
-      sessionId: string;
-      workerProxyToken: string;
-      proxyBaseUrl: string;
-      maxSpendMicroUsd: number;
-      leaseExpiresAtMs: number;
-      braveApiKey?: string;
-      keyLockerUrl?: string;
-      vapidSecret?: string;
-    }
+  | RelayReadyMessage
   | {
       type: 'wake_start';
       v: 1;

@@ -1,8 +1,9 @@
-import { isSafeInlineImageMime } from './files-protocol.js';
+import { isSafeInlineImageMime, isSafeInlineVideoMime } from './files-protocol.js';
 
 export const MAX_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_BACKGROUND_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+export const MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_ATTACHMENTS_TOTAL_BYTES = 30 * 1024 * 1024;
 export const MAX_ATTACHMENT_ANALYSIS_BYTES = 8 * 1024 * 1024;
 export const MAX_ATTACHMENT_TEXT_CHARS = 20_000;
@@ -15,6 +16,7 @@ export const ALLOWED_BACKGROUND_TEXT_MIMES = [
   'application/json',
 ] as const;
 export type SupportedImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+export type SupportedVideoMimeType = 'video/mp4' | 'video/webm';
 interface AttachmentAnalysis {
   status: 'ready' | 'blocked' | 'unsupported' | 'failed';
   text?: string;
@@ -60,6 +62,112 @@ export function sniffImageMimeType(bytes: Uint8Array): SupportedImageMimeType | 
     const header = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
     if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif';
   }
+  return undefined;
+}
+
+const MP4_VIDEO_MAJOR_BRANDS = new Set([
+  'isom',
+  'iso2',
+  'iso3',
+  'iso4',
+  'iso5',
+  'iso6',
+  'mp41',
+  'mp42',
+  'avc1',
+  'mp4v',
+  'M4V ',
+  'f4v ',
+  'dash',
+  'msdh',
+  'msix',
+]);
+const NON_VIDEO_ISOBMFF_MAJOR_BRANDS = new Set([
+  'avif',
+  'avis',
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'mif1',
+  'msf1',
+  'miaf',
+  'M4A ',
+  'M4B ',
+  'M4P ',
+]);
+const MP4_VIDEO_COMPAT_BRANDS = new Set(['isom', 'iso2', 'mp41', 'mp42', 'avc1', 'mp4v', 'M4V ']);
+
+function readEbmlVint(
+  bytes: Uint8Array,
+  offset: number,
+  maskLeadingBit: boolean,
+): { value: number; length: number } | undefined {
+  if (offset >= bytes.byteLength) return undefined;
+  const first = bytes[offset];
+  if (first === 0) return undefined;
+  let length = 1;
+  let mask = 0x80;
+  while (length <= 8 && (first & mask) === 0) {
+    length += 1;
+    mask >>= 1;
+  }
+  if (length > 8 || offset + length > bytes.byteLength) return undefined;
+  let value = maskLeadingBit ? first & (mask - 1) : first;
+  for (let i = 1; i < length; i += 1) {
+    value = value * 256 + bytes[offset + i];
+  }
+  return Number.isSafeInteger(value) ? { value, length } : undefined;
+}
+
+function isMp4Video(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16) return false;
+  if (bytes[4] !== 0x66 || bytes[5] !== 0x74 || bytes[6] !== 0x79 || bytes[7] !== 0x70) return false;
+  const boxSize = ((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
+  if (boxSize < 16 || boxSize > bytes.byteLength || boxSize > 4096 || boxSize % 4 !== 0) return false;
+  const majorBrand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  if (NON_VIDEO_ISOBMFF_MAJOR_BRANDS.has(majorBrand)) return false;
+  if (MP4_VIDEO_MAJOR_BRANDS.has(majorBrand)) return true;
+  for (let pos = 16; pos + 4 <= boxSize; pos += 4) {
+    const compat = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+    if (MP4_VIDEO_COMPAT_BRANDS.has(compat)) return true;
+  }
+  return false;
+}
+
+function isWebmVideo(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 12) return false;
+  if (bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) return false;
+  const headerSize = readEbmlVint(bytes, 4, true);
+  if (!headerSize || headerSize.value <= 0) return false;
+  const headerEnd = Math.min(bytes.byteLength, 4 + headerSize.length + headerSize.value, 4096);
+  let pos = 4 + headerSize.length;
+  while (pos < headerEnd) {
+    const id = readEbmlVint(bytes, pos, false);
+    if (!id || id.length > 4) return false;
+    pos += id.length;
+    const size = readEbmlVint(bytes, pos, true);
+    if (!size) return false;
+    pos += size.length;
+    if (pos + size.value > headerEnd) return false;
+    if (id.value === 0x4282) {
+      return (
+        size.value === 4 &&
+        bytes[pos] === 0x77 &&
+        bytes[pos + 1] === 0x65 &&
+        bytes[pos + 2] === 0x62 &&
+        bytes[pos + 3] === 0x6d
+      );
+    }
+    pos += size.value;
+  }
+  return false;
+}
+
+/** Sniffs validated MP4 (`video/mp4`) or WebM (`video/webm`) video headers strictly from container magic bytes. */
+export function sniffVideoMimeType(bytes: Uint8Array): SupportedVideoMimeType | undefined {
+  if (isMp4Video(bytes)) return 'video/mp4';
+  if (isWebmVideo(bytes)) return 'video/webm';
   return undefined;
 }
 export function attachmentFilename(value: unknown): string {
@@ -131,6 +239,9 @@ export function validateBackgroundTextAttachment(
 }
 export function isImageAttachment(mimeType: string): boolean {
   return isSafeInlineImageMime(attachmentMimeType(mimeType));
+}
+export function isVideoAttachment(mimeType: string): boolean {
+  return isSafeInlineVideoMime(attachmentMimeType(mimeType));
 }
 export function isTextAttachment(mimeType: string, filename = '') {
   const mime = attachmentMimeType(mimeType);
