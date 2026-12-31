@@ -18,14 +18,21 @@ import {
 } from '@briand/shared/external-media';
 import { ApiError } from '../src/api';
 import { inspectAttachmentMimeType } from '../src/attachment-store';
-import { buildMediaOrdersPath, parseMediaApprovalResponse, type ActiveMediaOrderView } from '../src/background-client';
+import {
+  buildMediaOrdersPath,
+  buildMediaReconcilePayload,
+  parseMediaApprovalResponse,
+  type ActiveMediaOrderView,
+} from '../src/background-client';
 import { ChangeStream } from '../src/change-stream';
 import {
   applyStaleQuoteRefresh,
   buildMediaApprovalSubmitPayload,
+  createSingleFlightRunner,
   describeMediaGenerationStage,
   detectPromptPiiHints,
   extractMessageMediaOrder,
+  extractVisiblePendingMediaCandidates,
   formatMediaEstimateSummary,
   formatMediaRecipientDisclosure,
   formatPromptPiiWarning,
@@ -854,5 +861,118 @@ describe('PR B3 review regression coverage', () => {
       await inspectAttachmentMimeType(new Blob(['<html>unsafe</html>'], { type: 'video/mp4' }), 'xss.mp4'),
       'application/octet-stream',
     );
+  });
+
+  it('extracts bounded visible pending candidates (capped at 20, status === pending only) and builds exact reconcile payloads', () => {
+    const mkOrder = (idx: number, status: MessageMediaOrder['status'] = 'pending'): MessageMediaOrder => ({
+      purchaseId: `mp_${idx.toString(16).padStart(32, '0')}`,
+      kind: 'video',
+      model: 'google/gemini-omni-1.2-flash',
+      filename: `clip-${idx}.mp4`,
+      submitDeadlineAtMs: 1798749999000,
+      status,
+    });
+
+    const mixedMessages = [
+      // Non-pending / non-assistant / invalid entries must be skipped:
+      { id: 'msg-user', role: 'user' as const, mediaOrder: mkOrder(1, 'pending') },
+      { id: 'msg-delivered', role: 'assistant' as const, mediaOrder: mkOrder(2, 'delivered') },
+      { id: 'msg-failed', role: 'assistant' as const, mediaOrder: mkOrder(3, 'failed') },
+      { id: 'msg-abandoned', role: 'assistant' as const, mediaOrder: mkOrder(4, 'abandoned') },
+      { id: '   ', role: 'assistant' as const, mediaOrder: mkOrder(5, 'pending') },
+      {
+        id: 'msg-bad-id',
+        role: 'assistant' as const,
+        mediaOrder: { ...mkOrder(6, 'pending'), purchaseId: 'not-a-valid-purchase' },
+      },
+      // 25 valid pending assistant messages + 1 duplicate purchaseId:
+      ...Array.from({ length: 25 }, (_, i) => ({
+        id: `msg-pending-${i + 1}`,
+        role: 'assistant' as const,
+        mediaOrder: mkOrder(100 + i, 'pending'),
+      })),
+      { id: 'msg-dup', role: 'assistant' as const, mediaOrder: mkOrder(100, 'pending') },
+    ];
+
+    const candidates = extractVisiblePendingMediaCandidates(mixedMessages);
+    assert.equal(candidates.length, 20, 'Visible reconcile candidates MUST be capped at 20');
+    assert.deepEqual(candidates[0], {
+      assistantMessageRecordId: 'msg-pending-1',
+      purchaseId: mkOrder(100).purchaseId,
+    });
+    assert.deepEqual(candidates[19], {
+      assistantMessageRecordId: 'msg-pending-20',
+      purchaseId: mkOrder(119).purchaseId,
+    });
+    for (const candidate of candidates) {
+      assert.deepEqual(Object.keys(candidate).sort(), ['assistantMessageRecordId', 'purchaseId']);
+    }
+
+    // Deduplication within the 20-item cap:
+    const deduped = extractVisiblePendingMediaCandidates([
+      { id: 'msg-a', role: 'assistant', mediaOrder: mkOrder(200, 'pending') },
+      { id: 'msg-b', role: 'assistant', mediaOrder: mkOrder(200, 'pending') },
+      { id: 'msg-c', role: 'assistant', mediaOrder: mkOrder(201, 'pending') },
+    ]);
+    assert.deepEqual(deduped, [
+      { assistantMessageRecordId: 'msg-a', purchaseId: mkOrder(200).purchaseId },
+      { assistantMessageRecordId: 'msg-c', purchaseId: mkOrder(201).purchaseId },
+    ]);
+
+    // buildMediaReconcilePayload bounds candidates at 20 and omits candidates when conversationId is missing or empty.
+    const oversized = Array.from({ length: 25 }, (_, i) => ({
+      assistantMessageRecordId: `msg-${i}`,
+      purchaseId: mkOrder(300 + i).purchaseId,
+    }));
+    const payload = buildMediaReconcilePayload({ conversationId: 'conv-abc', candidates: oversized });
+    assert.equal(payload.conversationId, 'conv-abc');
+    assert.equal(payload.candidates?.length, 20);
+    assert.deepEqual(buildMediaReconcilePayload({ candidates: oversized }), {});
+    assert.deepEqual(buildMediaReconcilePayload({ conversationId: 'conv-abc', candidates: [] }), {
+      conversationId: 'conv-abc',
+    });
+  });
+
+  it('suppresses overlapping 15s reconcile ticks while an earlier reconcile request is still in flight', async () => {
+    const reconcileInFlightRef = { current: false };
+    let startedCount = 0;
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => {
+      releaseFirst = resolve;
+    });
+
+    const trigger = createSingleFlightRunner(reconcileInFlightRef, async () => {
+      startedCount += 1;
+      if (startedCount === 1) {
+        await firstBlocked;
+      } else if (startedCount === 2) {
+        throw new Error('transient network failure');
+      }
+    });
+
+    // Tick 0 starts first reconcile request.
+    const firstRun = trigger();
+    assert.equal(reconcileInFlightRef.current, true);
+    assert.equal(startedCount, 1);
+
+    // Simulated 15s and 30s timer ticks while request #1 is still outstanding MUST be suppressed!
+    assert.equal(await trigger(), false);
+    assert.equal(await trigger(), false);
+    assert.equal(startedCount, 1, 'Overlapping timer ticks must NEVER start a concurrent reconcile request');
+    assert.equal(reconcileInFlightRef.current, true);
+
+    // Release request #1 -> ref resets cleanly so next tick runs!
+    releaseFirst();
+    assert.equal(await firstRun, true);
+    assert.equal(reconcileInFlightRef.current, false);
+
+    // Even when a reconcile throws, the in-flight ref MUST reset so subsequent ticks still execute!
+    await assert.rejects(() => trigger(), /transient network failure/);
+    assert.equal(startedCount, 2);
+    assert.equal(reconcileInFlightRef.current, false);
+
+    assert.equal(await trigger(), true);
+    assert.equal(startedCount, 3);
+    assert.equal(reconcileInFlightRef.current, false);
   });
 });

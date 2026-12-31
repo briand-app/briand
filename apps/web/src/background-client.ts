@@ -13,7 +13,12 @@ import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { isRecord, requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
-import type { ActiveMediaPointer, PendingMediaProjection } from '@briand/shared/external-media';
+import {
+  MAX_MEDIA_RECONCILE_CANDIDATES,
+  type ActiveMediaPointer,
+  type PendingMediaProjection,
+  type VisibleMediaReconcileCandidate,
+} from '@briand/shared/external-media';
 import { isKeyLockerEnabled } from './confidential/config';
 import { ensureKeyLockerAutoEnrolled } from './confidential/key-locker-client';
 import { confidentialTransport } from './confidential/transport';
@@ -521,11 +526,35 @@ export function buildMediaOrdersPath(options?: { reconcile?: boolean; conversati
   return `/media-orders${query ? `?${query}` : ''}`;
 }
 
+export function buildMediaReconcilePayload(options?: {
+  conversationId?: string;
+  candidates?: readonly VisibleMediaReconcileCandidate[];
+}): { conversationId?: string; candidates?: VisibleMediaReconcileCandidate[] } {
+  const conversationId = options?.conversationId?.trim();
+  const candidates = (options?.candidates ?? [])
+    .slice(0, MAX_MEDIA_RECONCILE_CANDIDATES)
+    .map(c => ({ assistantMessageRecordId: c.assistantMessageRecordId, purchaseId: c.purchaseId }));
+  return {
+    ...(conversationId ? { conversationId } : {}),
+    ...(conversationId && candidates.length > 0 ? { candidates } : {}),
+  };
+}
+
 export async function listMediaOrders(options?: {
   reconcile?: boolean;
   conversationId?: string;
 }): Promise<MediaOrdersResponse> {
   return backgroundApi<MediaOrdersResponse>(buildMediaOrdersPath(options));
+}
+
+export async function reconcileMediaOrders(options?: {
+  conversationId?: string;
+  candidates?: readonly VisibleMediaReconcileCandidate[];
+}): Promise<MediaOrdersResponse> {
+  return backgroundApi<MediaOrdersResponse>('/media-orders/reconcile', {
+    method: 'POST',
+    body: JSON.stringify(buildMediaReconcilePayload(options)),
+  });
 }
 
 export function useBackgroundConnection(): BackgroundConnection {

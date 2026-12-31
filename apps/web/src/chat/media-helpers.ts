@@ -4,6 +4,8 @@ import {
   clampExternalMediaSelection,
   EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
   getExternalVideoModel,
+  isValidMediaPurchaseId,
+  MAX_MEDIA_RECONCILE_CANDIDATES,
   MEDIA_GENERATION_APPROVAL_WAIT_CODE,
   quoteExternalMedia,
   type ExternalImageResolution,
@@ -15,6 +17,7 @@ import {
   type ExternalVideoResolution,
   type MessageMediaOrder,
   type PendingMediaProjection,
+  type VisibleMediaReconcileCandidate,
 } from '@briand/shared/external-media';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Message } from '../api';
@@ -296,6 +299,55 @@ export function extractMessageMediaOrder(message: Pick<Message, 'mediaOrder'>): 
 
 export function hasPendingMediaOrder(messages: readonly Pick<Message, 'mediaOrder'>[]): boolean {
   return messages.some(message => extractMessageMediaOrder(message)?.status === 'pending');
+}
+
+/**
+ * Extracts up to `maxCandidates` (default 20) visible pending `{ assistantMessageRecordId, purchaseId }`
+ * candidates from the active conversation's loaded messages for targeted worker orphan reconciliation.
+ * Never includes client-supplied deadlines; the worker reloads each authoritative DWN record by ID.
+ */
+export function extractVisiblePendingMediaCandidates(
+  messages: readonly Pick<Message, 'id' | 'role' | 'mediaOrder'>[],
+  maxCandidates = MAX_MEDIA_RECONCILE_CANDIDATES,
+): VisibleMediaReconcileCandidate[] {
+  const limit = Math.max(0, Math.floor(maxCandidates));
+  const candidates: VisibleMediaReconcileCandidate[] = [];
+  const seenPurchases = new Set<string>();
+  for (const message of messages) {
+    if (candidates.length >= limit) break;
+    if (message.role !== 'assistant' || typeof message.id !== 'string') continue;
+    const recordId = message.id.trim();
+    if (!recordId) continue;
+    const order = extractMessageMediaOrder(message);
+    if (!order || order.status !== 'pending' || !isValidMediaPurchaseId(order.purchaseId)) continue;
+    if (seenPurchases.has(order.purchaseId)) continue;
+    seenPurchases.add(order.purchaseId);
+    candidates.push({
+      assistantMessageRecordId: recordId,
+      purchaseId: order.purchaseId,
+    });
+  }
+  return candidates;
+}
+
+/**
+ * Wraps an async task with a single-flight ref guard so overlapping interval ticks never launch
+ * a second concurrent request while the previous one is still outstanding.
+ */
+export function createSingleFlightRunner(
+  inFlightRef: { current: boolean },
+  task: () => Promise<void>,
+): () => Promise<boolean> {
+  return async () => {
+    if (inFlightRef.current) return false;
+    inFlightRef.current = true;
+    try {
+      await task();
+      return true;
+    } finally {
+      inFlightRef.current = false;
+    }
+  };
 }
 
 /**

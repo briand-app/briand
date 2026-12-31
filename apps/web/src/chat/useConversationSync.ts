@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { type BackgroundJob, isTerminalJob } from '@briand/shared/background-jobs';
+import type { VisibleMediaReconcileCandidate } from '@briand/shared/external-media';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Conversation, ConversationDraftIds, Message, Run } from '../api';
-import { isConfidentialWorkspaceStopped, listMediaOrders, type ActiveMediaOrderView } from '../background-client';
+import { isConfidentialWorkspaceStopped, reconcileMediaOrders, type ActiveMediaOrderView } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { WorkspaceView } from '../shell/types';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
 import { collectConversationTraces } from '../trace-bundle';
-import { hasPendingMediaOrder } from './media-helpers';
+import { createSingleFlightRunner, extractVisiblePendingMediaCandidates, hasPendingMediaOrder } from './media-helpers';
 
 /** Loads messages and linked trace runs for one conversation from `BriandProtocol`. */
 export async function loadConversation(
@@ -120,10 +121,14 @@ export function useConversationSync({
   } = nav;
   const selectionGeneration = useRef(0);
   const refreshingConversation = useRef(false);
+  const reconcileInFlightRef = useRef(false);
   const lastPassiveRefresh = useRef(0);
   const refreshConversationRef = useRef<() => Promise<void>>(async () => {});
   const [activeMediaOrders, setActiveMediaOrders] = useState<ActiveMediaOrderView[]>([]);
 
+  const visiblePendingMediaCandidates = extractVisiblePendingMediaCandidates(shownMessages);
+  const visiblePendingMediaRef = useRef<VisibleMediaReconcileCandidate[]>(visiblePendingMediaCandidates);
+  visiblePendingMediaRef.current = visiblePendingMediaCandidates;
   const pendingMediaInChat = hasPendingMediaOrder(shownMessages);
 
   const scrolledCitationRef = useRef<string | null>(null);
@@ -238,24 +243,27 @@ export function useConversationSync({
   }, [owner, selected, setMessages, setRuns, jobsRef, conversationViewRef, controllerRef]);
 
   // While viewing a conversation with a pending mediaOrder, reconcile on enter and gently every 15s
-  // so delayed >12m completions and post-deadline Step 4->5 orphans resolve cleanly with zero reload.
+  // using bounded visible candidate IDs (max 20) and a single-flight ref so overlapping requests never stack.
   useEffect(() => {
     if (!owner || !selected || !pendingMediaInChat || workspaceView !== 'chat') {
       setActiveMediaOrders([]);
       return;
     }
     let cancelled = false;
-    const runReconcile = async () => {
+    const runReconcile = createSingleFlightRunner(reconcileInFlightRef, async () => {
       if (cancelled || document.visibilityState !== 'visible' || isConfidentialWorkspaceStopped(owner)) return;
       try {
-        const res = await listMediaOrders({ reconcile: true, conversationId: selected });
+        const res = await reconcileMediaOrders({
+          conversationId: selected,
+          candidates: visiblePendingMediaRef.current,
+        });
         if (cancelled) return;
         setActiveMediaOrders(res.orders);
         await refreshConversationRef.current();
       } catch {
         /* Best-effort reconciliation; next media/jobs event or interval will retry. */
       }
-    };
+    });
     void runReconcile();
     const timer = window.setInterval(() => {
       void runReconcile();
