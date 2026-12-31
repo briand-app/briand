@@ -3,6 +3,8 @@ import { Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { findDirectoryBundle } from '../browser-protocols';
 import { moduleTitle } from '@briand/shared/module-directory';
+import { stopWaitingMediaOrder } from '../background-client';
+import { mediaStopTargetForJob } from '../chat/media-helpers';
 import {
   approveJobAccess,
   cancelJob,
@@ -20,11 +22,15 @@ export function JobAccessCard({
   busy,
   onApprove,
   onDecline,
+  declineLabel = 'Cancel',
+  declineHint,
 }: {
   permission: JobPermission;
   busy: boolean;
   onApprove(): void;
   onDecline(): void;
+  declineLabel?: string;
+  declineHint?: string;
 }) {
   const requester = permission.connectorName || 'Briand';
   const nameOf = (uri: string) => {
@@ -69,9 +75,10 @@ export function JobAccessCard({
             {busy ? 'Waiting for your wallet…' : 'Allow access'}
           </button>
           <button className="button secondary" disabled={busy} onClick={onDecline}>
-            Cancel
+            {declineLabel}
           </button>
         </div>
+        {declineHint && <p className="field-hint">{declineHint}</p>}
       </div>
     </article>
   );
@@ -83,11 +90,15 @@ export function RenewAccessCard({
   busy,
   onRenew,
   onCancel,
+  cancelLabel = 'Cancel request',
+  cancelHint,
 }: {
   title: string;
   busy: boolean;
   onRenew(): void;
   onCancel(): void;
+  cancelLabel?: string;
+  cancelHint?: string;
 }) {
   return (
     <article className="background-job access-request" aria-label={`Renew access for ${title}`}>
@@ -102,12 +113,40 @@ export function RenewAccessCard({
             {busy ? 'Refreshing…' : 'Refresh and continue'}
           </button>
           <button className="button secondary" disabled={busy} onClick={onCancel}>
-            Cancel request
+            {cancelLabel}
           </button>
         </div>
+        {cancelHint && <p className="field-hint">{cancelHint}</p>}
       </div>
     </article>
   );
+}
+
+const MEDIA_STOP_WAITING_HINT =
+  'Stop waiting stops waiting in chat; if the request was already sent to the provider, billing may still apply.';
+
+/**
+ * Routes cancel for `media.generate` jobs through `stop-waiting` (so upstream cancellation,
+ * placeholder abandonment, and active-pointer cleanup run atomically and reconciliation will not
+ * respawn the job) while preserving `/jobs/:id/cancel` for all other job kinds.
+ */
+export async function cancelOrStopJob(
+  job: BackgroundJob,
+  deps: {
+    cancelJobFn?: typeof cancelJob;
+    stopWaitingFn?: typeof stopWaitingMediaOrder;
+  } = {},
+): Promise<unknown> {
+  const mediaTarget = mediaStopTargetForJob(job);
+  if (mediaTarget) {
+    return (deps.stopWaitingFn ?? stopWaitingMediaOrder)(mediaTarget.purchaseId, {
+      ...(mediaTarget.conversationId ? { conversationId: mediaTarget.conversationId } : {}),
+      ...(mediaTarget.assistantMessageRecordId
+        ? { assistantMessageRecordId: mediaTarget.assistantMessageRecordId }
+        : {}),
+    });
+  }
+  return (deps.cancelJobFn ?? cancelJob)(job.id);
 }
 
 /** Whether a job is waiting on the wallet in a way the owner can resolve from here. */
@@ -127,6 +166,7 @@ export function JobAccessPrompt({
   const [error, setError] = useState('');
   const permission = jobPermission(job);
   if (!permission && !needsRenewal(job)) return null;
+  const isMediaOrderJob = Boolean(mediaStopTargetForJob(job));
   const run = async (work: () => Promise<unknown>) => {
     setBusy(true);
     setError('');
@@ -145,15 +185,19 @@ export function JobAccessPrompt({
         <JobAccessCard
           permission={permission}
           busy={busy}
+          declineLabel={isMediaOrderJob ? 'Stop waiting' : undefined}
+          declineHint={isMediaOrderJob ? MEDIA_STOP_WAITING_HINT : undefined}
           onApprove={() => void run(() => approveJobAccess(job, reason))}
-          onDecline={() => void run(() => cancelJob(job.id))}
+          onDecline={() => void run(() => cancelOrStopJob(job))}
         />
       ) : (
         <RenewAccessCard
           title={job.title}
           busy={busy}
+          cancelLabel={isMediaOrderJob ? 'Stop waiting' : undefined}
+          cancelHint={isMediaOrderJob ? MEDIA_STOP_WAITING_HINT : undefined}
           onRenew={() => void run(() => renewJobAccess(job, reason))}
-          onCancel={() => void run(() => cancelJob(job.id))}
+          onCancel={() => void run(() => cancelOrStopJob(job))}
         />
       )}
       {error && (

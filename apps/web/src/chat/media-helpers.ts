@@ -298,6 +298,50 @@ export function hasPendingMediaOrder(messages: readonly Pick<Message, 'mediaOrde
   return messages.some(message => extractMessageMediaOrder(message)?.status === 'pending');
 }
 
+/**
+ * Returns true when an assistant message should render the inline `MediaGenerationCard`.
+ * Relies solely on `mediaOrder.status === 'pending'` so turns that already carry earlier
+ * attachments (e.g. a `run_code` chart/CSV alongside a pending video) still show live progress
+ * and `Stop waiting`.
+ */
+export function shouldShowPendingMediaCard(
+  message: Pick<Message, 'role' | 'mediaOrder'>,
+  ownerDid: string | undefined,
+): boolean {
+  return Boolean(message.role === 'assistant' && ownerDid && extractMessageMediaOrder(message)?.status === 'pending');
+}
+
+/**
+ * Suppresses the generic `ChatTurnExtras` "Briand is working" bubble for a running turn once
+ * the turn's placeholder assistant message with a pending `mediaOrder` is already rendered in
+ * `shownMessages` (preventing duplicate stacked bubbles during inline image generation).
+ */
+export function shouldRenderConversationWorkJob(
+  job: Pick<BackgroundJob, 'id'>,
+  shownMessages: readonly Pick<Message, 'role' | 'logicalId' | 'runId' | 'mediaOrder'>[],
+): boolean {
+  return !shownMessages.some(
+    message =>
+      message.role === 'assistant' &&
+      (message.logicalId === `${job.id}-assistant` || message.runId === job.id) &&
+      extractMessageMediaOrder(message)?.status === 'pending',
+  );
+}
+
+/** Extracts the `stop-waiting` target when `job` is an active `media.generate` job. */
+export function mediaStopTargetForJob(
+  job: Pick<BackgroundJob, 'kind' | 'progress'>,
+): { purchaseId: string; conversationId?: string; assistantMessageRecordId?: string } | undefined {
+  if (job.kind !== 'media.generate') return undefined;
+  const media = job.progress?.mediaProgress;
+  if (!media?.purchaseId) return undefined;
+  return {
+    purchaseId: media.purchaseId,
+    ...(media.conversationId ? { conversationId: media.conversationId } : {}),
+    ...(media.assistantMessageRecordId ? { assistantMessageRecordId: media.assistantMessageRecordId } : {}),
+  };
+}
+
 export function shouldAutoPreviewVideo(autoPreview: boolean, mimeType: string): boolean {
   return autoPreview && isVideoAttachment(mimeType);
 }

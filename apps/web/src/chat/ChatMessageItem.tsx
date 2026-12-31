@@ -25,7 +25,7 @@ import '../voice/voice-mode.css';
 import { ChatThinking } from './ChatThinking';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
 import MediaGenerationCard from './MediaGenerationCard';
-import { extractMessageMediaOrder } from './media-helpers';
+import { extractMessageMediaOrder, shouldShowPendingMediaCard } from './media-helpers';
 import { MessageSources } from './MessageSources';
 import MessageAttachments from './MessageAttachments';
 
@@ -200,7 +200,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
   );
   const appJobIds = isAssistant ? messageAppJobs(m) : [];
   const mediaOrder = isAssistant ? extractMessageMediaOrder(m) : undefined;
-  const showPendingMediaCard = Boolean(isAssistant && ownerDid && mediaOrder?.status === 'pending' && !hasAttachments);
+  const showPendingMediaCard = shouldShowPendingMediaCard(m, ownerDid);
   const hideBareMediaPlaceholder =
     showPendingMediaCard && (m.content === 'Creating your video…' || m.content === 'Creating your image…');
   const collectionModules = isAssistant && ownerDid && !appJobIds.length ? resolveCollectionModules(m) : null;

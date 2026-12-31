@@ -17,6 +17,7 @@ import {
   type PendingMediaProjection,
 } from '@briand/shared/external-media';
 import { ApiError } from '../src/api';
+import { inspectAttachmentMimeType } from '../src/attachment-store';
 import { buildMediaOrdersPath, parseMediaApprovalResponse, type ActiveMediaOrderView } from '../src/background-client';
 import { ChangeStream } from '../src/change-stream';
 import {
@@ -31,8 +32,11 @@ import {
   hasPendingMediaOrder,
   initMediaApprovalCardState,
   jobPendingMedia,
+  mediaStopTargetForJob,
   shouldAutoPreviewMedia,
   shouldAutoPreviewVideo,
+  shouldRenderConversationWorkJob,
+  shouldShowPendingMediaCard,
   updateMediaApprovalSelection,
 } from '../src/chat/media-helpers';
 import { jobStep } from '../src/job-progress';
@@ -61,6 +65,7 @@ if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function')
 
 const { default: MediaApprovalCard } = await import('../src/chat/MediaApprovalCard');
 const { default: MediaGenerationCard } = await import('../src/chat/MediaGenerationCard');
+const { cancelOrStopJob, JobAccessPrompt } = await import('../src/inbox/JobAccessCard');
 
 function makePendingProjection(
   kind: 'image' | 'video',
@@ -619,5 +624,235 @@ describe('media message orders, inline video preview eligibility, and change-str
     await new Promise(resolve => setTimeout(resolve, 60));
     unwatch();
     assert.equal(events.length, 1);
+  });
+});
+
+describe('PR B3 review regression coverage', () => {
+  it('routes waiting_permission media.generate cancel through stop-waiting (not /jobs/:id/cancel) with Stop waiting wording', async () => {
+    const mediaWaitingJob: BackgroundJob = {
+      id: 'job-media-renew-1',
+      kind: 'media.generate',
+      status: 'waiting_permission',
+      title: 'Create video',
+      stage: 'saving',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: '2026-12-31T20:00:00.000Z',
+      updatedAt: '2026-12-31T20:01:00.000Z',
+      nextAttemptAt: '2026-12-31T20:01:00.000Z',
+      error: {
+        code: 'WALLET_RENEWAL_REQUIRED',
+        message: 'Wallet access lapsed.',
+      },
+      progress: {
+        mediaProgress: {
+          purchaseId: 'mp_0123456789abcdef0123456789abcdef',
+          kind: 'video',
+          model: 'google/gemini-omni-1.2-flash',
+          filename: 'clip.mp4',
+          conversationId: 'conv-42',
+          assistantMessageRecordId: 'msg-99',
+          stage: 'saving',
+          mode: 'deliver_only',
+        },
+      },
+    };
+
+    assert.deepEqual(mediaStopTargetForJob(mediaWaitingJob), {
+      purchaseId: 'mp_0123456789abcdef0123456789abcdef',
+      conversationId: 'conv-42',
+      assistantMessageRecordId: 'msg-99',
+    });
+
+    const stopCalls: Array<{
+      purchaseId: string;
+      hint?: { conversationId?: string; assistantMessageRecordId?: string };
+    }> = [];
+    const cancelCalls: string[] = [];
+    await cancelOrStopJob(mediaWaitingJob, {
+      stopWaitingFn: async (purchaseId, hint) => {
+        stopCalls.push({ purchaseId, hint });
+        return {
+          purchaseId,
+          outcome: 'already_reserved',
+          billedMayApply: true,
+          message: 'Stopped waiting in chat.',
+        };
+      },
+      cancelJobFn: async jobId => {
+        cancelCalls.push(jobId);
+        return mediaWaitingJob;
+      },
+    });
+    assert.equal(cancelCalls.length, 0);
+    assert.deepEqual(stopCalls, [
+      {
+        purchaseId: 'mp_0123456789abcdef0123456789abcdef',
+        hint: { conversationId: 'conv-42', assistantMessageRecordId: 'msg-99' },
+      },
+    ]);
+
+    // Non-media jobs still use /jobs/:id/cancel.
+    const normalTurnJob = makeTurnJob(undefined, {
+      id: 'job-normal-1',
+      status: 'waiting_permission',
+      error: { code: 'WALLET_RENEWAL_REQUIRED', message: 'Wallet access lapsed.' },
+    });
+    await cancelOrStopJob(normalTurnJob, {
+      stopWaitingFn: async () => {
+        throw new Error('must not call stopWaiting for assistant.turn');
+      },
+      cancelJobFn: async jobId => {
+        cancelCalls.push(jobId);
+        return normalTurnJob;
+      },
+    });
+    assert.deepEqual(cancelCalls, ['job-normal-1']);
+
+    // SSR: JobAccessPrompt renders "Stop waiting" + billing disclosure for media.generate (both renewal & permissionRequest paths).
+    const mediaRenewHtml = renderToStaticMarkup(
+      createElement(JobAccessPrompt, { job: mediaWaitingJob, onChange: () => {} }),
+    );
+    assert.match(mediaRenewHtml, />Stop waiting</);
+    assert.match(mediaRenewHtml, /billing may still apply/);
+    assert.doesNotMatch(mediaRenewHtml, />Cancel request</);
+
+    const mediaPermissionJob: BackgroundJob = {
+      ...mediaWaitingJob,
+      id: 'job-media-perm-1',
+      result: { permissionRequest: { modules: ['https://enbox.id/protocols/files/v1'], access: 'write' } },
+    };
+    const mediaPermHtml = renderToStaticMarkup(
+      createElement(JobAccessPrompt, { job: mediaPermissionJob, onChange: () => {} }),
+    );
+    assert.match(mediaPermHtml, />Stop waiting</);
+    assert.match(mediaPermHtml, /billing may still apply/);
+
+    const normalPromptHtml = renderToStaticMarkup(
+      createElement(JobAccessPrompt, { job: normalTurnJob, onChange: () => {} }),
+    );
+    assert.match(normalPromptHtml, />Cancel request</);
+    assert.doesNotMatch(normalPromptHtml, /billing may still apply/);
+  });
+
+  it('keeps MediaGenerationCard visible on pending placeholder messages that already carry earlier turn attachments', () => {
+    const pendingOrder: MessageMediaOrder = {
+      purchaseId: 'mp_11112222333344445555666677778888',
+      kind: 'video',
+      model: 'google/gemini-omni-1.2-flash',
+      filename: 'chart-animation.mp4',
+      submitDeadlineAtMs: 1798749999000,
+      status: 'pending',
+    };
+    const messageWithEarlierChart = {
+      role: 'assistant' as const,
+      mediaOrder: pendingOrder,
+      attachments: [
+        {
+          recordId: 'att-chart-1',
+          filename: 'chart.png',
+          mimeType: 'image/png',
+          size: 4096,
+          sha256: 'a'.repeat(64),
+        },
+      ],
+    };
+
+    assert.equal(shouldShowPendingMediaCard(messageWithEarlierChart, 'did:dht:owner-1'), true);
+    assert.equal(
+      shouldShowPendingMediaCard(
+        { ...messageWithEarlierChart, mediaOrder: { ...pendingOrder, status: 'delivered' } },
+        'did:dht:owner-1',
+      ),
+      false,
+    );
+    assert.equal(shouldShowPendingMediaCard(messageWithEarlierChart, undefined), false);
+    assert.equal(shouldShowPendingMediaCard({ ...messageWithEarlierChart, role: 'user' }, 'did:dht:owner-1'), false);
+  });
+
+  it('suppresses duplicate conversationWork thinking bubble once a pending mediaOrder placeholder is in shownMessages', () => {
+    const runningImageTurn = { id: 'job-inline-img-1' };
+    const pendingOrder: MessageMediaOrder = {
+      purchaseId: 'mp_aaaa1111bbbb2222cccc3333dddd4444',
+      kind: 'image',
+      model: 'google/gemini-nano-banana-3',
+      filename: 'poster.png',
+      submitDeadlineAtMs: 1798749999000,
+      status: 'pending',
+    };
+
+    // Before placeholder commits -> show thinking bubble.
+    assert.equal(shouldRenderConversationWorkJob(runningImageTurn, []), true);
+
+    // After placeholder commits with runId or logicalId -> suppress duplicate thinking bubble.
+    assert.equal(
+      shouldRenderConversationWorkJob(runningImageTurn, [
+        { role: 'assistant', runId: 'job-inline-img-1', mediaOrder: pendingOrder },
+      ]),
+      false,
+    );
+    assert.equal(
+      shouldRenderConversationWorkJob(runningImageTurn, [
+        { role: 'assistant', logicalId: 'job-inline-img-1-assistant', mediaOrder: pendingOrder },
+      ]),
+      false,
+    );
+
+    // Unrelated turn or non-pending status -> keep normal thinking bubble.
+    assert.equal(
+      shouldRenderConversationWorkJob(runningImageTurn, [
+        { role: 'assistant', runId: 'job-other', mediaOrder: pendingOrder },
+      ]),
+      true,
+    );
+    assert.equal(
+      shouldRenderConversationWorkJob(runningImageTurn, [
+        { role: 'assistant', runId: 'job-inline-img-1', mediaOrder: { ...pendingOrder, status: 'delivered' } },
+      ]),
+      true,
+    );
+  });
+
+  it('keeps browser inspectAttachmentMimeType aligned with shared sniffVideoMimeType MP4 brands and legacy fixtures', async () => {
+    const makeFtyp = (majorBrand: string, compatBrand?: string) => {
+      const len = compatBrand ? 20 : 16;
+      const buf = new Uint8Array(len);
+      new DataView(buf.buffer).setUint32(0, len, false);
+      buf.set(new TextEncoder().encode(`ftyp${majorBrand}`), 4);
+      if (compatBrand) buf.set(new TextEncoder().encode(compatBrand), 16);
+      return buf;
+    };
+
+    // All PR B1 sniffVideoMimeType brands + legacy M4VH/MSNV brands:
+    for (const brand of ['iso3', 'mp4v', 'f4v ', 'msdh', 'msix', 'isom', 'mp42', 'M4VH', 'MSNV']) {
+      assert.equal(
+        await inspectAttachmentMimeType(new Blob([makeFtyp(brand)], { type: 'video/mp4' }), 'video.mp4'),
+        'video/mp4',
+        `expected MP4 brand "${brand}" to sniff as video/mp4`,
+      );
+    }
+
+    // Minimal WebM fixture from packages/server/src/attachments.test.ts:219 still passes.
+    assert.equal(
+      await inspectAttachmentMimeType(
+        new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), 'webm'], { type: 'application/octet-stream' }),
+        'movie',
+      ),
+      'video/webm',
+    );
+
+    // Non-video ISOBMFF (AVIF / M4A) and HTML masquerading as MP4 are still rejected to octet-stream.
+    assert.equal(
+      await inspectAttachmentMimeType(new Blob([makeFtyp('avif', 'mif1')], { type: 'video/mp4' }), 'fake.mp4'),
+      'application/octet-stream',
+    );
+    assert.equal(
+      await inspectAttachmentMimeType(new Blob([makeFtyp('M4A ', 'isom')], { type: 'video/mp4' }), 'audio.mp4'),
+      'application/octet-stream',
+    );
+    assert.equal(
+      await inspectAttachmentMimeType(new Blob(['<html>unsafe</html>'], { type: 'video/mp4' }), 'xss.mp4'),
+      'application/octet-stream',
+    );
   });
 });
