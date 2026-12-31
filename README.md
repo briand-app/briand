@@ -78,8 +78,9 @@ Anyone can independently verify what [`private.briand.app`](https://private.bria
 bun run verify:live --all-assets
 
 # Independently reproduce unsigned Intel TDX enclave images and retain build-provenance.json (Authenticode SHA-384 digests)
-./infra/tdx-image/verify-repro.sh --role worker --ref <commit-sha> --out-dir ./tdx-out
-cat ./tdx-out/build-provenance.json
+out=$(mktemp -d)
+./infra/tdx-image/verify-repro.sh --role worker --ref <commit-sha> --out-dir "$out"
+cat "$out/build-provenance.json"
 ```
 
 See [infra/tdx-image/README.md](infra/tdx-image/README.md) for full reproducible build instructions, [architecture.briand.app](https://architecture.briand.app) for the confidential system map and trust boundaries, and the hourly [Rekor Release Watcher](https://github.com/briand-app/briand/actions/workflows/rekor-release-watcher.yml) workflow for continuous public auditing.

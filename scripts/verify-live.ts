@@ -337,15 +337,60 @@ export function validateSecurityHeaders(headers: Headers): LiveVerificationRepor
   return { csp, cacheControl, hsts, referrerPolicy, xFrameOptions };
 }
 
+const HTML_NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  sol: '/',
+  colon: ':',
+  quest: '?',
+  num: '#',
+  equals: '=',
+  percnt: '%',
+  plus: '+',
+};
+
+function decodeHtmlAttr(raw: string): string {
+  return raw.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (full, hex, dec, named) => {
+    if (hex) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    if (dec) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    const mapped = named ? HTML_NAMED_ENTITIES[named.toLowerCase()] : undefined;
+    return mapped ?? full;
+  });
+}
+
 function readHtmlAttr(tagAttrs: string, attrName: string): string | null {
   const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i');
   const match = re.exec(tagAttrs);
-  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+  const raw = match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+  return raw === null ? null : decodeHtmlAttr(raw);
 }
 
 export function extractHtmlAssetRefs(html: string, documentUrl: string): HtmlAssetRef[] {
-  const base = new URL(documentUrl);
+  const docBase = new URL(documentUrl);
   const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+
+  // Honor the first <base href="..."> per WHATWG HTML spec.
+  let effectiveBase = docBase;
+  for (const match of stripped.matchAll(/<base\b([^>]*)>/gi)) {
+    const rawBaseHref = readHtmlAttr(match[1] ?? '', 'href');
+    if (rawBaseHref === null) continue;
+    try {
+      effectiveBase = new URL(rawBaseHref.trim(), docBase);
+    } catch {
+      // Malformed <base href> falls back to document URL.
+    }
+    break;
+  }
+
   const byFetchUrl = new Map<string, HtmlAssetRef>();
   const tagRe = /<(script|link)\b([^>]*)>/gi;
   for (const match of stripped.matchAll(tagRe)) {
@@ -364,11 +409,11 @@ export function extractHtmlAssetRefs(html: string, documentUrl: string): HtmlAss
     if (!rawRef) continue;
     let resolved: URL;
     try {
-      resolved = new URL(rawRef.trim(), base);
+      resolved = new URL(rawRef.trim(), effectiveBase);
     } catch {
       continue;
     }
-    if (resolved.origin !== base.origin) continue;
+    if (resolved.origin !== docBase.origin) continue;
     if (resolved.pathname === '/' || !SAFE_ASSET_PATH_RE.test(resolved.pathname)) continue;
     resolved.hash = '';
     const fetchUrl = resolved.href;

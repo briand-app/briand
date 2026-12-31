@@ -172,21 +172,36 @@ test('validateSecurityHeaders enforces strict CSP, no-transform, HSTS, Referrer-
   );
 });
 
-test('extractHtmlAssetRefs resolves relative, root-relative, and absolute same-origin URLs while preserving query strings', () => {
+test('extractHtmlAssetRefs resolves relative, root-relative, absolute, entity-encoded, and <base href> URLs', () => {
   const html = [
     '<!doctype html><head>',
     '<link rel="canonical" href="https://private.briand.app/">',
     '<link rel="stylesheet" href="https://private.briand.app/assets/app.css?v=1">',
     '<script src="./theme.js"></script>',
-    '<script type="module" src="/assets/main-abc.js?h=9"></script>',
+    '<script src="./app.js?v=2&amp;lang=en"></script>',
+    '<script type="module" src="/assets/main-abc.js?h=9&#38;k=1"></script>',
     '<script src="https://evil.example/x.js"></script>',
     '<!-- <script src="/commented-out.js"></script> -->',
     '</head>',
   ].join('');
   assert.deepEqual(extractHtmlAssetRefs(html, `${ORIGIN}/`), [
+    { assetPath: '/app.js', fetchUrl: `${ORIGIN}/app.js?v=2&lang=en` },
     { assetPath: '/assets/app.css', fetchUrl: `${ORIGIN}/assets/app.css?v=1` },
-    { assetPath: '/assets/main-abc.js', fetchUrl: `${ORIGIN}/assets/main-abc.js?h=9` },
+    { assetPath: '/assets/main-abc.js', fetchUrl: `${ORIGIN}/assets/main-abc.js?h=9&k=1` },
     { assetPath: '/theme.js', fetchUrl: `${ORIGIN}/theme.js` },
+  ]);
+
+  const htmlWithBase = [
+    '<!doctype html><head>',
+    '<base href="/assets/">',
+    '<base href="/ignored-second-base/">',
+    '<link rel="stylesheet" href="./style.css">',
+    '<script src="entry.js?v=1&amp;mode=strict"></script>',
+    '</head>',
+  ].join('');
+  assert.deepEqual(extractHtmlAssetRefs(htmlWithBase, `${ORIGIN}/`), [
+    { assetPath: '/assets/entry.js', fetchUrl: `${ORIGIN}/assets/entry.js?v=1&mode=strict` },
+    { assetPath: '/assets/style.css', fetchUrl: `${ORIGIN}/assets/style.css` },
   ]);
 });
 
