@@ -62,6 +62,7 @@ export interface VerifiedReleaseSummary {
   role: ReleaseManifestRole;
   path: string;
   releaseId: string;
+  buildFingerprint: string;
   trustRootsSha256: string;
   verifiedKeyIds: string[];
   mrTd: string;
@@ -215,6 +216,9 @@ export function verifyBuildManifestSignature(
   const { signature, ...payload } = obj;
   const message = Buffer.from(`${BUILD_MANIFEST_DOMAIN}\0${canonicalJson(payload)}`, 'utf8');
   const sigBytes = Buffer.from(signature as string, 'base64url');
+  if (sigBytes.length !== 64) {
+    throw new Error(`Build manifest Ed25519 signature must be 64 bytes (got ${sigBytes.length}).`);
+  }
   const publicKey = createPublicKey({ key: pinned.publicKeyJwk, format: 'jwk' });
   if (!cryptoVerify(null, message, publicKey, sigBytes)) {
     throw new Error(`Build manifest Ed25519 signature verification failed for keyId "${obj.manifestKeyId}".`);
@@ -232,6 +236,22 @@ export function verifyBuildManifestSignature(
   };
 }
 
+export function parseCspDirectives(csp: string): Map<string, string> {
+  const directives = new Map<string, string>();
+  for (const rawPart of csp.split(';')) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    const name = tokens[0]!.toLowerCase();
+    const value = tokens.slice(1).join(' ');
+    if (directives.has(name)) {
+      throw new Error(`CSP on / contains duplicate "${name}" directive.`);
+    }
+    directives.set(name, value);
+  }
+  return directives;
+}
+
 export function validateSecurityHeaders(headers: Headers): LiveVerificationReport['headers'] {
   const csp = (headers.get('content-security-policy') ?? '').trim();
   const cacheControl = (headers.get('cache-control') ?? '').trim();
@@ -240,21 +260,20 @@ export function validateSecurityHeaders(headers: Headers): LiveVerificationRepor
   const xFrameOptions = (headers.get('x-frame-options') ?? '').trim();
 
   if (!csp) throw new Error('Missing Content-Security-Policy header on /.');
-  const requiredCspTokens = [
-    "script-src 'self' 'wasm-unsafe-eval'",
-    "frame-src 'none'",
-    "frame-ancestors 'none'",
-    "object-src 'none'",
-    "base-uri 'self'",
-    "form-action 'self'",
+  const directives = parseCspDirectives(csp);
+  const expectedDirectives: ReadonlyArray<[string, string]> = [
+    ['script-src', "'self' 'wasm-unsafe-eval'"],
+    ['frame-src', "'none'"],
+    ['frame-ancestors', "'none'"],
+    ['object-src', "'none'"],
+    ['base-uri', "'self'"],
+    ['form-action', "'self'"],
   ];
-  for (const token of requiredCspTokens) {
-    if (!csp.includes(token)) {
-      throw new Error(`CSP on / is missing required directive "${token}". Got: ${csp}`);
+  for (const [name, expected] of expectedDirectives) {
+    const actual = directives.get(name);
+    if (actual !== expected) {
+      throw new Error(`CSP directive "${name}" on / must be "${expected}", got "${actual ?? '<missing>'}".`);
     }
-  }
-  if (/'unsafe-eval'/i.test(csp)) {
-    throw new Error(`CSP on / must not allow 'unsafe-eval'. Got: ${csp}`);
   }
   if (!cacheControl.toLowerCase().includes('no-cache') || !cacheControl.toLowerCase().includes('no-transform')) {
     throw new Error(`Cache-Control on / must include "no-cache" and "no-transform". Got: "${cacheControl}".`);
@@ -347,12 +366,12 @@ export async function verifyLiveProduction(options: VerifyLiveOptions = {}): Pro
   // Verify assets referenced by `/index.html` (or every non-reserved asset in the manifest with `--all-assets`)
   const assetPathsToCheck = options.allAssets
     ? Object.keys(buildManifest.assets).filter(p => !NON_STATIC_EDGE_PATHS.has(p) && p !== '/index.html')
-    : extractHtmlAssetPaths(rootHtml).filter(p => p in buildManifest.assets);
+    : extractHtmlAssetPaths(rootHtml);
 
   const releasePathsSet = new Set(RELEASE_MANIFEST_TARGETS.map(t => t.path));
   for (const assetPath of assetPathsToCheck) {
     if (releasePathsSet.has(assetPath)) continue;
-    const expectedDigest = buildManifest.assets[assetPath];
+    const expectedDigest = Object.hasOwn(buildManifest.assets, assetPath) ? buildManifest.assets[assetPath] : undefined;
     if (!expectedDigest) {
       throw new Error(`Referenced asset "${assetPath}" is missing from signed build manifest.`);
     }
@@ -411,6 +430,7 @@ export async function verifyLiveProduction(options: VerifyLiveOptions = {}): Pro
       role: target.role,
       path: target.path,
       releaseId: result.payload.releaseId,
+      buildFingerprint: result.payload.buildFingerprint,
       trustRootsSha256: result.payload.trustRootsSha256,
       verifiedKeyIds: result.verifiedKeyIds,
       mrTd: result.payload.measurements.mrTd,
@@ -479,7 +499,9 @@ function formatHumanReport(report: LiveVerificationReport): string {
 
   lines.push('');
   lines.push('To reproduce any enclave image from source:');
-  lines.push(`  ./infra/tdx-image/verify-repro.sh --ref ${report.buildManifest.buildSha}`);
+  for (const rel of report.releases) {
+    lines.push(`  ./infra/tdx-image/verify-repro.sh --role ${rel.role} --ref ${rel.buildFingerprint}`);
+  }
   return lines.join('\n');
 }
 

@@ -114,7 +114,31 @@ test('validateSecurityHeaders enforces strict CSP, no-transform, HSTS, Referrer-
             "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
         }),
       ),
-    /unsafe-eval/,
+    /script-src/,
+  );
+
+  // Appended script sources or unsafe-inline must not slip past directive verification
+  assert.throws(
+    () =>
+      validateSecurityHeaders(
+        makeGoodHeaders({
+          'content-security-policy':
+            "script-src 'self' 'wasm-unsafe-eval' https://evil.example; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+        }),
+      ),
+    /script-src/,
+  );
+
+  // Duplicate CSP directives must fail closed
+  assert.throws(
+    () =>
+      validateSecurityHeaders(
+        makeGoodHeaders({
+          'content-security-policy':
+            "script-src 'self' 'wasm-unsafe-eval'; script-src 'unsafe-inline'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+        }),
+      ),
+    /duplicate "script-src"/,
   );
 
   assert.throws(
@@ -125,7 +149,7 @@ test('validateSecurityHeaders enforces strict CSP, no-transform, HSTS, Referrer-
             "script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
         }),
       ),
-    /frame-src 'none'/,
+    /frame-src/,
   );
 
   assert.throws(
@@ -162,6 +186,14 @@ test('verifyBuildManifestSignature accepts valid signature and rejects tampered 
   assert.throws(
     () => verifyBuildManifestSignature({ ...payload, buildSha: 'deadbeef', signature }, ORIGIN, [signer.pinned]),
     /signature verification failed/,
+  );
+
+  assert.throws(
+    () =>
+      verifyBuildManifestSignature({ ...payload, signature: Buffer.alloc(32, 1).toString('base64url') }, ORIGIN, [
+        signer.pinned,
+      ]),
+    /must be 64 bytes/,
   );
 
   assert.throws(() => verifyBuildManifestSignature({ ...payload, signature }, ORIGIN, []), /untrusted keyId/);
@@ -209,7 +241,9 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
       [`${ORIGIN}/`]: { bytes: overrides?.['/'] ?? htmlBytes, headers: makeGoodHeaders() },
       [`${ORIGIN}/theme.js`]: { bytes: overrides?.['/theme.js'] ?? themeBytes },
       [`${ORIGIN}/assets/main.js`]: { bytes: overrides?.['/assets/main.js'] ?? mainBytes },
-      [`${ORIGIN}/.well-known/briand-build-manifest.json`]: { bytes: buildManifestBytes },
+      [`${ORIGIN}/.well-known/briand-build-manifest.json`]: {
+        bytes: overrides?.['/.well-known/briand-build-manifest.json'] ?? buildManifestBytes,
+      },
       [`${ORIGIN}/.well-known/briand-release-manifest.json`]: { bytes: workerManifestBytes },
       [`${ORIGIN}/.well-known/briand-key-locker-release-manifest.json`]: { bytes: klManifestBytes },
       [`${ORIGIN}/.well-known/briand-mcp-ingress-release-manifest.json`]: { bytes: mcpManifestBytes },
@@ -243,6 +277,34 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
       nowSeconds: NOW_SEC,
     }),
     /Live asset \/assets\/main\.js SHA-256 mismatch/,
+  );
+
+  // HTML referencing an asset omitted from the signed build manifest fails closed
+  const unsignedHtml = Buffer.from('<!doctype html><script src="/unsigned.js"></script>', 'utf8');
+  const unsignedBuildPayload = {
+    ...buildPayload,
+    assets: { ...buildPayload.assets, '/index.html': sha256Hex(unsignedHtml) },
+  };
+  const unsignedBuildSig = sign(
+    null,
+    Buffer.from(`${BUILD_MANIFEST_DOMAIN}\0${canonicalJson(unsignedBuildPayload)}`, 'utf8'),
+    s1.privateKey,
+  ).toString('base64url');
+  await assert.rejects(
+    verifyLiveProduction({
+      origin: ORIGIN,
+      expectedTrustRootsSha256: TRUST_ROOTS_HEX,
+      pinnedManifestKeys: [s1.pinned, s2.pinned],
+      fetchImpl: makeMockFetch({
+        '/': unsignedHtml,
+        '/.well-known/briand-build-manifest.json': Buffer.from(
+          JSON.stringify({ ...unsignedBuildPayload, signature: unsignedBuildSig }),
+          'utf8',
+        ),
+      }),
+      nowSeconds: NOW_SEC,
+    }),
+    /Referenced asset "\/unsigned\.js" is missing from signed build manifest/,
   );
 
   // Production release manifest without Rekor transparency proof fails closed
