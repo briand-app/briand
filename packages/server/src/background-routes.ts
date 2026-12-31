@@ -1,6 +1,11 @@
 import { registerLibraryRoutes } from './library-routes.js';
 import { Router, type Request } from 'express';
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
+import {
+  isValidMediaPurchaseId,
+  MAX_MEDIA_RECONCILE_CANDIDATES,
+  type VisibleMediaReconcileCandidate,
+} from '@briand/shared/external-media';
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
@@ -104,9 +109,15 @@ export function createBackgroundRouter(options: {
     workspace.coordinator.jobRunner.tick();
     res.status(202).json({ job });
   });
-  router.post('/jobs/:id/cancel', (req, res) =>
-    res.json({ job: workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID')) }),
-  );
+  router.post('/jobs/:id/cancel', (req, res) => {
+    const job = workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID'));
+    if (job.kind === 'media.generate' && job.progress?.mediaProgress?.purchaseId) {
+      workspace.externalMedia.clearPendingHandoff(job.progress.mediaProgress.purchaseId);
+    } else if (job.kind === 'assistant.turn' && job.progress?.pendingMedia?.purchaseId) {
+      workspace.externalMedia.clearPendingHandoff(job.progress.pendingMedia.purchaseId);
+    }
+    res.json({ job });
+  });
   router.post('/jobs/:id/authorize', async (req, res) => {
     exact(req.body, ['modules', 'access', 'moduleAccess']);
     const { modules, access, moduleAccess } = req.body;
@@ -191,12 +202,49 @@ export function createBackgroundRouter(options: {
   router.get('/media-orders', async (req, res) => {
     const id = owner(req);
     if (req.query.reconcile === '1' || req.query.reconcile === 'true') {
-      const conversationId =
-        req.query.conversationId !== undefined ? string(req.query.conversationId, 'conversation ID', 240) : undefined;
-      await workspace.externalMedia
-        .reconcileActiveMedia(id, conversationId ? { conversationId } : undefined)
-        .catch(() => {});
+      await workspace.externalMedia.reconcileActiveMedia(id).catch(() => {});
     }
+    const orders = workspace.externalMedia.listActiveOrders(id);
+    res.json({
+      orders,
+      activeCount: orders.length,
+      externalMediaEnabled: workspace.isExternalMediaEnabled(),
+    });
+  });
+  router.post('/media-orders/reconcile', async (req, res) => {
+    const id = owner(req);
+    if (req.body !== undefined) {
+      exact(req.body, ['conversationId', 'candidates']);
+    }
+    const body = isRecord(req.body) ? req.body : {};
+    const conversationId =
+      body.conversationId !== undefined ? string(body.conversationId, 'conversation ID', 240) : undefined;
+    let visibleCandidates: VisibleMediaReconcileCandidate[] | undefined;
+    if (body.candidates !== undefined) {
+      if (!Array.isArray(body.candidates) || body.candidates.length > MAX_MEDIA_RECONCILE_CANDIDATES) {
+        throw new TurnError(
+          400,
+          `Provide an array of at most ${MAX_MEDIA_RECONCILE_CANDIDATES} media reconcile candidates.`,
+        );
+      }
+      visibleCandidates = body.candidates.map(item => {
+        if (!isRecord(item)) throw new TurnError(400, 'Invalid media reconcile candidate.');
+        exact(item, ['assistantMessageRecordId', 'purchaseId']);
+        const assistantMessageRecordId = string(item.assistantMessageRecordId, 'message record ID', 240);
+        const purchaseId = string(item.purchaseId, 'purchase ID', 80);
+        if (!isValidMediaPurchaseId(purchaseId)) throw new TurnError(400, 'Invalid purchase ID.');
+        return { assistantMessageRecordId, purchaseId };
+      });
+      if (visibleCandidates.length > 0 && !conversationId) {
+        throw new TurnError(400, 'conversationId is required when candidates are provided.');
+      }
+    }
+    await workspace.externalMedia
+      .reconcileActiveMedia(
+        id,
+        conversationId && visibleCandidates?.length ? { conversationId, visibleCandidates } : undefined,
+      )
+      .catch(() => {});
     const orders = workspace.externalMedia.listActiveOrders(id);
     res.json({
       orders,

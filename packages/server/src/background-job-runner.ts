@@ -1,5 +1,5 @@
 import { errorOrigin } from './error-origin.js';
-import type { BackgroundJobKind } from '@briand/shared/background-jobs';
+import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
 import { BackgroundJobLedger, JobLeaseLostError, type EnqueueJob, type JobLease } from './background-jobs.js';
 
 export class JobWaitError extends Error {
@@ -107,6 +107,7 @@ export class BackgroundJobRunner {
       mediaConcurrency?: number;
       pollMs?: number;
       kindTimeoutMs?: Partial<Record<BackgroundJobKind, number>>;
+      jobTimeoutMs?: (job: BackgroundJob, input: unknown) => number | undefined;
       onDiagnostic?: (event: JobDiagnosticEvent) => void;
     } = {},
   ) {
@@ -227,7 +228,10 @@ export class BackgroundJobRunner {
     );
     heartbeat.unref();
     const timeoutMs =
-      this.options.kindTimeoutMs?.[lease.job.kind] ?? KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS;
+      this.options.jobTimeoutMs?.(lease.job, lease.input) ??
+      this.options.kindTimeoutMs?.[lease.job.kind] ??
+      KIND_TIMEOUT_MS[lease.job.kind] ??
+      DEFAULT_JOB_TIMEOUT_MS;
     const deadlineAt = Date.now() + timeoutMs;
     const deadlineSignal = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([controller.signal, deadlineSignal]);

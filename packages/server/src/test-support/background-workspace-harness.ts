@@ -177,6 +177,7 @@ export interface WorkspaceTestEnvOptions {
   pollMs?: number;
   leaseMs?: number;
   kindTimeoutMs?: Partial<Record<BackgroundJobKind, number>>;
+  jobTimeoutMs?: (job: BackgroundJob, input: unknown) => number | undefined;
   dwnMode?: 'store' | 'worker-runtime';
   autoSeal?: boolean;
   acquire?: (f: BackgroundDwnHarness) => BackgroundDwnHarness['acquire'];
@@ -305,6 +306,7 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
     pollMs: options.pollMs ?? 10,
     ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
     ...(options.kindTimeoutMs !== undefined ? { kindTimeoutMs: options.kindTimeoutMs } : {}),
+    ...(options.jobTimeoutMs !== undefined ? { jobTimeoutMs: options.jobTimeoutMs } : {}),
   };
   let runner = new BackgroundJobRunner(ledger, runnerOptions);
 

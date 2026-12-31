@@ -135,7 +135,7 @@ export class BackgroundWorkspace {
       runRoutine: (input, context) => this.routines.run(input, context),
       runMedia: (input, context) => this.externalMedia.runMediaGenerateJob(input, context),
     });
-    this.unsubscribeTimedOut = this.coordinator.jobRunner.onJobTimedOut(event => {
+    this.unsubscribeTimedOut = this.coordinator.jobRunner.onJobTimedOut?.(event => {
       if (event.kind === 'media.generate') {
         void this.externalMedia.reconcileActiveMedia(event.ownerDid).catch(() => {});
       }

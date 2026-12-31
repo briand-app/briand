@@ -833,7 +833,7 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
 test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps with 400 (never 500) and Pass-2 resumes re-inject appliedSteerings + user-role approvedPlan', async () => {
   const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI]);
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
-  const fakeRunner = { register() {}, start() {}, tick() {}, async close() {} };
+  const fakeRunner = { register() {}, start() {}, tick() {}, onJobTimedOut: () => () => {}, async close() {} };
   const seenRequests: InferenceRequest[] = [];
   let passCount = 0;
 

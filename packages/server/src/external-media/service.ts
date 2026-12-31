@@ -11,6 +11,7 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   isValidMediaPurchaseId,
   MAX_ACTIVE_MEDIA_ORDERS,
+  MAX_MEDIA_RECONCILE_CANDIDATES,
   sanitizeMediaFilename,
   type ActiveMediaPointer,
   type ExternalImageResolution,
@@ -22,21 +23,50 @@ import {
   type MediaOrderFailureCode,
   type MessageMediaOrder,
   type PendingMediaDecision,
+  type VisibleMediaReconcileCandidate,
 } from '@briand/shared/external-media';
 import { isRecord } from '@briand/shared/record-schema';
-import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
+import {
+  JobExecutionError,
+  JobWaitError,
+  type JobExecutionContext,
+  type JobOutcome,
+} from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { collectAssistantReplyMetadata, nextAnswerCreatedAt, writeChatRecord } from '../chat/conversation.js';
 import type { ChatCheckpoint } from '../chat/types.js';
 import { TurnError } from '../http-error.js';
 import type { InferenceResult } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-import { formatMediaStatusCopy, patchMediaResultOntoMessage, type MediaMessagePatchUpdate } from './message-patch.js';
+import {
+  formatMediaStatusCopy,
+  formatMicroUsdAmount,
+  patchMediaResultOntoMessage,
+  type MediaMessagePatchUpdate,
+} from './message-patch.js';
 import { ExternalMediaProxyError, type ExternalMediaProxy, type StoredProxyMediaPurchase } from './proxy-client.js';
 
 const DEFAULT_POLL_BACKOFF_MS: readonly number[] = [10_000, 15_000, 20_000, 30_000];
 const DEFAULT_CONTENT_NOT_READY_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
+const DEFAULT_MAX_CONTENT_NOT_READY_RETRIES = 6;
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+
+function isResumablePermissionWaitError(error: unknown): boolean {
+  if (error instanceof JobWaitError) return true;
+  const code = (error as { code?: string } | undefined)?.code;
+  const status = (error as { status?: number } | undefined)?.status;
+  return (
+    [
+      'NO_DELEGATED_SESSION',
+      'REVOKED',
+      'BACKGROUND_PERMISSION_REQUIRED',
+      'BACKGROUND_MODULE_OUTDATED',
+      'BACKGROUND_ENCRYPTION_REQUIRED',
+    ].includes(code ?? '') ||
+    status === 401 ||
+    status === 403
+  );
+}
 
 function makeMediaAnswer(content: string, model: string): InferenceResult {
   return {
@@ -202,6 +232,7 @@ export interface ExternalMediaServiceOptions {
   nowMs?: () => number;
   pollBackoffMs?: readonly number[];
   contentNotReadyBackoffMs?: readonly number[];
+  maxContentNotReadyRetries?: number;
   reconcileIntervalMs?: number;
   onMediaUpdated?: (ownerDid: string, detail?: { purchaseId?: string; conversationId?: string }) => void;
   /** Optional test hook invoked right after placeholder commit and right before ActiveMediaPointer commit. */
@@ -413,6 +444,7 @@ export class ExternalMediaService {
   private readonly nowMs: () => number;
   private readonly pollBackoffMs: readonly number[];
   private readonly contentNotReadyBackoffMs: readonly number[];
+  private readonly maxContentNotReadyRetries: number;
   private readonly reconcileIntervalMs: number;
   private readonly pendingHandoff = new Map<string, PendingMediaHandoffEntry>();
   private readonly pendingImageBytes = new Map<string, { bytes: Uint8Array; mimeType: string; filename: string }>();
@@ -434,6 +466,10 @@ export class ExternalMediaService {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.pollBackoffMs = options.pollBackoffMs ?? DEFAULT_POLL_BACKOFF_MS;
     this.contentNotReadyBackoffMs = options.contentNotReadyBackoffMs ?? DEFAULT_CONTENT_NOT_READY_BACKOFF_MS;
+    this.maxContentNotReadyRetries = Math.max(
+      0,
+      Math.floor(options.maxContentNotReadyRetries ?? DEFAULT_MAX_CONTENT_NOT_READY_RETRIES),
+    );
     this.reconcileIntervalMs = Math.max(50, options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
   }
 
@@ -509,8 +545,12 @@ export class ExternalMediaService {
     this.inFlightTurnOwned.clear();
   }
 
+  clearPendingHandoff(purchaseId: string): void {
+    this.pendingHandoff.delete(purchaseId);
+  }
+
   private isOwnedLocally(ownerDid: string, purchaseId: string): boolean {
-    if (this.inFlightTurnOwned.has(purchaseId) || this.pendingHandoff.has(purchaseId)) {
+    if (this.inFlightTurnOwned.has(purchaseId)) {
       return true;
     }
     const activeMediaJobs = this.workspace.coordinator.jobs.list(ownerDid, {
@@ -518,7 +558,13 @@ export class ExternalMediaService {
       limit: 100,
       kind: 'media.generate',
     });
-    if (activeMediaJobs.some(job => job.progress?.mediaProgress?.purchaseId === purchaseId)) {
+    if (
+      activeMediaJobs.some(
+        job =>
+          (job.status === 'queued' || job.status === 'running' || job.status === 'waiting_permission') &&
+          job.progress?.mediaProgress?.purchaseId === purchaseId,
+      )
+    ) {
       return true;
     }
     const activeTurns = this.workspace.coordinator.jobs.list(ownerDid, {
@@ -751,6 +797,7 @@ export class ExternalMediaService {
     if (!this.abandonedPurchases.has(purchaseId)) {
       this.pendingHandoff.set(purchaseId, handoff);
     }
+    let videoChildEnqueued = false;
 
     try {
       // Step 4: Commit placeholder assistant message FIRST (carrying any earlier turn savedReceipts/savedModules).
@@ -917,6 +964,7 @@ export class ExternalMediaService {
           origin: context.lease.job.origin,
           parentId: context.lease.job.id,
         });
+        videoChildEnqueued = true;
         this.workspace.coordinator.jobRunner.tick();
         noteStep('media-placeholder', 'Video generation queued', 'completed', 'answer_generated');
         state.answer = makeMediaAnswer(placeholderText, model);
@@ -939,7 +987,7 @@ export class ExternalMediaService {
       });
     } finally {
       this.inFlightTurnOwned.delete(purchaseId);
-      if (kind === 'image') {
+      if (kind === 'image' || !videoChildEnqueued) {
         this.pendingHandoff.delete(purchaseId);
       }
     }
@@ -1330,147 +1378,94 @@ export class ExternalMediaService {
         stage,
       });
     };
-    saveStage('starting');
-
-    if (this.abandonedPurchases.has(purchaseId)) {
-      this.pendingHandoff.delete(purchaseId);
-      await this.removeActivePointer(owner, purchaseId, conversationId);
-      return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
-    }
-
-    // Step A: Verify conversation & target message exist and are still pending.
-    const msgState = await this.checkMessageState(owner, conversationId, assistantMessageRecordId, purchaseId, context);
-    if (msgState === 'deleted' || msgState === 'mismatch') {
-      this.pendingHandoff.delete(purchaseId);
-      await this.removeActivePointer(owner, purchaseId, conversationId);
-      return { result: { purchaseId, status: msgState, conversationId, assistantMessageRecordId } };
-    }
-    if (msgState !== 'pending') {
-      this.pendingHandoff.delete(purchaseId);
-      await this.removeActivePointer(owner, purchaseId, conversationId);
-      return { result: { purchaseId, status: msgState, conversationId, assistantMessageRecordId } };
-    }
-
-    // Step B: Check whether attachment already exists in DWN (e.g. crash recovery after write-attachment).
-    const existingAttachment = await this.findSavedAttachmentInDwn(owner, purchaseId, context);
-    if (existingAttachment) {
-      this.pendingHandoff.delete(purchaseId);
-      const patched = await patchMediaResultOntoMessage({
-        workspace: this.workspace,
-        owner,
-        conversationId,
-        assistantMessageRecordId,
-        purchaseId,
-        kind,
-        model,
-        filename: existingAttachment.filename,
-        submitDeadlineAtMs,
-        update: { status: 'delivered', attachment: existingAttachment },
-        nowMs: this.nowMs,
-        context,
-      });
-      await this.removeActivePointer(owner, purchaseId, conversationId);
-      return {
-        result: {
-          purchaseId,
-          status: patched.outcome === 'output_too_large' ? 'failed' : 'delivered',
-          attachment: existingAttachment,
-          conversationId,
-          assistantMessageRecordId,
-        },
-      };
-    }
-
-    const proxy = this.getProxy();
-    let purchase: StoredProxyMediaPurchase | undefined;
-
-    // Step C1 (submit_and_deliver ONLY — deliver_only is STRICTLY forbidden from calling submitVideo!).
-    if (mode === 'submit_and_deliver') {
-      const handoff = await this.withPurchaseLock(purchaseId, async () => {
-        if (this.abandonedPurchases.has(purchaseId)) {
-          this.pendingHandoff.delete(purchaseId);
-          return undefined;
-        }
-        const entry = this.pendingHandoff.get(purchaseId);
-        // Delete prompt from worker RAM right before dispatch so it is never re-sent or retained.
-        this.pendingHandoff.delete(purchaseId);
-        return entry;
-      });
+    try {
+      saveStage('starting');
 
       if (this.abandonedPurchases.has(purchaseId)) {
+        this.pendingHandoff.delete(purchaseId);
         await this.removeActivePointer(owner, purchaseId, conversationId);
         return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
       }
 
-      if (handoff) {
-        if (this.nowMs() > handoff.submitDeadlineAtMs) {
-          // Deadline expired before submit: cleanly tombstone unsubmitted if absent, else inspect existing.
-          const cancelRes = await proxy.cancelPurchase(
+      // Step A: Verify conversation & target message exist and are still pending.
+      const msgState = await this.checkMessageState(
+        owner,
+        conversationId,
+        assistantMessageRecordId,
+        purchaseId,
+        context,
+      );
+      if (msgState === 'deleted' || msgState === 'mismatch') {
+        this.pendingHandoff.delete(purchaseId);
+        await this.removeActivePointer(owner, purchaseId, conversationId);
+        return { result: { purchaseId, status: msgState, conversationId, assistantMessageRecordId } };
+      }
+      if (msgState !== 'pending') {
+        this.pendingHandoff.delete(purchaseId);
+        await this.removeActivePointer(owner, purchaseId, conversationId);
+        return { result: { purchaseId, status: msgState, conversationId, assistantMessageRecordId } };
+      }
+
+      // Step B: Check whether attachment already exists in DWN (e.g. crash recovery after write-attachment).
+      const existingAttachment = await this.findSavedAttachmentInDwn(owner, purchaseId, context);
+      if (existingAttachment) {
+        this.pendingHandoff.delete(purchaseId);
+        const patched = await patchMediaResultOntoMessage({
+          workspace: this.workspace,
+          owner,
+          conversationId,
+          assistantMessageRecordId,
+          purchaseId,
+          kind,
+          model,
+          filename: existingAttachment.filename,
+          submitDeadlineAtMs,
+          update: { status: 'delivered', attachment: existingAttachment },
+          nowMs: this.nowMs,
+          context,
+        });
+        await this.removeActivePointer(owner, purchaseId, conversationId);
+        return {
+          result: {
             purchaseId,
-            { suppressIfSubmitted: false, kind, model, catalogVersion: handoff.quote.catalogVersion },
-            { signal: context.signal },
-          );
-          if (cancelRes.outcome === 'closed_unsubmitted') {
-            await patchMediaResultOntoMessage({
-              workspace: this.workspace,
-              owner,
-              conversationId,
-              assistantMessageRecordId,
-              purchaseId,
-              kind,
-              model,
-              filename,
-              submitDeadlineAtMs,
-              update: {
-                status: 'failed',
-                failureCode: 'closed_unsubmitted',
-                userDebitMicroUsd: 0,
-                billing: 'released',
-                detail: 'This approval expired before the request was sent.',
-              },
-              nowMs: this.nowMs,
-              context,
-            });
-            await this.removeActivePointer(owner, purchaseId, conversationId);
-            return { result: { purchaseId, status: 'failed', failureCode: 'closed_unsubmitted' } };
+            status: patched.outcome === 'output_too_large' ? 'failed' : 'delivered',
+            attachment: existingAttachment,
+            conversationId,
+            assistantMessageRecordId,
+          },
+        };
+      }
+
+      const proxy = this.getProxy();
+      let purchase: StoredProxyMediaPurchase | undefined;
+
+      // Step C1 (submit_and_deliver ONLY — deliver_only is STRICTLY forbidden from calling submitVideo!).
+      if (mode === 'submit_and_deliver') {
+        const handoff = await this.withPurchaseLock(purchaseId, async () => {
+          if (this.abandonedPurchases.has(purchaseId)) {
+            this.pendingHandoff.delete(purchaseId);
+            return undefined;
           }
-          purchase = cancelRes.purchase;
-        } else {
-          saveStage('submitting');
-          try {
-            const submitted = await proxy.submitVideo(
-              {
-                purchaseId,
-                approvalDigest: handoff.approvalDigest,
-                submitDeadlineAtMs: handoff.submitDeadlineAtMs,
-                prompt: handoff.prompt,
-                model: handoff.model,
-                aspectRatio: handoff.aspectRatio,
-                resolution: handoff.resolution as ExternalVideoResolution,
-                durationSeconds: handoff.durationSeconds!,
-                ...(handoff.generateAudio !== undefined ? { generateAudio: handoff.generateAudio } : {}),
-                catalogVersion: handoff.quote.catalogVersion,
-                expectedCeilingMicroUsd: handoff.quote.ceilingMicroUsd,
-                providerOnly: [...handoff.quote.providerOnly],
-                dataCollection: 'deny',
-              },
+          const entry = this.pendingHandoff.get(purchaseId);
+          // Delete prompt from worker RAM right before dispatch so it is never re-sent or retained.
+          this.pendingHandoff.delete(purchaseId);
+          return entry;
+        });
+
+        if (this.abandonedPurchases.has(purchaseId)) {
+          await this.removeActivePointer(owner, purchaseId, conversationId);
+          return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
+        }
+
+        if (handoff) {
+          if (this.nowMs() > handoff.submitDeadlineAtMs) {
+            // Deadline expired before submit: cleanly tombstone unsubmitted if absent, else inspect existing.
+            const cancelRes = await proxy.cancelPurchase(
+              purchaseId,
+              { suppressIfSubmitted: false, kind, model, catalogVersion: handoff.quote.catalogVersion },
               { signal: context.signal },
             );
-            purchase = submitted.purchase;
-          } catch (err) {
-            if (this.abandonedPurchases.has(purchaseId)) {
-              await this.removeActivePointer(owner, purchaseId, conversationId);
-              return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
-            }
-            if (err instanceof ExternalMediaProxyError) {
-              const mapped = mapProxySubmitRejection(err);
-              if (!mapped.terminal) {
-                // 503 MEDIA_SUBMIT_PENDING or transient 5xx: leave ActiveMediaPointer for 60s reconciler!
-                saveStage('awaiting_provider_receipt');
-                return {
-                  result: { purchaseId, status: 'pending_reconciliation', conversationId, assistantMessageRecordId },
-                };
-              }
+            if (cancelRes.outcome === 'closed_unsubmitted') {
               await patchMediaResultOntoMessage({
                 workspace: this.workspace,
                 owner,
@@ -1483,38 +1478,106 @@ export class ExternalMediaService {
                 submitDeadlineAtMs,
                 update: {
                   status: 'failed',
-                  failureCode: mapped.failureCode,
+                  failureCode: 'closed_unsubmitted',
                   userDebitMicroUsd: 0,
                   billing: 'released',
-                  ...(mapped.detail ? { detail: mapped.detail } : {}),
+                  detail: 'This approval expired before the request was sent.',
                 },
                 nowMs: this.nowMs,
                 context,
               });
               await this.removeActivePointer(owner, purchaseId, conversationId);
-              return { result: { purchaseId, status: 'failed', failureCode: mapped.failureCode } };
+              return { result: { purchaseId, status: 'failed', failureCode: 'closed_unsubmitted' } };
             }
-            if (context.signal.aborted) throw err;
-            // Unknown transport failure: never retry submit from worker; leave pointer for reconciler!
-            saveStage('awaiting_provider_receipt');
-            return {
-              result: { purchaseId, status: 'pending_reconciliation', conversationId, assistantMessageRecordId },
-            };
+            purchase = cancelRes.purchase;
+          } else {
+            saveStage('submitting');
+            try {
+              const submitted = await proxy.submitVideo(
+                {
+                  purchaseId,
+                  approvalDigest: handoff.approvalDigest,
+                  submitDeadlineAtMs: handoff.submitDeadlineAtMs,
+                  prompt: handoff.prompt,
+                  model: handoff.model,
+                  aspectRatio: handoff.aspectRatio,
+                  resolution: handoff.resolution as ExternalVideoResolution,
+                  durationSeconds: handoff.durationSeconds!,
+                  ...(handoff.generateAudio !== undefined ? { generateAudio: handoff.generateAudio } : {}),
+                  catalogVersion: handoff.quote.catalogVersion,
+                  expectedCeilingMicroUsd: handoff.quote.ceilingMicroUsd,
+                  providerOnly: [...handoff.quote.providerOnly],
+                  dataCollection: 'deny',
+                },
+                { signal: context.signal },
+              );
+              purchase = submitted.purchase;
+            } catch (err) {
+              if (this.abandonedPurchases.has(purchaseId)) {
+                await this.removeActivePointer(owner, purchaseId, conversationId);
+                return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
+              }
+              if (err instanceof ExternalMediaProxyError) {
+                const mapped = mapProxySubmitRejection(err);
+                if (!mapped.terminal) {
+                  // 503 MEDIA_SUBMIT_PENDING or transient 5xx: leave ActiveMediaPointer for 60s reconciler!
+                  saveStage('awaiting_provider_receipt');
+                  return {
+                    result: { purchaseId, status: 'pending_reconciliation', conversationId, assistantMessageRecordId },
+                  };
+                }
+                await patchMediaResultOntoMessage({
+                  workspace: this.workspace,
+                  owner,
+                  conversationId,
+                  assistantMessageRecordId,
+                  purchaseId,
+                  kind,
+                  model,
+                  filename,
+                  submitDeadlineAtMs,
+                  update: {
+                    status: 'failed',
+                    failureCode: mapped.failureCode,
+                    userDebitMicroUsd: 0,
+                    billing: 'released',
+                    ...(mapped.detail ? { detail: mapped.detail } : {}),
+                  },
+                  nowMs: this.nowMs,
+                  context,
+                });
+                await this.removeActivePointer(owner, purchaseId, conversationId);
+                return { result: { purchaseId, status: 'failed', failureCode: mapped.failureCode } };
+              }
+              if (context.signal.aborted) throw err;
+              // Unknown transport failure: never retry submit from worker; leave pointer for reconciler!
+              saveStage('awaiting_provider_receipt');
+              return {
+                result: { purchaseId, status: 'pending_reconciliation', conversationId, assistantMessageRecordId },
+              };
+            }
           }
         }
+        // If `handoff` was missing (e.g. VM restarted before child started), fall through to deliver_only polling!
       }
-      // If `handoff` was missing (e.g. VM restarted before child started), fall through to deliver_only polling!
-    }
 
-    // Step C2: Shared poll -> download -> DWN write -> CAS patch -> remove pointer loop!
-    return this.deliverVideoPurchase({
-      owner,
-      input,
-      initialPurchase: purchase,
-      proxy,
-      context,
-      saveStage,
-    });
+      // Step C2: Shared poll -> download -> DWN write -> CAS patch -> remove pointer loop!
+      return await this.deliverVideoPurchase({
+        owner,
+        input,
+        initialPurchase: purchase,
+        proxy,
+        context,
+        saveStage,
+      });
+    } catch (err) {
+      // Preserve pendingHandoff ONLY when pausing in resumable waiting_permission before submit;
+      // clear it immediately on terminal failure, timeout, or cancellation so sweeps never skip forever.
+      if (!isResumablePermissionWaitError(err)) {
+        this.pendingHandoff.delete(purchaseId);
+      }
+      throw err;
+    }
   }
 
   private async deliverVideoPurchase(params: {
@@ -1639,7 +1702,8 @@ export class ExternalMediaService {
     // 2. Download video bytes from proxy `/content` (attempting even past expires_at until authoritative HTTP 410!).
     saveStage('downloading');
     let downloadedBytes: Uint8Array | undefined;
-    let downloadAttempt = 0;
+    let contentNotReadyAttempts = 0;
+    let transientDownloadAttempts = 0;
     while (!downloadedBytes) {
       context.assertActive();
       if (this.abandonedPurchases.has(purchaseId)) {
@@ -1705,17 +1769,112 @@ export class ExternalMediaService {
             await sleepAbortable((err.retryAfterSec ?? 15) * 1000, context.signal);
             continue;
           }
-          if (err.code === 'MEDIA_CONTENT_NOT_READY' || err.status === 409 || err.status === 503 || err.status >= 500) {
+          if (err.code === 'MEDIA_CONTENT_NOT_READY' || err.status === 409 || err.status === 503) {
+            if (contentNotReadyAttempts >= this.maxContentNotReadyRetries) {
+              const failureCode: MediaOrderFailureCode =
+                purchase?.provider === 'expired' || purchase?.billingReason === 'expired'
+                  ? 'expired'
+                  : 'provider_failed';
+              const billedPositive =
+                purchase?.billing === 'settled' &&
+                typeof purchase.userDebitMicroUsd === 'number' &&
+                purchase.userDebitMicroUsd > 0;
+              const content =
+                failureCode === 'expired'
+                  ? formatMediaStatusCopy({
+                      status: 'failed',
+                      kind,
+                      failureCode: 'expired',
+                      userDebitMicroUsd: purchase?.userDebitMicroUsd,
+                      billing: purchase?.billing,
+                    })
+                  : billedPositive
+                    ? `The generated video finished at the provider, but its download link remained unavailable (charged ${formatMicroUsdAmount(purchase!.userDebitMicroUsd!)}).`
+                    : purchase?.billing === 'released' || purchase?.userDebitMicroUsd === 0
+                      ? 'The generated video could not be downloaded from the provider — you weren’t charged.'
+                      : 'The generated video finished at the provider, but its download link remained unavailable — billing may still apply.';
+              await patchMediaResultOntoMessage({
+                workspace: this.workspace,
+                owner,
+                conversationId,
+                assistantMessageRecordId,
+                purchaseId,
+                kind,
+                model,
+                filename,
+                submitDeadlineAtMs,
+                update: {
+                  status: 'failed',
+                  failureCode,
+                  userDebitMicroUsd: purchase?.userDebitMicroUsd,
+                  billing: purchase?.billing,
+                  content,
+                },
+                nowMs: this.nowMs,
+                context,
+              });
+              await this.removeActivePointer(owner, purchaseId, conversationId);
+              return { result: { purchaseId, status: 'failed', failureCode } };
+            }
             const delayMs =
-              this.contentNotReadyBackoffMs[Math.min(downloadAttempt, this.contentNotReadyBackoffMs.length - 1)]!;
-            downloadAttempt += 1;
+              this.contentNotReadyBackoffMs[
+                Math.min(contentNotReadyAttempts, this.contentNotReadyBackoffMs.length - 1)
+              ]!;
+            contentNotReadyAttempts += 1;
+            await sleepAbortable(delayMs, context.signal);
+            // Re-poll proxy metadata (`?poll=1`) so a completed purchase initially missing `providerContentUrl`
+            // can refresh its download URL instead of looping blindly on `/content`.
+            try {
+              const refreshed = await proxy.getPurchase(purchaseId, { poll: true, signal: context.signal });
+              purchase = refreshed;
+              const terminalPatch = mapTerminalProxyPurchaseToPatch(refreshed);
+              if (terminalPatch) {
+                await patchMediaResultOntoMessage({
+                  workspace: this.workspace,
+                  owner,
+                  conversationId,
+                  assistantMessageRecordId,
+                  purchaseId,
+                  kind,
+                  model,
+                  filename,
+                  submitDeadlineAtMs,
+                  update: terminalPatch,
+                  nowMs: this.nowMs,
+                  context,
+                });
+                await this.removeActivePointer(owner, purchaseId, conversationId);
+                return {
+                  result: {
+                    purchaseId,
+                    status: terminalPatch.status,
+                    ...('failureCode' in terminalPatch && terminalPatch.failureCode
+                      ? { failureCode: terminalPatch.failureCode }
+                      : {}),
+                  },
+                };
+              }
+            } catch (pollErr) {
+              if (context.signal.aborted) throw pollErr;
+              if (pollErr instanceof ExternalMediaProxyError && pollErr.status === 429) {
+                await sleepAbortable((pollErr.retryAfterSec ?? 15) * 1000, context.signal);
+              }
+            }
+            continue;
+          }
+          if (err.status >= 500) {
+            const delayMs =
+              this.contentNotReadyBackoffMs[
+                Math.min(transientDownloadAttempts, this.contentNotReadyBackoffMs.length - 1)
+              ]!;
+            transientDownloadAttempts += 1;
             await sleepAbortable(delayMs, context.signal);
             continue;
           }
         }
         const delayMs =
-          this.contentNotReadyBackoffMs[Math.min(downloadAttempt, this.contentNotReadyBackoffMs.length - 1)]!;
-        downloadAttempt += 1;
+          this.contentNotReadyBackoffMs[Math.min(transientDownloadAttempts, this.contentNotReadyBackoffMs.length - 1)]!;
+        transientDownloadAttempts += 1;
         await sleepAbortable(delayMs, context.signal);
       }
     }
@@ -1982,14 +2141,19 @@ export class ExternalMediaService {
   /**
    * Coalesced single-flight reconciliation sweep:
    * - Never enters first submission!
-   * - Skips any purchase owned by worker RAM (`pendingHandoff` / `inFlightTurnOwned`) or active local jobs.
+   * - Skips any purchase owned by a live `assistant.turn` or a queued/running/waiting_permission `media.generate` child.
    * - Runs Steps A (message exists?) -> B (`find-attachment-by-upload-id`) -> C (`GET /purchases/:id`).
    * - Only recovers orphan placeholders when `hasHydratedMedia() === true`, unowned locally, AND `nowMs > submitDeadlineAtMs`.
-   * - When `conversationId` is provided, inspects trusted DWN `message` records for that conversation on the worker side.
+   * - When `conversationId` + bounded `visibleCandidates` (max 20) are supplied, reloads ONLY each exact authoritative
+   *   DWN `message` record by `recordId` (never scanning unrelated conversations) and uses ONLY DWN `submitDeadlineAtMs`.
    */
   reconcileActiveMedia(
     ownerDid: string,
-    options?: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string },
+    options?: {
+      orphanCandidates?: readonly OrphanMediaCandidate[];
+      conversationId?: string;
+      visibleCandidates?: readonly VisibleMediaReconcileCandidate[];
+    },
   ): Promise<ReconcileMediaReport> {
     if (this.disposed) {
       return Promise.resolve({
@@ -2007,7 +2171,7 @@ export class ExternalMediaService {
     if (existing) {
       this.reconcileDirty.add(ownerDid);
       return existing.then(() => {
-        if (options?.orphanCandidates?.length || options?.conversationId) {
+        if (options?.orphanCandidates?.length || (options?.conversationId && options?.visibleCandidates?.length)) {
           return this.reconcileActiveMedia(ownerDid, options);
         }
         return this.reconcileInFlight.get(ownerDid) ?? existing;
@@ -2025,8 +2189,13 @@ export class ExternalMediaService {
         skippedOwned: 0,
         errors: 0,
       };
-      let pendingOptions: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string } | undefined =
-        options;
+      let pendingOptions:
+        | {
+            orphanCandidates?: readonly OrphanMediaCandidate[];
+            conversationId?: string;
+            visibleCandidates?: readonly VisibleMediaReconcileCandidate[];
+          }
+        | undefined = options;
       do {
         this.reconcileDirty.delete(ownerDid);
         lastReport = await this.executeReconcileSweep(ownerDid, pendingOptions);
@@ -2044,35 +2213,43 @@ export class ExternalMediaService {
     });
   }
 
-  private async discoverConversationOrphans(
+  private async resolveVisibleOrphanCandidates(
     ownerDid: string,
     conversationId: string,
+    visibleCandidates: readonly VisibleMediaReconcileCandidate[],
     pointerIds: ReadonlySet<string>,
+    report: ReconcileMediaReport,
   ): Promise<OrphanMediaCandidate[]> {
-    const MAX_ORPHAN_SCAN_PAGES = 20;
-    const ORPHAN_SCAN_PAGE_LIMIT = 100;
-    const discovered: OrphanMediaCandidate[] = [];
+    const resolved: OrphanMediaCandidate[] = [];
     const seenPurchases = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor: unknown;
+    const bounded = visibleCandidates.slice(0, MAX_MEDIA_RECONCILE_CANDIDATES);
 
-    for (let page = 0; page < MAX_ORPHAN_SCAN_PAGES; page += 1) {
+    for (const candidate of bounded) {
       if (this.disposed) break;
-      const queried = await this.workspace.data(ownerDid, {
-        operation: 'query',
-        module: BRIAND_PROTOCOL_URI,
-        path: 'message',
-        dateSort: 'createdDescending',
-        limit: ORPHAN_SCAN_PAGE_LIMIT,
-        ...(cursor !== undefined ? { cursor } : {}),
-      });
-      for (const record of queried.records ?? []) {
+      const assistantMessageRecordId = candidate.assistantMessageRecordId.trim();
+      const purchaseId = candidate.purchaseId.trim();
+      if (!assistantMessageRecordId || !isValidMediaPurchaseId(purchaseId)) continue;
+      if (pointerIds.has(purchaseId) || seenPurchases.has(purchaseId)) continue;
+      seenPurchases.add(purchaseId);
+      if (this.isOwnedLocally(ownerDid, purchaseId)) {
+        report.skippedOwned += 1;
+        continue;
+      }
+      try {
+        const queried = await this.workspace.data(ownerDid, {
+          operation: 'query',
+          module: BRIAND_PROTOCOL_URI,
+          path: 'message',
+          recordId: assistantMessageRecordId,
+        });
+        const record = queried.records?.[0];
+        if (!record) continue;
         if (record.data.conversationId !== conversationId || record.data.role !== 'assistant') continue;
         const rawOrder = record.data.mediaOrder;
         if (
           !isRecord(rawOrder) ||
           rawOrder.status !== 'pending' ||
-          !isValidMediaPurchaseId(rawOrder.purchaseId) ||
+          rawOrder.purchaseId !== purchaseId ||
           (rawOrder.kind !== 'image' && rawOrder.kind !== 'video') ||
           typeof rawOrder.model !== 'string' ||
           !rawOrder.model ||
@@ -2082,9 +2259,7 @@ export class ExternalMediaService {
         ) {
           continue;
         }
-        if (pointerIds.has(rawOrder.purchaseId) || seenPurchases.has(rawOrder.purchaseId)) continue;
-        seenPurchases.add(rawOrder.purchaseId);
-        discovered.push({
+        resolved.push({
           purchaseId: rawOrder.purchaseId,
           kind: rawOrder.kind,
           model: rawOrder.model,
@@ -2093,19 +2268,20 @@ export class ExternalMediaService {
           assistantMessageRecordId: record.id,
           submitDeadlineAtMs: rawOrder.submitDeadlineAtMs,
         });
+      } catch {
+        report.errors += 1;
       }
-      if (!queried.cursor) break;
-      const cursorKey = typeof queried.cursor === 'string' ? queried.cursor : JSON.stringify(queried.cursor);
-      if (seenCursors.has(cursorKey)) break;
-      seenCursors.add(cursorKey);
-      cursor = queried.cursor;
     }
-    return discovered;
+    return resolved;
   }
 
   private async executeReconcileSweep(
     ownerDid: string,
-    options?: { orphanCandidates?: readonly OrphanMediaCandidate[]; conversationId?: string },
+    options?: {
+      orphanCandidates?: readonly OrphanMediaCandidate[];
+      conversationId?: string;
+      visibleCandidates?: readonly VisibleMediaReconcileCandidate[];
+    },
   ): Promise<ReconcileMediaReport> {
     const report: ReconcileMediaReport = {
       checkedPointers: 0,
@@ -2117,6 +2293,13 @@ export class ExternalMediaService {
       skippedOwned: 0,
       errors: 0,
     };
+
+    // Prune any stale RAM handoff entries whose owning turn/child is no longer live.
+    for (const [purchaseId, entry] of this.pendingHandoff) {
+      if (entry.ownerDid === ownerDid && !this.isOwnedLocally(ownerDid, purchaseId)) {
+        this.pendingHandoff.delete(purchaseId);
+      }
+    }
 
     const pointers = this.pointerStore.listActiveMedia();
     const pointerIds = new Set(pointers.map(p => p.purchaseId));
@@ -2136,16 +2319,19 @@ export class ExternalMediaService {
     }
 
     // Orphan placeholder recovery ONLY when `briand-state:media:v1` hydrated cleanly AND past `submitDeadlineAtMs`.
-    if ((options?.orphanCandidates?.length || options?.conversationId) && this.pointerStore.hasHydratedMedia()) {
+    const hasVisibleCandidates = Boolean(options?.conversationId && options?.visibleCandidates?.length);
+    if ((options?.orphanCandidates?.length || hasVisibleCandidates) && this.pointerStore.hasHydratedMedia()) {
       const candidateByPurchase = new Map<string, OrphanMediaCandidate>();
-      if (options?.conversationId) {
-        try {
-          const fromDwn = await this.discoverConversationOrphans(ownerDid, options.conversationId, pointerIds);
-          for (const item of fromDwn) {
-            candidateByPurchase.set(item.purchaseId, item);
-          }
-        } catch {
-          report.errors += 1;
+      if (hasVisibleCandidates) {
+        const fromDwn = await this.resolveVisibleOrphanCandidates(
+          ownerDid,
+          options!.conversationId!,
+          options!.visibleCandidates!,
+          pointerIds,
+          report,
+        );
+        for (const item of fromDwn) {
+          candidateByPurchase.set(item.purchaseId, item);
         }
       }
       for (const item of options?.orphanCandidates ?? []) {

@@ -499,7 +499,13 @@ export async function computeCatalogCanonicalSha256(): Promise<string> {
 
 export const MEDIA_GENERATION_APPROVAL_WAIT_CODE = 'MEDIA_GENERATION_APPROVAL_REQUIRED' as const;
 export const MAX_MEDIA_FILENAME_CHARS = 80;
+export const MAX_MEDIA_RECONCILE_CANDIDATES = 20;
 export const EXTERNAL_MEDIA_PURCHASE_ID_RE = /^mp_[a-f0-9]{32}$/;
+
+export interface VisibleMediaReconcileCandidate {
+  assistantMessageRecordId: string;
+  purchaseId: string;
+}
 
 export type MediaOrderStatus = 'pending' | 'delivered' | 'failed' | 'abandoned';
 

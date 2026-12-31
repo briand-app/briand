@@ -94,7 +94,7 @@ class FakeMediaProxy implements ExternalMediaProxy {
 
   onGenerateImage?: (req: ImageGenerateProxyRequest) => Promise<ImageGenerateProxyResponse>;
   onSubmitVideo?: (req: VideoSubmitProxyRequest) => Promise<VideoSubmitProxyResponse>;
-  onGetPurchase?: (purchaseId: string, poll?: boolean) => Promise<StoredProxyMediaPurchase>;
+  onGetPurchase?: (purchaseId: string, poll?: boolean, signal?: AbortSignal) => Promise<StoredProxyMediaPurchase>;
   onDownloadVideo?: (purchaseId: string) => Promise<{ bytes: Uint8Array; contentType?: string }>;
   onCancelPurchase?: (purchaseId: string, body: CancelPurchaseProxyRequest) => Promise<CancelPurchaseProxyResponse>;
 
@@ -157,9 +157,12 @@ class FakeMediaProxy implements ExternalMediaProxy {
     return { outcome: 'accepted', purchase };
   }
 
-  async getPurchase(purchaseId: string, options?: { poll?: boolean }): Promise<StoredProxyMediaPurchase> {
+  async getPurchase(
+    purchaseId: string,
+    options?: { poll?: boolean; signal?: AbortSignal },
+  ): Promise<StoredProxyMediaPurchase> {
     this.getPurchaseCalls.push({ purchaseId, poll: options?.poll });
-    if (this.onGetPurchase) return this.onGetPurchase(purchaseId, options?.poll);
+    if (this.onGetPurchase) return this.onGetPurchase(purchaseId, options?.poll, options?.signal);
     const found = this.purchases.get(purchaseId);
     if (!found) {
       throw new ExternalMediaProxyError(404, 'MEDIA_PURCHASE_NOT_FOUND', 'Purchase not found.');
@@ -954,14 +957,21 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     const pointers = new InMemoryActiveMediaPointerStore();
 
     let pollCount = 0;
-    proxy.onGetPurchase = async (purchaseId, poll) => {
+    proxy.onGetPurchase = async (purchaseId, poll, signal) => {
       const p = proxy.purchases.get(purchaseId)!;
       if (!poll) return { ...p };
       pollCount += 1;
-      // First poll stays 'accepted' long enough for submit_and_deliver's 900ms deadline to fire,
-      // while deliver_only finishes well within 900ms including real Enbox DWN attachment write!
+      // Deterministically hold ONLY the first submit_and_deliver poll until its execution deadline aborts it,
+      // while the replacement deliver_only job runs with a realistic 15_000ms timeout for real Enbox DWN writes.
       if (pollCount === 1) {
-        await new Promise(resolve => setTimeout(resolve, 1_050));
+        await new Promise<void>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason ?? new Error('aborted'));
+            return;
+          }
+          const onAbort = () => reject(signal?.reason ?? new Error('aborted'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
         return { ...p, provider: 'accepted' };
       }
       const completed: StoredProxyMediaPurchase = {
@@ -992,7 +1002,11 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     const env = await createWorkspaceTestEnv({
       prefix: 'media-timeout-handoff',
       now: () => now,
-      kindTimeoutMs: { 'media.generate': 900 },
+      jobTimeoutMs: (job, input) => {
+        if (job.kind !== 'media.generate') return undefined;
+        const mode = (input as { mode?: string } | undefined)?.mode;
+        return mode === 'submit_and_deliver' ? 1_000 : 15_000;
+      },
       inference: createStubInference({
         run: async input => {
           await execTool(input, 'generate_video', { prompt: 'Slow cinematic sunset' });
@@ -1038,6 +1052,12 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msg.id })
       ).records?.[0];
       assert.equal((deliveredMsg?.data.mediaOrder as MessageMediaOrder | undefined)?.status, 'delivered');
+      const attachments = deliveredMsg?.data.attachments as
+        | Array<{ recordId: string; mimeType: string; size: number }>
+        | undefined;
+      assert.equal(attachments?.length, 1, 'Final video attachment must be attached to the assistant message');
+      assert.equal(attachments?.[0]?.mimeType, 'video/mp4');
+      assert.equal(attachments?.[0]?.size, TINY_MP4.byteLength);
 
       const mediaJobs = env.ledger.list(env.owner, { kind: 'media.generate' });
       assert.ok(mediaJobs.some(j => j.status === 'failed' && j.error?.code === 'JOB_TIMED_OUT'));
@@ -1867,7 +1887,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     }
   });
 
-  it('recovers Step 4->5 crashed orphan over HTTP GET /media-orders?reconcile=1&conversationId=... and preserves finishing cancel resumeContext on "Update..." prompts', async () => {
+  it('recovers Step 4->5 crashed orphan over HTTP POST /media-orders/reconcile with bounded visible candidate IDs (zero 20-page scans, works past 2,000 messages) and preserves finishing cancel resumeContext on "Update..." prompts', async () => {
     let now = 1_800_000_000_000;
     const proxy = new FakeMediaProxy();
     const pointers = new InMemoryActiveMediaPointerStore();
@@ -1936,7 +1956,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         assert.equal(pass2Tools.includes(forbidden), false, `Pass 2 after cancel must omit ${forbidden}`);
       }
 
-      // Part 2 (Bug 2): HTTP GET /media-orders?reconcile=1&conversationId=<id> recovers Step 4->5 orphan from DWN!
+      // Part 2: HTTP POST /media-orders/reconcile accepts bounded visible candidates (max 20) and reloads
+      // ONLY each exact authoritative DWN recordId (never running a 20-page whole-vault scan).
       const conv = await env.dwn.execute({
         operation: 'commit',
         module: BRIAND_PROTOCOL_URI,
@@ -1945,6 +1966,18 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         data: {
           logicalId: 'conv-http-orphan',
           title: 'HTTP Orphan',
+          createdAt: new Date(now).toISOString(),
+          updatedAt: new Date(now).toISOString(),
+        },
+      });
+      const otherConv = await env.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'conversation',
+        operationId: 'conv-http-other',
+        data: {
+          logicalId: 'conv-http-other',
+          title: 'Other Conversation',
           createdAt: new Date(now).toISOString(),
           updatedAt: new Date(now).toISOString(),
         },
@@ -1972,6 +2005,46 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         },
       });
 
+      // Validation checks: >20 candidates rejected (400); client-supplied submitDeadlineAtMs rejected (400);
+      // candidates without conversationId rejected (400).
+      const tooManyRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: conv.recordId!,
+          candidates: Array.from({ length: 21 }, (_, idx) => ({
+            assistantMessageRecordId: `msg-${idx}`,
+            purchaseId: `mp_${(idx + 1).toString(16).padStart(32, '0')}`,
+          })),
+        }),
+      });
+      assert.equal(tooManyRes.status, 400);
+
+      const clientDeadlineRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: conv.recordId!,
+          candidates: [
+            {
+              assistantMessageRecordId: orphanMsg.recordId!,
+              purchaseId: orphanPurchaseId,
+              submitDeadlineAtMs: 1,
+            },
+          ],
+        }),
+      });
+      assert.equal(clientDeadlineRes.status, 400, 'Client MUST NOT be able to supply submitDeadlineAtMs');
+
+      const missingConvRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          candidates: [{ assistantMessageRecordId: orphanMsg.recordId!, purchaseId: orphanPurchaseId }],
+        }),
+      });
+      assert.equal(missingConvRes.status, 400);
+
       // (a) Passive GET without reconcile=1 NEVER touches orphan even past deadline!
       now += 120_000;
       const passiveRes = await fetch(
@@ -1980,20 +2053,108 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal(passiveRes.status, 200);
       assert.equal(proxy.cancelCalls.length, 0);
 
-      // (b) Explicit reconcile=1 BEFORE submitDeadlineAtMs leaves orphan untouched!
+      // (b) Explicit POST /media-orders/reconcile BEFORE authoritative DWN submitDeadlineAtMs leaves orphan untouched!
       now -= 120_000;
-      const beforeDeadlineRes = await fetch(
-        `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
-      );
+      const beforeDeadlineRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: conv.recordId!,
+          candidates: [{ assistantMessageRecordId: orphanMsg.recordId!, purchaseId: orphanPurchaseId }],
+        }),
+      });
       assert.equal(beforeDeadlineRes.status, 200);
       assert.equal(proxy.cancelCalls.length, 0);
 
-      // (c) Explicit reconcile=1 AFTER submitDeadlineAtMs recovers orphan from trusted DWN state!
+      // (c) Mismatched conversationId or purchaseId or !hasHydratedMedia() leaves orphan untouched!
       now += 120_000;
-      const recoverRes = await fetch(
-        `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
+      const wrongConvRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: otherConv.recordId!,
+          candidates: [{ assistantMessageRecordId: orphanMsg.recordId!, purchaseId: orphanPurchaseId }],
+        }),
+      });
+      assert.equal(wrongConvRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 0);
+
+      const wrongPurchaseRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: conv.recordId!,
+          candidates: [
+            {
+              assistantMessageRecordId: orphanMsg.recordId!,
+              purchaseId: 'mp_12341234123412341234123412341234',
+            },
+          ],
+        }),
+      });
+      assert.equal(wrongPurchaseRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 0);
+
+      pointers.setHydrated(false);
+      const unhydratedRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: conv.recordId!,
+          candidates: [{ assistantMessageRecordId: orphanMsg.recordId!, purchaseId: orphanPurchaseId }],
+        }),
+      });
+      assert.equal(unhydratedRes.status, 200);
+      assert.equal(proxy.cancelCalls.length, 0);
+      pointers.setHydrated(true);
+
+      // (d) Orphan older than 2,000 vault messages is discovered and reconciled cleanly with targeted
+      //     recordId queries and ZERO unscoped full-vault scans!
+      const unscopedMessageScans: unknown[] = [];
+      const targetedMessageQueries: string[] = [];
+      const origWorkspaceData = env.workspace.data.bind(env.workspace);
+      env.workspace.data = async (ownerDid, req, ctx) => {
+        if (req.operation === 'query' && req.path === 'message') {
+          if (!req.recordId) {
+            unscopedMessageScans.push(req);
+            // Simulate a vault with > 2,000 newer messages where a 20-page scan can NEVER reach this old orphan!
+            return {
+              records: Array.from({ length: 100 }, (_, i) => ({
+                id: `newer-unrelated-msg-${i}`,
+                module: BRIAND_PROTOCOL_URI,
+                path: 'message',
+                dataCid: `cid-${i}`,
+                createdAt: new Date(now).toISOString(),
+                updatedAt: new Date(now).toISOString(),
+                data: { conversationId: otherConv.recordId!, role: 'user', content: 'unrelated' },
+              })),
+              cursor: `page-${unscopedMessageScans.length}`,
+            };
+          }
+          targetedMessageQueries.push(req.recordId);
+        }
+        return origWorkspaceData(ownerDid, req, ctx);
+      };
+      try {
+        const recoverRes = await fetch(`${http.baseUrl}/media-orders/reconcile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            conversationId: conv.recordId!,
+            candidates: [{ assistantMessageRecordId: orphanMsg.recordId!, purchaseId: orphanPurchaseId }],
+          }),
+        });
+        assert.equal(recoverRes.status, 200);
+      } finally {
+        env.workspace.data = origWorkspaceData;
+      }
+
+      assert.equal(unscopedMessageScans.length, 0, 'MUST NEVER perform unscoped full-vault message scans');
+      assert.ok(targetedMessageQueries.length >= 1, 'Must reload candidate via targeted recordId query');
+      assert.ok(
+        targetedMessageQueries.every(id => id === orphanMsg.recordId!),
+        'Every message query must target ONLY the supplied candidate recordId',
       );
-      assert.equal(recoverRes.status, 200);
       assert.equal(proxy.cancelCalls.length, 1);
       assert.equal(proxy.cancelCalls[0]!.purchaseId, orphanPurchaseId);
       assert.equal(proxy.cancelCalls[0]!.body.suppressIfSubmitted, false);
@@ -2009,80 +2170,247 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
       assert.match(String(patchedOrphan.data.content), /weren’t charged/);
-
-      // (d) Paginated orphan discovery: verifies dateSort='createdDescending', limit=100, follows page-2 cursor,
-      //     recovers a Step 4->5 orphan on page 2, and stops safely on a repeated cursor.
-      const page2PurchaseId = 'mp_99990000000000000000000000000009';
-      const page2Msg = await env.dwn.execute({
-        operation: 'commit',
-        module: BRIAND_PROTOCOL_URI,
-        path: 'message',
-        operationId: 'msg-http-orphan-page2',
-        data: {
-          logicalId: 'msg-http-orphan-page2',
-          conversationId: conv.recordId!,
-          role: 'assistant',
-          content: 'Creating your video…',
-          mediaOrder: {
-            purchaseId: page2PurchaseId,
-            kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
-            filename: 'page2-orphan.mp4',
-            submitDeadlineAtMs: now - 1_000,
-            status: 'pending',
-          },
-          createdAt: new Date(now - 60_000).toISOString(),
-        },
-      });
-      const page2Record = (
-        await env.dwn.execute({
-          operation: 'query',
-          module: BRIAND_PROTOCOL_URI,
-          path: 'message',
-          recordId: page2Msg.recordId!,
-        })
-      ).records![0]!;
-
-      const seenScanQueries: Array<{ dateSort?: string; limit?: number; cursor?: unknown }> = [];
-      const origWorkspaceData = env.workspace.data.bind(env.workspace);
-      env.workspace.data = async (ownerDid, req, ctx) => {
-        if (req.operation === 'query' && req.path === 'message' && !req.recordId) {
-          seenScanQueries.push({ dateSort: req.dateSort, limit: req.limit, cursor: req.cursor });
-          if (req.cursor === undefined) {
-            return { records: [], cursor: 'page-2-tok' };
-          }
-          if (req.cursor === 'page-2-tok') {
-            return { records: [page2Record], cursor: 'page-2-tok' }; // intentionally repeated cursor -> must terminate!
-          }
-          return { records: [] };
-        }
-        return origWorkspaceData(ownerDid, req, ctx);
-      };
-      try {
-        const page2Res = await fetch(
-          `${http.baseUrl}/media-orders?reconcile=1&conversationId=${encodeURIComponent(conv.recordId!)}`,
-        );
-        assert.equal(page2Res.status, 200);
-      } finally {
-        env.workspace.data = origWorkspaceData;
-      }
-      assert.equal(seenScanQueries.length, 2, 'Must stop on repeated cursor after page 2');
-      assert.deepEqual(seenScanQueries[0], { dateSort: 'createdDescending', limit: 100, cursor: undefined });
-      assert.deepEqual(seenScanQueries[1], { dateSort: 'createdDescending', limit: 100, cursor: 'page-2-tok' });
-      assert.equal(proxy.cancelCalls.at(-1)?.purchaseId, page2PurchaseId);
-      assert.equal(proxy.cancelCalls.at(-1)?.body.suppressIfSubmitted, false);
-      const patchedPage2 = (
-        await env.dwn.execute({
-          operation: 'query',
-          module: BRIAND_PROTOCOL_URI,
-          path: 'message',
-          recordId: page2Msg.recordId!,
-        })
-      ).records![0]!;
-      assert.equal((patchedPage2.data.mediaOrder as MessageMediaOrder).status, 'failed');
-      assert.equal((patchedPage2.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
     } finally {
       await http.close();
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('clears stale RAM handoff on pre-submit DWN_UNAVAILABLE child failure so sweeps never skip forever and order expires cleanly past submitDeadlineAtMs ($0)', async () => {
+    let now = 1_800_000_000_000;
+    const proxy = new FakeMediaProxy();
+    const pointers = new InMemoryActiveMediaPointerStore();
+    let failPreSubmitLookup = true;
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-stale-handoff',
+      now: () => now,
+      executeBackgroundData: async (_owner, op, opts, fallback) => {
+        if (op.operation === 'find-attachment-by-upload-id' && failPreSubmitLookup) {
+          failPreSubmitLookup = false;
+          throw Object.assign(new Error('DWN temporarily unavailable'), {
+            status: 503,
+            code: 'DWN_UNAVAILABLE',
+          });
+        }
+        return fallback(op, opts);
+      },
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_video', { prompt: 'Autumn river drone shot' });
+          return inferenceResult('Drafted video.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: { getProxyClient: () => proxy, pointerStore: pointers, nowMs: () => now, pollBackoffMs: [5] },
+      },
+    });
+
+    try {
+      env.workspace.start();
+      const turn = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Create a river video', conversationKey: 'conversation-media-stale-handoff-01' },
+        'req-stale-handoff-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const wait = await env.untilJob(turn.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, turn.id, buildApproveBody(wait.progress!.pendingMedia!));
+      const doneTurn = await env.untilJob(turn.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg = (
+        doneTurn.result as { assistantMessage: { id: string; conversationId: string; mediaOrder: MessageMediaOrder } }
+      ).assistantMessage;
+
+      // Child hits injected 503 DWN_UNAVAILABLE during pre-submit find-attachment-by-upload-id -> fails terminally (maxAttempts: 1).
+      await until(
+        () => env.ledger.list(env.owner, { kind: 'media.generate' }).some(j => j.status === 'failed'),
+        'media.generate child fails terminally after pre-submit DWN_UNAVAILABLE',
+      );
+      assert.equal(proxy.videoSubmitCalls.length, 0, 'No provider submit occurred before DWN_UNAVAILABLE');
+      assert.equal(pointers.listActiveMedia().length, 1);
+
+      // Sweep BEFORE submitDeadlineAtMs: MUST NOT skip as locally owned (skippedOwned === 0)!
+      const sweepBefore = await env.workspace.externalMedia.reconcileActiveMedia(env.owner);
+      assert.equal(sweepBefore.skippedOwned, 0, 'Failed child must NOT leave stale RAM handoff blocking sweeps');
+      assert.equal(proxy.cancelCalls.length, 0, 'Must wait until submitDeadlineAtMs before closing unsubmitted');
+
+      // Advance clock 10 minutes past submitDeadlineAtMs -> sweep closes order cleanly ($0 closed_unsubmitted)!
+      now = msg.mediaOrder.submitDeadlineAtMs + 600_000;
+      const sweepAfter = await env.workspace.externalMedia.reconcileActiveMedia(env.owner);
+      assert.equal(sweepAfter.skippedOwned, 0);
+      assert.equal(sweepAfter.finalizedTerminal, 1);
+      assert.deepEqual(pointers.listActiveMedia(), [], 'Pointer must be cleared after expiry');
+      assert.equal(proxy.videoSubmitCalls.length, 0);
+      assert.equal(proxy.cancelCalls.length, 1);
+      assert.equal(proxy.cancelCalls[0]!.purchaseId, msg.mediaOrder.purchaseId);
+      assert.equal(proxy.cancelCalls[0]!.body.suppressIfSubmitted, false);
+
+      const finalMsg = (
+        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msg.id })
+      ).records![0]!;
+      assert.equal((finalMsg.data.mediaOrder as MessageMediaOrder).status, 'failed');
+      assert.equal((finalMsg.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
+      assert.match(String(finalMsg.data.content), /weren’t charged/);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('re-polls metadata (?poll=1) when a completed video initially lacks a download URL and fails explicitly after bounded retries if it stays missing', async () => {
+    const now = 1_800_000_000_000;
+    const proxy = new FakeMediaProxy();
+    const pointers = new InMemoryActiveMediaPointerStore();
+
+    // Case (a): initial completed status lacks providerContentUrl -> /content returns 409 & 503 ->
+    // subsequent ?poll=1 supplies providerContentUrl -> /content succeeds and attaches video!
+    let mode: 'eventual_url' | 'persistent_missing_url' = 'eventual_url';
+    const pollCountsByPurchase = new Map<string, number>();
+
+    proxy.onGetPurchase = async (purchaseId, poll) => {
+      const p = proxy.purchases.get(purchaseId)!;
+      if (!poll) return { ...p };
+      const count = (pollCountsByPurchase.get(purchaseId) ?? 0) + 1;
+      pollCountsByPurchase.set(purchaseId, count);
+      if (mode === 'eventual_url') {
+        // Polls 1 & 2 return completed WITHOUT providerContentUrl; poll 3 supplies providerContentUrl!
+        const completed: StoredProxyMediaPurchase = {
+          ...p,
+          provider: 'completed',
+          billing: 'settled',
+          userDebitMicroUsd: 350_000,
+          ...(count >= 3 ? { providerContentUrl: 'https://provider.example/signed-video.mp4' } : {}),
+        };
+        proxy.purchases.set(purchaseId, completed);
+        return completed;
+      }
+      // Persistent missing URL: every ?poll=1 returns completed + settled debit, NEVER supplies providerContentUrl!
+      const completedNoUrl: StoredProxyMediaPurchase = {
+        ...p,
+        provider: 'completed',
+        billing: 'settled',
+        userDebitMicroUsd: 350_000,
+      };
+      proxy.purchases.set(purchaseId, completedNoUrl);
+      return completedNoUrl;
+    };
+
+    const downloadErrorsByPurchase = new Map<string, number>();
+    proxy.onDownloadVideo = async purchaseId => {
+      const p = proxy.purchases.get(purchaseId);
+      if (!p?.providerContentUrl) {
+        const n = (downloadErrorsByPurchase.get(purchaseId) ?? 0) + 1;
+        downloadErrorsByPurchase.set(purchaseId, n);
+        throw new ExternalMediaProxyError(
+          n % 2 === 1 ? 409 : 503,
+          'MEDIA_CONTENT_NOT_READY',
+          'Download URL is not ready yet.',
+        );
+      }
+      return { bytes: TINY_MP4, contentType: 'video/mp4' };
+    };
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-missing-url-repoll',
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_video', { prompt: 'Ocean mist over basalt cliffs' });
+          return inferenceResult('Drafted video.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxy,
+          pointerStore: pointers,
+          nowMs: () => now,
+          pollBackoffMs: [5],
+          contentNotReadyBackoffMs: [5],
+          maxContentNotReadyRetries: 6,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      // (a) Eventual URL supplied by metadata re-poll (?poll=1) -> download & attach succeeds!
+      const turnA = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Video A', conversationKey: 'conversation-media-url-a1' },
+        'req-url-a1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const waitA = await env.untilJob(turnA.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, turnA.id, buildApproveBody(waitA.progress!.pendingMedia!));
+      const doneA = await env.untilJob(turnA.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msgA = (doneA.result as { assistantMessage: { id: string; mediaOrder: MessageMediaOrder } })
+        .assistantMessage;
+      const purchaseA = msgA.mediaOrder.purchaseId;
+
+      await until(
+        () =>
+          env.ledger
+            .list(env.owner, { kind: 'media.generate' })
+            .some(j => j.progress?.mediaProgress?.purchaseId === purchaseA && j.status === 'succeeded'),
+        'eventual-URL video job succeeds after metadata ?poll=1 refresh',
+      );
+      assert.equal(pollCountsByPurchase.get(purchaseA), 3, 'Must re-poll ?poll=1 after 409/503 until URL arrives');
+      assert.equal(downloadErrorsByPurchase.get(purchaseA), 2);
+      const storedA = (
+        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msgA.id })
+      ).records![0]!;
+      assert.equal((storedA.data.mediaOrder as MessageMediaOrder).status, 'delivered');
+      assert.equal((storedA.data.attachments as Array<{ mimeType: string }>).length, 1);
+      assert.equal((storedA.data.attachments as Array<{ mimeType: string }>)[0]!.mimeType, 'video/mp4');
+      assert.deepEqual(pointers.listActiveMedia(), []);
+
+      // (b) Persistently missing URL -> hits bounded retry cap (6 re-polls) and stamps explicit terminal failure!
+      mode = 'persistent_missing_url';
+      const turnB = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Video B', conversationKey: 'conversation-media-url-b1' },
+        'req-url-b1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const waitB = await env.untilJob(turnB.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, turnB.id, buildApproveBody(waitB.progress!.pendingMedia!));
+      const doneB = await env.untilJob(turnB.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msgB = (doneB.result as { assistantMessage: { id: string; mediaOrder: MessageMediaOrder } })
+        .assistantMessage;
+      const purchaseB = msgB.mediaOrder.purchaseId;
+
+      await until(
+        () =>
+          env.ledger
+            .list(env.owner, { kind: 'media.generate' })
+            .some(j => j.progress?.mediaProgress?.purchaseId === purchaseB && j.status === 'succeeded'),
+        'persistent missing-URL video job terminates cleanly after bounded retries',
+      );
+      // 1 initial completed poll + 6 bounded metadata re-polls = 7 total ?poll=1 calls; 1 + 6 = 7 /content attempts!
+      assert.equal(pollCountsByPurchase.get(purchaseB), 7, 'Must stop re-polling at bounded cap (1 + 6)');
+      assert.equal(downloadErrorsByPurchase.get(purchaseB), 7, 'Must stop /content retries at bounded cap (1 + 6)');
+      assert.deepEqual(
+        pointers.listActiveMedia(),
+        [],
+        'ActiveMediaPointer must be removed on terminal delivery failure',
+      );
+
+      const storedB = (
+        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msgB.id })
+      ).records![0]!;
+      assert.equal((storedB.data.mediaOrder as MessageMediaOrder).status, 'failed');
+      assert.equal((storedB.data.mediaOrder as MessageMediaOrder).failureCode, 'provider_failed');
+      assert.match(String(storedB.data.content), /download link remained unavailable/i);
+      assert.match(String(storedB.data.content), /\$0\.35/);
+      assert.equal(storedB.data.attachments, undefined);
+    } finally {
       env.workspace.dispose();
       await env.cleanup();
     }
