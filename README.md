@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://briand.app"><strong>briand.app</strong></a> ·
-  <a href="docs/background-workspace.md">Architecture</a> ·
+  <a href="https://architecture.briand.app">Architecture</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="LICENSE">AGPL-3.0</a>
@@ -32,6 +32,7 @@ This repository uses **Bun workspaces** (`bun.lock`, `turbo.json`):
 | [`packages/server`](packages/server) | `@briand/server` | Confidential worker runtime, durable DWN capture engine, micro-app builder, and local confidential dev runner. |
 | [`packages/shared`](packages/shared) | `@briand/shared` | Shared `briand-private/v1` protocol definitions, attestation/channel crypto, record schemas, and auth contracts. |
 | [`packages/key-locker`](packages/key-locker) | `@briand/key-locker` | RAM-only Intel TDX Key Locker enclave for unattended background wakes. |
+| [`packages/mcp-ingress`](packages/mcp-ingress) | `@briand/mcp-ingress` | Intel TDX MCP Front Door enclave (`private-mcp.briand.app`) for attested OAuth 2.1 + MCP routing. |
 | [`packages/tdx-verifier`](packages/tdx-verifier) | `@briand/tdx-verifier` | Rust/WASM DCAP TDX quote and CCEL verification engine. |
 | [`packages/modules`](packages/modules) | `@briand/modules` | Canonical Enbox module directory and chat capture index. |
 | [`packages/microapp-runtime`](packages/microapp-runtime) | `@briand/microapp-runtime` | Maintained standalone micro-dapp shell, Enbox runtime, build validator, and JSON Schema validator. |
@@ -65,7 +66,22 @@ bun run test:e2e            # Run Playwright browser E2E suite
 bun run test:microapps      # Run micro-app sandbox isolation tests
 bun run test:sw             # Run service worker lifecycle tests
 bun run smoke:app-export    # Verify clean standalone build of an exported micro-app ZIP
+bun run verify:live         # Verify live private.briand.app headers, build manifest, 2-of-3 release manifests, and Rekor proofs
 ```
+
+## Verify Live Production
+
+Anyone can independently verify what [`private.briand.app`](https://private.briand.app) is serving and what Intel TDX enclave images it trusts using the keys pinned in this repository:
+
+```bash
+# Verify live CSP/headers, signed build manifest + asset hashes, all 3 enclave release manifests, and Sigstore Rekor v1 proofs
+bun run verify:live
+
+# Independently reproduce unsigned Intel TDX enclave images and Authenticode SHA-384 digests from a public commit
+./infra/tdx-image/verify-repro.sh --ref <commit-sha>
+```
+
+See [architecture.briand.app](https://architecture.briand.app) for the full confidential system map, data flows, and trust boundaries, and the hourly [Rekor Release Watcher](https://github.com/briand-app/briand/actions/workflows/rekor-release-watcher.yml) workflow for continuous public auditing.
 
 ## Architecture Highlights
 

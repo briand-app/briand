@@ -41,6 +41,7 @@
     "test:microapps": "playwright test --config playwright.microapps.config.ts",
     "test:sw": "playwright test --config playwright.sw.config.ts",
     "smoke:app-export": "node --import tsx scripts/smoke-app-export.ts",
+    "verify:live": "node --import tsx scripts/verify-live.ts",
     "modules:refresh": "node packages/modules/scripts/refresh-module-directory.mjs",
     "clean": "rm -rf apps/web/dist apps/web/dist-private .turbo packages/*/.turbo apps/*/.turbo"
   },

@@ -48,8 +48,10 @@ jobs:
           VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256: "1e133afd1a2ece1474f7676566035752a10d597868731ba13c7f4c9bb6406dc6"
         run: bun run build
 
-      - name: Run standalone Claude Code plugin tests
-        run: node --test plugins/claude-code/briand-hooks.test.mjs
+      - name: Run standalone Claude Code plugin and live-verifier tests
+        run: |
+          node --test plugins/claude-code/briand-hooks.test.mjs
+          node --import tsx --test scripts/verify-live.test.ts
 
   test-unit:
     runs-on: ubuntu-latest
