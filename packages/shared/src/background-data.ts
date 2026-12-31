@@ -12,6 +12,7 @@ export type BackgroundDataOperation = (
   | { operation: 'status' }
   | { operation: 'check-access'; module: string; access: 'read' | 'write' | 'delete' }
   | { operation: 'attachment'; recordId: string; rawTextMaxBytes?: number }
+  | { operation: 'find-attachment-by-upload-id'; uploadId: string }
   | {
       operation: 'write-attachment';
       operationId: string;
@@ -34,6 +35,7 @@ export type BackgroundDataOperation = (
       attachmentRecordId: string;
       name?: string;
       description?: string;
+      maxBytes?: number;
     }
   | { operation: 'read-file'; recordId: string; maxBytes?: number }
   | { operation: 'notebook-read'; pageContextId: string }
@@ -89,7 +91,7 @@ type BackgroundDataOperationMeta = Readonly<{
 
 const OP_KINDS = {
   control: ['status', 'check-access'],
-  read: ['query', 'exists', 'read-record', 'attachment', 'read-file', 'notebook-read'],
+  read: ['query', 'exists', 'read-record', 'attachment', 'find-attachment-by-upload-id', 'read-file', 'notebook-read'],
   write: ['commit', 'write-attachment', 'write-file', 'promote-attachment-to-file', 'notebook-write'],
   delete: ['delete'],
 } as const satisfies Record<BackgroundDataOperationKind, readonly BackgroundDataOperationName[]>;

@@ -6,6 +6,9 @@
   "license": "AGPL-3.0",
   "description": "Shared Enbox protocol schemas and cryptographic contracts for Briand.",
   "exports": {
+    "./external-media-catalog.v1.json": "./src/external-media-catalog.v1.json",
+    "./external-media.js": "./src/external-media.ts",
+    "./external-media": "./src/external-media.ts",
     "./memory-extraction-rules.js": "./src/memory-extraction-rules.mjs",
     "./memory-extraction-rules": "./src/memory-extraction-rules.mjs",
     "./*.js": "./src/*.ts",

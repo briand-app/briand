@@ -1,9 +1,25 @@
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
   ConfidentialSecurityError,
+  WORKER_EXTERNAL_MEDIA_CAPABILITY_PROTOCOL,
+  WORKER_RELAY_PROTOCOL,
   type RelayToWorkerMessage,
   type WorkerToRelayMessage,
 } from './confidential-contracts.js';
+
+/**
+ * Builds the `Sec-WebSocket-Protocol` list offered by a confidential worker to `ConfidentialSessionDO`.
+ * Always offers `briand-worker-v1` and `briand-cap.external-media-v1`, plus `briand-instance.<id>` when set.
+ * Older relays safely ignore unknown capability tokens while selecting `briand-worker-v1`.
+ */
+export function buildWorkerRelaySubprotocols(instanceId?: string): string[] {
+  const trimmed = typeof instanceId === 'string' ? instanceId.trim() : '';
+  return [
+    WORKER_RELAY_PROTOCOL,
+    ...(trimmed ? [`briand-instance.${trimmed}`] : []),
+    WORKER_EXTERNAL_MEDIA_CAPABILITY_PROTOCOL,
+  ];
+}
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -64,6 +80,7 @@ const RELAY_ALLOWED_KEYS: Record<RelayToWorkerMessage['type'], ReadonlySet<strin
     'braveApiKey',
     'keyLockerUrl',
     'vapidSecret',
+    'externalMediaEnabled',
   ]),
   wake_start: new Set(['type', 'v', 'sessionId', 'workspaceId', 'wakeReason', 'wakeChallenge', 'relayPkB']),
   browser_hello: new Set(['type', 'v', 'sessionId', 'deviceId', 'challengeB', 'pkB', 'clientTimeMs']),
@@ -175,7 +192,7 @@ export class ConfidentialRelayClient {
     const baseProtocols = this.options.protocols ?? [];
     const protocols = this.workerReconnectToken
       ? [
-          ...(baseProtocols.length ? baseProtocols : ['briand-worker-v1']),
+          ...(baseProtocols.length ? baseProtocols : [WORKER_RELAY_PROTOCOL]),
           `briand-reconnect.${this.workerReconnectToken}`,
         ]
       : this.options.protocols;
@@ -243,6 +260,14 @@ export class ConfidentialRelayClient {
           return;
         }
         this.workerReconnectToken = tok;
+      }
+      if (
+        type === 'relay_ready' &&
+        parsed.externalMediaEnabled !== undefined &&
+        typeof parsed.externalMediaEnabled !== 'boolean'
+      ) {
+        this.options.onRejectedMessage?.('invalid_relay_ready_external_media_flag');
+        return;
       }
       void Promise.resolve(this.options.onMessage(parsed as unknown as RelayToWorkerMessage)).catch(() => {
         this.options.onRejectedMessage?.('handler_error');

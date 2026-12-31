@@ -72,7 +72,11 @@ import {
   type SignedReleaseManifest,
   type WorkerStatusState,
 } from './confidential-contracts.js';
-import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
+import {
+  buildWorkerRelaySubprotocols,
+  ConfidentialRelayClient,
+  type WebSocketConstructor,
+} from './confidential-relay-client.js';
 import { ConfidentialDwnStateSync, type ConfidentialStateDomain } from './confidential-dwn-state.js';
 import {
   ConfidentialConnectorStore,
@@ -246,7 +250,7 @@ export interface ConfidentialWorkerRuntimeOptions {
   safety?: SafetyChecker;
   /** Optional in-RAM semantic memory index backed by Tinfoil embeddings. */
   semanticIndex?: MemorySemanticIndex;
-  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs, braveApiKey?, keyLockerUrl?, vapidSecret? }`. */
+  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs, braveApiKey?, keyLockerUrl?, vapidSecret?, externalMediaEnabled }`. */
   onRelayReady?: (ready: {
     workerProxyToken: string;
     proxyBaseUrl: string;
@@ -255,6 +259,7 @@ export interface ConfidentialWorkerRuntimeOptions {
     braveApiKey?: string;
     keyLockerUrl?: string;
     vapidSecret?: string;
+    externalMediaEnabled: boolean;
   }) => void;
   /** Optional encrypted `rpc.request` dispatcher (mounts real `createBackgroundRouter` on loopback in guest main). */
   onEncryptedRpc?: (req: EncryptedRpcRequest, signal?: AbortSignal) => Promise<EncryptedRpcResponse>;
@@ -595,6 +600,7 @@ export class ConfidentialWorkerRuntime {
   private proxyBaseUrl?: string;
   private braveApiKey?: string;
   private vapidSecret?: string;
+  private externalMediaEnabled = false;
   private keyLockerClient?: KeyLockerClient;
   private webPush?: WebPushService;
   private pendingWake?: { workspaceId: string; wakeReason: WakeReason };
@@ -825,7 +831,7 @@ export class ConfidentialWorkerRuntime {
     this.relayClient = new ConfidentialRelayClient({
       relayUrl: this.options.relayUrl,
       sessionId: this.sessionId,
-      ...(this.instanceId ? { protocols: ['briand-worker-v1', `briand-instance.${this.instanceId}`] } : {}),
+      protocols: buildWorkerRelaySubprotocols(this.instanceId),
       headers: { 'x-briand-instance-id': this.instanceId },
       webSocketCtor: this.options.webSocketCtor,
       maxDisconnectMs: this.options.maxRelayDisconnectMs ?? DEFAULT_MAX_RELAY_DISCONNECT_MS,
@@ -922,6 +928,10 @@ export class ConfidentialWorkerRuntime {
     return this.workerProxyToken;
   }
 
+  isExternalMediaEnabled(): boolean {
+    return this.externalMediaEnabled;
+  }
+
   getWorkspace(): BackgroundWorkspace | undefined {
     return this.workspace;
   }
@@ -986,6 +996,7 @@ export class ConfidentialWorkerRuntime {
       case 'relay_ready':
         this.workerProxyToken = msg.workerProxyToken;
         this.proxyBaseUrl = msg.proxyBaseUrl;
+        this.externalMediaEnabled = msg.externalMediaEnabled === true;
         if (typeof msg.braveApiKey === 'string' && msg.braveApiKey.trim()) {
           this.braveApiKey = msg.braveApiKey.trim();
         }
@@ -1016,6 +1027,7 @@ export class ConfidentialWorkerRuntime {
           ...(this.braveApiKey ? { braveApiKey: this.braveApiKey } : {}),
           ...(msg.keyLockerUrl ? { keyLockerUrl: msg.keyLockerUrl } : {}),
           ...(this.vapidSecret ? { vapidSecret: this.vapidSecret } : {}),
+          externalMediaEnabled: this.externalMediaEnabled,
         });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
@@ -2574,6 +2586,7 @@ export class ConfidentialWorkerRuntime {
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,
       now: this.nowMs,
+      externalMediaEnabled: () => this.isExternalMediaEnabled(),
     });
     const shouldNotifyPushTransition = (key: string): boolean => {
       const now = this.nowMs();
@@ -3270,6 +3283,7 @@ export class ConfidentialWorkerRuntime {
     this.proxyBaseUrl = undefined;
     this.braveApiKey = undefined;
     this.vapidSecret = undefined;
+    this.externalMediaEnabled = false;
     this.webPush = undefined;
     this.keyLockerClient?.zeroize();
     this.keyLockerClient = undefined;

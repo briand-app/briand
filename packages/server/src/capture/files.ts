@@ -67,16 +67,29 @@ async function promoteAttachmentToFile(
   name: string | undefined,
   context?: JobExecutionContext,
 ): Promise<PortableFileRef> {
-  const promoted = await data(
-    owner,
-    {
-      operation: 'promote-attachment-to-file',
-      operationId: operationId.slice(0, 240),
-      attachmentRecordId,
-      ...(name ? { name } : {}),
-    },
-    context,
-  );
+  let promoted: BackgroundDataResult;
+  try {
+    promoted = await data(
+      owner,
+      {
+        operation: 'promote-attachment-to-file',
+        operationId: operationId.slice(0, 240),
+        attachmentRecordId,
+        maxBytes: MAX_BACKGROUND_FILE_BYTES,
+        ...(name ? { name } : {}),
+      },
+      context,
+    );
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error as { code?: unknown }).code === 'INVALID_FILE_DATA' &&
+      /size limit/i.test(error.message)
+    ) {
+      throw new JobExecutionError('FILE_TOO_LARGE', 'File exceeds the 16 MiB background binary size limit.', false);
+    }
+    throw error;
+  }
   if (!promoted.fileRef) {
     throw new JobExecutionError(
       'FILE_PROMOTION_FAILED',

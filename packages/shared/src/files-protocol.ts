@@ -12,8 +12,20 @@ export function isSafeInlineImageMime(mediaType?: string): boolean {
   return SAFE_INLINE_IMAGE_MIMES.has(normalized);
 }
 
+/** Only validated MP4 and WebM video MIME types may render inline in `<video>` elements or use the scoped promoted video cap. */
+export const SAFE_INLINE_VIDEO_MIMES = new Set(['video/mp4', 'video/webm']);
+
+export function isSafeInlineVideoMime(mediaType?: string): boolean {
+  if (!mediaType) return false;
+  const normalized = mediaType.split(';')[0].trim().toLowerCase();
+  return SAFE_INLINE_VIDEO_MIMES.has(normalized);
+}
+
 /** Max binary file size accepted over background worker RPC (16 MiB). */
 export const MAX_BACKGROUND_FILE_BYTES = 16 * 1024 * 1024;
+
+/** Scoped max binary file size strictly for promoted validated videos (`video/mp4`, `video/webm`) (25 MiB). */
+export const MAX_PROMOTED_VIDEO_FILE_BYTES = 25 * 1024 * 1024;
 
 export interface PortableFileRef {
   recordId: string;

@@ -89,6 +89,7 @@ import { EntitlementError, TurnError, type OwnerAuth } from './http-error.js';
 import {
   LOOPBACK_SECRET_HEADER,
   LazyTinfoilSuite,
+  applyRelayReadyToWorkerConfig,
   buildTinfoilTransportOptions,
   createBoundConfidentialDwnBackend,
   createLoopbackAuth,
@@ -103,7 +104,12 @@ import { InferenceToolError } from './inference.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
-import { assertOpaqueRelayUrl, ConfidentialRelayClient, type WebSocketLike } from './confidential-relay-client.js';
+import {
+  assertOpaqueRelayUrl,
+  buildWorkerRelaySubprotocols,
+  ConfidentialRelayClient,
+  type WebSocketLike,
+} from './confidential-relay-client.js';
 import {
   ConfidentialWorkerRuntime,
   MAX_EVENT_SUMMARY_BYTES,
@@ -1072,7 +1078,11 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
 
     try {
       await runtime.start();
-      assert.deepEqual(harness.upgradeProtocols[0], ['briand-worker-v1', 'briand-instance.bw-browser0001']);
+      assert.deepEqual(harness.upgradeProtocols[0], [
+        'briand-worker-v1',
+        'briand-instance.bw-browser0001',
+        'briand-cap.external-media-v1',
+      ]);
       harness.open();
       await harness.waitForSent('worker_hello');
       const dev = await performBrowserHandshake(harness, 'sess-browser-0001', 'dv_browser_0001', true);
@@ -6933,6 +6943,285 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       assert.equal(wakePublished[wakePublished.length - 1]?.nextWakeAtMs, wakeAlarmMs);
     } finally {
       for (const rt of runtimes) await rt.initiateShutdown('explicit_stop').catch(() => {});
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('negotiates external-media-v1 relay capability backward-compatibly with zero worker_hello changes and preserves capability across reconnects', async () => {
+    // 1. Subprotocol builder always includes briand-cap.external-media-v1 alongside briand-worker-v1 (and instanceId when set).
+    assert.deepEqual(buildWorkerRelaySubprotocols('bw-cap-01'), [
+      'briand-worker-v1',
+      'briand-instance.bw-cap-01',
+      'briand-cap.external-media-v1',
+    ]);
+    assert.deepEqual(buildWorkerRelaySubprotocols(''), ['briand-worker-v1', 'briand-cap.external-media-v1']);
+    assert.deepEqual(buildWorkerRelaySubprotocols(undefined), ['briand-worker-v1', 'briand-cap.external-media-v1']);
+
+    // 2. Reconnect preserves briand-cap.external-media-v1 alongside briand-reconnect.<token>.
+    const reconnectProtocols: Array<string[] | undefined> = [];
+    const reconnectSockets: Array<{ close: () => void }> = [];
+    const reconnectListeners: Array<Record<string, Array<(ev: unknown) => void>>> = [];
+    class CapReconnectFakeWs {
+      readyState = 1;
+      constructor(_url: string, opts?: string | string[]) {
+        const listeners: Record<string, Array<(ev: unknown) => void>> = {};
+        reconnectProtocols.push(Array.isArray(opts) ? [...opts] : undefined);
+        reconnectListeners.push(listeners);
+        const sock = {
+          readyState: 1,
+          send: () => {},
+          close: () => {
+            (sock as { readyState: number }).readyState = 3;
+            for (const cb of listeners.close ?? []) cb({ code: 1006 });
+          },
+          addEventListener(type: string, cb: (ev: unknown) => void) {
+            listeners[type] ??= [];
+            listeners[type].push(cb);
+          },
+        };
+        reconnectSockets.push(sock);
+        return sock as unknown as CapReconnectFakeWs;
+      }
+    }
+    const rejectedReasons: string[] = [];
+    const receivedMessages: RelayToWorkerMessage[] = [];
+    const capRelay = new ConfidentialRelayClient({
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-cap-recon-01/worker',
+      sessionId: 'sess-cap-recon-01',
+      protocols: buildWorkerRelaySubprotocols('bw-caprecon01'),
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 50,
+      webSocketCtor: CapReconnectFakeWs as unknown as new (url: string) => WebSocketLike,
+      onMessage: msg => {
+        receivedMessages.push(msg);
+      },
+      onRejectedMessage: reason => {
+        rejectedReasons.push(reason);
+      },
+    });
+    capRelay.connect();
+    assert.deepEqual(reconnectProtocols[0], [
+      'briand-worker-v1',
+      'briand-instance.bw-caprecon01',
+      'briand-cap.external-media-v1',
+    ]);
+    for (const cb of reconnectListeners[0]!.open ?? []) cb({});
+    const reconTok = 'tok_cap_reconnect_0123456789abcdef';
+    for (const cb of reconnectListeners[0]!.message ?? []) {
+      cb({
+        data: JSON.stringify({
+          type: 'worker_session_token',
+          v: 1,
+          sessionId: 'sess-cap-recon-01',
+          workerReconnectToken: reconTok,
+        }),
+      });
+      // Non-boolean externalMediaEnabled is rejected fail-closed.
+      cb({
+        data: JSON.stringify({
+          type: 'relay_ready',
+          v: 1,
+          sessionId: 'sess-cap-recon-01',
+          workerProxyToken: 'bpt_bad',
+          proxyBaseUrl: 'https://private-api.briand.app',
+          maxSpendMicroUsd: 500_000,
+          leaseExpiresAtMs: NOW_MS + 60_000,
+          externalMediaEnabled: 'true',
+        }),
+      });
+    }
+    assert.deepEqual(rejectedReasons, ['invalid_relay_ready_external_media_flag']);
+    assert.equal(receivedMessages.filter(m => m.type === 'relay_ready').length, 0);
+
+    reconnectSockets[0]!.close();
+    for (let i = 0; i < 200 && reconnectProtocols.length < 2; i += 1) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.deepEqual(reconnectProtocols[1], [
+      'briand-worker-v1',
+      'briand-instance.bw-caprecon01',
+      'briand-cap.external-media-v1',
+      `briand-reconnect.${reconTok}`,
+    ]);
+    capRelay.close('done');
+
+    // 3. Full runtime negotiation: old relay omitting flag -> false, new relay true -> true, false -> false,
+    //    rollback omitting flag -> resets to false while preserving braveApiKey, and worker_hello stays unchanged.
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-cap-neg-'));
+    const harness = makeFakeWsHarness();
+    const observedReady: Array<{ externalMediaEnabled: boolean; braveApiKey?: string }> = [];
+    const audits: AuditEvent[] = [];
+    const ownerDid = 'did:dht:capnegowner0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-capneg-0001',
+      instanceId: 'bw-capneg-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-capneg-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inferenceProvider: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onRelayReady: ready => {
+        observedReady.push({ externalMediaEnabled: ready.externalMediaEnabled, braveApiKey: ready.braveApiKey });
+      },
+      onAudit: ev => audits.push(ev),
+      poweroff: async () => {},
+    });
+
+    try {
+      assert.equal(runtime.isExternalMediaEnabled(), false);
+      await runtime.start();
+      assert.deepEqual(harness.upgradeProtocols[0], [
+        'briand-worker-v1',
+        'briand-instance.bw-capneg-0001',
+        'briand-cap.external-media-v1',
+      ]);
+      harness.open();
+      const hello = await harness.waitForSent('worker_hello');
+      // ZERO changes to worker_hello fields!
+      assert.deepEqual(Object.keys(hello).sort(), [
+        'guestTimeMs',
+        'imageBuildSha',
+        'instanceId',
+        'pkW',
+        'sessionId',
+        'type',
+        'v',
+        'zone',
+      ]);
+
+      // Bind credentials so runtime.getWorkspace() exists and forwards live capability state.
+      const dev = await performBrowserHandshake(harness, 'sess-capneg-0001', 'dv_cap_01', true);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        deviceId: 'dv_cap_01',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:capneg1' }, ok: true },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+        keyLockerOptOut: true,
+        peerTimeSeconds: Math.floor(NOW_MS / 1000),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        deviceId: 'dv_cap_01',
+        frame: await dev.channel.sealFrame('session.seal', { envelope: sealed, requestId: 'seal-cap-1' }),
+      });
+      await harness.waitForSent('ciphertext_frame', 2);
+      assert.equal(runtime.getWorkspace()?.isExternalMediaEnabled(), false);
+
+      // (a) Old relay omits externalMediaEnabled -> defaults to false.
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        workerProxyToken: 'bpt_old_relay',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+      });
+      await harness.waitForSent('worker_status', 1);
+      assert.equal(runtime.isExternalMediaEnabled(), false);
+      assert.equal(runtime.getWorkspace()?.isExternalMediaEnabled(), false);
+
+      // (b) New relay enables externalMediaEnabled: true (plus braveApiKey).
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        workerProxyToken: 'bpt_new_relay_on',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 120_000,
+        braveApiKey: 'BSA_cap_secret',
+        externalMediaEnabled: true,
+      });
+      await harness.waitForSent('worker_status', 2);
+      assert.equal(runtime.isExternalMediaEnabled(), true);
+      assert.equal(runtime.getWorkspace()?.isExternalMediaEnabled(), true);
+
+      // (c) New relay disables externalMediaEnabled: false.
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        workerProxyToken: 'bpt_new_relay_off',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 180_000,
+        externalMediaEnabled: false,
+      });
+      await harness.waitForSent('worker_status', 3);
+      assert.equal(runtime.isExternalMediaEnabled(), false);
+      assert.equal(runtime.getWorkspace()?.isExternalMediaEnabled(), false);
+
+      // (d) Re-enable, then simulate relay rollback omitting externalMediaEnabled -> resets to false while keeping braveApiKey.
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        workerProxyToken: 'bpt_re_enable',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 240_000,
+        externalMediaEnabled: true,
+      });
+      await harness.waitForSent('worker_status', 4);
+      assert.equal(runtime.isExternalMediaEnabled(), true);
+
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-capneg-0001',
+        workerProxyToken: 'bpt_rollback',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 300_000,
+      });
+      await harness.waitForSent('worker_status', 5);
+      assert.equal(runtime.isExternalMediaEnabled(), false);
+      assert.equal(runtime.getWorkspace()?.isExternalMediaEnabled(), false);
+
+      assert.deepEqual(observedReady, [
+        { externalMediaEnabled: false, braveApiKey: undefined },
+        { externalMediaEnabled: true, braveApiKey: 'BSA_cap_secret' },
+        { externalMediaEnabled: false, braveApiKey: 'BSA_cap_secret' },
+        { externalMediaEnabled: true, braveApiKey: 'BSA_cap_secret' },
+        { externalMediaEnabled: false, braveApiKey: 'BSA_cap_secret' },
+      ]);
+      assert.equal(audits.filter(a => a.event === 'relay_rejected_message').length, 0);
+
+      // 4. confidential-worker-main config helper mirrors exact same rollback/default semantics.
+      let cfg = applyRelayReadyToWorkerConfig({ externalMediaEnabled: false }, {});
+      assert.deepEqual(cfg, { braveApiKey: undefined, vapidSecret: undefined, externalMediaEnabled: false });
+      cfg = applyRelayReadyToWorkerConfig(cfg, {
+        braveApiKey: 'BSA_main',
+        vapidSecret: 'VAPID_main',
+        externalMediaEnabled: true,
+      });
+      assert.deepEqual(cfg, { braveApiKey: 'BSA_main', vapidSecret: 'VAPID_main', externalMediaEnabled: true });
+      cfg = applyRelayReadyToWorkerConfig(cfg, { externalMediaEnabled: false });
+      assert.deepEqual(cfg, { braveApiKey: 'BSA_main', vapidSecret: 'VAPID_main', externalMediaEnabled: false });
+      cfg = applyRelayReadyToWorkerConfig(cfg, { externalMediaEnabled: true });
+      cfg = applyRelayReadyToWorkerConfig(cfg, {});
+      assert.deepEqual(cfg, { braveApiKey: 'BSA_main', vapidSecret: 'VAPID_main', externalMediaEnabled: false });
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      assert.equal(runtime.isExternalMediaEnabled(), false);
       await rm(workDir, { recursive: true, force: true });
     }
   });

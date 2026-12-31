@@ -8,6 +8,7 @@ import {
 } from '@briand/shared/background-data';
 import { openSecureSqliteDatabase } from '../sqlite.js';
 import {
+  findAttachmentByUploadId,
   handleWriteAttachment,
   handleWriteOrPromoteFile,
   readAttachment,
@@ -127,6 +128,8 @@ export class BackgroundDwnStore {
         return { ready: true, modules: [...allowedModules] };
       case 'attachment':
         return readAttachment(enbox, op, allowedModules);
+      case 'find-attachment-by-upload-id':
+        return findAttachmentByUploadId(enbox, op, allowedModules);
       case 'write-attachment':
         return handleWriteAttachment(this.ctx, enbox, op, assertActive, allowedModules);
       case 'write-file':

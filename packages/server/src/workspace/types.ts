@@ -90,6 +90,7 @@ export interface BackgroundWorkspaceOptions {
   geocodeFetch?: typeof fetch;
   dataSources?: AppDataSources;
   requireSafety?: boolean;
+  externalMediaEnabled?: boolean | (() => boolean);
 }
 
 export interface RecordCursorState {
