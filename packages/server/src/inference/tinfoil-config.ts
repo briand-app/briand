@@ -470,3 +470,8 @@ export function resolveDisabledReasoningEffort(model: string): 'none' | 'low' | 
   if (REASONING_LOW_MIN_MODELS.has(normalized)) return 'low';
   return undefined;
 }
+
+/** Returns true when `model` is a known Tinfoil reasoning model accepting `reasoning_effort`. */
+export function supportsReasoningEffort(model: string): boolean {
+  return resolveDisabledReasoningEffort(model) !== undefined;
+}

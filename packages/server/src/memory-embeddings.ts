@@ -140,7 +140,7 @@ export class MemorySemanticIndex {
     this.provider = options.provider;
     this.maxEntries = Math.max(10, options.maxEntries ?? 4_000);
     this.ttlMs = Math.max(1_000, options.ttlMs ?? 30 * 60_000);
-    this.defaultTimeoutMs = Math.max(50, options.defaultTimeoutMs ?? 1_200);
+    this.defaultTimeoutMs = Math.max(50, options.defaultTimeoutMs ?? 2_000);
     this.minCosine = options.minCosine ?? 0.28;
     this.now = options.now ?? Date.now;
   }
@@ -377,7 +377,7 @@ export async function hybridSearchRecords<
           items,
           limit: options.semanticLimit ?? Math.max(options.limit ?? 12, 12),
           minCosine: 0.3,
-          timeoutMs: options.semanticTimeoutMs ?? 800,
+          timeoutMs: options.semanticTimeoutMs ?? 2_000,
           signal: options.signal,
         })
         .catch(() => [] as Array<{ id: string; score: number }>);

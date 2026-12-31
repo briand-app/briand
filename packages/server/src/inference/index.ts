@@ -51,6 +51,7 @@ export {
   resolveApprovedProxyPath,
   resolveDisabledReasoningEffort,
   sanitizeEhbpJsonBody,
+  supportsReasoningEffort,
   type ApprovedBlindProxyPath,
   type SanitizeBodyResult,
   type TinfoilModelAllowlist,

@@ -52,7 +52,7 @@ test('TinfoilEhbpSafetyClassifier classifies data using separate trusted policy 
   assert.equal(request.tools, undefined);
   assert.equal(request.tool_choice, undefined);
   assert.equal(request.max_tokens, 4096);
-  assert.equal(request.reasoning_effort, 'low');
+  assert.equal(request.reasoning_effort, 'medium');
   assert.equal(request.messages.length, 2);
   assert.equal(request.messages[0].role, 'system');
   assert.equal(request.messages[1].role, 'user');
@@ -86,9 +86,22 @@ test('all declared stages accept a valid allow verdict and structured output sch
     assert.equal(result.allowed, true);
     assert.deepEqual(result.categories, []);
     assert.equal(result.model, 'gpt-oss-120b');
+    assert.equal(request.reasoning_effort, ['context', 'tool', 'tool-result'].includes(stage) ? 'medium' : 'low');
     assert.equal(request.response_format.type, 'json_schema');
     assert.equal(request.response_format.json_schema.strict, true);
   }
+
+  let nonReasoningReq: any;
+  const nonReasoningClassifier = new TinfoilEhbpSafetyClassifier({
+    model: 'llama3-3-70b',
+    transport: mockTransport(async (_path, body) => {
+      nonReasoningReq = body;
+      return Response.json(answer());
+    }),
+  });
+  const nonReasoningResult = await nonReasoningClassifier.check({ stage: 'context', content: 'Benign.' });
+  assert.equal(nonReasoningResult.allowed, true);
+  assert.equal(nonReasoningReq.reasoning_effort, undefined);
 });
 
 test('unknown, contradictory, incomplete, or non-JSON verdicts fail closed with accounting retained', async () => {

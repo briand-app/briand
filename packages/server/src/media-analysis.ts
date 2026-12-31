@@ -3,7 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './http-error.js';
-import { addUsage, maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport, type Usage } from './inference.js';
+import {
+  addUsage,
+  maybeThrowTinfoilEntitlementError,
+  supportsReasoningEffort,
+  type TinfoilEhbpTransport,
+  type Usage,
+} from './inference.js';
 import { abortable, readBoundedJson, usageOf, zeroUsage } from './http-utils.js';
 import {
   SAFETY_CATEGORIES,
@@ -481,7 +487,7 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
           stream: false,
           temperature: 0,
           max_tokens: 8192,
-          reasoning_effort: 'low',
+          ...(supportsReasoningEffort(this.model) ? { reasoning_effort: 'low' } : {}),
           messages: [
             { role: 'system', content: INSPECTION_POLICY },
             {

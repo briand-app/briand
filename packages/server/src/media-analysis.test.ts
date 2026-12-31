@@ -117,6 +117,18 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
       'A text classifier must not pretend base64 is visual inspection.',
     );
   }
+
+  let nonReasoningBody: any;
+  const customAnalyzer = new TinfoilEhbpAttachmentAnalyzer({
+    model: 'llama3-3-70b',
+    transport: mockTransport(async (_path, body) => {
+      nonReasoningBody = body;
+      return response();
+    }),
+    safety: check(),
+  });
+  await customAnalyzer.analyze(input('image/png'), { signal: signal() });
+  assert.equal(nonReasoningBody.reasoning_effort, undefined);
 });
 
 test('unsupported, oversized, forged MIME, noncanonical base64 and extra fields fail before any provider call', async () => {

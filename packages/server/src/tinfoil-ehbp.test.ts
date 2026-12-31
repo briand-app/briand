@@ -19,6 +19,7 @@ import {
   resolveDisabledReasoningEffort,
   sanitizeEhbpJsonBody,
   sanitizeProxyHeaders,
+  supportsReasoningEffort,
   validateEnclaveUrlHeader,
   validateWorkerProxyToken,
   verifyPinnedSdkVersion,
@@ -478,11 +479,14 @@ test('supports post-quantum MLKEM768-X25519 (0x647a) EHBP sealing end-to-end', a
 
 test('safety classifier preserves policy parity across all stages and strips inputBytes/generationId', async () => {
   const diagnostics: Array<Record<string, unknown>> = [];
+  const seenSafetyEfforts: Array<{ stage?: string; effort?: unknown }> = [];
   await withMockServer(
     {
       handle: async req => {
         assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.safety);
-        assert.equal(req.json?.reasoning_effort, 'low');
+        const sysMsg = String((req.json?.messages as Array<{ content?: unknown }> | undefined)?.[0]?.content ?? '');
+        const stageMatch = /Stage:\s*([a-z-]+)\./.exec(sysMsg);
+        seenSafetyEfforts.push({ stage: stageMatch?.[1], effort: req.json?.reasoning_effort });
         assert.equal(req.json?.tools, undefined);
         assert.equal(req.json?.response_format, undefined, 'safeguard model omits response_format');
         if (req.bodyText.includes('TRIGGER_DENY')) {
@@ -531,6 +535,14 @@ test('safety classifier preserves policy parity across all stages and strips inp
         assert.equal('generationId' in decision, false);
         assert.equal(decision.generationId, undefined);
       }
+      assert.deepEqual(seenSafetyEfforts.slice(0, 6), [
+        { stage: 'input', effort: 'low' },
+        { stage: 'context', effort: 'medium' },
+        { stage: 'tool', effort: 'medium' },
+        { stage: 'tool-result', effort: 'medium' },
+        { stage: 'output', effort: 'low' },
+        { stage: 'memory', effort: 'low' },
+      ]);
 
       const denied = await classifier.check({ stage: 'context', content: 'TRIGGER_DENY' });
       assert.equal(denied.allowed, false);
@@ -1488,6 +1500,10 @@ test('disableReasoning emits model-appropriate reasoning_effort on run() and gen
   assert.equal(resolveDisabledReasoningEffort('gpt-oss-safeguard-120b'), 'low');
   assert.equal(resolveDisabledReasoningEffort('llama3-3-70b'), undefined);
   assert.equal(resolveDisabledReasoningEffort('custom/test-model'), undefined);
+  assert.equal(supportsReasoningEffort('inkling-2-small'), true);
+  assert.equal(supportsReasoningEffort('gpt-oss-safeguard-120b'), true);
+  assert.equal(supportsReasoningEffort('llama3-3-70b'), false);
+  assert.equal(supportsReasoningEffort('custom/test-model'), false);
 
   const seenBodies: Array<Record<string, unknown>> = [];
   await withMockServer(

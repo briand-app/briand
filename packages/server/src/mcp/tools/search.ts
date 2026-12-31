@@ -115,7 +115,7 @@ async function searchMemorySource(
         nowIso,
         semanticIndex: ctx.options.semanticIndex,
         semanticLimit: 8,
-        semanticTimeoutMs: Math.max(50, Math.min(1_000, deadlineMs - ctx.now())),
+        semanticTimeoutMs: Math.max(50, Math.min(2_000, deadlineMs - ctx.now())),
         signal: budgetSignal,
       }),
       budgetSignal,

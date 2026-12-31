@@ -4,6 +4,7 @@ import {
   addUsage,
   isSafeguardModel,
   maybeThrowTinfoilEntitlementError,
+  supportsReasoningEffort,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
@@ -139,6 +140,7 @@ export const VERDICT_SCHEMA = {
 };
 export const MAX_SAFETY_CONTENT_BYTES = 262_144;
 const MAX_RESPONSE_BYTES = 65_536;
+const UNTRUSTED_CONTENT_SAFETY_STAGES: ReadonlySet<SafetyStage> = new Set(['context', 'tool', 'tool-result']);
 function verdict(value: unknown): Pick<PolicyDecision, 'allowed' | 'categories'> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SafetyClassifierError('invalid-verdict');
   const result = value as Record<string, unknown>;
@@ -224,6 +226,11 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
 
     try {
       const useResponseFormat = !isSafeguardModel(this.model);
+      const reasoningEffort = supportsReasoningEffort(this.model)
+        ? UNTRUSTED_CONTENT_SAFETY_STAGES.has(input.stage)
+          ? 'medium'
+          : 'low'
+        : undefined;
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {
@@ -231,7 +238,7 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
           stream: false,
           temperature: 0,
           max_tokens: 4096,
-          reasoning_effort: 'low',
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           messages: [
             { role: 'system', content: POLICY + '\n\n' + STAGE_INSTRUCTIONS[input.stage] },
             { role: 'user', content },
