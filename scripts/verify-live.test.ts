@@ -11,7 +11,7 @@ import {
 import {
   BUILD_MANIFEST_DOMAIN,
   canonicalJson,
-  extractHtmlAssetPaths,
+  extractHtmlAssetRefs,
   readPinnedTrustRootsFromGuestSetup,
   sha256Hex,
   validateSecurityHeaders,
@@ -156,12 +156,38 @@ test('validateSecurityHeaders enforces strict CSP, no-transform, HSTS, Referrer-
     () => validateSecurityHeaders(makeGoodHeaders({ 'cache-control': 'public, max-age=60' })),
     /no-transform/,
   );
+
+  // Disabled or malformed HSTS (RFC 6797 §8.1 max-age=0) must fail closed
+  assert.throws(
+    () => validateSecurityHeaders(makeGoodHeaders({ 'strict-transport-security': 'max-age=0; includeSubDomains' })),
+    /positive max-age/,
+  );
+  assert.throws(
+    () => validateSecurityHeaders(makeGoodHeaders({ 'strict-transport-security': 'max-age=123abc' })),
+    /invalid max-age/,
+  );
+  assert.throws(
+    () => validateSecurityHeaders(makeGoodHeaders({ 'strict-transport-security': 'max-age=3600; max-age=0' })),
+    /duplicate max-age/,
+  );
 });
 
-test('extractHtmlAssetPaths finds same-origin script and stylesheet paths', () => {
-  const html =
-    '<!doctype html><head><link rel="stylesheet" href="/assets/app.css?v=1"><script src="/theme.js"></script><script type="module" src="/assets/main-abc.js"></script><script src="https://evil.example/x.js"></script></head>';
-  assert.deepEqual(extractHtmlAssetPaths(html), ['/assets/app.css', '/assets/main-abc.js', '/theme.js']);
+test('extractHtmlAssetRefs resolves relative, root-relative, and absolute same-origin URLs while preserving query strings', () => {
+  const html = [
+    '<!doctype html><head>',
+    '<link rel="canonical" href="https://private.briand.app/">',
+    '<link rel="stylesheet" href="https://private.briand.app/assets/app.css?v=1">',
+    '<script src="./theme.js"></script>',
+    '<script type="module" src="/assets/main-abc.js?h=9"></script>',
+    '<script src="https://evil.example/x.js"></script>',
+    '<!-- <script src="/commented-out.js"></script> -->',
+    '</head>',
+  ].join('');
+  assert.deepEqual(extractHtmlAssetRefs(html, `${ORIGIN}/`), [
+    { assetPath: '/assets/app.css', fetchUrl: `${ORIGIN}/assets/app.css?v=1` },
+    { assetPath: '/assets/main-abc.js', fetchUrl: `${ORIGIN}/assets/main-abc.js?h=9` },
+    { assetPath: '/theme.js', fetchUrl: `${ORIGIN}/theme.js` },
+  ]);
 });
 
 test('verifyBuildManifestSignature accepts valid signature and rejects tampered payload or untrusted key', () => {
@@ -203,7 +229,7 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
   const s1 = makeEd25519Pair('briand-release-2026-12');
   const s2 = makeEd25519Pair('briand-release-cosign-2');
   const htmlBytes = Buffer.from(
-    '<!doctype html><script src="/theme.js"></script><script type="module" src="/assets/main.js"></script>',
+    '<!doctype html><script src="./theme.js?v=2"></script><script type="module" src="https://private.briand.app/assets/main.js"></script>',
     'utf8',
   );
   const themeBytes = Buffer.from('console.log("theme");', 'utf8');
@@ -236,10 +262,11 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
   ).toString('base64url');
   const buildManifestBytes = Buffer.from(JSON.stringify({ ...buildPayload, signature: buildSignature }), 'utf8');
 
+  const requestedUrls: string[] = [];
   const makeMockFetch = (overrides?: Partial<Record<string, Buffer>>): typeof fetch => {
     const routes: Record<string, { bytes: Buffer; headers?: Headers }> = {
       [`${ORIGIN}/`]: { bytes: overrides?.['/'] ?? htmlBytes, headers: makeGoodHeaders() },
-      [`${ORIGIN}/theme.js`]: { bytes: overrides?.['/theme.js'] ?? themeBytes },
+      [`${ORIGIN}/theme.js?v=2`]: { bytes: overrides?.['/theme.js?v=2'] ?? themeBytes },
       [`${ORIGIN}/assets/main.js`]: { bytes: overrides?.['/assets/main.js'] ?? mainBytes },
       [`${ORIGIN}/.well-known/briand-build-manifest.json`]: {
         bytes: overrides?.['/.well-known/briand-build-manifest.json'] ?? buildManifestBytes,
@@ -249,7 +276,9 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
       [`${ORIGIN}/.well-known/briand-mcp-ingress-release-manifest.json`]: { bytes: mcpManifestBytes },
     };
     return async input => {
-      const entry = routes[String(input)];
+      const url = String(input);
+      requestedUrls.push(url);
+      const entry = routes[url];
       if (!entry) return new Response('Not found', { status: 404 });
       return new Response(new Uint8Array(entry.bytes), { status: 200, headers: entry.headers });
     };
@@ -279,8 +308,8 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
     /Live asset \/assets\/main\.js SHA-256 mismatch/,
   );
 
-  // HTML referencing an asset omitted from the signed build manifest fails closed
-  const unsignedHtml = Buffer.from('<!doctype html><script src="/unsigned.js"></script>', 'utf8');
+  // HTML referencing an asset omitted from the signed build manifest fails closed in BOTH default and --all-assets modes
+  const unsignedHtml = Buffer.from('<!doctype html><script src="./unsigned.js"></script>', 'utf8');
   const unsignedBuildPayload = {
     ...buildPayload,
     assets: { ...buildPayload.assets, '/index.html': sha256Hex(unsignedHtml) },
@@ -290,24 +319,29 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
     Buffer.from(`${BUILD_MANIFEST_DOMAIN}\0${canonicalJson(unsignedBuildPayload)}`, 'utf8'),
     s1.privateKey,
   ).toString('base64url');
-  await assert.rejects(
-    verifyLiveProduction({
-      origin: ORIGIN,
-      expectedTrustRootsSha256: TRUST_ROOTS_HEX,
-      pinnedManifestKeys: [s1.pinned, s2.pinned],
-      fetchImpl: makeMockFetch({
-        '/': unsignedHtml,
-        '/.well-known/briand-build-manifest.json': Buffer.from(
-          JSON.stringify({ ...unsignedBuildPayload, signature: unsignedBuildSig }),
-          'utf8',
-        ),
+  const unsignedOverrides = {
+    '/': unsignedHtml,
+    '/.well-known/briand-build-manifest.json': Buffer.from(
+      JSON.stringify({ ...unsignedBuildPayload, signature: unsignedBuildSig }),
+      'utf8',
+    ),
+  };
+  for (const allAssets of [false, true]) {
+    await assert.rejects(
+      verifyLiveProduction({
+        origin: ORIGIN,
+        allAssets,
+        expectedTrustRootsSha256: TRUST_ROOTS_HEX,
+        pinnedManifestKeys: [s1.pinned, s2.pinned],
+        fetchImpl: makeMockFetch(unsignedOverrides),
+        nowSeconds: NOW_SEC,
       }),
-      nowSeconds: NOW_SEC,
-    }),
-    /Referenced asset "\/unsigned\.js" is missing from signed build manifest/,
-  );
+      /Referenced asset "\/unsigned\.js" is missing from signed build manifest/,
+    );
+  }
 
-  // Production release manifest without Rekor transparency proof fails closed
+  // Production release manifest without Rekor transparency proof fails closed, and asset fetches preserve query strings
+  requestedUrls.length = 0;
   await assert.rejects(
     verifyLiveProduction({
       origin: ORIGIN,
@@ -318,6 +352,7 @@ test('verifyLiveProduction fails closed on tampered HTML, tampered JS asset, or 
     }),
     /TRANSPARENCY_PROOF_MISSING/,
   );
+  assert.ok(requestedUrls.includes(`${ORIGIN}/theme.js?v=2`), 'Expected relative asset fetch to preserve query string');
 
   // Sanity: sha256Hex matches Node createHash
   assert.equal(sha256Hex(themeBytes), createHash('sha256').update(themeBytes).digest('hex'));

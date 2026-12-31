@@ -75,13 +75,14 @@ Anyone can independently verify what [`private.briand.app`](https://private.bria
 
 ```bash
 # Verify live CSP/headers, signed build manifest + asset hashes, all 3 enclave release manifests, and Sigstore Rekor v1 proofs
-bun run verify:live
+bun run verify:live --all-assets
 
-# Independently reproduce unsigned Intel TDX enclave images and Authenticode SHA-384 digests from a public commit
-./infra/tdx-image/verify-repro.sh --ref <commit-sha>
+# Independently reproduce unsigned Intel TDX enclave images and retain build-provenance.json (Authenticode SHA-384 digests)
+./infra/tdx-image/verify-repro.sh --role worker --ref <commit-sha> --out-dir ./tdx-out
+cat ./tdx-out/build-provenance.json
 ```
 
-See [architecture.briand.app](https://architecture.briand.app) for the full confidential system map, data flows, and trust boundaries, and the hourly [Rekor Release Watcher](https://github.com/briand-app/briand/actions/workflows/rekor-release-watcher.yml) workflow for continuous public auditing.
+See [infra/tdx-image/README.md](infra/tdx-image/README.md) for full reproducible build instructions, [architecture.briand.app](https://architecture.briand.app) for the confidential system map and trust boundaries, and the hourly [Rekor Release Watcher](https://github.com/briand-app/briand/actions/workflows/rekor-release-watcher.yml) workflow for continuous public auditing.
 
 ## Architecture Highlights
 

@@ -236,6 +236,25 @@ export function verifyBuildManifestSignature(
   };
 }
 
+export interface HtmlAssetRef {
+  assetPath: string;
+  fetchUrl: string;
+}
+
+const NON_ASSET_LINK_RELS = new Set([
+  'canonical',
+  'preconnect',
+  'dns-prefetch',
+  'alternate',
+  'prev',
+  'next',
+  'author',
+  'license',
+  'help',
+  'pingback',
+  'search',
+]);
+
 export function parseCspDirectives(csp: string): Map<string, string> {
   const directives = new Map<string, string>();
   for (const rawPart of csp.split(';')) {
@@ -250,6 +269,35 @@ export function parseCspDirectives(csp: string): Map<string, string> {
     directives.set(name, value);
   }
   return directives;
+}
+
+export function parseHstsMaxAge(hsts: string): number {
+  let maxAge: number | null = null;
+  for (const rawPart of hsts.split(';')) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    const name = (eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().toLowerCase();
+    if (name !== 'max-age') continue;
+    if (maxAge !== null) {
+      throw new Error(`Strict-Transport-Security on / contains duplicate max-age directive: "${hsts}".`);
+    }
+    if (eqIdx < 0) {
+      throw new Error(`Strict-Transport-Security on / has malformed max-age directive: "${hsts}".`);
+    }
+    let rawValue = trimmed.slice(eqIdx + 1).trim();
+    if (rawValue.startsWith('"') && rawValue.endsWith('"') && rawValue.length >= 2) {
+      rawValue = rawValue.slice(1, -1);
+    }
+    if (!/^\d+$/.test(rawValue)) {
+      throw new Error(`Strict-Transport-Security on / has invalid max-age value: "${hsts}".`);
+    }
+    maxAge = Number(rawValue);
+  }
+  if (maxAge === null || !Number.isSafeInteger(maxAge) || maxAge <= 0) {
+    throw new Error(`Strict-Transport-Security on / must specify a positive max-age (> 0). Got: "${hsts}".`);
+  }
+  return maxAge;
 }
 
 export function validateSecurityHeaders(headers: Headers): LiveVerificationReport['headers'] {
@@ -278,9 +326,7 @@ export function validateSecurityHeaders(headers: Headers): LiveVerificationRepor
   if (!cacheControl.toLowerCase().includes('no-cache') || !cacheControl.toLowerCase().includes('no-transform')) {
     throw new Error(`Cache-Control on / must include "no-cache" and "no-transform". Got: "${cacheControl}".`);
   }
-  if (!/max-age=\d+/i.test(hsts)) {
-    throw new Error(`Missing or invalid Strict-Transport-Security header on /: "${hsts}".`);
-  }
+  parseHstsMaxAge(hsts);
   if (referrerPolicy.toLowerCase() !== 'no-referrer') {
     throw new Error(`Referrer-Policy on / must be "no-referrer". Got: "${referrerPolicy}".`);
   }
@@ -291,16 +337,46 @@ export function validateSecurityHeaders(headers: Headers): LiveVerificationRepor
   return { csp, cacheControl, hsts, referrerPolicy, xFrameOptions };
 }
 
-export function extractHtmlAssetPaths(html: string): string[] {
-  const paths = new Set<string>();
-  const attrRe = /<(?:script|link)\b[^>]*(?:src|href)=["'](\/[^"'?#]+)(?:[?#][^"']*)?["'][^>]*>/gi;
-  for (const match of html.matchAll(attrRe)) {
-    const assetPath = match[1];
-    if (assetPath && SAFE_ASSET_PATH_RE.test(assetPath) && !assetPath.startsWith('//')) {
-      paths.add(assetPath);
+function readHtmlAttr(tagAttrs: string, attrName: string): string | null {
+  const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i');
+  const match = re.exec(tagAttrs);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+}
+
+export function extractHtmlAssetRefs(html: string, documentUrl: string): HtmlAssetRef[] {
+  const base = new URL(documentUrl);
+  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+  const byFetchUrl = new Map<string, HtmlAssetRef>();
+  const tagRe = /<(script|link)\b([^>]*)>/gi;
+  for (const match of stripped.matchAll(tagRe)) {
+    const tagName = match[1]!.toLowerCase();
+    const attrs = match[2] ?? '';
+    let rawRef: string | null = null;
+    if (tagName === 'script') {
+      rawRef = readHtmlAttr(attrs, 'src');
+    } else {
+      const relTokens = (readHtmlAttr(attrs, 'rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+      if (relTokens.length > 0 && relTokens.every(token => NON_ASSET_LINK_RELS.has(token))) {
+        continue;
+      }
+      rawRef = readHtmlAttr(attrs, 'href');
+    }
+    if (!rawRef) continue;
+    let resolved: URL;
+    try {
+      resolved = new URL(rawRef.trim(), base);
+    } catch {
+      continue;
+    }
+    if (resolved.origin !== base.origin) continue;
+    if (resolved.pathname === '/' || !SAFE_ASSET_PATH_RE.test(resolved.pathname)) continue;
+    resolved.hash = '';
+    const fetchUrl = resolved.href;
+    if (!byFetchUrl.has(fetchUrl)) {
+      byFetchUrl.set(fetchUrl, { assetPath: resolved.pathname, fetchUrl });
     }
   }
-  return [...paths].sort();
+  return [...byFetchUrl.values()].sort((a, b) => a.fetchUrl.localeCompare(b.fetchUrl));
 }
 
 async function fetchBytes(
@@ -363,24 +439,46 @@ export async function verifyLiveProduction(options: VerifyLiveOptions = {}): Pro
 
   const verifiedAssets = new Set<string>(['/index.html']);
 
-  // Verify assets referenced by `/index.html` (or every non-reserved asset in the manifest with `--all-assets`)
-  const assetPathsToCheck = options.allAssets
-    ? Object.keys(buildManifest.assets).filter(p => !NON_STATIC_EDGE_PATHS.has(p) && p !== '/index.html')
-    : extractHtmlAssetPaths(rootHtml);
-
   const releasePathsSet = new Set(RELEASE_MANIFEST_TARGETS.map(t => t.path));
-  for (const assetPath of assetPathsToCheck) {
-    if (releasePathsSet.has(assetPath)) continue;
-    const expectedDigest = Object.hasOwn(buildManifest.assets, assetPath) ? buildManifest.assets[assetPath] : undefined;
+
+  // Always verify every same-origin asset referenced by `/index.html` (preserving query strings)
+  // and fail closed if any referenced asset is absent from the signed build manifest.
+  const htmlRefs = extractHtmlAssetRefs(rootHtml, `${origin}/`);
+  for (const ref of htmlRefs) {
+    if (releasePathsSet.has(ref.assetPath)) continue;
+    const expectedDigest = Object.hasOwn(buildManifest.assets, ref.assetPath)
+      ? buildManifest.assets[ref.assetPath]
+      : undefined;
     if (!expectedDigest) {
-      throw new Error(`Referenced asset "${assetPath}" is missing from signed build manifest.`);
+      throw new Error(`Referenced asset "${ref.assetPath}" is missing from signed build manifest.`);
     }
-    const assetRes = await fetchBytes(fetchImpl, `${origin}${assetPath}`, timeoutMs);
+    const assetRes = await fetchBytes(fetchImpl, ref.fetchUrl, timeoutMs);
     const actualDigest = sha256Hex(assetRes.bytes);
     if (actualDigest !== expectedDigest) {
-      throw new Error(`Live asset ${assetPath} SHA-256 mismatch: expected ${expectedDigest}, got ${actualDigest}.`);
+      throw new Error(`Live asset ${ref.assetPath} SHA-256 mismatch: expected ${expectedDigest}, got ${actualDigest}.`);
     }
-    verifiedAssets.add(assetPath);
+    verifiedAssets.add(ref.assetPath);
+  }
+
+  // With `--all-assets`, also download and hash every remaining served file in the signed build manifest.
+  if (options.allAssets) {
+    for (const assetPath of Object.keys(buildManifest.assets)) {
+      if (
+        assetPath === '/index.html' ||
+        NON_STATIC_EDGE_PATHS.has(assetPath) ||
+        releasePathsSet.has(assetPath) ||
+        verifiedAssets.has(assetPath)
+      ) {
+        continue;
+      }
+      const expectedDigest = buildManifest.assets[assetPath]!;
+      const assetRes = await fetchBytes(fetchImpl, `${origin}${assetPath}`, timeoutMs);
+      const actualDigest = sha256Hex(assetRes.bytes);
+      if (actualDigest !== expectedDigest) {
+        throw new Error(`Live asset ${assetPath} SHA-256 mismatch: expected ${expectedDigest}, got ${actualDigest}.`);
+      }
+      verifiedAssets.add(assetPath);
+    }
   }
 
   // 3. Fetch and verify all 3 signed TDX release manifests (2-of-3 Ed25519 + Custom UEFI + Rekor v1 proof)
