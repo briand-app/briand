@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, Trash2, X } from 'lucide-react';
+import { LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
 import { getBuildFingerprint, isKeyLockerEnabled } from './config';
 import {
   enrollKeyLocker,
+  ensureKeyLockerAutoEnrolled,
   getCachedKeyLockerStatus,
+  getKeyLockerAutoEnrollError,
+  isKeyLockerAutoEnrolling,
   purgeKeyLockerBundle,
-  readKeyLockerWasEnrolled,
   refreshKeyLockerStatus,
   setKeyLockerOptOutSealed,
   subscribeKeyLockerStatus,
@@ -18,40 +20,6 @@ import { errorText } from '../shared/ui';
 import './confidential.css';
 
 const FOCUS_RECHECK_MIN_INTERVAL_MS = 30_000;
-const SESSION_DISMISS_PREFIX = 'briand:key-locker-prompt-dismissed:';
-const dismissListeners = new Set<() => void>();
-
-function notifyDismissListeners(): void {
-  for (const listener of dismissListeners) listener();
-}
-
-export function readBackgroundPromptDismissed(ownerDid?: string): boolean {
-  if (!ownerDid) return false;
-  try {
-    return (
-      typeof sessionStorage !== 'undefined' && sessionStorage.getItem(`${SESSION_DISMISS_PREFIX}${ownerDid}`) === '1'
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function dismissBackgroundPromptForSession(ownerDid?: string): void {
-  if (!ownerDid) return;
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(`${SESSION_DISMISS_PREFIX}${ownerDid}`, '1');
-    }
-  } catch {
-    // Ignore storage errors in restricted contexts.
-  }
-  notifyDismissListeners();
-}
-
-function subscribeBackgroundPromptDismissed(listener: () => void): () => void {
-  dismissListeners.add(listener);
-  return () => dismissListeners.delete(listener);
-}
 
 export function useKeyLockerOptOut(ownerDid?: string, keyLockerReady?: boolean): boolean {
   const enabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
@@ -67,19 +35,19 @@ export function useKeyLockerOptOut(ownerDid?: string, keyLockerReady?: boolean):
 }
 
 /**
- * Reads live session-scoped Key Locker status and re-checks when the session connects/reconnects
- * or when the app regains focus (throttled to 30s) so long-open tabs notice Key Locker resets.
+ * Reads live session-scoped Key Locker status, silently auto-enrolls when background access
+ * is active (not paused), and re-checks on tab focus (throttled to 30s) so long-open tabs
+ * automatically heal after a RAM-only Key Locker restart with zero prompts.
  */
 export function useKeyLockerLiveStatus(
   ownerDid?: string,
   keyLockerReady?: boolean,
 ): {
   optOut: boolean;
-  needsEnroll: boolean;
-  needsReenroll: boolean;
+  syncing: boolean;
+  syncError: string;
   sessionReady: boolean;
   status: KeyLockerOwnerStatus | null;
-  wasEnrolled: boolean;
 } {
   const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
   const optOut = useKeyLockerOptOut(ownerDid, keyLockerReady);
@@ -99,20 +67,33 @@ export function useKeyLockerLiveStatus(
     () => getCachedKeyLockerStatus(ownerDid),
     () => getCachedKeyLockerStatus(ownerDid),
   );
-  const wasEnrolled = useSyncExternalStore(
+  const syncing = useSyncExternalStore(
     subscribeKeyLockerStatus,
-    () => readKeyLockerWasEnrolled(ownerDid),
-    () => readKeyLockerWasEnrolled(ownerDid),
+    () => isKeyLockerAutoEnrolling(ownerDid),
+    () => false,
+  );
+  const syncError = useSyncExternalStore(
+    subscribeKeyLockerStatus,
+    () => getKeyLockerAutoEnrollError(ownerDid),
+    () => '',
   );
 
   useEffect(() => {
     if (!keyLockerEnabled || !ownerDid || !sessionReady) return;
-    if (!getCachedKeyLockerStatus(ownerDid)) {
-      void refreshKeyLockerStatus(ownerDid);
+    if (optOut) {
+      if (!getCachedKeyLockerStatus(ownerDid)) {
+        void refreshKeyLockerStatus(ownerDid);
+      }
+    } else {
+      void ensureKeyLockerAutoEnrolled(ownerDid);
     }
     const recheckOnFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void refreshKeyLockerStatus(ownerDid, { minIntervalMs: FOCUS_RECHECK_MIN_INTERVAL_MS });
+      void refreshKeyLockerStatus(ownerDid, { minIntervalMs: FOCUS_RECHECK_MIN_INTERVAL_MS }).then(refreshed => {
+        if (!optOut && refreshed?.available && !refreshed.zeroStorageOptOut && !refreshed.enrolled) {
+          void ensureKeyLockerAutoEnrolled(ownerDid, { currentStatus: refreshed });
+        }
+      });
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', recheckOnFocus);
@@ -128,16 +109,14 @@ export function useKeyLockerLiveStatus(
         document.removeEventListener('visibilitychange', recheckOnFocus);
       }
     };
-  }, [keyLockerEnabled, ownerDid, sessionReady, sessionId]);
+  }, [keyLockerEnabled, ownerDid, sessionReady, sessionId, optOut]);
 
-  const needsEnroll = Boolean(keyLockerEnabled && !optOut && status?.available && !status.enrolled);
   return {
     optOut,
-    needsEnroll,
-    needsReenroll: Boolean(needsEnroll && wasEnrolled),
+    syncing,
+    syncError,
     sessionReady,
     status,
-    wasEnrolled,
   };
 }
 
@@ -154,7 +133,7 @@ export function useKeyLockerEnrollAction(ownerDid?: string): {
     setBusy(true);
     setError('');
     try {
-      await enrollKeyLocker(ownerDid);
+      await enrollKeyLocker(ownerDid, { clearOptOut: true });
       return true;
     } catch (err) {
       if (!browserData.getSnapshot().did || browserData.getSnapshot().did === ownerDid) {
@@ -170,100 +149,24 @@ export function useKeyLockerEnrollAction(ownerDid?: string): {
 }
 
 /**
- * Global topbar prompt for enabling or reconnecting background access on any tab.
- * Suppressed while the onboarding card is visible on the chat welcome screen so users never see duplicate prompts.
- */
-export function BackgroundAccessTopbarBanner({
-  ownerDid,
-  keyLockerReady,
-  suppressed = false,
-}: {
-  ownerDid?: string;
-  keyLockerReady?: boolean;
-  suppressed?: boolean;
-}) {
-  const { needsEnroll, needsReenroll } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
-  const dismissed = useSyncExternalStore(
-    subscribeBackgroundPromptDismissed,
-    () => readBackgroundPromptDismissed(ownerDid),
-    () => false,
-  );
-  const { busy, error, enroll } = useKeyLockerEnrollAction(ownerDid);
-
-  if (suppressed || !ownerDid || !needsEnroll || (!needsReenroll && dismissed)) {
-    return null;
-  }
-
-  return (
-    <div
-      className="notice-banner page-banner background-access-banner"
-      role="status"
-      data-testid={needsReenroll ? 'topbar-key-locker-reset' : 'topbar-key-locker-setup'}
-    >
-      <span className="background-access-banner-copy">
-        <LockKeyhole size={15} aria-hidden="true" />
-        <span>
-          {needsReenroll
-            ? 'Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume routines and 24/7 connected tools.'
-            : 'Finish setup: enable background access so scheduled routines, Memory cleanup, push alerts, and connected AI tools work when your browser is closed.'}
-        </span>
-      </span>
-      <div className="background-access-banner-actions">
-        <button
-          type="button"
-          className="button primary small"
-          data-testid="topbar-enable-background-button"
-          disabled={busy}
-          onClick={() => void enroll()}
-        >
-          {busy ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
-          {needsReenroll ? 'Reconnect' : 'Enable background access'}
-        </button>
-        {!needsReenroll && (
-          <button
-            type="button"
-            className="button ghost small"
-            disabled={busy}
-            onClick={() => dismissBackgroundPromptForSession(ownerDid)}
-          >
-            <X size={13} aria-hidden="true" /> Later
-          </button>
-        )}
-      </div>
-      {error && (
-        <span className="inline-error background-access-banner-error" role="alert">
-          {error}
-        </span>
-      )}
-    </div>
-  );
-}
-
-/**
- * Shared inline status + 1-click enable/reconnect notice for feature panels (Routines, Memory cleanup, Notifications).
+ * Shared inline status notice for feature panels (Routines, Memory cleanup, Notifications).
+ * Quietly stays hidden when background access is active or auto-syncing; surfaces a notice
+ * only when the user explicitly paused background access in Settings or auto-sync hit an error.
  */
 export function BackgroundAccessInlineNotice({
   ownerDid,
   keyLockerReady,
   featureLabel,
   pausedTestId,
-  resetTestId,
-  setupTestId,
   pausedCopy,
-  resetCopy,
-  setupCopy,
 }: {
   ownerDid?: string;
   keyLockerReady?: boolean;
   featureLabel: string;
   pausedTestId: string;
-  resetTestId: string;
-  setupTestId: string;
   pausedCopy?: string;
-  resetCopy?: string;
-  setupCopy?: string;
 }) {
-  const { optOut, needsEnroll, needsReenroll } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const { optOut, syncError } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
   const { busy, error, enroll } = useKeyLockerEnrollAction(ownerDid);
 
   if (optOut) {
@@ -273,24 +176,15 @@ export function BackgroundAccessInlineNotice({
       </p>
     );
   }
-  if (!ownerDid || !needsEnroll) return null;
+  if (!ownerDid || !syncError) return null;
 
   return (
-    <div
-      className="inline-warning background-access-inline"
-      role="status"
-      data-testid={needsReenroll ? resetTestId : setupTestId}
-    >
+    <div className="inline-warning background-access-inline" role="status">
       <div className="background-access-inline-row">
-        <span>
-          {needsReenroll
-            ? (resetCopy ??
-              `Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume ${featureLabel} while Briand is closed.`)
-            : (setupCopy ?? `Enable background access so ${featureLabel} keep running while your browser is closed.`)}
-        </span>
+        <span>Couldn’t sync background access automatically ({syncError}).</span>
         <button type="button" className="button secondary small" disabled={busy} onClick={() => void enroll()}>
           {busy ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
-          {needsReenroll ? 'Reconnect' : 'Enable background access'}
+          Retry sync
         </button>
       </div>
       {error && (
@@ -310,7 +204,7 @@ export function KeyLockerSettingsSection({
   keyLockerReady?: boolean;
 }) {
   const keyLockerEnabled = Boolean(keyLockerReady) || isKeyLockerEnabled();
-  const { optOut, status: klStatus, needsReenroll } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
+  const { optOut, syncing, syncError, status: klStatus } = useKeyLockerLiveStatus(ownerDid, keyLockerReady);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -343,7 +237,7 @@ export function KeyLockerSettingsSection({
         </h2>
         <p>
           {keyLockerEnabled
-            ? 'Keep scheduled routines, Memory cleanup, push alerts, and connected AI tools running while your browser is closed.'
+            ? 'Automatically keeps scheduled routines, Memory cleanup, push alerts, and connected AI tools running while your browser is closed.'
             : 'Security boundaries and attestation disclosures for your private Intel TDX workspace.'}
         </p>
       </div>
@@ -360,23 +254,25 @@ export function KeyLockerSettingsSection({
                   ? 'Paused (zero-storage opt-out)'
                   : klStatus?.enrolled
                     ? `Active${klStatus.expiresAt ? ` · expires ${new Date(klStatus.expiresAt).toLocaleDateString()}` : ''}`
-                    : 'Not enabled yet'}
+                    : syncing
+                      ? 'Syncing…'
+                      : 'Not synced'}
               </span>
               {ownerDid && !optOut && (
                 <button
                   type="button"
                   className={klStatus?.enrolled ? 'button secondary small' : 'button primary small'}
                   data-testid="key-locker-enroll-button"
-                  disabled={saving}
+                  disabled={saving || syncing}
                   onClick={() =>
                     void runAction(async () => {
-                      await enrollKeyLocker(ownerDid);
-                      return 'Verified Key Locker hardware and sealed your dedicated background permission. Scheduled routines, Memory cleanup, connected AI tools, and push alerts will now run while your browser is closed.';
+                      await enrollKeyLocker(ownerDid, { clearOptOut: true });
+                      return 'Verified Key Locker hardware and synced background access.';
                     })
                   }
                 >
-                  {saving ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
-                  {klStatus?.enrolled ? 'Refresh background permission' : 'Enable background access'}
+                  {saving || syncing ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                  {klStatus?.enrolled ? 'Sync now' : 'Retry sync'}
                 </button>
               )}
               {ownerDid && klStatus?.enrolled && (
@@ -388,18 +284,18 @@ export function KeyLockerSettingsSection({
                   onClick={() =>
                     void runAction(async () => {
                       await purgeKeyLockerBundle(ownerDid);
-                      return 'Purged and cryptographically shredded your stored Key Locker permission.';
+                      await setKeyLockerOptOutSealed(ownerDid, true);
+                      return 'Purged and cryptographically shredded your stored Key Locker permission, and paused background access.';
                     })
                   }
                 >
-                  <Trash2 size={13} /> Purge stored key
+                  <Trash2 size={13} /> Purge &amp; pause
                 </button>
               )}
             </div>
-            {needsReenroll && (
-              <p className="inline-warning" role="status" data-testid="key-locker-reset-warning">
-                Background access was turned off (Key Locker restarted or your permission expired). Click{' '}
-                <strong>Enable background access</strong> above to turn it back on.
+            {!optOut && syncError && !error && (
+              <p className="inline-warning" role="status" data-testid="key-locker-sync-warning">
+                Background access could not sync automatically ({syncError}). Click <strong>Retry sync</strong> above.
               </p>
             )}
             <label className="settings-toggle-row" data-testid="key-locker-opt-out-toggle">
@@ -411,10 +307,12 @@ export function KeyLockerSettingsSection({
                   if (!ownerDid) return;
                   const checked = event.target.checked;
                   void runAction(async () => {
-                    await setKeyLockerOptOutSealed(ownerDid, checked);
-                    return checked
-                      ? 'Background access paused. Scheduled routines and offline connected tools only run while Briand is open.'
-                      : 'Pause cleared. Click Enable background access above to turn background routines and 24/7 connected tools back on.';
+                    if (checked) {
+                      await setKeyLockerOptOutSealed(ownerDid, true);
+                      return 'Background access paused. Scheduled routines and offline connected tools only run while Briand is open.';
+                    }
+                    await enrollKeyLocker(ownerDid, { clearOptOut: true });
+                    return 'Background access resumed and synced to Key Locker.';
                   });
                 }}
               />
@@ -456,10 +354,11 @@ export function KeyLockerSettingsSection({
             </li>
             {keyLockerEnabled ? (
               <li>
-                <strong>RAM-only Key Locker:</strong> Background access uses a dedicated narrow delegate (read-only
-                access to your collections and limited writes to Briand’s private vault) sealed directly to a RAM-only
-                Intel TDX Key Locker enclave (verified with 2-of-3 cosigning and Sigstore Rekor transparency
-                verification). Nothing is written to disk or cloud storage.
+                <strong>RAM-only Key Locker:</strong> Background access automatically seals a filtered copy of your
+                wallet session (with <code>workspace-secrets/v1</code>, delete, and collection-write grants stripped)
+                directly to a RAM-only Intel TDX Key Locker enclave (verified with 2-of-3 cosigning and Sigstore Rekor
+                transparency verification). Unattended wakes are confined in-enclave to read-only access on your
+                collections and limited writes to Briand’s private vault. Nothing is written to disk or cloud storage.
               </li>
             ) : (
               <li>

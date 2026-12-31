@@ -8,19 +8,21 @@ import {
 
 /**
  * Strict least-privilege DWN grant policy enforced for 24/7 offline Key Locker bundles and unattended wakes:
- * - Key Locker MUST hold a dedicated `delegateDid` minted strictly with these narrow scopes — NEVER the
- *   interactive browser's broad `delegateDid` (otherwise a compromised worker could re-fetch broad grants
- *   from the owner's remote DWN).
+ * - Seamless single-delegate enrollment filters the active wallet session before HPKE-sealing into
+ *   Key Locker RAM (zero extra wallet approval prompts) and pairs it with hard in-enclave runtime
+ *   confinement (`checkUnattendedWakeDwnOperation`) inside the attested TDX worker.
  * - Uses a strict allowlist (not a denylist):
- *   - `workspace-secrets/v1` and `dwn/encryption` are strictly forbidden (Key Locker already holds `kUser` directly).
+ *   - `workspace-secrets/v1` and `dwn/modules/encryption` (plus legacy `dwn/encryption`) are strictly
+ *     forbidden (Key Locker already holds `kUser` directly).
  *   - `https://identity.foundation/dwn/permissions` allows ONLY `Records.Read` and `Records.Query`
- *     (never Write/Delete; wallet-minted per-grant self-revocation grants paired in `sessionRevocations`
- *     are stripped together with `sessionRevocations` before enrollment by `stripWalletSelfRevocationGrants`).
+ *     (never Write/Delete; wallet-minted self-revocation grants and `sessionRevocations` are stripped
+ *     before enrollment by `filterSessionForKeyLocker` / `stripWalletSelfRevocationGrants`).
  *   - User collections (Tasks, Notes, Profile, custom modules) allow ONLY `Records.{Read,Query,Subscribe}`,
  *     `Messages.{Read,Query,Subscribe}`, and read-only `Modules.Query` / `Protocols.Query`.
- *   - `briand-private/v1` allows read/subscribe + `Modules.Query` PLUS `Records.Write` ONLY when explicitly
- *     path-scoped to `catalog` (routines/briefings/dream state), `review` (staged review cards), `memory`
- *     (Memory Dream consolidation), or `trace` (Memory Dream audit journals). Module-wide `Records.Write` is forbidden.
+ *   - `briand-private/v1` allows read/subscribe + `Modules.Query` PLUS `Records.Write` when either
+ *     module-wide (from the interactive wallet sign-in grant) or explicitly path-scoped to `catalog`,
+ *     `review`, `memory`, or `trace`. Unattended writes are further confined to those 4 paths in-enclave
+ *     by `checkUnattendedWakeDwnOperation`.
  *   - `Records.Delete`, `Protocols.Configure`, `Modules.Configure`, and all unrecognized interfaces or
  *     methods are forbidden everywhere.
  */
@@ -40,7 +42,7 @@ const ALLOWED_MODULE_REQUEST_PERMISSIONS = new Set(['read', 'write']);
 
 export interface KeyLockerScopeValidationResult {
   ok: boolean;
-  code?: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' | 'SHARED_DELEGATE_FORBIDDEN';
+  code?: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE';
   reason?: string;
 }
 
@@ -232,10 +234,10 @@ export function isGrantScopeAllowedForKeyLocker(
         reason: `Records.Write grant on non-private collection "${mod}" is forbidden in Key Locker bundles.`,
       };
     }
-    if (!path || !ALLOWED_PRIVATE_WRITE_PATH_SET.has(path)) {
+    if (path && !ALLOWED_PRIVATE_WRITE_PATH_SET.has(path)) {
       return {
         allowed: false,
-        reason: `Records.Write on briand-private/v1 must be explicitly scoped to modulePath (${KEY_LOCKER_ALLOWED_PRIVATE_WRITE_PATHS.join(', ')}); got "${path ?? '<module-wide>'}".`,
+        reason: `Records.Write on briand-private/v1 path "${path}" is forbidden (allowed: ${KEY_LOCKER_ALLOWED_PRIVATE_WRITE_PATHS.join(', ')} or module-wide).`,
       };
     }
     return { allowed: true };
@@ -278,13 +280,98 @@ export function buildKeyLockerPermissionScopes(readModules: readonly string[]): 
 }
 
 /**
+ * Filters a delegated DWN session down to the minimal Key Locker allowlist payload:
+ * - Drops `sessionRevocations` and all wallet self-revocation grants.
+ * - Retains only grants passing `isGrantScopeAllowedForKeyLocker` (stripping `workspace-secrets/v1`,
+ *   `dwn/modules/encryption`, `Records.Delete`, `Modules.Configure`, and user-collection writes).
+ * - Filters `scopeProtocols` to allowed non-permissions modules covered by retained grants.
+ * - Clamps `moduleRequests` permissions to `['read', 'write']` on `briand-private/v1` and `['read']`
+ *   on user collections.
+ */
+export function filterSessionForKeyLocker<
+  T extends {
+    delegateGrants: unknown[];
+    scopeProtocols?: string[];
+    sessionRevocations?: unknown[];
+    moduleRequests?: Array<{ module: Record<string, unknown>; permissions: string[] }>;
+  },
+>(session: T): Omit<T, 'sessionRevocations'> {
+  const { sessionRevocations: _dropRevocations, ...rest } = session;
+  const keptGrants: unknown[] = [];
+  const grantedModules = new Set<string>();
+  for (const grant of session.delegateGrants) {
+    const scope = extractGrantScope(grant);
+    if (!scope || !isGrantScopeAllowedForKeyLocker(scope).allowed) continue;
+    keptGrants.push(grant);
+    const rawMod =
+      typeof scope.module === 'string' && scope.module.length > 0
+        ? scope.module
+        : typeof scope.protocol === 'string' && scope.protocol.length > 0
+          ? scope.protocol
+          : '';
+    const mod = normalizeStrictModuleUri(rawMod);
+    if (mod && mod !== PERMISSIONS_PROTOCOL_URI && !FORBIDDEN_MODULES.has(mod)) {
+      grantedModules.add(mod);
+    }
+  }
+  const filteredScopeProtocols: string[] = [];
+  const seenProtocols = new Set<string>();
+  for (const raw of session.scopeProtocols ?? [...grantedModules]) {
+    const mod = normalizeStrictModuleUri(raw);
+    if (!mod || seenProtocols.has(mod) || !grantedModules.has(mod)) continue;
+    seenProtocols.add(mod);
+    filteredScopeProtocols.push(mod);
+  }
+  for (const mod of grantedModules) {
+    if (!seenProtocols.has(mod)) {
+      seenProtocols.add(mod);
+      filteredScopeProtocols.push(mod);
+    }
+  }
+  let filteredModuleRequests: T['moduleRequests'] = undefined;
+  if (Array.isArray(session.moduleRequests)) {
+    filteredModuleRequests = session.moduleRequests.flatMap(req => {
+      if (!req || typeof req !== 'object') return [];
+      const modDef = req.module as Record<string, unknown> | undefined;
+      const rawUri =
+        typeof modDef?.module === 'string'
+          ? modDef.module
+          : typeof modDef?.protocol === 'string'
+            ? modDef.protocol
+            : '';
+      const modUri = normalizeStrictModuleUri(rawUri);
+      if (!modUri || !seenProtocols.has(modUri)) return [];
+      const rawPerms = Array.isArray(req.permissions) ? req.permissions : [];
+      const perms = rawPerms.filter(p => p === 'read' || (p === 'write' && modUri === BRIAND_PRIVATE_PROTOCOL_URI));
+      return [{ ...req, permissions: perms.length > 0 ? [...new Set(perms)] : ['read'] }];
+    });
+  }
+  return {
+    ...rest,
+    delegateGrants: keptGrants,
+    ...(session.scopeProtocols !== undefined ? { scopeProtocols: filteredScopeProtocols } : {}),
+    ...(filteredModuleRequests !== undefined ? { moduleRequests: filteredModuleRequests } : {}),
+  };
+}
+
+/**
  * Validates that a Key Locker `StaticCredentialBundle`'s `delegatedDwnSession` and `allowedProtocols`
- * strictly satisfy the least-privilege allowlist. Fails closed if `delegateGrants` is missing or empty.
+ * strictly satisfy the least-privilege allowlist. Fails closed if `delegatePortableDid.uri` or
+ * `delegateGrants` is missing/empty or any grant exceeds the allowlist.
  */
 export function validateKeyLockerDelegatedScope(
   delegatedDwnSession: Record<string, unknown>,
   allowedProtocols: readonly string[],
 ): KeyLockerScopeValidationResult {
+  const portable = delegatedDwnSession.delegatePortableDid as { uri?: unknown } | undefined;
+  const delegateUri = typeof portable?.uri === 'string' ? portable.uri.trim() : '';
+  if (!delegateUri) {
+    return {
+      ok: false,
+      code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE',
+      reason: 'Key Locker session must include delegatePortableDid.uri.',
+    };
+  }
   for (const uri of allowedProtocols) {
     const normalized = normalizeStrictModuleUri(uri);
     if (!normalized || FORBIDDEN_MODULES.has(normalized)) {
@@ -386,46 +473,6 @@ export function validateKeyLockerDelegatedScope(
     }
   }
   return { ok: true };
-}
-
-/**
- * Verifies that a Key Locker enrollment session uses a dedicated `delegateDid` (distinct from the
- * interactive browser's `delegateDid`) and satisfies the strict least-privilege grant allowlist.
- * Never silently strips grants from an over-privileged delegate.
- */
-export function assertDedicatedKeyLockerDelegateSession(
-  session: Record<string, unknown>,
-  allowedProtocols: readonly string[],
-  interactiveDelegateDid?: string,
-): KeyLockerScopeValidationResult {
-  const portable = session.delegatePortableDid as { uri?: unknown } | undefined;
-  const delegateUri = typeof portable?.uri === 'string' ? portable.uri.trim() : '';
-  if (!delegateUri) {
-    return {
-      ok: false,
-      code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE',
-      reason: 'Key Locker session must include delegatePortableDid.uri.',
-    };
-  }
-  if (interactiveDelegateDid !== undefined) {
-    const trimmedInteractive = interactiveDelegateDid.trim();
-    if (!trimmedInteractive) {
-      return {
-        ok: false,
-        code: 'SHARED_DELEGATE_FORBIDDEN',
-        reason: 'interactiveDelegateDid must be a non-empty DID when asserting dedicated Key Locker separation.',
-      };
-    }
-    if (delegateUri === trimmedInteractive) {
-      return {
-        ok: false,
-        code: 'SHARED_DELEGATE_FORBIDDEN',
-        reason:
-          'Key Locker must use a dedicated delegateDid approved with narrow grants — reusing the interactive browser delegateDid allows re-fetching broader grants from the owner DWN.',
-      };
-    }
-  }
-  return validateKeyLockerDelegatedScope(session, allowedProtocols);
 }
 
 /**

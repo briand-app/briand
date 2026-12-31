@@ -142,11 +142,7 @@ export function MemoryDreamingSection({
           keyLockerReady={keyLockerReady}
           featureLabel="overnight Memory cleanup"
           pausedTestId="dream-key-locker-paused"
-          resetTestId="dream-key-locker-reset"
-          setupTestId="dream-key-locker-setup"
           pausedCopy="Background access is paused below. Overnight Memory cleanup only runs while Briand is open."
-          resetCopy="Background access was turned off (Key Locker restarted or your permission expired). Reconnect to resume overnight Memory cleanup."
-          setupCopy="Enable background access so automatic Memory cleanup runs even while your browser is closed."
         />
         {workspaceStopped && !dreamLoaded && (
           <p className="inline-warning" role="status" data-testid="dream-workspace-stopped">

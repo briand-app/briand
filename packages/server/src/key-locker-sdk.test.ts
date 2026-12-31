@@ -14,9 +14,9 @@ import {
   WORKSPACE_SECRETS_PROTOCOL_URI,
 } from '@briand/shared/briand-private-protocol';
 import {
-  assertDedicatedKeyLockerDelegateSession,
   buildKeyLockerPermissionScopes,
   stripWalletSelfRevocationGrants,
+  validateKeyLockerDelegatedScope,
 } from '@briand/shared/key-locker-scope';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
@@ -211,10 +211,7 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
       const compactSession = stripWalletSelfRevocationGrants(rawSession);
       const compactBytes = Buffer.byteLength(JSON.stringify(compactSession), 'utf8');
       assert.ok(compactBytes < rawBytes, `expected compact (${compactBytes}) < raw (${rawBytes})`);
-      assert.deepEqual(
-        assertDedicatedKeyLockerDelegateSession(compactSession, compactSession.scopeProtocols, 'did:jwk:browser-tab'),
-        { ok: true },
-      );
+      assert.deepEqual(validateKeyLockerDelegatedScope(compactSession, compactSession.scopeProtocols), { ok: true });
 
       // 3. Store in KeyLockerService and unwrap to an attested worker!
       const verifier: AttestationVerifier = {
@@ -248,41 +245,18 @@ describe('Key Locker real Enbox wallet SDK & unattended worker integration', () 
         nowMs: () => NOW_MS,
       });
       const kUser = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-      const stored = await kl.putBundle(
-        {
-          ownerDid: owner.did.uri,
-          keyId: 'kid-sdk-1',
-          kUser,
-          delegatedDwnSession: compactSession as unknown as Record<string, unknown>,
-          allowedProtocols: compactSession.scopeProtocols,
-          grantGeneration: 1,
-          issuedAt: NOW_MS - 1_000,
-          expiresAt: NOW_MS + 3_600_000,
-          permittedWakeReasons: ['routine', 'memory.dream'],
-        },
-        { interactiveDelegateDid: 'did:jwk:browser-tab' },
-      );
+      const stored = await kl.putBundle({
+        ownerDid: owner.did.uri,
+        keyId: 'kid-sdk-1',
+        kUser,
+        delegatedDwnSession: compactSession as unknown as Record<string, unknown>,
+        allowedProtocols: compactSession.scopeProtocols,
+        grantGeneration: 1,
+        issuedAt: NOW_MS - 1_000,
+        expiresAt: NOW_MS + 3_600_000,
+        permittedWakeReasons: ['routine', 'memory.dream'],
+      });
       assert.equal(stored.stored, true);
-
-      // Server-side dedicated-delegate separation rejects reusing the interactive browser delegate DID.
-      await assert.rejects(
-        () =>
-          kl.putBundle(
-            {
-              ownerDid: owner.did.uri,
-              keyId: 'kid-sdk-1',
-              kUser,
-              delegatedDwnSession: compactSession as unknown as Record<string, unknown>,
-              allowedProtocols: compactSession.scopeProtocols,
-              grantGeneration: 2,
-              issuedAt: NOW_MS - 1_000,
-              expiresAt: NOW_MS + 3_600_000,
-              permittedWakeReasons: ['routine', 'memory.dream'],
-            },
-            { interactiveDelegateDid: compactSession.delegatePortableDid.uri },
-          ),
-        { code: 'SHARED_DELEGATE_FORBIDDEN' },
-      );
 
       const workerKeys = await generateX25519RawKeyPair();
       const chal = kl.issueChallenge('wake');

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AttestationEvidenceBundle } from '../../shared/src/confidential-attestation.js';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '../../shared/src/briand-private-protocol.js';
 import { decodeBase64Url, type SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
-import { assertDedicatedKeyLockerDelegateSession } from '../../shared/src/key-locker-scope.js';
+import { validateKeyLockerDelegatedScope } from '../../shared/src/key-locker-scope.js';
 import { REKOR_COOLING_OFF_SECONDS } from '../../shared/src/rekor-proof.js';
 
 /**
@@ -140,7 +140,8 @@ export type BrowserKeyLockerAction =
   | {
       action: 'put_bundle';
       bundle: StaticCredentialBundle;
-      interactiveDelegateDid: string;
+      /** Deprecated optional wire field ignored by Key Locker (kept for rolling-deploy compatibility). */
+      interactiveDelegateDid?: string;
     }
   | {
       action: 'set_opt_out';
@@ -375,10 +376,7 @@ const FORBIDDEN_BUNDLE_KEYS = new Set([
   'database',
 ]);
 
-export function assertStaticCredentialBundle(
-  bundle: StaticCredentialBundle,
-  interactiveDelegateDid?: string,
-): Uint8Array {
+export function assertStaticCredentialBundle(bundle: StaticCredentialBundle): Uint8Array {
   if (
     !bundle ||
     typeof bundle.ownerDid !== 'string' ||
@@ -416,11 +414,7 @@ export function assertStaticCredentialBundle(
       );
     }
   }
-  const scopeCheck = assertDedicatedKeyLockerDelegateSession(
-    bundle.delegatedDwnSession,
-    bundle.allowedProtocols,
-    interactiveDelegateDid,
-  );
+  const scopeCheck = validateKeyLockerDelegatedScope(bundle.delegatedDwnSession, bundle.allowedProtocols);
   if (!scopeCheck.ok) {
     throw new KeyLockerError(
       scopeCheck.reason ?? 'Credential bundle exceeds Key Locker least-privilege scope.',

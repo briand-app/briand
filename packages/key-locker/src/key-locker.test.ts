@@ -54,7 +54,6 @@ import { createKeyLockerAttestationVerifier } from './verifier.js';
 const NOW_MS = 1_766_800_000_000;
 const NOW_SEC = Math.floor(NOW_MS / 1000);
 const BUILD_SEC = NOW_SEC - 3_600;
-const INTERACTIVE_OPT = { interactiveDelegateDid: 'did:jwk:interactive-browser' } as const;
 
 function deferred() {
   let resolve!: () => void;
@@ -655,7 +654,6 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
           scopeProtocols: fullCatalogProtocols,
         },
       }),
-      INTERACTIVE_OPT,
     );
     assert.equal(sdkSized.stored, true);
 
@@ -670,25 +668,19 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
               blob: 'x'.repeat(800_000),
             },
           }),
-          INTERACTIVE_OPT,
         ),
       { code: 'BUNDLE_TOO_LARGE' },
     );
     await assert.rejects(
-      () =>
-        kl.putBundle(
-          { ...makeBundle('did:dht:alice'), sqlite: 'raw-db' } as unknown as StaticCredentialBundle,
-          INTERACTIVE_OPT,
-        ),
+      () => kl.putBundle({ ...makeBundle('did:dht:alice'), sqlite: 'raw-db' } as unknown as StaticCredentialBundle),
       { code: 'INVALID_BUNDLE_PAYLOAD' },
     );
-    await assert.rejects(
-      () => kl.putBundle(makeBundle('did:dht:alice', { kUser: 'not+valid/base64url!' }), INTERACTIVE_OPT),
-      { code: 'INVALID_KEY_LENGTH' },
-    );
+    await assert.rejects(() => kl.putBundle(makeBundle('did:dht:alice', { kUser: 'not+valid/base64url!' })), {
+      code: 'INVALID_KEY_LENGTH',
+    });
 
     const bundle = makeBundle('did:dht:alice');
-    assert.equal((await kl.putBundle(bundle, INTERACTIVE_OPT)).stored, true);
+    assert.equal((await kl.putBundle(bundle)).stored, true);
 
     const worker = await generatePeerKeyPair();
     const chal = kl.issueChallenge('wake');
@@ -769,7 +761,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
   it('does not leak a fencing lease when sealing fails', async () => {
     const kl = makeService();
-    await kl.putBundle(makeBundle('did:dht:frank'), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:frank'));
     // All-zero X25519 key passes mock verifier but fails inside sealWorkerCredentials.
     await assert.rejects(() =>
       issueAndWake(kl, {
@@ -790,7 +782,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
         },
       },
     });
-    await kl.putBundle(makeBundle('did:dht:bob'), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:bob'));
     const w = await generatePeerKeyPair();
 
     revState = { revoked: false, reason: 'unreachable' };
@@ -824,11 +816,11 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(afterRevStatus.nextGrantGeneration, 2);
 
     revState = { revoked: false };
-    await kl.putBundle(makeBundle('did:dht:bob', { grantGeneration: 2 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:bob', { grantGeneration: 2 }));
     const opt = await kl.setZeroStorageOptOut('did:dht:bob', true);
     assert.equal(opt.deletedBundle, true);
     assert.equal(kl.hasBundle('did:dht:bob'), false);
-    assert.deepEqual(await kl.putBundle(makeBundle('did:dht:bob'), INTERACTIVE_OPT), {
+    assert.deepEqual(await kl.putBundle(makeBundle('did:dht:bob')), {
       stored: false,
       reason: 'zero_storage_opt_out',
     });
@@ -842,8 +834,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     const kl = makeService();
     const aliceBundle = makeBundle('did:dht:alice');
     const carolBundle = makeBundle('did:dht:carol');
-    await kl.putBundle(aliceBundle, INTERACTIVE_OPT);
-    await kl.putBundle(carolBundle, INTERACTIVE_OPT);
+    await kl.putBundle(aliceBundle);
+    await kl.putBundle(carolBundle);
 
     const oldBackup = kl.exportEncryptedBackupSnapshot();
     const oldAliceRecord = oldBackup.records.find(r => r.ownerDid === 'did:dht:alice')!;
@@ -860,7 +852,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(carolLive.keyVersion, 2);
     assert.equal(kl.attemptDecryptBackupRecord(carolLive).kUser, carolBundle.kUser);
 
-    await assert.rejects(() => kl.putBundle(aliceBundle, INTERACTIVE_OPT), { code: 'PURGED_GRANT_GENERATION' });
+    await assert.rejects(() => kl.putBundle(aliceBundle), { code: 'PURGED_GRANT_GENERATION' });
   });
 
   it('fences replacement VMs until active lease expires and checks bundle expiry & revocation on renewLease', async () => {
@@ -876,7 +868,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       fencingGraceMs: 2_000,
       nowMs: () => clock,
     });
-    await kl.putBundle(makeBundle('did:dht:dana', { expiresAt: NOW_MS + 15_000 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:dana', { expiresAt: NOW_MS + 15_000 }));
     const w1 = await generatePeerKeyPair();
     const w2 = await generatePeerKeyPair();
 
@@ -914,7 +906,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     );
 
     // Store fresh bundle & confirm revoked renewal kills lease, then bundle expiry kills renewal.
-    await kl.putBundle(makeBundle('did:dht:eve', { expiresAt: clock + 5_000 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:eve', { expiresAt: clock + 5_000 }));
     const eveLease = await issueAndWake(kl, {
       ownerDid: 'did:dht:eve',
       workerPk: w2.publicKeyBase64Url,
@@ -930,7 +922,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(renewRev.reason, 'delegation_revoked');
 
     revState = { revoked: false };
-    await kl.putBundle(makeBundle('did:dht:gabe', { expiresAt: clock + 5_000 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle('did:dht:gabe', { expiresAt: clock + 5_000 }));
     const gabeLease = await issueAndWake(kl, {
       ownerDid: 'did:dht:gabe',
       workerPk: w2.publicKeyBase64Url,
@@ -956,7 +948,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     });
 
     const bundle = makeBundle('did:dht:erin');
-    await zoneA.putBundle(bundle, INTERACTIVE_OPT);
+    await zoneA.putBundle(bundle);
     const w = await generatePeerKeyPair();
     await assert.rejects(
       () =>
@@ -1060,7 +1052,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       const chalJson = (await okChal.json()) as { challengeB: string };
       assert.ok(chalJson.challengeB.length >= 32);
 
-      await kl.putBundle(makeBundle('did:dht:large-ccel'), INTERACTIVE_OPT);
+      await kl.putBundle(makeBundle('did:dht:large-ccel'));
       const largeWorker = await generatePeerKeyPair();
       const wakeRes = await fetch(`${ctrl.baseUrl}/kl/v1/wake`, {
         method: 'POST',
@@ -1094,7 +1086,6 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
           makeBundle('did:dht:overbroad-1', {
             allowedProtocols: ['https://briand.app/modules/workspace-secrets/v1'],
           }),
-          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -1109,7 +1100,6 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
               ],
             },
           }),
-          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -1128,7 +1118,6 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
               ],
             },
           }),
-          INTERACTIVE_OPT,
         ),
       { code: 'SCOPE_EXCEEDS_LEAST_PRIVILEGE' },
     );
@@ -1232,7 +1221,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
     const kl = makeService({ zone: GCP_ZONE, verifier });
     const aliceBundle = makeBundle('did:dht:alice-gov');
-    await kl.putBundle(aliceBundle, INTERACTIVE_OPT);
+    await kl.putBundle(aliceBundle);
 
     function wrapEvidence(
       pkW: string,
@@ -1637,8 +1626,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       },
     });
     const aliceBundle = makeBundle('did:dht:alice-race');
-    await kl.putBundle(aliceBundle, INTERACTIVE_OPT);
-    await kl.putBundle(makeBundle('did:dht:bob-race'), INTERACTIVE_OPT);
+    await kl.putBundle(aliceBundle);
+    await kl.putBundle(makeBundle('did:dht:bob-race'));
 
     const w = await generatePeerKeyPair();
     const wakePromise = issueAndWake(kl, {
@@ -1692,7 +1681,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal((await fetch(`${pair.ctrlUrlB}/healthz`)).status, 503);
 
       // 2. Critical mutations replicate to B and active rejects incoming `/peer/notify` with 409 PEER_ALREADY_ACTIVE.
-      await pair.svcA.putBundle(makeBundle('did:dht:alice-ha'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:alice-ha'));
       assert.equal(pair.svcB.hasBundle('did:dht:alice-ha'), true);
       assert.equal(pair.svcB.getClusterEpoch(), 1);
       assert.equal(pair.svcB.getStateRevision(), pair.svcA.getStateRevision());
@@ -1735,7 +1724,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
       // 6b. Conservative post-wipe global wake fence prevents overlapping replacement workers for one full
       //     leaseDuration + fencingGrace and replicates via KeyLockerPeerState so fast handoff cannot bypass it.
-      await pair.svcB.putBundle(makeBundle('did:dht:post-wipe-fence'), INTERACTIVE_OPT);
+      await pair.svcB.putBundle(makeBundle('did:dht:post-wipe-fence'));
       const exportedWithFence = pair.svcB.exportPeerState();
       assert.ok(
         typeof exportedWithFence.globalWakeFenceUntilMs === 'number' &&
@@ -1773,7 +1762,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       //    and planned drain hands over to A with ZERO wait while preserving the renewed lease fence!
       pair.state.partitionPeers = false;
       pair.state.partitionAReferee = false;
-      await pair.svcB.putBundle(makeBundle('did:dht:bob-epoch2'), INTERACTIVE_OPT);
+      await pair.svcB.putBundle(makeBundle('did:dht:bob-epoch2'));
       assert.equal(pair.svcA.getClusterEpoch(), 2);
       assert.equal(pair.svcA.hasBundle('did:dht:bob-epoch2'), true);
 
@@ -1797,8 +1786,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       // 8. A -> B -> A term-scoped revision safety (`startLeaderTerm` jumps B strictly above A).
       const syncB2 = pair.restartSyncB('kl_boot_b2');
       pair.state.partitionPeers = true;
-      await pair.svcA.putBundle(makeBundle('did:dht:extra-1'), INTERACTIVE_OPT);
-      await pair.svcA.putBundle(makeBundle('did:dht:extra-2'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:extra-1'));
+      await pair.svcA.putBundle(makeBundle('did:dht:extra-2'));
       pair.state.partitionPeers = false;
       await syncB2.tick();
       assert.equal(pair.svcB.hasBundle('did:dht:bob-epoch2'), true);
@@ -1864,7 +1853,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     // 1. VPC MITM replacing `packet` while forwarding genuine `senderEvidence` is rejected cryptographically.
     const activeService = makeService({ verifier, nowMs: () => clock });
     const backupService = makeService({ zone: 'us-central1-b', role: 'backup', verifier, nowMs: () => clock });
-    await activeService.putBundle(makeBundle('did:dht:alice-mitm'), INTERACTIVE_OPT);
+    await activeService.putBundle(makeBundle('did:dht:alice-mitm'));
 
     const activePeerServer = createKeyLockerPeerServer(activeService, {
       keyLockerPrivateKey: activeKeys.privateKey,
@@ -2054,11 +2043,11 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
     // 1. Grant generation monotonicity + lease generation binding (keeps expiry fence active on supersede).
     const owner = 'did:dht:alice-gen';
-    await kl.putBundle(makeBundle(owner, { grantGeneration: 2 }), INTERACTIVE_OPT);
-    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 2 }), INTERACTIVE_OPT), {
+    await kl.putBundle(makeBundle(owner, { grantGeneration: 2 }));
+    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 2 })), {
       code: 'STALE_GRANT_GENERATION',
     });
-    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 1 }), INTERACTIVE_OPT), {
+    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 1 })), {
       code: 'STALE_GRANT_GENERATION',
     });
 
@@ -2071,7 +2060,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     assert.equal(kl.getActiveLease(owner)?.grantGeneration, 2);
 
     // Refresh enrollment to gen 3 while gen 2 worker is still running -> superseded renewal refused, fence kept.
-    await kl.putBundle(makeBundle(owner, { grantGeneration: 3 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle(owner, { grantGeneration: 3 }));
     assert.equal(kl.getOwnerStatus({ ownerDid: owner }).nextGrantGeneration, 4);
     const supersededRenew = await kl.renewLease({
       ownerDid: owner,
@@ -2090,10 +2079,10 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
     await kl.setZeroStorageOptOut(owner, false);
     assert.equal(kl.getOwnerStatus({ ownerDid: owner }).nextGrantGeneration, 4);
-    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 3 }), INTERACTIVE_OPT), {
+    await assert.rejects(() => kl.putBundle(makeBundle(owner, { grantGeneration: 3 })), {
       code: 'PURGED_GRANT_GENERATION',
     });
-    await kl.putBundle(makeBundle(owner, { grantGeneration: 4 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle(owner, { grantGeneration: 4 }));
     await assert.rejects(
       () => issueAndWake(kl, { ownerDid: owner, workerPk: w2.publicKeyBase64Url, sessionId: 'sess-gen-2' }),
       { code: 'LEASE_ACTIVE_FENCING' },
@@ -2103,7 +2092,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     await kl.purgeOwner(owner, { shredNow: true });
     assert.equal(kl.getOwnerStatus({ ownerDid: owner }).nextGrantGeneration, 5);
     assert.ok(kl.getActiveLease(owner));
-    await kl.putBundle(makeBundle(owner, { grantGeneration: 5 }), INTERACTIVE_OPT);
+    await kl.putBundle(makeBundle(owner, { grantGeneration: 5 }));
     await assert.rejects(
       () => issueAndWake(kl, { ownerDid: owner, workerPk: w2.publicKeyBase64Url, sessionId: 'sess-gen-3' }),
       { code: 'LEASE_ACTIVE_FENCING' },
@@ -2113,8 +2102,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
   it('serializes concurrent refresh and cross-owner purge key rotation without WRAPPING_KEY_DESTROYED', async () => {
     const pair = await createHaPair();
     try {
-      await pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 1 }), INTERACTIVE_OPT);
-      await pair.svcA.putBundle(makeBundle('did:dht:ha-rot-2', { grantGeneration: 1 }), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 1 }));
+      await pair.svcA.putBundle(makeBundle('did:dht:ha-rot-2', { grantGeneration: 1 }));
       assert.equal(pair.svcA.getActiveKeyVersion(), 1);
       assert.equal(pair.svcB.getActiveKeyVersion(), 1);
 
@@ -2123,10 +2112,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       pair.state.hangRenewA = renewGate.promise;
       pair.state.onHangRenewAStarted = () => renewStarted.resolve();
 
-      const refreshPromise = pair.svcA.putBundle(
-        makeBundle('did:dht:ha-rot-1', { grantGeneration: 2 }),
-        INTERACTIVE_OPT,
-      );
+      const refreshPromise = pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 2 }));
       const purgePromise = pair.svcA.purgeOwner('did:dht:ha-rot-2', { shredNow: true });
       await renewStarted.promise;
 
@@ -2144,7 +2130,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       const renewStarted2 = deferred();
       pair.state.hangRenewA = renewGate2.promise;
       pair.state.onHangRenewAStarted = () => renewStarted2.resolve();
-      const refreshOk = pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 2 }), INTERACTIVE_OPT);
+      const refreshOk = pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 2 }));
       const purgeOk = pair.svcA.purgeOwner('did:dht:ha-rot-2', { shredNow: true });
       await renewStarted2.promise;
       renewGate2.resolve();
@@ -2156,10 +2142,9 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
       // Failed refresh after key rotation v1->v2 must leave owner1 intact under v2 (zero WRAPPING_KEY_DESTROYED).
       pair.state.partitionAReferee = true;
-      await assert.rejects(
-        () => pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 3 }), INTERACTIVE_OPT),
-        { code: 'REPLICATION_FENCE_FAILED' },
-      );
+      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:ha-rot-1', { grantGeneration: 3 })), {
+        code: 'REPLICATION_FENCE_FAILED',
+      });
       pair.state.partitionAReferee = false;
       await pair.syncA.tick();
       await pair.syncB.tick();
@@ -2185,12 +2170,12 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
   it('keeps both nodes clean on Referee drop before commit and fails over with zero re-enrollment', async () => {
     const pair = await createHaPair();
     try {
-      await pair.svcA.putBundle(makeBundle('did:dht:pre-drop-existing'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:pre-drop-existing'));
       const committedRev = pair.hub.minSafeRevision;
 
       // Referee request dropped before commit -> neither node mutates RAM, leader steps down, post-heal sync aligns revs.
       pair.state.partitionAReferee = true;
-      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:pre-drop-uncommitted'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:pre-drop-uncommitted')), {
         code: 'REPLICATION_FENCE_FAILED',
       });
       assert.equal(pair.svcA.hasBundle('did:dht:pre-drop-uncommitted'), false);
@@ -2206,7 +2191,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
       // Referee HTTP 503 also steps leader down immediately so (epoch, R+1) is never reused.
       pair.state.throwHttp503OnNextARenew = true;
-      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:pre-drop-503'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:pre-drop-503')), {
         code: 'REPLICATION_FENCE_FAILED',
       });
       assert.equal(pair.svcA.isServingActive(), false);
@@ -2232,9 +2217,9 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     // Part A: Referee reply dropped AFTER commit -> leader steps down without mutating, backup sees stale_state, wipes cleanly.
     const pairA = await createHaPair();
     try {
-      await pairA.svcA.putBundle(makeBundle('did:dht:lost-reply-base'), INTERACTIVE_OPT);
+      await pairA.svcA.putBundle(makeBundle('did:dht:lost-reply-base'));
       pairA.state.dropNextARenewReplyAfterCommit = true;
-      await assert.rejects(() => pairA.svcA.putBundle(makeBundle('did:dht:lost-reply-unconfirmed'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pairA.svcA.putBundle(makeBundle('did:dht:lost-reply-unconfirmed')), {
         code: 'REPLICATION_FENCE_FAILED',
       });
       assert.equal(pairA.svcA.isServingActive(), false);
@@ -2252,7 +2237,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal(pairA.svcB.hasBundle('did:dht:lost-reply-unconfirmed'), false);
 
       // Fresh-epoch wake fence blocks wakes until leaseDuration + grace elapses.
-      await pairA.svcB.putBundle(makeBundle('did:dht:lost-reply-fence'), INTERACTIVE_OPT);
+      await pairA.svcB.putBundle(makeBundle('did:dht:lost-reply-fence'));
       const w = await generatePeerKeyPair();
       await assert.rejects(
         () =>
@@ -2277,7 +2262,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     // Part B: Leader commits purge on Referee and crashes before post-commit sync -> zero ghost purge on failover.
     const pairB = await createHaPair();
     try {
-      await pairB.svcA.putBundle(makeBundle('did:dht:ghost-purge-victim'), INTERACTIVE_OPT);
+      await pairB.svcA.putBundle(makeBundle('did:dht:ghost-purge-victim'));
       pairB.state.dropNextSyncNotifyToB = true;
       await pairB.svcA.purgeOwner('did:dht:ghost-purge-victim', { shredNow: true });
       assert.equal(pairB.svcA.hasBundle('did:dht:ghost-purge-victim'), false);
@@ -2301,21 +2286,21 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     const pairA = await createHaPair();
     try {
       pairA.state.dropNextSyncNotifyToB = true;
-      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m1'), INTERACTIVE_OPT);
+      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m1'));
       assert.equal(pairA.svcB.hasBundle('did:dht:seq-m1'), false);
 
-      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m2'), INTERACTIVE_OPT);
+      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m2'));
       assert.equal(pairA.svcB.hasBundle('did:dht:seq-m1'), true);
       assert.equal(pairA.svcB.hasBundle('did:dht:seq-m2'), true);
       assert.equal(pairA.svcB.getStateRevision(), pairA.svcA.getStateRevision());
 
       pairA.state.dropNextSyncAckFromB = true;
-      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m3'), INTERACTIVE_OPT);
+      await pairA.svcA.putBundle(makeBundle('did:dht:seq-m3'));
       assert.equal(pairA.svcA.hasBundle('did:dht:seq-m3'), true);
       assert.equal(pairA.svcB.hasBundle('did:dht:seq-m3'), true);
 
       pairA.state.partitionAReferee = true;
-      await assert.rejects(() => pairA.svcA.putBundle(makeBundle('did:dht:seq-m4-unconfirmed'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pairA.svcA.putBundle(makeBundle('did:dht:seq-m4-unconfirmed')), {
         code: 'REPLICATION_FENCE_FAILED',
       });
       pairA.state.partitionPeers = true;
@@ -2335,9 +2320,9 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     const pairB = await createHaPair();
     try {
       pairB.state.dropNextSyncNotifyToB = true;
-      await pairB.svcA.putBundle(makeBundle('did:dht:seq-miss-m1'), INTERACTIVE_OPT);
+      await pairB.svcA.putBundle(makeBundle('did:dht:seq-miss-m1'));
       pairB.state.partitionAReferee = true;
-      await assert.rejects(() => pairB.svcA.putBundle(makeBundle('did:dht:seq-miss-m2'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pairB.svcA.putBundle(makeBundle('did:dht:seq-miss-m2')), {
         code: 'REPLICATION_FENCE_FAILED',
       });
       pairB.state.partitionPeers = true;
@@ -2365,8 +2350,8 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       },
     });
     try {
-      await pair.svcA.putBundle(makeBundle('did:dht:nonblock-1', { grantGeneration: 1 }), INTERACTIVE_OPT);
-      await pair.svcA.putBundle(makeBundle('did:dht:nonblock-2', { grantGeneration: 1 }), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:nonblock-1', { grantGeneration: 1 }));
+      await pair.svcA.putBundle(makeBundle('did:dht:nonblock-2', { grantGeneration: 1 }));
       const w = await generatePeerKeyPair();
       const wake2 = await issueAndWake(pair.svcA, {
         ownerDid: 'did:dht:nonblock-2',
@@ -2382,12 +2367,10 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       pair.state.return503OnPeerNotifyA = true;
 
       let owner1Settled = false;
-      const owner1Refresh = pair.svcA
-        .putBundle(makeBundle('did:dht:nonblock-1', { grantGeneration: 2 }), INTERACTIVE_OPT)
-        .then(res => {
-          owner1Settled = true;
-          return res;
-        });
+      const owner1Refresh = pair.svcA.putBundle(makeBundle('did:dht:nonblock-1', { grantGeneration: 2 })).then(res => {
+        owner1Settled = true;
+        return res;
+      });
       await hangStarted.promise;
       pair.state.onHangNotifyStarted = undefined;
 
@@ -2396,7 +2379,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal(pair.svcA.getOwnerStatus({ ownerDid: 'did:dht:nonblock-1' }).grantGeneration, 2);
 
       // Unrelated owner3 putBundle and owner2 renewLease complete immediately while owner1's backup sync hangs.
-      assert.equal((await pair.svcA.putBundle(makeBundle('did:dht:nonblock-3'), INTERACTIVE_OPT)).stored, true);
+      assert.equal((await pair.svcA.putBundle(makeBundle('did:dht:nonblock-3'))).stored, true);
       assert.equal(pair.svcA.hasBundle('did:dht:nonblock-3'), true);
       assert.equal(owner1Settled, false);
 
@@ -2414,7 +2397,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
 
       // Throwing onAfterCommit hook must never fail an already-committed write.
       failNextAfterCommitHook = true;
-      assert.equal((await pair.svcA.putBundle(makeBundle('did:dht:nonblock-4'), INTERACTIVE_OPT)).stored, true);
+      assert.equal((await pair.svcA.putBundle(makeBundle('did:dht:nonblock-4'))).stored, true);
       assert.equal(pair.svcA.hasBundle('did:dht:nonblock-4'), true);
 
       hangRelease.resolve();
@@ -2442,14 +2425,14 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
     });
     try {
       const w = await generatePeerKeyPair();
-      await pair.svcA.putBundle(makeBundle('did:dht:hang-base'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:hang-base'));
 
       // Part A: Inline isServingActive() lease expiry immediately aborts hanging Referee commit via termAbortController.
       const inlineStarted = deferred();
       const inlineGate = deferred();
       pair.state.onHangRenewAStarted = inlineStarted.resolve;
       pair.state.hangRenewA = inlineGate.promise;
-      const inlineErr = pair.svcA.putBundle(makeBundle('did:dht:hang-inline'), INTERACTIVE_OPT).then(
+      const inlineErr = pair.svcA.putBundle(makeBundle('did:dht:hang-inline')).then(
         () => null,
         err => err as KeyLockerError,
       );
@@ -2466,7 +2449,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       // Part B: Hanging Referee renew during renewLease outlives lease -> B takes over, A imports, B purges -> zero resurrection.
       pair.advanceMono(4_000);
       await pair.syncA.tick();
-      await pair.svcA.putBundle(makeBundle('did:dht:hang-renew-owner'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:hang-renew-owner'));
       const wake1 = await issueAndWake(pair.svcA, {
         ownerDid: 'did:dht:hang-renew-owner',
         workerPk: w.publicKeyBase64Url,
@@ -2511,7 +2494,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       // Part C: Hanging DWN revocation check across lease expiry + failover AND cross-epoch reset (stateGeneration guard).
       pair.state.partitionPeers = false;
       pair.state.partitionBReferee = false;
-      await pair.svcA.putBundle(makeBundle('did:dht:hang-dwn-owner', { grantGeneration: 1 }), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:hang-dwn-owner', { grantGeneration: 1 }));
       const wake2 = await issueAndWake(pair.svcA, {
         ownerDid: 'did:dht:hang-dwn-owner',
         workerPk: w.publicKeyBase64Url,
@@ -2549,7 +2532,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       pair.advanceMono(21_000);
       await pair.syncB.tick();
       await pair.syncA.tick();
-      await pair.svcA.putBundle(makeBundle('did:dht:hang-xepoch', { grantGeneration: 1 }), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:hang-xepoch', { grantGeneration: 1 }));
       const xepochStarted = deferred();
       dwnGate = deferred();
       onDwnStarted = xepochStarted.resolve;
@@ -2572,7 +2555,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       pair.hub.expiresAtMs = 0;
       await pair.syncA.tick();
       assert.equal(pair.svcA.getClusterEpoch(), 2);
-      await pair.svcA.putBundle(makeBundle('did:dht:hang-xepoch', { grantGeneration: 1 }), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:hang-xepoch', { grantGeneration: 1 }));
 
       dwnGate.resolve();
       dwnGate = undefined;
@@ -2597,7 +2580,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       },
     });
     try {
-      await pair.svcA.putBundle(makeBundle('did:dht:drain-owner'), INTERACTIVE_OPT);
+      await pair.svcA.putBundle(makeBundle('did:dht:drain-owner'));
       assert.deepEqual(await pair.syncA.drainAndReleaseLease(5_000), { synced: true, released: true });
       assert.equal(activeDuringRelease, false);
       assert.equal(serviceDrainingAfterDemote, false);
@@ -2605,7 +2588,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       assert.equal(pair.svcA.isServingActive(), false);
       assert.equal(pair.svcB.isServingActive(), true);
       assert.equal(pair.svcB.hasBundle('did:dht:drain-owner'), true);
-      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:drain-after'), INTERACTIVE_OPT), {
+      await assert.rejects(() => pair.svcA.putBundle(makeBundle('did:dht:drain-after')), {
         code: 'NOT_ACTIVE_LEADER',
       });
     } finally {
@@ -2782,7 +2765,7 @@ describe('KeyLockerService (2-VM active/backup TDX Key Locker)', () => {
       drainPair.syncA.beginDrain();
       assert.equal(drainPair.svcA.isDraining(), true);
       assert.equal(drainPair.svcA.isAcceptingControlRequests(), false);
-      await assert.rejects(() => drainPair.svcA.putBundle(makeBundle('did:dht:begin-drain'), INTERACTIVE_OPT), {
+      await assert.rejects(() => drainPair.svcA.putBundle(makeBundle('did:dht:begin-drain')), {
         code: 'NOT_ACTIVE_LEADER',
       });
 

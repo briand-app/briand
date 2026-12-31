@@ -1,12 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, ChevronDown, LoaderCircle, Lock, LockKeyhole, Ticket, Wallet, X } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X } from 'lucide-react';
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
-import {
-  dismissBackgroundPromptForSession,
-  useKeyLockerEnrollAction,
-  useKeyLockerLiveStatus,
-} from '../confidential/KeyLockerSettingsSection';
 import { InviteRedeemCard } from './InviteRedeemCard';
 import { planStarterPack, setPendingInviteCode, type InvitePreview } from '../mint';
 import { useInviteCodePreview } from './useOnboardingInvite';
@@ -27,7 +22,6 @@ export interface OnboardingFlowProps {
   workspaceError?: string;
   workspaceErrorCode?: string;
   loadingData?: boolean;
-  keyLockerReady?: boolean;
   cancelledNote?: string;
   justConnected: boolean;
   pendingInviteCode?: string | null;
@@ -61,7 +55,6 @@ export function OnboardingFlow({
   workspaceError,
   workspaceErrorCode,
   loadingData,
-  keyLockerReady,
   cancelledNote,
   justConnected,
   pendingInviteCode,
@@ -84,15 +77,8 @@ export function OnboardingFlow({
   onDismissReady,
 }: OnboardingFlowProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [backgroundDismissed, setBackgroundDismissed] = useState(false);
-  const [backgroundEnabledNow, setBackgroundEnabledNow] = useState(false);
   const lastAutoCheckedRef = useRef<string | null>(null);
   const lastSyncedIncomingRef = useRef<string>(pendingInviteCode?.trim() ?? '');
-  const { needsEnroll: keyLockerNeedsEnroll, needsReenroll: keyLockerNeedsReenroll } = useKeyLockerLiveStatus(
-    connected ? ownerDid : undefined,
-    keyLockerReady,
-  );
-  const keyLockerEnroll = useKeyLockerEnrollAction(ownerDid);
 
   // Keep user-typed draft text separate from confirmed invite state so edits never trigger
   // auto-validation or clobber unresolved storage handoffs.
@@ -526,96 +512,21 @@ export function OnboardingFlow({
     );
   }
 
-  const showBackgroundSetupStep = Boolean(justConnected && ownerDid && keyLockerNeedsEnroll && !backgroundDismissed);
-
   return (
     <>
-      {showBackgroundSetupStep ? (
-        <section
-          className="onboarding-card onboarding-background-card"
-          aria-label="Enable background access"
-          data-testid="onboarding-background-setup"
-        >
-          <div className="onboarding-background-head">
-            <span className="onboarding-step-num" aria-hidden="true">
-              <LockKeyhole size={14} />
-            </span>
-            <div>
-              <h3>
-                {keyLockerNeedsReenroll ? 'Reconnect background access' : 'One last step: enable background access'}
-              </h3>
-              <p>
-                Approve a narrower background permission in Enbox Wallet so scheduled routines, Memory cleanup, push
-                alerts, and connected AI tools (Claude, ChatGPT, Cursor) keep working when your browser is closed.
-              </p>
-            </div>
-          </div>
-          {keyLockerEnroll.error && (
-            <p className="inline-error" role="alert">
-              {keyLockerEnroll.error}
-            </p>
-          )}
-          <div className="onboarding-background-actions">
-            <button
-              type="button"
-              className="button primary"
-              data-testid="onboarding-enable-background-button"
-              disabled={keyLockerEnroll.busy}
-              onClick={() =>
-                void keyLockerEnroll.enroll().then(ok => {
-                  if (ok) setBackgroundEnabledNow(true);
-                })
-              }
-            >
-              {keyLockerEnroll.busy ? (
-                <>
-                  <LoaderCircle size={15} className="spin" /> Waiting for Enbox Wallet…
-                </>
-              ) : (
-                <>
-                  {keyLockerNeedsReenroll ? 'Reconnect background access' : 'Enable background access'}{' '}
-                  <ArrowRight size={15} />
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              className="button ghost"
-              disabled={keyLockerEnroll.busy}
-              onClick={() => {
-                setBackgroundDismissed(true);
-                dismissBackgroundPromptForSession(ownerDid);
-              }}
-            >
-              Not now
-            </button>
-          </div>
-        </section>
-      ) : (
-        (justConnected || inviteAppliedNote || backgroundEnabledNow) && (
-          <div className="onboarding-ready" role="status">
-            <span className="onboarding-step-num" aria-hidden="true">
-              <Check size={14} />
-            </span>
-            <span>
-              <strong>{backgroundEnabledNow ? 'Background access active.' : 'Wallet connected.'}</strong>{' '}
-              {backgroundEnabledNow
-                ? 'Routines, Memory cleanup, push alerts, and connected AI tools will keep working even when your browser is closed.'
-                : inviteAppliedNote || 'You’re all set — ask anything below or pick a starter.'}
-            </span>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="Dismiss welcome note"
-              onClick={() => {
-                setBackgroundEnabledNow(false);
-                onDismissReady();
-              }}
-            >
-              <X size={15} />
-            </button>
-          </div>
-        )
+      {(justConnected || inviteAppliedNote) && (
+        <div className="onboarding-ready" role="status">
+          <span className="onboarding-step-num" aria-hidden="true">
+            <Check size={14} />
+          </span>
+          <span>
+            <strong>Wallet connected.</strong>{' '}
+            {inviteAppliedNote || 'You’re all set — ask anything below or pick a starter.'}
+          </span>
+          <button type="button" className="icon-button" aria-label="Dismiss welcome note" onClick={onDismissReady}>
+            <X size={15} />
+          </button>
+        </div>
       )}
       {ownerDid && pendingInviteCode && !inviteAppliedNote && (
         <div className="onboarding-pending-invite">

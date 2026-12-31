@@ -422,24 +422,21 @@ describe('Confidential Worker MCP (:9443 tunnel, DWN connectors, Key Locker mcp 
         check: async () => ({ revoked: false }),
       },
     });
-    await klService.putBundle(
-      {
-        ownerDid,
-        keyId,
-        kUser: encodeBase64Url(kUser),
-        delegatedDwnSession: {
-          delegatePortableDid: { uri: 'did:jwk:kl-mcp-wake-delegate' },
-          delegateGrants: makeNarrowWakeGrants('mcp-wake'),
-          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
-        },
-        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
-        grantGeneration: 1,
-        issuedAt: NOW_MS - 1_000,
-        expiresAt: NOW_MS + 3_600_000,
-        permittedWakeReasons: ['routine', 'memory.dream', 'push', 'mcp'],
+    await klService.putBundle({
+      ownerDid,
+      keyId,
+      kUser: encodeBase64Url(kUser),
+      delegatedDwnSession: {
+        delegatePortableDid: { uri: 'did:jwk:kl-mcp-wake-delegate' },
+        delegateGrants: makeNarrowWakeGrants('mcp-wake'),
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
       },
-      { interactiveDelegateDid: 'did:jwk:interactive-browser-delegate' },
-    );
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
+      grantGeneration: 1,
+      issuedAt: NOW_MS - 1_000,
+      expiresAt: NOW_MS + 3_600_000,
+      permittedWakeReasons: ['routine', 'memory.dream', 'push', 'mcp'],
+    });
     const klSessionId = 'kl-e2e-mcp';
     const klServer = createKeyLockerHttpServer(klService, {
       tdxAuth: {
@@ -2763,34 +2760,31 @@ describe('Confidential Worker MCP (:9443 tunnel, DWN connectors, Key Locker mcp 
         check: async () => ({ revoked: false }),
       },
     });
-    await klService.putBundle(
-      {
-        ownerDid,
-        keyId,
-        kUser: encodeBase64Url(kUser),
-        delegatedDwnSession: {
-          delegatePortableDid: { uri: 'did:jwk:kl-unattended-delegate' },
-          delegateGrants: buildKeyLockerPermissionScopes([
-            BRIAND_PRIVATE_PROTOCOL_URI,
-            PROFILE_PROTOCOL_URI,
-            eventsUri,
-          ]).map((scope, idx) => ({
-            recordId: `kl-unattended-grant-${idx}`,
-            encodedData: Buffer.from(
-              JSON.stringify({ dateExpires: new Date(NOW_MS + 30 * 86_400_000).toISOString(), scope }),
-              'utf8',
-            ).toString('base64url'),
-          })),
-          scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI, eventsUri],
-        },
-        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI, eventsUri],
-        grantGeneration: 1,
-        issuedAt: NOW_MS - 1_000,
-        expiresAt: NOW_MS + 3_600_000,
-        permittedWakeReasons: ['mcp'],
+    await klService.putBundle({
+      ownerDid,
+      keyId,
+      kUser: encodeBase64Url(kUser),
+      delegatedDwnSession: {
+        delegatePortableDid: { uri: 'did:jwk:kl-unattended-delegate' },
+        delegateGrants: buildKeyLockerPermissionScopes([
+          BRIAND_PRIVATE_PROTOCOL_URI,
+          PROFILE_PROTOCOL_URI,
+          eventsUri,
+        ]).map((scope, idx) => ({
+          recordId: `kl-unattended-grant-${idx}`,
+          encodedData: Buffer.from(
+            JSON.stringify({ dateExpires: new Date(NOW_MS + 30 * 86_400_000).toISOString(), scope }),
+            'utf8',
+          ).toString('base64url'),
+        })),
+        scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI, eventsUri],
       },
-      { interactiveDelegateDid: 'did:jwk:alice-interactive-unattended' },
-    );
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI, eventsUri],
+      grantGeneration: 1,
+      issuedAt: NOW_MS - 1_000,
+      expiresAt: NOW_MS + 3_600_000,
+      permittedWakeReasons: ['mcp'],
+    });
     const klSessionId = 'kl-unattended-writes';
     const klServer = createKeyLockerHttpServer(klService, {
       tdxAuth: {
