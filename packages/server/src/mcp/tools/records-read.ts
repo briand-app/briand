@@ -102,7 +102,7 @@ export async function readCollectionRecords(
   effectiveScopes?: readonly string[],
   signal?: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
-  options?: { allowFilesMetadata?: boolean; semanticTimeoutMs?: number },
+  options?: { allowFilesMetadata?: boolean; semanticTimeoutMs?: number | (() => number) },
 ): Promise<Record<string, unknown>> {
   const allowFilesMetadata = Boolean(options?.allowFilesMetadata);
   const workspace = ctx.options.background;

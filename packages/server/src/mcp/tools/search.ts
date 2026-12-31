@@ -193,7 +193,7 @@ async function scanCollection(
           raw => {
             rawPageCoverage = raw;
           },
-          { allowFilesMetadata, semanticTimeoutMs: remainingSemanticMs() },
+          { allowFilesMetadata, semanticTimeoutMs: remainingSemanticMs },
         ),
         budgetSignal,
         budgetExceeded,

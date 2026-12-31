@@ -1750,3 +1750,115 @@ test('MCP search reserves budget for lexical scans and sessions when embeddings 
     await paged.close();
   }
 });
+
+test('MCP search skips embeddings when a slow collection read finishes past the semantic cutoff', async () => {
+  const owner = 'did:dht:slow-read-owner';
+  const grants = new InMemoryConnectorRegistry();
+  let embedCalls = 0;
+  const slowSemanticIndex = new MemorySemanticIndex({
+    provider: {
+      model: 'qwen-embed-text',
+      async embed(texts, opts) {
+        embedCalls += 1;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 1_600);
+          timer.unref?.();
+          opts?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+        return texts.map(() => [0, 1]);
+      },
+    },
+    minCosine: 0.5,
+  });
+
+  let delayedFirstQuery = false;
+  const paged = makePagedWorkspace(
+    async (_account, op) => {
+      if (op.operation !== 'query') return { ready: true, modules: [TASKS_URI] };
+      if (op.module !== TASKS_URI) return { records: [] };
+      if (!delayedFirstQuery) {
+        delayedFirstQuery = true;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 3_100);
+          timer.unref?.();
+        });
+      }
+      return {
+        records: [
+          {
+            id: 'task-lighthouse',
+            module: TASKS_URI,
+            path: 'task',
+            data: { title: 'Lighthouse itinerary', state: 'todo' },
+            dataCid: 'cid-lighthouse',
+            createdAt: '2026-12-20T00:00:00.000Z',
+            updatedAt: '2026-12-20T00:00:00.000Z',
+          },
+        ],
+      };
+    },
+    (_o, _a, _g, mod) => ({
+      name: 'Slow Read Client',
+      read: mod === TASKS_URI,
+      write: false,
+      grantedScopes: ['memory:read', 'module:read', 'session:read'],
+    }),
+    slowSemanticIndex,
+  );
+
+  try {
+    const entry = await mkApprovedEntry(
+      grants,
+      owner,
+      'slow-read-client',
+      [TASKS_URI],
+      ['memory:read', 'module:read', 'session:read'],
+    );
+    const mcp = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => grants.getConnectorById(entry.entryId),
+      store: new InMemoryMcpStore(),
+      background: paged.workspace,
+      semanticIndex: slowSemanticIndex,
+      siteOrigin: 'https://briand.app',
+    });
+
+    const started = Date.now();
+    const res = (await mcp.callTool('search', { query: 'Lighthouse' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<
+      symbol,
+      {
+        coverage: string;
+        timedOut: boolean;
+        sessionCoverage?: string;
+        collectionsAuthorized: number;
+        collectionsScanned: number;
+        collectionsTimedOut: number;
+      }
+    >;
+    const elapsedMs = Date.now() - started;
+
+    assert.equal(embedCalls, 0, 'No embedding call should start after the semantic deadline has passed');
+    assert.equal(res[MCP_RESULT_META].collectionsAuthorized, 1);
+    assert.equal(res[MCP_RESULT_META].collectionsScanned, 1);
+    assert.equal(res[MCP_RESULT_META].collectionsTimedOut, 0);
+    assert.equal(res[MCP_RESULT_META].sessionCoverage, 'complete');
+    assert.equal(res[MCP_RESULT_META].timedOut, false);
+    assert.equal(res[MCP_RESULT_META].coverage, 'complete');
+    assert.ok(
+      res.results.some(hit => hit.title === 'Lighthouse itinerary'),
+      'Exact lexical match must survive when the collection read finishes between semantic and overall deadlines',
+    );
+    assert.ok(elapsedMs < 4_200, `Expected search to finish before 4.5s overall deadline, took ${elapsedMs}ms`);
+  } finally {
+    await paged.close();
+  }
+});
