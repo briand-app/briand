@@ -349,6 +349,15 @@ export function OnboardingFlow({
           </button>
         </div>
 
+        {!showPrepared && !invitePreview?.valid && (
+          <p className="onboarding-request-link">
+            Don&apos;t have an invite code?{' '}
+            <a href="https://briand.app/#request-invite" target="_blank" rel="noopener noreferrer">
+              Request an invite
+            </a>
+          </p>
+        )}
+
         <details className="onboarding-details">
           <summary>
             How does sign-in work? <ChevronDown size={14} className="chevron" aria-hidden="true" />

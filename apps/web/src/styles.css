@@ -636,6 +636,9 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
 .invite-code svg { position: absolute; left: 14px; color: var(--ink-3); }
 .onboarding-start .invite-code input { padding-left: 43px; min-height: 48px; font-size: 15px; }
 .onboarding-start .invite-input-row .button { padding-inline: 16px; font-size: 14px; }
+.onboarding-request-link { margin: 14px 0 0; font-size: 13px; color: var(--ink-2); text-align: center; }
+.onboarding-request-link a { color: var(--accent); font-weight: 550; text-decoration: none; }
+.onboarding-request-link a:hover { text-decoration: underline; }
 .onboarding-included {
   padding: 10px 12px; border-radius: var(--radius);
   background: var(--surface); border: 1px solid var(--line);

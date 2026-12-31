@@ -139,6 +139,9 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   // Invite input is front-and-center by default without opening a disclosure
   const inviteInput = onboarding.getByRole('textbox', { name: 'Invite code' });
   await expect(inviteInput).toBeVisible();
+  const requestInviteLink = onboarding.getByRole('link', { name: 'Request an invite' });
+  await expect(requestInviteLink).toBeVisible();
+  await expect(requestInviteLink).toHaveAttribute('href', 'https://briand.app/#request-invite');
 
   await page.route('https://mint.enbox.id/v1/invites/info', route =>
     route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } }),
@@ -149,6 +152,7 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(onboarding).toContainText('500 MiB/yr across 2 cloud Enbox Nodes');
   await expect(onboarding).toContainText('30-day Workspace Pass');
   await expect(onboarding).toContainText('$20.00 AI credits');
+  await expect(requestInviteLink).toHaveCount(0);
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeEnabled();
   await expect(onboarding.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toBeEnabled();
 
