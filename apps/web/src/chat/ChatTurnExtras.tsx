@@ -13,6 +13,7 @@ import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { buildJobFailureContext } from '../trace-bundle';
 import { ChatThinking } from './ChatThinking';
+import MediaApprovalCard, { jobPendingMedia } from './MediaApprovalCard';
 import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
@@ -180,6 +181,16 @@ function WaitingTurnItem({
     );
   } else if (jobPlanPreview(job)) {
     waitCard = <TurnPlanCard job={job} onChanged={data.backgroundWork.reload} />;
+  } else if (jobPendingMedia(job)) {
+    waitCard = (
+      <MediaApprovalCard
+        job={job}
+        onChanged={() => {
+          data.backgroundWork.reload();
+          void chat.refreshConversation();
+        }}
+      />
+    );
   } else if (jobReviews.length) {
     waitCard = <ReviewRequest inChat reviews={jobReviews} onDecided={onReviewsDecided} />;
   } else if (job.status === 'waiting_review' && session.backgroundConnection.phase === 'connecting') {

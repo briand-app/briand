@@ -5,10 +5,11 @@ import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/backgrou
 import { recordFacts, recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
 import { ApiError, type Memory } from '../api';
-import { backgroundApi } from '../background-client';
+import { backgroundApi, stopWaitingMediaOrder } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { useBackgroundJobs, type BackgroundWorkState } from '../use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
+import MediaApprovalCard, { jobPendingMedia } from '../chat/MediaApprovalCard';
 import TurnPlanCard, { jobPlanPreview } from '../chat/TurnPlanCard';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from '../apps/ContextApp';
@@ -246,10 +247,16 @@ export default function BackgroundActivityPanel({
     }
     if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload} />;
     if (jobPlanPreview(job)) return <TurnPlanCard key={job.id} job={job} onChanged={reload} />;
+    if (jobPendingMedia(job)) return <MediaApprovalCard key={job.id} job={job} onChanged={reload} />;
     if (jobId && ['queued', 'running', 'succeeded', 'cancelled'].includes(job.status)) {
       const complete = job.status === 'succeeded';
       const cancelled = job.status === 'cancelled';
-      const conversationId = job.progress?.conversation?.id;
+      const result = job.result as any;
+      const conversationId =
+        result?.conversation?.id ??
+        result?.conversationId ??
+        job.progress?.mediaProgress?.conversationId ??
+        job.progress?.conversation?.id;
       return (
         <div className="empty-box" role="status" key={job.id}>
           {complete ? (
@@ -272,7 +279,11 @@ export default function BackgroundActivityPanel({
       );
     }
     const result = job.result as any;
-    const conversationId = result?.conversation?.id ?? result?.conversationId;
+    const conversationId =
+      result?.conversation?.id ??
+      result?.conversationId ??
+      job.progress?.mediaProgress?.conversationId ??
+      job.progress?.conversation?.id;
     return (
       <article className={`background-job status-${job.status}`} key={job.id}>
         <div className="job-state-icon">
@@ -314,7 +325,7 @@ export default function BackgroundActivityPanel({
               View app
             </button>
           )}
-          {['failed', 'waiting_configuration'].includes(job.status) && (
+          {['failed', 'waiting_configuration'].includes(job.status) && job.kind !== 'media.generate' && (
             <button
               className="button secondary"
               disabled={!!busy}
@@ -330,18 +341,42 @@ export default function BackgroundActivityPanel({
               <Flag size={14} /> Report issue
             </button>
           )}
-          {!['succeeded', 'failed', 'cancelled'].includes(job.status) && (
-            <button
-              className="icon-button"
-              aria-label={`Cancel ${job.title}`}
-              disabled={!!busy}
-              onClick={() =>
-                void act(job.id, () => backgroundApi(`/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' }))
-              }
-            >
-              <Square size={15} />
-            </button>
-          )}
+          {!['succeeded', 'failed', 'cancelled'].includes(job.status) &&
+            (job.kind === 'media.generate' && job.progress?.mediaProgress?.purchaseId ? (
+              <button
+                type="button"
+                className="button secondary"
+                aria-label={`Stop waiting for ${job.title}`}
+                disabled={!!busy}
+                onClick={() => {
+                  const media = job.progress?.mediaProgress;
+                  if (!media?.purchaseId) return;
+                  void act(job.id, () =>
+                    stopWaitingMediaOrder(media.purchaseId, {
+                      ...(media.conversationId ? { conversationId: media.conversationId } : {}),
+                      ...(media.assistantMessageRecordId
+                        ? { assistantMessageRecordId: media.assistantMessageRecordId }
+                        : {}),
+                    }),
+                  );
+                }}
+              >
+                <Square size={13} /> Stop waiting
+              </button>
+            ) : (
+              <button
+                className="icon-button"
+                aria-label={`Cancel ${job.title}`}
+                disabled={!!busy}
+                onClick={() =>
+                  void act(job.id, () =>
+                    backgroundApi(`/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' }),
+                  )
+                }
+              >
+                <Square size={15} />
+              </button>
+            ))}
         </div>
       </article>
     );

@@ -4,7 +4,7 @@ import { confidentialTransport } from './confidential/transport';
 
 /** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, apps, the module directory, or routines. */
 export type ChangeTopic =
-  'jobs' | 'connectors' | 'reviews' | 'receipts' | 'records' | 'apps' | 'directory' | 'routines';
+  'jobs' | 'connectors' | 'reviews' | 'receipts' | 'records' | 'apps' | 'directory' | 'routines' | 'media';
 /**
  * What a change carried: the jobs that changed, or the reviews now waiting. Undefined means
  * "read the endpoint": the data was too large, not in the Gateway's memory, or possibly
@@ -22,6 +22,7 @@ const TOPICS: readonly ChangeTopic[] = [
   'apps',
   'directory',
   'routines',
+  'media',
 ];
 /** Only while the stream is down (visible tabs only): a cheap check for job events, and the connector queue. */
 const FALLBACK_MS = { jobs: 3000, connectors: 6000 } as const;
@@ -298,7 +299,7 @@ export class ChangeStream {
             if (stopped()) break;
             if (jobs !== 'same') this.emit('jobs');
             if (jobs === 'changed')
-              for (const topic of ['reviews', 'receipts', 'records', 'apps', 'directory', 'routines'] as const)
+              for (const topic of ['reviews', 'receipts', 'records', 'apps', 'directory', 'routines', 'media'] as const)
                 this.emit(topic);
           }
         }

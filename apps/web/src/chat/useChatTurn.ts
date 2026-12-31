@@ -881,6 +881,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     ...derived,
     ...mutations,
     selectConversation: sync.selectConversation,
+    refreshConversation: sync.refreshConversation,
+    activeMediaOrders: sync.activeMediaOrders,
     startNewChatWithDraft,
     send,
     stopTurn,

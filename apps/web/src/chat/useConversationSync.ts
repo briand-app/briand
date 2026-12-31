@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { type BackgroundJob, isTerminalJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Conversation, ConversationDraftIds, Message, Run } from '../api';
+import { isConfidentialWorkspaceStopped, listMediaOrders, type ActiveMediaOrderView } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { WorkspaceView } from '../shell/types';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
 import { collectConversationTraces } from '../trace-bundle';
+import { hasPendingMediaOrder } from './media-helpers';
 
 /** Loads messages and linked trace runs for one conversation from `BriandProtocol`. */
 export async function loadConversation(
@@ -119,6 +121,10 @@ export function useConversationSync({
   const selectionGeneration = useRef(0);
   const refreshingConversation = useRef(false);
   const lastPassiveRefresh = useRef(0);
+  const refreshConversationRef = useRef<() => Promise<void>>(async () => {});
+  const [activeMediaOrders, setActiveMediaOrders] = useState<ActiveMediaOrderView[]>([]);
+
+  const pendingMediaInChat = hasPendingMediaOrder(shownMessages);
 
   const scrolledCitationRef = useRef<string | null>(null);
   const matchedCitedMessageId =
@@ -187,6 +193,7 @@ export function useConversationSync({
         refreshingConversation.current = false;
       }
     };
+    refreshConversationRef.current = refresh;
     const update = () => void refresh();
     const passiveUpdate = () => {
       const nowMs = Date.now();
@@ -197,15 +204,17 @@ export function useConversationSync({
     const onVisibility = () => {
       if (document.visibilityState === 'visible') passiveUpdate();
     };
-    // No timer: re-read when the change stream says a job touched this chat (a turn from
-    // another tab, or a chat mirrored from a connected AI), and when the user comes back.
-    const unwatch = watchChanges(owner, 'jobs', detail => {
+    // Re-read when the change stream says a job or media event touched this chat, and when the user comes back.
+    const unwatchJobs = watchChanges(owner, 'jobs', detail => {
       const touched =
         !detail?.jobs ||
         detail.jobs.some(
           job =>
             job.kind === 'conversation.sync' ||
             job.progress?.conversation?.id === conversationId ||
+            (job.kind === 'media.generate' &&
+              (job.progress?.mediaProgress?.conversationId === conversationId ||
+                (isRecord(job.result) && job.result.conversationId === conversationId))) ||
             (isTerminalJob(job.status) &&
               isRecord(job.result) &&
               isRecord(job.result.conversation) &&
@@ -213,17 +222,49 @@ export function useConversationSync({
         );
       if (touched) update();
     });
+    const unwatchMedia = watchChanges(owner, 'media', () => update());
     window.addEventListener('focus', passiveUpdate);
     window.addEventListener('online', update);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       stopped = true;
-      unwatch();
+      refreshConversationRef.current = async () => {};
+      unwatchJobs();
+      unwatchMedia();
       window.removeEventListener('focus', passiveUpdate);
       window.removeEventListener('online', update);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [owner, selected, setMessages, setRuns, jobsRef, conversationViewRef, controllerRef]);
+
+  // While viewing a conversation with a pending mediaOrder, reconcile on enter and gently every 15s
+  // so delayed >12m completions and post-deadline Step 4->5 orphans resolve cleanly with zero reload.
+  useEffect(() => {
+    if (!owner || !selected || !pendingMediaInChat || workspaceView !== 'chat') {
+      setActiveMediaOrders([]);
+      return;
+    }
+    let cancelled = false;
+    const runReconcile = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || isConfidentialWorkspaceStopped(owner)) return;
+      try {
+        const res = await listMediaOrders({ reconcile: true, conversationId: selected });
+        if (cancelled) return;
+        setActiveMediaOrders(res.orders);
+        await refreshConversationRef.current();
+      } catch {
+        /* Best-effort reconciliation; next media/jobs event or interval will retry. */
+      }
+    };
+    void runReconcile();
+    const timer = window.setInterval(() => {
+      void runReconcile();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [owner, selected, pendingMediaInChat, workspaceView]);
 
   async function selectConversation(
     id: string | null,
@@ -251,6 +292,7 @@ export function useConversationSync({
     setSelected(id);
     setMessages([]);
     setRuns([]);
+    setActiveMediaOrders([]);
     onResetForSelection();
     setError('');
     setSidebar(false);
@@ -297,5 +339,7 @@ export function useConversationSync({
     selectionGeneration.current++;
   }, []);
 
-  return { selectionGeneration, selectConversation, bumpSelectionGeneration };
+  const refreshConversation = useCallback(() => refreshConversationRef.current(), []);
+
+  return { selectionGeneration, selectConversation, refreshConversation, activeMediaOrders, bumpSelectionGeneration };
 }

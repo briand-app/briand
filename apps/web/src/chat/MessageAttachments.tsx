@@ -3,10 +3,16 @@ import { createFileEnvelopeUrlStore, type FileEnvelopeUrlLease, type FileEnvelop
 import { Download, Eye, File, Film, Image as ImageIcon, LoaderCircle, X } from 'lucide-react';
 import { browserAttachments } from '../attachment-store';
 import { browserData } from '../enbox';
-import { isImageAttachment, sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
+import {
+  isImageAttachment,
+  isVideoAttachment,
+  sanitizeAttachmentRefs,
+  type AttachmentRef,
+} from '@briand/shared/attachments';
 import { fileSize } from './AttachmentComposer';
+import { shouldAutoPreviewMedia, shouldAutoPreviewVideo } from './media-helpers';
 import './chat-workspace.css';
-const video = (mime: string) => ['video/mp4', 'video/webm'].includes(mime);
+const video = (mime: string) => isVideoAttachment(mime);
 interface Request {
   owner: string;
   recordId: string;
@@ -91,8 +97,10 @@ function AttachmentCard({
   }
   const previewable = isImageAttachment(attachment.mimeType) || video(attachment.mimeType);
   const inlineImage = autoPreview && isImageAttachment(attachment.mimeType);
+  const inlineVideo = shouldAutoPreviewVideo(autoPreview, attachment.mimeType);
+  const inlineMedia = shouldAutoPreviewMedia(autoPreview, attachment.mimeType);
   useEffect(() => {
-    if (!inlineImage) return;
+    if (!inlineMedia) return;
     let cancelled = false;
     void open(false, () => cancelled);
     return () => {
@@ -101,16 +109,26 @@ function AttachmentCard({
       pendingGen.current = null;
       setLoading(false);
     };
-  }, [inlineImage, owner, attachment.recordId, store]);
-  if (inlineImage) {
+  }, [inlineMedia, owner, attachment.recordId, store]);
+  if (inlineMedia) {
     return (
       <li className="message-attachment message-attachment-inline">
-        {lease && isImageAttachment(lease.mimeType) ? (
+        {lease && inlineImage && isImageAttachment(lease.mimeType) ? (
           <img
             className="message-attachment-image message-attachment-image-inline"
             src={lease.url}
             alt={attachment.filename}
             onError={() => setError('This image could not be displayed. You can download the original file.')}
+          />
+        ) : lease && inlineVideo && video(lease.mimeType) ? (
+          <video
+            ref={player}
+            className="message-attachment-video message-attachment-video-inline"
+            src={lease.url}
+            controls
+            playsInline
+            preload="metadata"
+            onError={() => setError('This browser could not play the video. You can download the original file.')}
           />
         ) : loading ? (
           <div className="message-attachment-loading" role="status">
