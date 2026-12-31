@@ -11,7 +11,7 @@ import {
   Volume2,
   Info,
 } from 'lucide-react';
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { sanitizeAssistantAttachmentRefs, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
@@ -187,7 +187,8 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
   const jobs = data.backgroundWork.jobs;
   const isAssistant = m.role === 'assistant';
   const time = new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const hasAttachments = sanitizeAttachmentRefs(m.attachments).length > 0;
+  const hasAttachments =
+    (isAssistant ? sanitizeAssistantAttachmentRefs(m.attachments) : sanitizeAttachmentRefs(m.attachments)).length > 0;
   const isEditingThis = !isAssistant && chat.editingMessageId === m.id;
   const isLastUser = !isAssistant && m.id === chat.lastUserMessageId;
   const isLastAssistant = isAssistant && m.id === chat.lastAssistantMessageId;
@@ -309,6 +310,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             ownerDid={ownerDid}
             enabled={attachments.attachmentsAllowed}
             autoPreview={isAssistant}
+            isAssistant={isAssistant}
           />
         )}
         {isAssistant && <MessageSources sources={m.sources} />}

@@ -4,8 +4,10 @@ import { Download, Eye, File, Film, Image as ImageIcon, LoaderCircle, X } from '
 import { browserAttachments } from '../attachment-store';
 import { browserData } from '../enbox';
 import {
+  MAX_ASSISTANT_ATTACHMENTS,
   isImageAttachment,
   isVideoAttachment,
+  sanitizeAssistantAttachmentRefs,
   sanitizeAttachmentRefs,
   type AttachmentRef,
 } from '@briand/shared/attachments';
@@ -248,13 +250,15 @@ export default function MessageAttachments({
   ownerDid,
   enabled = true,
   autoPreview = false,
+  isAssistant = autoPreview,
 }: {
   attachments: unknown;
   ownerDid: string;
   enabled?: boolean;
   autoPreview?: boolean;
+  isAssistant?: boolean;
 }) {
-  const refs = sanitizeAttachmentRefs(attachments);
+  const refs = isAssistant ? sanitizeAssistantAttachmentRefs(attachments) : sanitizeAttachmentRefs(attachments);
   const browser = useSyncExternalStore(browserData.subscribe, browserData.getSnapshot, browserData.getSnapshot);
   const accessActive =
     enabled && browser.did === ownerDid && ['active', 'expiring-soon'].includes(browser.connection || '');
@@ -277,7 +281,7 @@ export default function MessageAttachments({
         isImageAttachment(value.mimeType) || video(value.mimeType)
           ? value.blob
           : value.blob.slice(0, value.blob.size, 'application/octet-stream'),
-      maxEntries: 8,
+      maxEntries: MAX_ASSISTANT_ATTACHMENTS,
       maxBytes: 40 * 1024 * 1024,
     });
     setResource({ owner: ownerDid, store });

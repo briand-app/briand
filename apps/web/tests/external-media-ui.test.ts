@@ -6,6 +6,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 const { createElement } = React;
 (globalThis as Record<string, unknown>).React = React;
+import {
+  MAX_ASSISTANT_ATTACHMENTS,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENTS_TOTAL_BYTES,
+  type AttachmentRef,
+} from '@briand/shared/attachments';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
   EXTERNAL_MEDIA_CATALOG,
@@ -72,6 +78,8 @@ if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function')
 
 const { default: MediaApprovalCard } = await import('../src/chat/MediaApprovalCard');
 const { default: MediaGenerationCard } = await import('../src/chat/MediaGenerationCard');
+const { default: MessageAttachments } = await import('../src/chat/MessageAttachments');
+const { browserData } = await import('../src/enbox');
 const { cancelOrStopJob, JobAccessPrompt } = await import('../src/inbox/JobAccessCard');
 
 function makePendingProjection(
@@ -974,5 +982,95 @@ describe('PR B3 review regression coverage', () => {
     assert.equal(await trigger(), true);
     assert.equal(startedCount, 3);
     assert.equal(reconcileInFlightRef.current, false);
+  });
+
+  it('renders 5 attachments (4 code JSON files + 5th generated PNG) and up to 16 attachments for assistant messages while keeping user messages capped at 4', () => {
+    const ownerDid = 'did:dht:media-ui-attachments-owner';
+    const prevSnapshot = browserData.snapshot;
+    browserData.snapshot = { phase: 'connected', did: ownerDid, connection: 'active' };
+
+    try {
+      // 1. Assistant message with 4 prior code JSON files + 5th generated PNG -> ALL 5 render visibly!
+      const fourJsonPlusPng: AttachmentRef[] = [
+        ...Array.from({ length: 4 }, (_, i) => ({
+          recordId: `code_json_${i + 1}`,
+          filename: `code-output-${i + 1}.json`,
+          mimeType: 'application/json',
+          size: 512,
+        })),
+        {
+          recordId: 'gen_png_5',
+          filename: 'kyoto-lanterns.png',
+          mimeType: 'image/png',
+          size: 4096,
+        },
+      ];
+      const assistant5Html = renderToStaticMarkup(
+        createElement(MessageAttachments, {
+          attachments: fourJsonPlusPng,
+          ownerDid,
+          autoPreview: true,
+        }),
+      );
+      for (let i = 1; i <= 4; i += 1) {
+        assert.match(assistant5Html, new RegExp(`code-output-${i}\\.json`));
+      }
+      assert.match(assistant5Html, /kyoto-lanterns\.png/, '5th generated PNG must render visibly on assistant message');
+      assert.equal(assistant5Html.match(/class="message-attachment"/g)?.length, 5);
+
+      // 2. Assistant message with 18 attachments -> renders up to 16 (MAX_ASSISTANT_ATTACHMENTS), excluding 17–18.
+      const eighteenFiles: AttachmentRef[] = Array.from({ length: 18 }, (_, i) => ({
+        recordId: `assistant_file_${i + 1}`,
+        filename: i === 15 ? 'sixteenth-generated.png' : `batch-file-${i + 1}.json`,
+        mimeType: i === 15 ? 'image/png' : 'application/json',
+        size: 256,
+      }));
+      const assistant16Html = renderToStaticMarkup(
+        createElement(MessageAttachments, {
+          attachments: eighteenFiles,
+          ownerDid,
+          autoPreview: true,
+          isAssistant: true,
+        }),
+      );
+      assert.equal(assistant16Html.match(/class="message-attachment"/g)?.length, MAX_ASSISTANT_ATTACHMENTS);
+      assert.match(assistant16Html, /sixteenth-generated\.png/);
+      assert.doesNotMatch(assistant16Html, /batch-file-17\.json/);
+      assert.doesNotMatch(assistant16Html, /batch-file-18\.json/);
+
+      // 3. Assistant message still respects the 30 MiB aggregate byte cap (MAX_ATTACHMENTS_TOTAL_BYTES).
+      const heavyFiles: AttachmentRef[] = Array.from({ length: 6 }, (_, i) => ({
+        recordId: `heavy_file_${i + 1}`,
+        filename: `heavy-${i + 1}.bin`,
+        mimeType: 'application/octet-stream',
+        size: Math.floor(MAX_ATTACHMENTS_TOTAL_BYTES / 3), // 10 MiB each -> 3 fit (30 MiB), 4th exceeds cap
+      }));
+      const heavyHtml = renderToStaticMarkup(
+        createElement(MessageAttachments, {
+          attachments: heavyFiles,
+          ownerDid,
+          autoPreview: true,
+        }),
+      );
+      assert.equal(heavyHtml.match(/class="message-attachment"/g)?.length, 3);
+      assert.match(heavyHtml, /heavy-3\.bin/);
+      assert.doesNotMatch(heavyHtml, /heavy-4\.bin/);
+
+      // 4. User message (autoPreview=false) stays capped at MAX_ATTACHMENTS (4).
+      const userHtml = renderToStaticMarkup(
+        createElement(MessageAttachments, {
+          attachments: fourJsonPlusPng,
+          ownerDid,
+          autoPreview: false,
+        }),
+      );
+      assert.equal(userHtml.match(/class="message-attachment"/g)?.length, MAX_ATTACHMENTS);
+      for (let i = 1; i <= 4; i += 1) {
+        assert.match(userHtml, new RegExp(`code-output-${i}\\.json`));
+      }
+      assert.doesNotMatch(userHtml, /kyoto-lanterns\.png/, 'User messages must remain capped at 4 attachments');
+    } finally {
+      browserData.snapshot = prevSnapshot;
+    }
   });
 });
