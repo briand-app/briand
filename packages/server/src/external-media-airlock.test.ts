@@ -16,7 +16,7 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import express from 'express';
 import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundJobRunner, JobExecutionError } from './background-job-runner.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { BackgroundWorkspace } from './background-workspace.js';
@@ -87,12 +87,14 @@ const TINY_MP4 = makeMinimalMp4(64);
 class FakeMediaProxy implements ExternalMediaProxy {
   readonly purchases = new Map<string, StoredProxyMediaPurchase>();
   readonly imageCalls: ImageGenerateProxyRequest[] = [];
+  readonly ackCalls: string[] = [];
   readonly videoSubmitCalls: VideoSubmitProxyRequest[] = [];
   readonly getPurchaseCalls: Array<{ purchaseId: string; poll?: boolean }> = [];
   readonly downloadCalls: string[] = [];
   readonly cancelCalls: Array<{ purchaseId: string; body: CancelPurchaseProxyRequest }> = [];
 
   onGenerateImage?: (req: ImageGenerateProxyRequest) => Promise<ImageGenerateProxyResponse>;
+  onAckImageDelivery?: (purchaseId: string) => Promise<void>;
   onSubmitVideo?: (req: VideoSubmitProxyRequest) => Promise<VideoSubmitProxyResponse>;
   onGetPurchase?: (purchaseId: string, poll?: boolean, signal?: AbortSignal) => Promise<StoredProxyMediaPurchase>;
   onDownloadVideo?: (purchaseId: string) => Promise<{ bytes: Uint8Array; contentType?: string }>;
@@ -112,8 +114,7 @@ class FakeMediaProxy implements ExternalMediaProxy {
       submitDeadlineAtMs: req.submitDeadlineAtMs,
       ceilingMicroUsd: req.expectedCeilingMicroUsd,
       estimatedMicroUsd: 50_000,
-      billing: 'settled',
-      billingReason: 'completed',
+      billing: 'reserved',
       userDebitMicroUsd: 48_000,
       provider: 'completed',
     };
@@ -125,7 +126,21 @@ class FakeMediaProxy implements ExternalMediaProxy {
       b64Json: TINY_PNG_BASE64,
       ceilingMicroUsd: req.expectedCeilingMicroUsd,
       userDebitMicroUsd: 48_000,
+      settlement: 'pending_ack',
     };
+  }
+
+  async ackImageDelivery(purchaseId: string): Promise<void> {
+    this.ackCalls.push(purchaseId);
+    if (this.onAckImageDelivery) return this.onAckImageDelivery(purchaseId);
+    const existing = this.purchases.get(purchaseId);
+    if (existing && existing.kind === 'image' && existing.billing === 'reserved') {
+      this.purchases.set(purchaseId, {
+        ...existing,
+        billing: 'settled',
+        billingReason: 'completed',
+      });
+    }
   }
 
   async submitVideo(req: VideoSubmitProxyRequest): Promise<VideoSubmitProxyResponse> {
@@ -2511,6 +2526,687 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     } finally {
       env.workspace.dispose();
       await env.cleanup();
+    }
+  });
+
+  it('sends POST /v1/external-media/purchases/:id/ack-delivery with { outcome: "delivered" } ONCE and strictly AFTER write-attachment on normal image generation', async () => {
+    const now = 1_800_000_000_000;
+    const pointers = new InMemoryActiveMediaPointerStore();
+    const events: string[] = [];
+    const ackRequests: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+    let submitCount = 0;
+
+    const proxyClient = new ExternalMediaProxyClient({
+      baseUrl: 'https://private-api.briand.app',
+      sessionId: '0123456789abcdef0123456789abcdef',
+      getToken: () => 'tok-worker-ack-1',
+      ackRetryBackoffMs: [5, 10],
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const h = (init?.headers ?? {}) as Record<string, string>;
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        assert.equal(init?.redirect, 'manual');
+        if (u === 'https://private-api.briand.app/v1/external-media/images') {
+          submitCount += 1;
+          events.push('submit-image');
+          return new Response(
+            JSON.stringify({
+              outcome: 'completed',
+              purchaseId: body!.purchaseId,
+              model: body!.model,
+              b64Json: TINY_PNG_BASE64,
+              ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+              userDebitMicroUsd: 50_000,
+              settlement: 'pending_ack',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/ack-delivery')) {
+          events.push('ack-delivery');
+          ackRequests.push({ url: u, headers: h, body });
+          const purchaseId = decodeURIComponent(u.split('/purchases/')[1]!.replace('/ack-delivery', ''));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              purchase: {
+                purchaseId,
+                kind: 'image',
+                model: 'google/gemini-nano-banana-3',
+                catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+                providerOnly: ['google-vertex', 'google-ai-studio'],
+                dataCollection: 'deny',
+                submitDeadlineAtMs: now + 300_000,
+                ceilingMicroUsd: 150_000,
+                estimatedMicroUsd: 50_000,
+                billing: 'settled',
+                billingReason: 'completed',
+                userDebitMicroUsd: 50_000,
+                provider: 'completed',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${u}`);
+      },
+    });
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-img-ack-normal',
+      now: () => now,
+      executeBackgroundData: async (_owner, op, opts, fallback) => {
+        if (op.operation === 'write-attachment') {
+          events.push('write-attachment');
+        }
+        return fallback(op, opts);
+      },
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_image', { prompt: 'Sunlit cedar teahouse in spring rain' });
+          return inferenceResult('Drafted image.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxyClient,
+          pointerStore: pointers,
+          nowMs: () => now,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+      const job = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Generate a teahouse image', conversationKey: 'conversation-media-ack-1' },
+        'req-ack-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const wait = await env.untilJob(job.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, job.id, buildApproveBody(wait.progress!.pendingMedia!));
+      const completed = await env.untilJob(job.id, 'succeeded', { failOnUnexpectedWaiting: true });
+
+      const assistant = (completed.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      const mediaOrder = assistant.mediaOrder as MessageMediaOrder;
+      const purchaseId = mediaOrder.purchaseId;
+      assert.equal(submitCount, 1);
+      assert.equal(ackRequests.length, 1, 'ack-delivery must be called exactly once');
+      assert.equal(
+        ackRequests[0]!.url,
+        `https://private-api.briand.app/v1/external-media/purchases/${encodeURIComponent(purchaseId)}/ack-delivery`,
+      );
+      assert.equal(ackRequests[0]!.headers.Authorization, 'Bearer tok-worker-ack-1');
+      assert.equal(ackRequests[0]!.headers['X-Briand-Session-Id'], '0123456789abcdef0123456789abcdef');
+      assert.equal(ackRequests[0]!.headers['Content-Type'], 'application/json');
+      assert.deepEqual(ackRequests[0]!.body, { outcome: 'delivered' });
+      assert.deepEqual(
+        events,
+        ['submit-image', 'write-attachment', 'ack-delivery'],
+        'ack-delivery MUST occur strictly AFTER write-attachment succeeds',
+      );
+
+      assert.equal(mediaOrder.status, 'delivered');
+      const attachments = assistant.attachments as Array<{ mimeType: string; size: number }>;
+      assert.equal(attachments.length, 1);
+      assert.equal(attachments[0]!.mimeType, 'image/png');
+      assert.equal(attachments[0]!.size, TINY_PNG.byteLength);
+      assert.deepEqual(pointers.listActiveMedia(), []);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('NEVER calls ack-delivery when /images returns truncated JSON, invalid/non-image bytes, or write-attachment fails', async () => {
+    const now = 1_800_000_000_000;
+    const pointers = new InMemoryActiveMediaPointerStore();
+    let mode: 'truncated_json' | 'invalid_bytes' | 'write_fails' = 'truncated_json';
+    let submitCalls = 0;
+    let ackCalls = 0;
+    let writeAttachmentAttempts = 0;
+
+    const proxyClient = new ExternalMediaProxyClient({
+      baseUrl: 'https://private-api.briand.app',
+      sessionId: '0123456789abcdef0123456789abcdef',
+      getToken: () => 'tok-worker-ack-2',
+      ackRetryBackoffMs: [5, 10],
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        if (u.endsWith('/ack-delivery')) {
+          ackCalls += 1;
+          throw new Error('ack-delivery must NEVER be called on failed or invalid image delivery');
+        }
+        if (u === 'https://private-api.briand.app/v1/external-media/images') {
+          submitCalls += 1;
+          if (mode === 'truncated_json') {
+            const full = JSON.stringify({
+              outcome: 'completed',
+              purchaseId: body!.purchaseId,
+              model: body!.model,
+              b64Json: TINY_PNG_BASE64,
+              ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+              userDebitMicroUsd: 50_000,
+              settlement: 'pending_ack',
+            });
+            // Drop the closing brace (exact round-3 truncated JSON reproduction).
+            return new Response(full.slice(0, -1), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (mode === 'invalid_bytes') {
+            return new Response(
+              JSON.stringify({
+                outcome: 'completed',
+                purchaseId: body!.purchaseId,
+                model: body!.model,
+                b64Json: Buffer.from('plain text — definitely not a PNG/JPEG/WebP/GIF').toString('base64'),
+                ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+                userDebitMicroUsd: 50_000,
+                settlement: 'pending_ack',
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              outcome: 'completed',
+              purchaseId: body!.purchaseId,
+              model: body!.model,
+              b64Json: TINY_PNG_BASE64,
+              ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+              userDebitMicroUsd: 50_000,
+              settlement: 'pending_ack',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.includes('/v1/external-media/purchases/')) {
+          const purchaseId = decodeURIComponent(u.split('/purchases/')[1]!);
+          // Proxy cron released the unacknowledged streaming image at $0.
+          return new Response(
+            JSON.stringify({
+              purchase: {
+                purchaseId,
+                kind: 'image',
+                model: 'google/gemini-nano-banana-3',
+                catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+                providerOnly: ['google-vertex', 'google-ai-studio'],
+                dataCollection: 'deny',
+                submitDeadlineAtMs: now + 300_000,
+                ceilingMicroUsd: 150_000,
+                estimatedMicroUsd: 50_000,
+                billing: 'released',
+                billingReason: 'stream_interrupted',
+                userDebitMicroUsd: 0,
+                provider: 'completed',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${u}`);
+      },
+    });
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-img-no-ack-on-error',
+      now: () => now,
+      executeBackgroundData: async (_owner, op, opts, fallback) => {
+        if (op.operation === 'write-attachment') {
+          writeAttachmentAttempts += 1;
+          if (mode === 'write_fails') {
+            throw new JobExecutionError('DWN_WRITE_FAILED', 'Simulated DWN write failure before save.', false);
+          }
+        }
+        return fallback(op, opts);
+      },
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_image', { prompt: 'Test failure image prompt' });
+          return inferenceResult('Drafted image.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxyClient,
+          pointerStore: pointers,
+          nowMs: () => now,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      // Case A: Truncated / unparseable JSON from POST /v1/external-media/images -> 0 ack-delivery calls,
+      // 0 write-attachment calls, 1 image submit, and reconciler resolves $0 undelivered_not_charged!
+      mode = 'truncated_json';
+      const t1 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Truncated image', conversationKey: 'conversation-media-noack-1' },
+        'req-noack-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w1 = await env.untilJob(t1.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, t1.id, buildApproveBody(w1.progress!.pendingMedia!));
+      const d1 = await env.untilJob(t1.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg1 = (d1.result as { assistantMessage: { id: string } }).assistantMessage;
+
+      assert.equal(submitCalls, 1, 'POST /images must never be retried');
+      assert.equal(writeAttachmentAttempts, 0, 'Must not write attachment when JSON is truncated');
+      assert.equal(ackCalls, 0, 'ack-delivery MUST NEVER be called on truncated JSON');
+
+      const rec1 = await env.workspace.externalMedia.reconcileActiveMedia(env.owner);
+      assert.equal(rec1.finalizedTerminal, 1);
+      assert.equal(ackCalls, 0);
+      assert.deepEqual(pointers.listActiveMedia(), []);
+      const stored1 = (
+        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msg1.id })
+      ).records![0]!;
+      assert.equal((stored1.data.mediaOrder as MessageMediaOrder).status, 'failed');
+      assert.equal((stored1.data.mediaOrder as MessageMediaOrder).failureCode, 'undelivered_not_charged');
+      assert.match(String(stored1.data.content), /weren’t charged/);
+
+      // Case B: Invalid/non-image bytes -> fails cleanly ($0), 0 write-attachment calls, 0 ack-delivery calls!
+      mode = 'invalid_bytes';
+      const t2 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Invalid bytes image', conversationKey: 'conversation-media-noack-2' },
+        'req-noack-2',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w2 = await env.untilJob(t2.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, t2.id, buildApproveBody(w2.progress!.pendingMedia!));
+      const d2 = await env.untilJob(t2.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const msg2 = (d2.result as { assistantMessage: { mediaOrder: MessageMediaOrder; content: string } })
+        .assistantMessage;
+
+      assert.equal(submitCalls, 2);
+      assert.equal(writeAttachmentAttempts, 0, 'Must not write attachment when image sniff fails');
+      assert.equal(ackCalls, 0, 'ack-delivery MUST NEVER be called on invalid/non-image bytes');
+      assert.equal(msg2.mediaOrder.status, 'failed');
+      assert.equal(msg2.mediaOrder.failureCode, 'provider_failed');
+      assert.match(msg2.content, /weren’t charged/);
+      assert.deepEqual(pointers.listActiveMedia(), []);
+
+      // Case C: write-attachment fails before saving -> 0 ack-delivery calls!
+      mode = 'write_fails';
+      const t3 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Write fails image', conversationKey: 'conversation-media-noack-3' },
+        'req-noack-3',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w3 = await env.untilJob(t3.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, t3.id, buildApproveBody(w3.progress!.pendingMedia!));
+      await until(
+        () => env.ledger.get(env.owner, t3.id).status === 'failed',
+        'turn fails cleanly when write-attachment throws DWN_UNAVAILABLE',
+      );
+      assert.equal(submitCalls, 3);
+      assert.equal(writeAttachmentAttempts, 1);
+      assert.equal(ackCalls, 0, 'ack-delivery MUST NEVER be called when write-attachment fails');
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('retries transient 503 and truncated-200 ack-delivery idempotently without re-calling POST /images, and preserves saved image if all ack retries fail', async () => {
+    const now = 1_800_000_000_000;
+    const pointers = new InMemoryActiveMediaPointerStore();
+    let scenario: 'recover_on_3rd' | 'all_503' = 'recover_on_3rd';
+    let imageSubmits = 0;
+    let ackAttemptsForCurrent = 0;
+
+    const makePurchase = (purchaseId: string) => ({
+      purchaseId,
+      kind: 'image',
+      model: 'google/gemini-nano-banana-3',
+      catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+      providerOnly: ['google-vertex', 'google-ai-studio'],
+      dataCollection: 'deny',
+      submitDeadlineAtMs: now + 300_000,
+      ceilingMicroUsd: 150_000,
+      estimatedMicroUsd: 50_000,
+      billing: 'settled',
+      billingReason: 'completed',
+      userDebitMicroUsd: 50_000,
+      provider: 'completed',
+    });
+
+    const proxyClient = new ExternalMediaProxyClient({
+      baseUrl: 'https://private-api.briand.app',
+      sessionId: '0123456789abcdef0123456789abcdef',
+      getToken: () => 'tok-worker-ack-retry',
+      ackRetryBackoffMs: [5, 10],
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        if (u === 'https://private-api.briand.app/v1/external-media/images') {
+          imageSubmits += 1;
+          return new Response(
+            JSON.stringify({
+              outcome: 'completed',
+              purchaseId: body!.purchaseId,
+              model: body!.model,
+              b64Json: TINY_PNG_BASE64,
+              ceilingMicroUsd: body!.expectedCeilingMicroUsd,
+              userDebitMicroUsd: 50_000,
+              settlement: 'pending_ack',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/ack-delivery')) {
+          ackAttemptsForCurrent += 1;
+          assert.deepEqual(body, { outcome: 'delivered' });
+          const purchaseId = decodeURIComponent(u.split('/purchases/')[1]!.replace('/ack-delivery', ''));
+          if (scenario === 'recover_on_3rd') {
+            if (ackAttemptsForCurrent === 1) {
+              return new Response(JSON.stringify({ code: 'TEMPORARY_UNAVAILABLE', error: 'Transient 503' }), {
+                status: 503,
+              });
+            }
+            if (ackAttemptsForCurrent === 2) {
+              // Truncated HTTP 200 body -> 502 INVALID_PROXY_RESPONSE -> retried idempotently!
+              return new Response('{"ok":true', { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            return new Response(
+              JSON.stringify({ ok: true, purchase: makePurchase(purchaseId), settlement: 'deferred_to_cron' }),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              },
+            );
+          }
+          return new Response(JSON.stringify({ code: 'TEMPORARY_UNAVAILABLE', error: 'Still 503' }), { status: 503 });
+        }
+        throw new Error(`Unexpected fetch URL: ${u}`);
+      },
+    });
+
+    // Direct client check: non-retryable 404 fails immediately on attempt 1 (no retries).
+    let nonRetryableCalls = 0;
+    const client404 = new ExternalMediaProxyClient({
+      baseUrl: 'https://private-api.briand.app',
+      sessionId: '0123456789abcdef0123456789abcdef',
+      getToken: () => 'tok-worker-ack-404',
+      ackRetryBackoffMs: [5, 10],
+      fetchImpl: async () => {
+        nonRetryableCalls += 1;
+        return new Response(JSON.stringify({ code: 'MEDIA_PURCHASE_NOT_FOUND', error: 'Not found' }), { status: 404 });
+      },
+    });
+    await assert.rejects(
+      () => client404.ackImageDelivery('mp_40404040404040404040404040404040'),
+      (err: ExternalMediaProxyError) => err.status === 404 && err.code === 'MEDIA_PURCHASE_NOT_FOUND',
+    );
+    assert.equal(nonRetryableCalls, 1, '4xx errors on ack-delivery must not retry');
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-img-ack-retries',
+      now: () => now,
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_image', { prompt: 'Misty mountain pine forest' });
+          return inferenceResult('Drafted image.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxyClient,
+          pointerStore: pointers,
+          nowMs: () => now,
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      // Case A: 503 -> truncated 200 -> 200 ok: succeeds on 3rd ack attempt with still only 1 POST /images!
+      scenario = 'recover_on_3rd';
+      ackAttemptsForCurrent = 0;
+      const t1 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Retryable ack image', conversationKey: 'conversation-media-ack-retry-1' },
+        'req-ack-retry-1',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w1 = await env.untilJob(t1.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, t1.id, buildApproveBody(w1.progress!.pendingMedia!));
+      const d1 = await env.untilJob(t1.id, 'succeeded', { failOnUnexpectedWaiting: true });
+
+      assert.equal(imageSubmits, 1, 'Retries on ack-delivery MUST NOT re-call POST /v1/external-media/images');
+      assert.equal(ackAttemptsForCurrent, 3, 'Must retry 503 and truncated 200 until 3rd attempt succeeds');
+      const a1 = (d1.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal((a1.mediaOrder as MessageMediaOrder).status, 'delivered');
+      assert.equal((a1.attachments as Array<{ mimeType: string }>).length, 1);
+
+      // Case B: Persistent 503 on all 3 ack attempts -> stops at 3 attempts, 1 POST /images,
+      // and DOES NOT throw away the already-saved image in DWN!
+      scenario = 'all_503';
+      ackAttemptsForCurrent = 0;
+      const t2 = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: 'Exhausted ack image', conversationKey: 'conversation-media-ack-retry-2' },
+        'req-ack-retry-2',
+        { channel: 'site', actorId: env.owner },
+      );
+      const w2 = await env.untilJob(t2.id, 'waiting_review');
+      env.workspace.decideMediaApproval(env.owner, t2.id, buildApproveBody(w2.progress!.pendingMedia!));
+      const d2 = await env.untilJob(t2.id, 'succeeded', { failOnUnexpectedWaiting: true });
+
+      assert.equal(imageSubmits, 2, 'Still only 1 POST /v1/external-media/images for second turn');
+      assert.equal(ackAttemptsForCurrent, 3, 'Bounded at 3 total ack attempts');
+      const a2 = (d2.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+      assert.equal((a2.mediaOrder as MessageMediaOrder).status, 'delivered');
+      const attachments2 = a2.attachments as Array<{ mimeType: string; size: number }>;
+      assert.equal(attachments2.length, 1, 'Post-save ack failure must NEVER discard the saved image');
+      assert.equal(attachments2[0]!.mimeType, 'image/png');
+      assert.equal(attachments2[0]!.size, TINY_PNG.byteLength);
+      assert.deepEqual(pointers.listActiveMedia(), []);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('sends best-effort idempotent ack-delivery during fresh-VM find-attachment-by-upload-id image recovery before removing ActiveMediaPointer', async () => {
+    const now = 1_800_000_000_000;
+    const purchaseId = 'mp_99998888777766665555444433332222';
+
+    // VM 1 saves conversation, pending image placeholder, AND real encrypted PNG attachment to DWN,
+    // then crashes right between write-attachment and ackImageDelivery!
+    const env1 = await createWorkspaceTestEnv({ prefix: 'media-freshvm-img-ack', now: () => now });
+    try {
+      const conv = await env1.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'conversation',
+        operationId: 'conv-fresh-img-1',
+        data: {
+          logicalId: 'conv-fresh-img',
+          title: 'Fresh VM Image Ack',
+          createdAt: new Date(now).toISOString(),
+          updatedAt: new Date(now).toISOString(),
+        },
+      });
+      const msg = await env1.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'msg-fresh-img-1',
+        data: {
+          logicalId: 'msg-fresh-img-1',
+          conversationId: conv.recordId!,
+          role: 'assistant',
+          content: 'Creating your image…',
+          mediaOrder: {
+            purchaseId,
+            kind: 'image',
+            model: 'google/gemini-nano-banana-3',
+            filename: 'recovered.png',
+            submitDeadlineAtMs: now + 300_000,
+            status: 'pending',
+          },
+          createdAt: new Date(now).toISOString(),
+        },
+      });
+      const att = await env1.dwn.execute({
+        operation: 'write-attachment',
+        operationId: externalMediaOperationId(purchaseId),
+        uploadId: externalMediaUploadId(purchaseId),
+        filename: 'recovered.png',
+        mimeType: 'image/png',
+        data: TINY_PNG_BASE64,
+      });
+      assert.ok(att.attachmentRef?.recordId);
+
+      // Fresh replacement VM 2: empty SQLite outbox, fresh job ledger, real ExternalMediaProxyClient!
+      const freshOutbox = new BackgroundDwnStore({
+        ownerDid: env1.owner,
+        path: join(env1.f.dir, 'fresh-vm2-img-outbox.sqlite'),
+        acquire: env1.f.acquire,
+        resolveBundle: async module =>
+          internalWorkspaceBundle(module) ?? PROTOCOL_CATALOG.find(b => b.definition.module === module),
+      });
+      const freshLedger = new BackgroundJobLedger({
+        path: join(env1.f.dir, 'fresh-vm2-img-jobs.sqlite'),
+        secret: 'y'.repeat(32),
+        now: () => now + 30_000,
+      });
+      const freshRunner = new BackgroundJobRunner(freshLedger, { pollMs: 10 });
+      const freshPointers = new InMemoryActiveMediaPointerStore({
+        initial: [
+          {
+            purchaseId,
+            kind: 'image',
+            model: 'google/gemini-nano-banana-3',
+            filename: 'recovered.png',
+            conversationId: conv.recordId!,
+            assistantMessageRecordId: msg.recordId!,
+            submitDeadlineAtMs: now + 300_000,
+            createdAt: new Date(now).toISOString(),
+          },
+        ],
+      });
+
+      const pointerStateDuringAck: number[] = [];
+      const ackBodies: unknown[] = [];
+      const otherUrls: string[] = [];
+      const freshProxyClient = new ExternalMediaProxyClient({
+        baseUrl: 'https://private-api.briand.app',
+        sessionId: 'fedcba9876543210fedcba9876543210',
+        getToken: () => 'tok-worker-vm2',
+        ackRetryBackoffMs: [5, 10],
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (
+            u ===
+            `https://private-api.briand.app/v1/external-media/purchases/${encodeURIComponent(purchaseId)}/ack-delivery`
+          ) {
+            pointerStateDuringAck.push(freshPointers.listActiveMedia().length);
+            ackBodies.push(JSON.parse(String(init?.body)));
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                purchase: {
+                  purchaseId,
+                  kind: 'image',
+                  model: 'google/gemini-nano-banana-3',
+                  catalogVersion: EXTERNAL_MEDIA_CATALOG.catalogVersion,
+                  providerOnly: ['google-vertex', 'google-ai-studio'],
+                  dataCollection: 'deny',
+                  submitDeadlineAtMs: now + 300_000,
+                  ceilingMicroUsd: 150_000,
+                  estimatedMicroUsd: 50_000,
+                  billing: 'settled',
+                  billingReason: 'completed',
+                  userDebitMicroUsd: 50_000,
+                  provider: 'completed',
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          otherUrls.push(u);
+          throw new Error(`Unexpected proxy call during Step B image recovery: ${u}`);
+        },
+      });
+
+      const freshWorkspace = new BackgroundWorkspace(
+        {
+          jobs: freshLedger,
+          jobRunner: freshRunner,
+          executeBackgroundData: (_owner, op, opts) => freshOutbox.execute(op, opts?.assertActive),
+          appArtifact: async () => {
+            throw new Error('unused');
+          },
+          purgeOwner: async () => ({ ok: true, forgottenCount: 0, forgottenJobIds: [] }),
+        },
+        {
+          externalMediaEnabled: true,
+          externalMedia: {
+            getProxyClient: () => freshProxyClient,
+            pointerStore: freshPointers,
+            nowMs: () => now + 30_000,
+          },
+        },
+      );
+
+      try {
+        const report = await freshWorkspace.externalMedia.reconcileActiveMedia(env1.owner);
+        assert.equal(report.recoveredFromDwn, 1);
+        assert.deepEqual(otherUrls, [], 'Step B recovery must not re-submit or poll proxy');
+        assert.deepEqual(
+          ackBodies,
+          [{ outcome: 'delivered' }],
+          'Step B image recovery must send idempotent ack-delivery',
+        );
+        assert.deepEqual(
+          pointerStateDuringAck,
+          [1],
+          'ack-delivery must be called BEFORE ActiveMediaPointer is removed',
+        );
+        assert.deepEqual(freshPointers.listActiveMedia(), [], 'ActiveMediaPointer must be removed after recovery');
+
+        const updatedMsg = (
+          await freshOutbox.execute({
+            operation: 'query',
+            module: BRIAND_PROTOCOL_URI,
+            path: 'message',
+            recordId: msg.recordId!,
+          })
+        ).records![0]!;
+        assert.equal((updatedMsg.data.mediaOrder as MessageMediaOrder).status, 'delivered');
+        const refs = updatedMsg.data.attachments as Array<{ recordId: string; mimeType: string }>;
+        assert.equal(refs.length, 1);
+        assert.equal(refs[0]!.recordId, att.attachmentRef!.recordId);
+        assert.equal(refs[0]!.mimeType, 'image/png');
+      } finally {
+        freshWorkspace.dispose();
+        await freshRunner.close();
+        freshLedger.close();
+        freshOutbox.close();
+      }
+    } finally {
+      env1.workspace.dispose();
+      await env1.cleanup();
     }
   });
 });

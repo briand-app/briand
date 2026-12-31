@@ -7345,6 +7345,9 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         async generateImage() {
           throw new Error('unused');
         },
+        async ackImageDelivery() {
+          throw new Error('unused');
+        },
         async submitVideo() {
           throw new Error('unused');
         },

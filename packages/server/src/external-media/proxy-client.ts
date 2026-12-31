@@ -13,6 +13,7 @@ export const MAX_IMAGE_PROXY_RESPONSE_BYTES = 18 * 1024 * 1024 + 64 * 1024;
 const MAX_CONTROL_JSON_BYTES = 256 * 1024;
 const MIN_RETRY_AFTER_SEC = 5;
 const MAX_RETRY_AFTER_SEC = 60;
+const DEFAULT_ACK_RETRY_BACKOFF_MS: readonly number[] = [250, 750];
 
 export type ProxyMediaBillingStatus = 'reserved' | 'settled' | 'released';
 export type ProxyMediaBillingReason =
@@ -78,6 +79,7 @@ export type ImageGenerateProxyResponse =
       b64Json: string;
       ceilingMicroUsd: number;
       userDebitMicroUsd: number;
+      settlement?: 'pending_ack' | 'settled';
     }
   | {
       outcome: 'existing';
@@ -134,6 +136,7 @@ export interface ExternalMediaProxy {
     req: ImageGenerateProxyRequest,
     options?: { signal?: AbortSignal },
   ): Promise<ImageGenerateProxyResponse>;
+  ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<void>;
   submitVideo(req: VideoSubmitProxyRequest, options?: { signal?: AbortSignal }): Promise<VideoSubmitProxyResponse>;
   getPurchase(
     purchaseId: string,
@@ -156,10 +159,40 @@ export interface ExternalMediaProxyClientOptions {
   getToken: () => string | undefined;
   fetchImpl?: typeof fetch;
   imageTimeoutMs?: number;
+  ackTimeoutMs?: number;
+  ackRetryBackoffMs?: readonly number[];
   videoSubmitTimeoutMs?: number;
   pollTimeoutMs?: number;
   downloadTimeoutMs?: number;
   cancelTimeoutMs?: number;
+}
+
+function isRetryableAckError(err: unknown, outerSignal?: AbortSignal): boolean {
+  if (outerSignal?.aborted) return false;
+  if (err instanceof ExternalMediaProxyError) {
+    if (err.code === 'UNEXPECTED_REDIRECT') return false;
+    return err.status >= 500 || err.status === 429 || err.status === 408;
+  }
+  return true;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('External media proxy request aborted.'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('External media proxy request aborted.'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function combineSignals(timeoutMs: number, outerSignal?: AbortSignal): AbortSignal {
@@ -260,6 +293,8 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
   private readonly root: string;
   private readonly fetchImpl: typeof fetch;
   private readonly imageTimeoutMs: number;
+  private readonly ackTimeoutMs: number;
+  private readonly ackRetryBackoffMs: readonly number[];
   private readonly videoSubmitTimeoutMs: number;
   private readonly pollTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
@@ -269,6 +304,8 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
     this.root = options.baseUrl.replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.imageTimeoutMs = options.imageTimeoutMs ?? 120_000;
+    this.ackTimeoutMs = options.ackTimeoutMs ?? 20_000;
+    this.ackRetryBackoffMs = options.ackRetryBackoffMs ? [...options.ackRetryBackoffMs] : DEFAULT_ACK_RETRY_BACKOFF_MS;
     this.videoSubmitTimeoutMs = options.videoSubmitTimeoutMs ?? 60_000;
     this.pollTimeoutMs = options.pollTimeoutMs ?? 35_000;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? 120_000;
@@ -345,6 +382,8 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
       typeof payload.ceilingMicroUsd === 'number' &&
       typeof payload.userDebitMicroUsd === 'number'
     ) {
+      const settlement =
+        payload.settlement === 'pending_ack' || payload.settlement === 'settled' ? payload.settlement : undefined;
       return {
         outcome: 'completed',
         purchaseId: payload.purchaseId,
@@ -352,9 +391,52 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
         b64Json: payload.b64Json,
         ceilingMicroUsd: payload.ceilingMicroUsd,
         userDebitMicroUsd: payload.userDebitMicroUsd,
+        ...(settlement ? { settlement } : {}),
       };
     }
     throw new ExternalMediaProxyError(502, 'INVALID_PROXY_RESPONSE', 'Malformed image generation response from proxy.');
+  }
+
+  /**
+   * Sends the idempotent image delivery receipt AFTER the worker has parsed, validated,
+   * and persisted the encrypted image attachment in DWN. Retries bounded times on transient
+   * network/5xx errors without ever re-submitting `POST /v1/external-media/images`.
+   */
+  async ackImageDelivery(purchaseId: string, options?: { signal?: AbortSignal }): Promise<void> {
+    const maxAttempts = this.ackRetryBackoffMs.length + 1;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new Error('External media delivery acknowledgment aborted.');
+      }
+      try {
+        const payload = await this.requestJson(
+          'POST',
+          `/v1/external-media/purchases/${encodeURIComponent(purchaseId)}/ack-delivery`,
+          { outcome: 'delivered' },
+          this.ackTimeoutMs,
+          MAX_CONTROL_JSON_BYTES,
+          options?.signal,
+        );
+        if (payload.ok !== true) {
+          throw new ExternalMediaProxyError(
+            502,
+            'INVALID_PROXY_RESPONSE',
+            'Malformed image delivery acknowledgment response from proxy.',
+          );
+        }
+        assertStoredPurchase(payload.purchase);
+        return;
+      } catch (err) {
+        lastError = err;
+        if (attempt + 1 >= maxAttempts || !isRetryableAckError(err, options?.signal)) {
+          throw err;
+        }
+        const delayMs = this.ackRetryBackoffMs[attempt] ?? 0;
+        await sleepAbortable(delayMs, options?.signal);
+      }
+    }
+    throw lastError;
   }
 
   async submitVideo(

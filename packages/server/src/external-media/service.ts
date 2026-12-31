@@ -447,7 +447,10 @@ export class ExternalMediaService {
   private readonly maxContentNotReadyRetries: number;
   private readonly reconcileIntervalMs: number;
   private readonly pendingHandoff = new Map<string, PendingMediaHandoffEntry>();
-  private readonly pendingImageBytes = new Map<string, { bytes: Uint8Array; mimeType: string; filename: string }>();
+  private readonly pendingImageBytes = new Map<
+    string,
+    { bytes: Uint8Array; mimeType: string; filename: string; userDebitMicroUsd?: number }
+  >();
   private readonly inFlightTurnOwned = new Set<string>();
   private readonly abandonedPurchases = new Set<string>();
   private readonly purchaseLocks = new Map<string, Promise<void>>();
@@ -483,6 +486,22 @@ export class ExternalMediaService {
       );
     }
     return proxy;
+  }
+
+  private async bestEffortAckImageDelivery(purchaseId: string, signal?: AbortSignal): Promise<void> {
+    const proxy = this.options.getProxyClient?.();
+    if (!proxy) return;
+    try {
+      await proxy.ackImageDelivery(purchaseId, signal ? { signal } : undefined);
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: 'external_media_ack_delivery_failed',
+          purchaseId,
+          ...(err instanceof ExternalMediaProxyError ? { status: err.status, code: err.code } : {}),
+        }),
+      );
+    }
   }
 
   private async withPurchaseLock<T>(purchaseId: string, fn: () => Promise<T>): Promise<T> {
@@ -1032,8 +1051,8 @@ export class ExternalMediaService {
 
     // Resume optimization: if bytes are already buffered in RAM from a prior permission pause, write directly without calling proxy again.
     let buffered = this.pendingImageBytes.get(purchaseId);
-    let userDebitMicroUsd: number | undefined;
-    let billing: 'reserved' | 'settled' | 'released' | undefined;
+    let userDebitMicroUsd: number | undefined = buffered?.userDebitMicroUsd;
+    let billing: 'reserved' | 'settled' | 'released' | undefined = buffered ? 'settled' : undefined;
 
     if (!buffered) {
       if (this.abandonedPurchases.has(purchaseId)) {
@@ -1185,12 +1204,15 @@ export class ExternalMediaService {
       }
 
       userDebitMicroUsd = response.userDebitMicroUsd;
+      const alreadySettled = response.settlement === 'settled';
       billing = 'settled';
       const bytes = Buffer.from(response.b64Json, 'base64');
       const detectedMime = bytes.byteLength > 0 ? sniffImageMimeType(bytes) : undefined;
       if (!bytes.byteLength || bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES || !detectedMime) {
         const failureCode: MediaOrderFailureCode =
           bytes.byteLength > MAX_BACKGROUND_ATTACHMENT_BYTES ? 'output_too_large' : 'provider_failed';
+        const failureDebit = alreadySettled ? userDebitMicroUsd : 0;
+        const failureBilling: 'settled' | 'released' = alreadySettled ? 'settled' : 'released';
         const patched = await patchMediaResultOntoMessage({
           workspace: this.workspace,
           owner,
@@ -1204,8 +1226,8 @@ export class ExternalMediaService {
           update: {
             status: 'failed',
             failureCode,
-            userDebitMicroUsd,
-            billing,
+            userDebitMicroUsd: failureDebit,
+            billing: failureBilling,
           },
           nowMs: this.nowMs,
           context,
@@ -1217,7 +1239,13 @@ export class ExternalMediaService {
         const content =
           patched.outcome === 'patched' && typeof patched.message.data.content === 'string'
             ? patched.message.data.content
-            : formatMediaStatusCopy({ status: 'failed', kind: 'image', failureCode, userDebitMicroUsd, billing });
+            : formatMediaStatusCopy({
+                status: 'failed',
+                kind: 'image',
+                failureCode,
+                userDebitMicroUsd: failureDebit,
+                billing: failureBilling,
+              });
         noteStep('media-image', 'Image could not be saved', 'failed', 'answer_generated');
         state.answer = makeMediaAnswer(content, model);
         state.partialText = content;
@@ -1230,6 +1258,7 @@ export class ExternalMediaService {
         bytes: new Uint8Array(bytes),
         mimeType: detectedMime,
         filename: normalizeFilenameWithMime(filename, 'image', detectedMime),
+        userDebitMicroUsd,
       };
       this.pendingImageBytes.set(purchaseId, buffered);
     }
@@ -1311,6 +1340,9 @@ export class ExternalMediaService {
       detail?: string,
     ) => void,
   ): Promise<void> {
+    // ONLY AFTER the complete usable image is parsed, validated, and saved to DWN, send the idempotent delivery receipt.
+    // Transient post-save ack errors are logged safely without discarding the already-saved image.
+    await this.bestEffortAckImageDelivery(handoff.purchaseId, context.signal);
     const patched = await patchMediaResultOntoMessage({
       workspace: this.workspace,
       owner,
@@ -1424,6 +1456,9 @@ export class ExternalMediaService {
           nowMs: this.nowMs,
           context,
         });
+        if (kind === 'image') {
+          await this.bestEffortAckImageDelivery(purchaseId, context.signal);
+        }
         await this.removeActivePointer(owner, purchaseId, conversationId);
         return {
           result: {
@@ -2386,6 +2421,9 @@ export class ExternalMediaService {
         return;
       }
       if (msgState !== 'pending') {
+        if (msgState === 'delivered' && pointer.kind === 'image') {
+          await this.bestEffortAckImageDelivery(pointer.purchaseId);
+        }
         await this.removeActivePointer(ownerDid, pointer.purchaseId, pointer.conversationId);
         report.finalizedTerminal += 1;
         return;
@@ -2407,6 +2445,9 @@ export class ExternalMediaService {
           update: { status: 'delivered', attachment: savedAttachment },
           nowMs: this.nowMs,
         });
+        if (pointer.kind === 'image') {
+          await this.bestEffortAckImageDelivery(pointer.purchaseId);
+        }
         await this.removeActivePointer(ownerDid, pointer.purchaseId, pointer.conversationId);
         report.recoveredFromDwn += 1;
         return;
@@ -2498,6 +2539,9 @@ export class ExternalMediaService {
           update: { status: 'delivered', attachment: savedAttachment },
           nowMs: this.nowMs,
         });
+        if (candidate.kind === 'image') {
+          await this.bestEffortAckImageDelivery(candidate.purchaseId);
+        }
         report.recoveredFromDwn += 1;
         return;
       }
