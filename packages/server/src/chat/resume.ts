@@ -26,11 +26,12 @@ export function buildResumeContext(params: {
   const queuedBuilds = state.queuedApps ?? [];
   const buildOutcomes = state.appBuildOutcomes ?? [];
   const hasSettledBuilds = queuedBuilds.length > 0 || buildOutcomes.length > 0;
+  const mediaCancelled = state.pendingMedia?.decision?.action === 'cancel';
   const finishing =
     Boolean(
       state.resumedFromWait || (typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0),
     ) &&
-    (hasSettledSaves || hasSettledBuilds) &&
+    (hasSettledSaves || hasSettledBuilds || mediaCancelled) &&
     !parentSetupNeeded.length &&
     !state.pendingToolWait;
 
@@ -38,11 +39,20 @@ export function buildResumeContext(params: {
     const anyCommitted = freshSaved.some(
       item => isRecord(item) && (item.status === 'saved' || item.status === 'duplicate' || item.status === 'deleted'),
     );
-    const parts: string[] = [
-      anyCommitted
-        ? 'Those records are now settled, as the verified outcomes above say. Report the saved/duplicate/skipped record outcomes separately from any app status. Do not look anything up again.'
-        : 'The user chose not to save those proposed records. Keep your helpful findings and briefly confirm that nothing was saved. Do not look anything up again.',
-    ];
+    const parts: string[] = [];
+    if (hasSettledSaves || hasSettledBuilds) {
+      parts.push(
+        anyCommitted
+          ? 'Those records are now settled, as the verified outcomes above say. Report the saved/duplicate/skipped record outcomes separately from any app status. Do not look anything up again.'
+          : 'The user chose not to save those proposed records. Keep your helpful findings and briefly confirm that nothing was saved. Do not look anything up again.',
+      );
+    }
+    if (mediaCancelled) {
+      const kind = state.pendingMedia!.draft.kind;
+      parts.push(
+        `The user canceled the proposed ${kind} generation request. Nothing was sent outside the enclave and nothing was charged. Do not attempt to generate media again in this reply; briefly confirm the cancellation and offer to help with anything else.`,
+      );
+    }
     for (const build of queuedBuilds) {
       const liveJob = workspace.coordinator.jobs.get(owner, build.jobId);
       const liveStatus = liveJob?.status ?? 'queued';

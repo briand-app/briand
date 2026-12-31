@@ -8,6 +8,7 @@ import type { AppDataSources } from '../app-data-sources.js';
 import { JobExecutionError, type BackgroundJobRunner } from '../background-job-runner.js';
 import type { BackgroundJobLedger } from '../background-jobs.js';
 import type { CodeSandboxRunner } from '../code-sandbox.js';
+import type { ExternalMediaServiceOptions } from '../external-media/index.js';
 import type { ImageGenerator } from '../image-generation.js';
 import type { InferenceProvider, InferenceTool } from '../inference.js';
 import type { toMcpRecordDto } from '../mcp/server/index.js';
@@ -91,6 +92,7 @@ export interface BackgroundWorkspaceOptions {
   dataSources?: AppDataSources;
   requireSafety?: boolean;
   externalMediaEnabled?: boolean | (() => boolean);
+  externalMedia?: ExternalMediaServiceOptions;
 }
 
 export interface RecordCursorState {

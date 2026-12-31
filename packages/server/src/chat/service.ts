@@ -1,6 +1,7 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { MEDIA_GENERATION_APPROVAL_WAIT_CODE, projectPendingMedia } from '@briand/shared/external-media';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
 import {
@@ -553,7 +554,11 @@ export class BackgroundChatService {
       hasAppContext: loaded.hasHistoryAppBuilds,
     });
     const hasSettledOrQueuedBuild = Boolean(state.queuedApps?.length) || Boolean(state.appBuildOutcomes?.length);
-    const tools = buildChatTools(turnCtx, { finishing, omitAppBuild: finishing && hasSettledOrQueuedBuild });
+    const tools = buildChatTools(turnCtx, {
+      finishing,
+      omitAppBuild: finishing && hasSettledOrQueuedBuild,
+      omitMediaGen: finishing || Boolean(state.pendingMedia),
+    });
     const disableReasoning =
       finishing ||
       (!state.attachments!.length &&
@@ -739,6 +744,28 @@ export class BackgroundChatService {
 
       const saveRecords = this.createSaveRecordsFn(session);
       await this.resumePendingSaves(session, saveRecords);
+
+      if (state.pendingMedia && !state.pendingMedia.decision) {
+        await session.ensureUserMessage();
+        throw new JobWaitError(
+          'waiting_review',
+          MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+          `Review and approve this ${state.pendingMedia.draft.kind} generation request before anything leaves your enclave.`,
+          { pendingMedia: projectPendingMedia(state.pendingMedia) },
+        );
+      }
+
+      if (!state.answer && state.pendingMedia?.decision?.action === 'approve') {
+        await session.ensureUserMessage();
+        await this.workspace.externalMedia.executeApprovedMediaTurn({
+          owner,
+          state,
+          decision: state.pendingMedia.decision,
+          context,
+          persist,
+          noteStep,
+        });
+      }
 
       if (!state.answer) {
         await this.runInferencePass(session, inference, isNewConversation, saveRecords);

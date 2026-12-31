@@ -53,7 +53,7 @@ export function nextAnswerCreatedAt(state: ChatCheckpoint): string {
   return new Date(Math.max(Date.now(), Date.parse(String(state.userMessage!.data.createdAt)) + 1)).toISOString();
 }
 
-async function writeChatRecord(
+export async function writeChatRecord(
   workspace: BackgroundWorkspace,
   context: JobExecutionContext,
   path: string,
@@ -96,7 +96,7 @@ async function queryConversationOrThrow(
   return record;
 }
 
-function collectAssistantReplyMetadata(state: ChatCheckpoint) {
+export function collectAssistantReplyMetadata(state: ChatCheckpoint) {
   const savedModules = new Set<string>();
   const savedReceipts: Array<{
     operationId: string;

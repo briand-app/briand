@@ -496,3 +496,130 @@ export function canonicalCatalogPayload(): string {
 export async function computeCatalogCanonicalSha256(): Promise<string> {
   return sha256Hex(canonicalCatalogPayload());
 }
+
+export const MEDIA_GENERATION_APPROVAL_WAIT_CODE = 'MEDIA_GENERATION_APPROVAL_REQUIRED' as const;
+export const MAX_MEDIA_FILENAME_CHARS = 80;
+export const EXTERNAL_MEDIA_PURCHASE_ID_RE = /^mp_[a-f0-9]{32}$/;
+
+export type MediaOrderStatus = 'pending' | 'delivered' | 'failed' | 'abandoned';
+
+export type MediaOrderFailureCode =
+  | 'closed_unsubmitted'
+  | 'rejected'
+  | 'provider_cancelled'
+  | 'provider_failed'
+  | 'expired'
+  | 'unresolved_no_receipt'
+  | 'undelivered_not_charged'
+  | 'undelivered_charged'
+  | 'output_too_large';
+
+export interface ActiveMediaPointer {
+  purchaseId: string;
+  kind: ExternalMediaKind;
+  model: string;
+  filename: string;
+  conversationId: string;
+  assistantMessageRecordId: string;
+  submitDeadlineAtMs: number;
+  createdAt: string;
+}
+
+export interface MessageMediaOrder {
+  purchaseId: string;
+  kind: ExternalMediaKind;
+  model: string;
+  filename: string;
+  submitDeadlineAtMs: number;
+  status: MediaOrderStatus;
+  failureCode?: MediaOrderFailureCode;
+}
+
+export interface PendingMediaDraft {
+  kind: ExternalMediaKind;
+  prompt: string;
+  model: string;
+  filename: string;
+  aspectRatio: ExternalMediaAspectRatio;
+  resolution: ExternalImageResolution | ExternalVideoResolution;
+  durationSeconds?: ExternalVideoDurationSeconds;
+  generateAudio?: boolean;
+  quote: ExternalMediaQuote;
+}
+
+export interface PendingMediaDecision {
+  action: 'approve' | 'cancel';
+  requestId: string;
+  revision: number;
+  decisionDigest: string;
+  decidedAt: string;
+  purchaseId?: string;
+  approvedAtMs?: number;
+  submitDeadlineAtMs?: number;
+  approvalDigest?: string;
+  prompt?: string;
+  model?: string;
+  filename?: string;
+  aspectRatio?: ExternalMediaAspectRatio;
+  resolution?: ExternalImageResolution | ExternalVideoResolution;
+  durationSeconds?: ExternalVideoDurationSeconds;
+  generateAudio?: boolean;
+  quote?: ExternalMediaQuote;
+}
+
+export interface PendingMediaCheckpoint {
+  requestId: string;
+  revision: number;
+  draft: PendingMediaDraft;
+  decision?: PendingMediaDecision;
+}
+
+export interface PendingMediaProjection {
+  requestId: string;
+  revision: number;
+  draft: PendingMediaDraft;
+  status: 'pending' | 'approved' | 'cancelled';
+  purchaseId?: string;
+}
+
+export interface MediaJobProgress {
+  purchaseId: string;
+  kind: ExternalMediaKind;
+  model: string;
+  filename: string;
+  conversationId: string;
+  assistantMessageRecordId: string;
+  stage: string;
+  mode: 'submit_and_deliver' | 'deliver_only';
+}
+
+export function isValidMediaPurchaseId(value: unknown): value is string {
+  return typeof value === 'string' && EXTERNAL_MEDIA_PURCHASE_ID_RE.test(value);
+}
+
+/** Sanitizes a generated media filename to a safe basename bounded to `<= 80` chars. */
+export function sanitizeMediaFilename(raw: unknown, kind: ExternalMediaKind, forcedExt?: string): string {
+  const defaultExt = forcedExt ?? (kind === 'image' ? 'png' : 'mp4');
+  const rawBase = typeof raw === 'string' ? (raw.split(/[/\\]/).at(-1) ?? '') : '';
+  const cleaned = rawBase
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .replace(/\s+/g, '-');
+  const stripped = cleaned
+    .replace(/\.(?:png|jpe?g|webp|gif|mp4|webm)$/i, '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  const maxStem = MAX_MEDIA_FILENAME_CHARS - (defaultExt.length + 1);
+  const stem = (stripped || (kind === 'image' ? 'briand-image' : 'briand-video')).slice(0, maxStem);
+  return `${stem}.${defaultExt}`;
+}
+
+export function projectPendingMedia(pending: PendingMediaCheckpoint): PendingMediaProjection {
+  return {
+    requestId: pending.requestId,
+    revision: pending.revision,
+    draft: pending.draft,
+    status: pending.decision ? (pending.decision.action === 'approve' ? 'approved' : 'cancelled') : 'pending',
+    ...(pending.decision?.purchaseId ? { purchaseId: pending.decision.purchaseId } : {}),
+  };
+}

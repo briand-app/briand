@@ -108,6 +108,7 @@ export function registerWorkspaceHandlers(
     syncMemory: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
     runDream: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
     runRoutine: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
+    runMedia: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
   },
 ): void {
   const register = (kind: BackgroundJobKind, handler: BackgroundJobHandler) =>
@@ -174,4 +175,5 @@ export function registerWorkspaceHandlers(
   register('memory.propose', deps.syncMemory);
   register('memory.dream', deps.runDream);
   register('routine.run', deps.runRoutine);
+  register('media.generate', deps.runMedia);
 }

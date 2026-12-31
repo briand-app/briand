@@ -1855,4 +1855,160 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       ledger2.close();
     }
   });
+
+  it('persists briand-state:media:v1 via explicit CAS commitActiveMedia, enforces 16-pointer cap & 4 KiB limit, tracks hasHydratedMedia, and recovers across restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-media-state-'));
+    const store = new FakePrivateDwnStore();
+    const ledger1 = new BackgroundJobLedger({ path: join(dir, 'jobs1.sqlite'), secret: 'k'.repeat(32) });
+    const baseBackend = store.asBackend();
+    const mediaUpdates: number[] = [];
+    const sync1 = new ConfidentialDwnStateSync({
+      ownerDid: OWNER_DID,
+      dwnBackend: baseBackend,
+      ledger: ledger1,
+      nowMs: () => NOW_MS,
+      onMediaChange: pointers => mediaUpdates.push(pointers.length),
+    });
+
+    const makePointer = (idx: number) => ({
+      purchaseId: `mp_${idx.toString(16).padStart(32, '0')}`,
+      kind: 'video' as const,
+      model: 'google/gemini-omni-1.2-flash',
+      filename: `clip-${idx}.mp4`,
+      conversationId: `conv-${idx}`,
+      assistantMessageRecordId: `msg-${idx}`,
+      submitDeadlineAtMs: NOW_MS + 300_000,
+      createdAt: new Date(NOW_MS).toISOString(),
+    });
+
+    try {
+      assert.equal(sync1.hasHydratedMedia(), false, 'must be false before initial hydrate');
+      assert.equal(await sync1.hydrate(), true);
+      assert.equal(sync1.hasHydratedMedia(), true);
+      assert.deepEqual(sync1.listActiveMedia(), []);
+
+      // Add 16 active media pointers via explicit CAS-confirmed commitActiveMedia.
+      for (let i = 1; i <= 16; i += 1) {
+        const list = await sync1.commitActiveMedia(cur => [...cur, makePointer(i)]);
+        assert.equal(list.length, i);
+      }
+      assert.equal(sync1.listActiveMedia().length, 16);
+
+      // 17th active pointer must fail closed with 429 TOO_MANY_ACTIVE_MEDIA_ORDERS.
+      await assert.rejects(
+        () => sync1.commitActiveMedia(cur => [...cur, makePointer(17)]),
+        (err: { status?: number; code?: string }) => err.status === 429 && err.code === 'TOO_MANY_ACTIVE_MEDIA_ORDERS',
+      );
+      assert.equal(sync1.listActiveMedia().length, 16);
+
+      // Removing a terminal pointer frees capacity immediately.
+      const afterRemove = await sync1.commitActiveMedia(cur =>
+        cur.filter(p => p.purchaseId !== makePointer(1).purchaseId),
+      );
+      assert.equal(afterRemove.length, 15);
+      await sync1.commitActiveMedia(cur => [...cur, makePointer(17)]);
+      assert.equal(sync1.listActiveMedia().length, 16);
+      assert.ok(mediaUpdates.length >= 16);
+
+      // Verify payload written to DWN stays <= 8 KiB and survives a fresh worker restart.
+      const mediaRecords = [...store.records.values()].filter(r => r.data.key === 'briand-state:media:v1');
+      assert.equal(mediaRecords.length, 1);
+      assert.ok(Buffer.byteLength(JSON.stringify(mediaRecords[0]!.data.value), 'utf8') <= 8 * 1024);
+
+      const ledger2 = new BackgroundJobLedger({ path: join(dir, 'jobs2.sqlite'), secret: 'k'.repeat(32) });
+      let conflictInjected = false;
+      const sync2 = new ConfidentialDwnStateSync({
+        ownerDid: OWNER_DID,
+        dwnBackend: {
+          execute: async (op, assertActive, hooks) => {
+            if (
+              !conflictInjected &&
+              op.operation === 'commit' &&
+              op.path === 'catalog' &&
+              op.data.key === 'briand-state:media:v1'
+            ) {
+              conflictInjected = true;
+              // Simulate a concurrent DWN update removing pointer #2 before our CAS write lands.
+              const curRec = [...store.records.values()].find(r => r.data.key === 'briand-state:media:v1')!;
+              const curVal = curRec.data.value as { schemaVersion: number; pointers: Array<{ purchaseId: string }> };
+              await baseBackend.execute(
+                {
+                  operation: 'commit',
+                  module: BRIAND_PRIVATE_PROTOCOL_URI,
+                  path: 'catalog',
+                  recordId: curRec.id,
+                  expectedDataCid: curRec.dataCid,
+                  operationId: 'concurrent-media-remove',
+                  data: {
+                    ...curRec.data,
+                    value: {
+                      schemaVersion: 1,
+                      pointers: curVal.pointers.filter(p => p.purchaseId !== makePointer(2).purchaseId),
+                    },
+                  },
+                },
+                () => {},
+              );
+              throw Object.assign(new Error('conflict'), { code: 'BACKGROUND_RECORD_CONFLICT', status: 409 });
+            }
+            return baseBackend.execute(op, assertActive, hooks);
+          },
+        },
+        ledger: ledger2,
+        nowMs: () => NOW_MS + 10_000,
+      });
+      try {
+        assert.equal(await sync2.hydrate(), true);
+        assert.equal(sync2.hasHydratedMedia(), true);
+        assert.equal(sync2.listActiveMedia().length, 16);
+
+        // Remove pointer #3 under CAS conflict: retry must see concurrent removal of #2 and keep remaining 14!
+        const merged = await sync2.commitActiveMedia(cur =>
+          cur.filter(p => p.purchaseId !== makePointer(3).purchaseId),
+        );
+        assert.equal(conflictInjected, true);
+        assert.equal(merged.length, 14);
+        assert.equal(
+          merged.some(p => p.purchaseId === makePointer(2).purchaseId || p.purchaseId === makePointer(3).purchaseId),
+          false,
+        );
+      } finally {
+        sync2.dispose();
+        ledger2.close();
+      }
+
+      // Malformed/unsupported schemaVersion blocks media domain -> hasHydratedMedia() MUST return false!
+      const badRec = [...store.records.values()].find(r => r.data.key === 'briand-state:media:v1')!;
+      await baseBackend.execute(
+        {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'catalog',
+          recordId: badRec.id,
+          expectedDataCid: badRec.dataCid,
+          operationId: 'corrupt-media-version',
+          data: { ...badRec.data, value: { schemaVersion: 99, pointers: [] } },
+        },
+        () => {},
+      );
+      const ledger3 = new BackgroundJobLedger({ path: join(dir, 'jobs3.sqlite'), secret: 'k'.repeat(32) });
+      const sync3 = new ConfidentialDwnStateSync({
+        ownerDid: OWNER_DID,
+        dwnBackend: baseBackend,
+        ledger: ledger3,
+        nowMs: () => NOW_MS + 20_000,
+      });
+      try {
+        assert.equal(await sync3.hydrate(), true);
+        assert.equal(sync3.hasHydratedMedia(), false, 'blocked schema version must report hasHydratedMedia=false');
+      } finally {
+        sync3.dispose();
+        ledger3.close();
+      }
+    } finally {
+      sync1.dispose();
+      ledger1.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

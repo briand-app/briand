@@ -1,4 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { type AttachmentRef, attachmentFilename } from '@briand/shared/attachments';
+import {
+  clampExternalMediaSelection,
+  EXTERNAL_MEDIA_CATALOG,
+  EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
+  MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  projectPendingMedia,
+  quoteExternalMedia,
+  sanitizeMediaFilename,
+} from '@briand/shared/external-media';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import {
@@ -493,14 +503,214 @@ function buildGeocodePlacesTool(ctx: ChatTurnContext): InferenceTool {
   );
 }
 
+function buildExternalMediaDraftImageTool(ctx: ChatTurnContext): InferenceTool {
+  const imageSpec = EXTERNAL_MEDIA_CATALOG.images[0]!;
+  return defineChatTool(
+    'generate_image',
+    'Draft a text-to-image generation request for the user to review and approve before anything leaves their private enclave. Use when the user asks to create, generate, draw, or illustrate a new image (not interactive apps, which use app_build). This tool only stages an editable approval card and never sends data externally on its own.',
+    {
+      prompt: {
+        type: 'string',
+        minLength: 1,
+        maxLength: EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
+        description: 'Detailed visual description of the image to generate.',
+      },
+      aspectRatio: {
+        type: 'string',
+        enum: [...imageSpec.aspectRatios],
+        description: `Aspect ratio (default ${imageSpec.defaultAspectRatio}).`,
+      },
+      filename: {
+        type: 'string',
+        maxLength: 80,
+        description: 'Optional clean filename such as kyoto-lanterns.png.',
+      },
+    },
+    ['prompt'],
+    async args => {
+      if (ctx.state.pendingMedia) {
+        return {
+          result: {
+            status: 'limit_reached',
+            message: 'At most one media generation draft can be staged in a single reply.',
+          },
+        };
+      }
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+      if (!prompt || prompt.length > EXTERNAL_MEDIA_MAX_PROMPT_CHARS) {
+        return {
+          result: {
+            status: 'invalid_input',
+            message: `Provide a visual prompt between 1 and ${EXTERNAL_MEDIA_MAX_PROMPT_CHARS} characters.`,
+          },
+        };
+      }
+      const clamped = clampExternalMediaSelection({
+        kind: 'image',
+        aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio : undefined,
+      });
+      const quote = quoteExternalMedia(clamped);
+      const filename = sanitizeMediaFilename(typeof args.filename === 'string' ? args.filename : undefined, 'image');
+      ctx.state.pendingMedia = {
+        requestId: `media-${randomUUID()}`,
+        revision: 1,
+        draft: {
+          kind: 'image',
+          prompt,
+          model: quote.model,
+          filename,
+          aspectRatio: quote.aspectRatio,
+          resolution: quote.resolution,
+          quote,
+        },
+      };
+      ctx.persist('media_draft_staged');
+      const projected = projectPendingMedia(ctx.state.pendingMedia);
+      const wait = new JobWaitError(
+        'waiting_review',
+        MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+        'Review and approve this image generation request before anything leaves your enclave.',
+        { pendingMedia: projected },
+      );
+      return captureToolWait(
+        ctx,
+        wait,
+        'Staged an image generation approval card for the user. Briefly present what you drafted so they can review, edit, or approve it.',
+        { mutation: false },
+      );
+    },
+  );
+}
+
+function buildExternalMediaDraftVideoTool(ctx: ChatTurnContext): InferenceTool {
+  const videoModels = EXTERNAL_MEDIA_CATALOG.videos.map(v => v.id);
+  const allAspectRatios = [...new Set(EXTERNAL_MEDIA_CATALOG.videos.flatMap(v => v.aspectRatios))];
+  const allResolutions = [...new Set(EXTERNAL_MEDIA_CATALOG.videos.flatMap(v => v.resolutions))];
+  const allDurations = [...new Set(EXTERNAL_MEDIA_CATALOG.videos.flatMap(v => v.durationsSeconds))].sort(
+    (a, b) => a - b,
+  );
+  return defineChatTool(
+    'generate_video',
+    'Draft a text-to-video generation request for the user to review and approve before anything leaves their private enclave. Use when the user asks to create or generate a video clip. This tool only stages an editable approval card and never sends data externally on its own.',
+    {
+      prompt: {
+        type: 'string',
+        minLength: 1,
+        maxLength: EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
+        description: 'Detailed visual and motion description of the video to generate.',
+      },
+      model: {
+        type: 'string',
+        enum: videoModels,
+        description: `Optional curated video model (default ${EXTERNAL_MEDIA_CATALOG.defaultVideoModel}).`,
+      },
+      aspectRatio: {
+        type: 'string',
+        enum: allAspectRatios,
+      },
+      resolution: {
+        type: 'string',
+        enum: allResolutions,
+      },
+      durationSeconds: {
+        type: 'integer',
+        enum: allDurations,
+      },
+      generateAudio: {
+        type: 'boolean',
+        description: 'Optional audio toggle (only configurable on models that support muting audio).',
+      },
+      filename: {
+        type: 'string',
+        maxLength: 80,
+        description: 'Optional clean filename such as rain-alley.mp4.',
+      },
+    },
+    ['prompt'],
+    async args => {
+      if (ctx.state.pendingMedia) {
+        return {
+          result: {
+            status: 'limit_reached',
+            message: 'At most one media generation draft can be staged in a single reply.',
+          },
+        };
+      }
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+      if (!prompt || prompt.length > EXTERNAL_MEDIA_MAX_PROMPT_CHARS) {
+        return {
+          result: {
+            status: 'invalid_input',
+            message: `Provide a video prompt between 1 and ${EXTERNAL_MEDIA_MAX_PROMPT_CHARS} characters.`,
+          },
+        };
+      }
+      const clamped = clampExternalMediaSelection({
+        kind: 'video',
+        model: typeof args.model === 'string' ? args.model : undefined,
+        aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio : undefined,
+        resolution: typeof args.resolution === 'string' ? args.resolution : undefined,
+        durationSeconds: typeof args.durationSeconds === 'number' ? args.durationSeconds : undefined,
+        generateAudio: typeof args.generateAudio === 'boolean' ? args.generateAudio : undefined,
+      });
+      const quote = quoteExternalMedia(clamped);
+      const filename = sanitizeMediaFilename(typeof args.filename === 'string' ? args.filename : undefined, 'video');
+      ctx.state.pendingMedia = {
+        requestId: `media-${randomUUID()}`,
+        revision: 1,
+        draft: {
+          kind: 'video',
+          prompt,
+          model: quote.model,
+          filename,
+          aspectRatio: quote.aspectRatio,
+          resolution: quote.resolution,
+          durationSeconds: quote.durationSeconds,
+          generateAudio: quote.generateAudio,
+          quote,
+        },
+      };
+      ctx.persist('media_draft_staged');
+      const projected = projectPendingMedia(ctx.state.pendingMedia);
+      const wait = new JobWaitError(
+        'waiting_review',
+        MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+        'Review and approve this video generation request before anything leaves your enclave.',
+        { pendingMedia: projected },
+      );
+      return captureToolWait(
+        ctx,
+        wait,
+        'Staged a video generation approval card for the user. Briefly present what you drafted so they can review, edit, or approve it.',
+        { mutation: false },
+      );
+    },
+  );
+}
+
 /**
  * Builds the media and location tools for a chat turn:
- * `generate_image` (when configured), `attachment_inspect` + `files_save_attachment`
- * (when conversation attachments exist), and `geocode_places`.
+ * - Draft-only `generate_image` & `generate_video` (when external media is enabled on interactive site turns and not omitted)
+ * - Legacy `generate_image` (only when external media is disabled and `imageGenerator` is configured)
+ * - `attachment_inspect` + `files_save_attachment` (when conversation attachments exist)
+ * - `geocode_places`
  */
-export function buildMediaTools(ctx: ChatTurnContext): InferenceTool[] {
+export function buildMediaTools(ctx: ChatTurnContext, options?: { omitMediaGen?: boolean }): InferenceTool[] {
+  const omitMediaGen = options?.omitMediaGen === true;
+  const externalMediaEnabled = ctx.workspace?.isExternalMediaEnabled?.() === true;
+  const isSiteOrigin = ctx.context?.lease?.job?.origin?.channel === 'site';
+  const generationTools: InferenceTool[] = [];
+  if (!omitMediaGen) {
+    if (externalMediaEnabled) {
+      if (isSiteOrigin) {
+        generationTools.push(buildExternalMediaDraftImageTool(ctx), buildExternalMediaDraftVideoTool(ctx));
+      }
+    } else if (ctx.options.imageGenerator) {
+      generationTools.push(buildGenerateImageTool(ctx));
+    }
+  }
   return [
-    ...(ctx.options.imageGenerator ? [buildGenerateImageTool(ctx)] : []),
+    ...generationTools,
     ...(ctx.knownAttachments.size > 0 ? [buildAttachmentInspectTool(ctx), buildFilesSaveAttachmentTool(ctx)] : []),
     buildGeocodePlacesTool(ctx),
   ];

@@ -2,6 +2,12 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes }
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import {
+  isValidMediaPurchaseId,
+  MAX_ACTIVE_MEDIA_ORDERS,
+  MAX_MEDIA_FILENAME_CHARS,
+  type ActiveMediaPointer,
+} from '@briand/shared/external-media';
 import type { MemoryDreamConfig } from '@briand/shared/memory';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import {
@@ -17,9 +23,10 @@ import { TurnError } from './http-error.js';
 import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import type { DreamRunMeta } from './jobs/types.js';
 
-export type ConfidentialStateDomain = LedgerStateDomain | 'connectors';
+export type ConfidentialStateDomain = LedgerStateDomain | 'connectors' | 'media';
 
 const CONNECTORS_STATE_KEY = 'briand-state:connectors:v1' as const;
+const MEDIA_STATE_KEY = 'briand-state:media:v1' as const;
 
 export const STATE_KEY_BY_DOMAIN: Readonly<Record<LedgerStateDomain, string>> = {
   routines: 'briand-state:routines:v1',
@@ -31,10 +38,11 @@ export const STATE_KEY_BY_DOMAIN: Readonly<Record<LedgerStateDomain, string>> = 
 const ALL_STATE_KEY_BY_DOMAIN: Readonly<Record<ConfidentialStateDomain, string>> = {
   ...STATE_KEY_BY_DOMAIN,
   connectors: CONNECTORS_STATE_KEY,
+  media: MEDIA_STATE_KEY,
 };
 
 const LEDGER_DOMAINS: readonly LedgerStateDomain[] = ['routines', 'briefings', 'dream', 'notification-prefs'];
-const ALL_DOMAINS: readonly ConfidentialStateDomain[] = [...LEDGER_DOMAINS, 'connectors'];
+const ALL_DOMAINS: readonly ConfidentialStateDomain[] = [...LEDGER_DOMAINS, 'connectors', 'media'];
 const DOMAIN_BY_STATE_KEY = new Map<string, ConfidentialStateDomain>(
   ALL_DOMAINS.map(domain => [ALL_STATE_KEY_BY_DOMAIN[domain], domain]),
 );
@@ -45,6 +53,7 @@ const DEFAULT_HYDRATE_RETRY_DELAYS_MS: readonly number[] = [250, 750];
 const DEFAULT_BACKGROUND_HYDRATE_RETRY_BASE_MS = 5_000;
 const MAX_BRIEFINGS_PAYLOAD_BYTES = 220_000;
 const MAX_CONNECTORS_PAYLOAD_BYTES = 220 * 1024;
+const MAX_ACTIVE_MEDIA_PAYLOAD_BYTES = 8 * 1024;
 const MAX_CATALOG_PAGES = 20;
 const HOUR_MS = 60 * 60 * 1_000;
 
@@ -80,6 +89,7 @@ export interface ConfidentialDwnStateSyncOptions {
   dwnBackend: Pick<ConfidentialDwnBackend, 'execute'>;
   ledger: BackgroundJobLedger;
   connectors?: ConnectorsStateAdapter;
+  onMediaChange?: (pointers: readonly ActiveMediaPointer[]) => void;
   getKUser?: () => Uint8Array | undefined;
   nowMs?: () => number;
   debounceMs?: number;
@@ -301,6 +311,76 @@ function parseEpochMs(value: unknown): number | undefined {
  * `briand-state:<domain>:v1` tag keys (zero protocol definition changes, zero collision with
  * installed catalog modules).
  */
+export function parseActiveMediaPointers(raw: unknown): ActiveMediaPointer[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ActiveMediaPointer[] = [];
+  for (const item of raw) {
+    if (
+      !isRecord(item) ||
+      !isValidMediaPurchaseId(item.purchaseId) ||
+      seen.has(item.purchaseId) ||
+      (item.kind !== 'image' && item.kind !== 'video') ||
+      typeof item.model !== 'string' ||
+      !item.model.trim() ||
+      item.model.length > 120 ||
+      typeof item.filename !== 'string' ||
+      !item.filename.trim() ||
+      item.filename.length > MAX_MEDIA_FILENAME_CHARS ||
+      typeof item.conversationId !== 'string' ||
+      !item.conversationId.trim() ||
+      item.conversationId.length > 200 ||
+      typeof item.assistantMessageRecordId !== 'string' ||
+      !item.assistantMessageRecordId.trim() ||
+      item.assistantMessageRecordId.length > 200 ||
+      typeof item.submitDeadlineAtMs !== 'number' ||
+      !Number.isSafeInteger(item.submitDeadlineAtMs) ||
+      item.submitDeadlineAtMs <= 0 ||
+      typeof item.createdAt !== 'string' ||
+      !item.createdAt.trim() ||
+      item.createdAt.length > 64
+    ) {
+      continue;
+    }
+    seen.add(item.purchaseId);
+    out.push({
+      purchaseId: item.purchaseId,
+      kind: item.kind,
+      model: item.model.trim(),
+      filename: item.filename.trim(),
+      conversationId: item.conversationId.trim(),
+      assistantMessageRecordId: item.assistantMessageRecordId.trim(),
+      submitDeadlineAtMs: item.submitDeadlineAtMs,
+      createdAt: item.createdAt.trim(),
+    });
+    if (out.length >= MAX_ACTIVE_MEDIA_ORDERS) break;
+  }
+  out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.purchaseId.localeCompare(b.purchaseId));
+  return out;
+}
+
+function buildActiveMediaPayload(pointers: readonly ActiveMediaPointer[]): {
+  schemaVersion: 1;
+  pointers: ActiveMediaPointer[];
+} {
+  if (pointers.length > MAX_ACTIVE_MEDIA_ORDERS) {
+    throw Object.assign(new TurnError(429, 'Too many active media generations are already in progress.'), {
+      code: 'TOO_MANY_ACTIVE_MEDIA_ORDERS',
+    });
+  }
+  const normalized = parseActiveMediaPointers(pointers);
+  if (normalized.length !== pointers.length) {
+    throw new TurnError(400, 'Invalid active media pointer state.');
+  }
+  const payload = { schemaVersion: 1 as const, pointers: normalized };
+  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_ACTIVE_MEDIA_PAYLOAD_BYTES) {
+    throw Object.assign(new TurnError(429, 'Active media pointer index exceeded maximum size.'), {
+      code: 'TOO_MANY_ACTIVE_MEDIA_ORDERS',
+    });
+  }
+  return payload;
+}
+
 export class ConfidentialDwnStateSync {
   private readonly nowMs: () => number;
   private readonly debounceMs: number;
@@ -308,6 +388,7 @@ export class ConfidentialDwnStateSync {
   private readonly hydrateRetryDelaysMs: readonly number[];
   private readonly backgroundHydrateRetryBaseMs: number;
   private readonly slots: Record<ConfidentialStateDomain, DomainSyncSlot>;
+  private activeMediaPointers: ActiveMediaPointer[] = [];
   private hydrateState: 'pending' | 'hydrated' | 'failed' = 'pending';
   private hydrateInFlight?: Promise<boolean>;
   private hydrateRetryTimer?: ReturnType<typeof setTimeout>;
@@ -329,11 +410,21 @@ export class ConfidentialDwnStateSync {
       dream: { dirty: false, activityOnly: false, retryAttempts: 0 },
       'notification-prefs': { dirty: false, activityOnly: false, retryAttempts: 0 },
       connectors: { dirty: false, activityOnly: false, retryAttempts: 0 },
+      media: { dirty: false, activityOnly: false, retryAttempts: 0 },
     };
   }
 
   isHydrated(): boolean {
     return this.hydrateState === 'hydrated';
+  }
+
+  /** True ONLY after a clean DWN hydration where `briand-state:media:v1` was read without error/schema block. */
+  hasHydratedMedia(): boolean {
+    return this.hydrateState === 'hydrated' && this.slots.media.blockedReason === undefined;
+  }
+
+  listActiveMedia(): ActiveMediaPointer[] {
+    return this.activeMediaPointers.map(item => ({ ...item }));
   }
 
   isDomainBlocked(domain: ConfidentialStateDomain): boolean {
@@ -475,7 +566,7 @@ export class ConfidentialDwnStateSync {
       try {
         this.applyHydratedDomain(domain, value, slot.dirty, slot.activityOnly);
         slot.blockedReason = undefined;
-        if (domain !== 'connectors') {
+        if (domain !== 'connectors' && domain !== 'media') {
           slot.baseValue = structuredClone(value);
           // Compute canonical snapshot from the live ledger state so unchanged domains skip redundant writes.
           // Leave lastSnapshot unset for dirty domains so delayed hydration persists merged local+remote state.
@@ -520,6 +611,11 @@ export class ConfidentialDwnStateSync {
       return undefined;
     }
     try {
+      if (domain === 'media' && !Array.isArray(rawValue.pointers)) {
+        slot.blockedReason = 'malformed';
+        this.warn(`${prefix}_MALFORMED`);
+        return undefined;
+      }
       return domain === 'connectors'
         ? unsealConnectorsPayload(
             this.options.getKUser?.(),
@@ -615,6 +711,11 @@ export class ConfidentialDwnStateSync {
     const owner = this.options.ownerDid;
     if (domain === 'connectors') {
       this.options.connectors?.replaceAll(parseConnectorEntries(value.connectors, owner));
+      return;
+    }
+    if (domain === 'media') {
+      this.activeMediaPointers = parseActiveMediaPointers(value.pointers);
+      this.options.onMediaChange?.(this.listActiveMedia());
       return;
     }
     this.options.ledger.withStateChangeSuppressed(() => {
@@ -1223,6 +1324,158 @@ export class ConfidentialDwnStateSync {
     }
   }
 
+  /**
+   * Explicitly awaited, CAS-confirmed transactional writer for `briand-state:media:v1`.
+   * Modeled directly on `commitConnectorsDraft`: never debounced via `markDirty`, never
+   * swallowed by `flush()`, enforces `MAX_ACTIVE_MEDIA_ORDERS = 16` (`<= 4 KiB`), and
+   * updates live RAM strictly after DWN confirms the write (or adopts authoritative remote
+   * state on 409 conflict before re-running `mutator`).
+   */
+  async commitActiveMedia(
+    mutator: (current: readonly ActiveMediaPointer[]) => ActiveMediaPointer[] | null,
+    timeoutMs = 5_000,
+  ): Promise<ActiveMediaPointer[]> {
+    if (this.disposed) {
+      throw new TurnError(503, 'Encrypted media state storage is unavailable.');
+    }
+    const slot = this.slots.media;
+
+    const prevInFlight = slot.inFlight;
+    let releaseQueue!: () => void;
+    const queueBarrier = new Promise<void>(resolve => {
+      releaseQueue = resolve;
+    });
+    slot.inFlight = queueBarrier;
+    let timedOut = false;
+
+    const commitTask = (async (): Promise<ActiveMediaPointer[]> => {
+      try {
+        if (prevInFlight) await prevInFlight.catch(() => {});
+        if (this.disposed) {
+          throw new TurnError(503, 'Encrypted media state storage is unavailable.');
+        }
+        if (timedOut) {
+          throw new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.');
+        }
+        if (this.hydrateState !== 'hydrated') {
+          const hydrated = await this.hydrate();
+          if (!hydrated || this.disposed) {
+            this.warn('STATE_WRITE_BLOCKED_UNHYDRATED');
+            this.scheduleBackgroundHydrateRetry();
+            throw new TurnError(503, 'Encrypted media state storage is not hydrated yet. Please retry.');
+          }
+        }
+        if (timedOut) {
+          throw new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.');
+        }
+        if (slot.blockedReason) {
+          this.warn('STATE_WRITE_BLOCKED_UNSUPPORTED_SCHEMA');
+          throw new TurnError(503, 'Encrypted media state storage is blocked due to incompatible state.');
+        }
+
+        const currentPointers = this.listActiveMedia();
+        const draftPointers = mutator(currentPointers);
+        if (draftPointers === null) return currentPointers;
+        let currentValue = buildActiveMediaPayload(draftPointers);
+        if (canonicalJson(currentValue) === canonicalJson(buildActiveMediaPayload(currentPointers))) {
+          return currentPointers;
+        }
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (timedOut) {
+            throw new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.');
+          }
+          try {
+            const res = await this.writeDomainRecordOnce('media', slot, MEDIA_STATE_KEY, currentValue, attempt);
+            if (this.disposed) throw new TurnError(503, 'Encrypted media state storage shut down during write.');
+            if (!res.ok) {
+              throw new TurnError(503, 'Could not persist media state change to encrypted storage. Please retry.');
+            }
+            this.activeMediaPointers = parseActiveMediaPointers(currentValue.pointers);
+            const snapshot = this.listActiveMedia();
+            this.options.onMediaChange?.(snapshot);
+            return snapshot;
+          } catch (err) {
+            if (err instanceof TurnError) throw err;
+            if (attempt < 2 && isConflictError(err)) {
+              if (timedOut) {
+                throw new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.');
+              }
+              let latest: BackgroundDataRecord | undefined;
+              try {
+                latest = await this.fetchLatestCatalogRecord(MEDIA_STATE_KEY);
+              } catch {
+                throw new TurnError(503, 'Could not reconcile media state conflict in encrypted storage.');
+              }
+              if (this.disposed) {
+                throw new TurnError(503, 'Encrypted media state storage shut down during conflict merge.');
+              }
+              let remotePointers: ActiveMediaPointer[];
+              let normalizedRemote: { schemaVersion: 1; pointers: ActiveMediaPointer[] };
+              if (latest) {
+                const remoteValue = this.decodeDomainRecord('media', slot, latest, 'conflict');
+                if (!remoteValue) {
+                  throw new TurnError(503, 'Encrypted media state storage contains incompatible state.');
+                }
+                remotePointers = parseActiveMediaPointers(remoteValue.pointers);
+                normalizedRemote = buildActiveMediaPayload(remotePointers);
+              } else {
+                slot.recordId = undefined;
+                slot.dataCid = undefined;
+                remotePointers = [];
+                normalizedRemote = buildActiveMediaPayload(remotePointers);
+              }
+              this.activeMediaPointers = remotePointers;
+              this.options.onMediaChange?.(this.listActiveMedia());
+              if (timedOut) {
+                throw new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.');
+              }
+              const nextPointers = mutator(this.listActiveMedia());
+              if (nextPointers === null) {
+                return this.listActiveMedia();
+              }
+              const nextValue = buildActiveMediaPayload(nextPointers);
+              if (canonicalJson(nextValue) === canonicalJson(normalizedRemote)) {
+                return this.listActiveMedia();
+              }
+              currentValue = nextValue;
+              continue;
+            }
+            if (isConflictError(err)) {
+              throw new TurnError(409, 'Media state changed concurrently in encrypted storage. Please retry.');
+            }
+            throw new TurnError(503, 'Could not persist media state change to encrypted storage. Please retry.');
+          }
+        }
+        throw new TurnError(409, 'Media state changed concurrently in encrypted storage. Please retry.');
+      } finally {
+        if (slot.inFlight === queueBarrier) slot.inFlight = undefined;
+        releaseQueue();
+      }
+    })();
+
+    commitTask.catch(() => {});
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        commitTask,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => {
+              timedOut = true;
+              reject(new TurnError(503, 'Timed out confirming media state change in encrypted storage. Please retry.'));
+            },
+            Math.max(50, timeoutMs),
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async flush(timeoutMs = 5_000): Promise<void> {
     if (this.disposed) return;
     const writes: Promise<void>[] = [];
@@ -1238,6 +1491,9 @@ export class ConfidentialDwnStateSync {
     }
     if (this.slots.connectors.inFlight) {
       writes.push(this.slots.connectors.inFlight);
+    }
+    if (this.slots.media.inFlight) {
+      writes.push(this.slots.media.inFlight);
     }
     if (!writes.length) return;
     let timer: ReturnType<typeof setTimeout> | undefined;

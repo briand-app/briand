@@ -368,9 +368,12 @@ export class BackgroundJobQueue {
     kinds: readonly BackgroundJobKind[] = BACKGROUND_JOB_KINDS,
     excludeIds: readonly string[] = [],
     conflictKinds: readonly BackgroundJobKind[] = kinds,
+    maxPerOwner = 1,
   ): JobLease | undefined {
     if (!Number.isInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300_000)
       throw new Error('Invalid job lease duration.');
+    if (!Number.isInteger(maxPerOwner) || maxPerOwner < 1 || maxPerOwner > 16)
+      throw new Error('Invalid maxPerOwner concurrency.');
     if (!kinds.length || !conflictKinds.length) return undefined;
     return this.tx(() => {
       const now = this.now();
@@ -399,10 +402,10 @@ export class BackgroundJobQueue {
           ${excludeIds.length ? `AND j.id NOT IN (${excludeIds.map(() => '?').join(',')})` : ''}
           AND ((j.status='queued' AND j.available_at<=?) OR (j.status='running' AND j.lease_until<=?))
           AND j.attempts<j.max_attempts
-          AND NOT EXISTS(SELECT 1 FROM background_jobs other WHERE other.owner_did=j.owner_did AND other.id!=j.id AND other.status='running' AND other.lease_until>?
-            AND other.kind IN (${conflictKinds.map(() => '?').join(',')}))
+          AND (SELECT COUNT(*) FROM background_jobs other WHERE other.owner_did=j.owner_did AND other.id!=j.id AND other.status='running' AND other.lease_until>?
+            AND other.kind IN (${conflictKinds.map(() => '?').join(',')})) < ?
           ORDER BY j.available_at,j.created_at,j.rowid LIMIT 1`)
-        .get(...kinds, ...excludeIds, now, now, now, ...conflictKinds) as JobRow | undefined;
+        .get(...kinds, ...excludeIds, now, now, now, ...conflictKinds, maxPerOwner) as JobRow | undefined;
       if (!row) return undefined;
       const token = randomUUID();
       this.db

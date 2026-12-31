@@ -59,17 +59,20 @@ export interface JobDiagnosticEvent {
 
 /** App builds can run for minutes, so they have their own lane: chats and saves never wait behind them. */
 const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
+/** External media renders (video generation/delivery) run on a dedicated concurrency-2 lane (12m timeout). */
+const MEDIA_JOB_KINDS: readonly BackgroundJobKind[] = ['media.generate'];
 /** Memory dreaming runs in its own lowest-priority lane (global concurrency 1) so it never blocks interactive work. */
 const DREAM_JOB_KINDS: readonly BackgroundJobKind[] = ['memory.dream'];
 /** Proactive routines & watches run in a dedicated single-concurrency lane. */
 const ROUTINE_JOB_KINDS: readonly BackgroundJobKind[] = ['routine.run'];
-type RunnerLane = 'main' | 'passive' | 'app-build' | 'dream' | 'routine';
+type RunnerLane = 'main' | 'passive' | 'app-build' | 'media' | 'dream' | 'routine';
 
 const DEFAULT_JOB_TIMEOUT_MS = 3 * 60_000;
 const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
   'assistant.turn': 5 * 60_000,
   'capture.records': 4 * 60_000,
   'apps.build': 12 * 60_000,
+  'media.generate': 12 * 60_000,
   'memory.propose': 2 * 60_000,
   'memory.dream': 6 * 60_000,
   'routine.run': 3 * 60_000,
@@ -91,12 +94,17 @@ export class BackgroundJobRunner {
   private readonly leaseMs: number;
   private readonly concurrency: number;
   private readonly appConcurrency: number;
+  private readonly mediaConcurrency: number;
+  private readonly timeoutListeners = new Set<
+    (info: { ownerDid: string; jobId: string; kind: BackgroundJobKind; input: unknown }) => void
+  >();
   constructor(
     readonly ledger: BackgroundJobLedger,
     private readonly options: {
       leaseMs?: number;
       concurrency?: number;
       appConcurrency?: number;
+      mediaConcurrency?: number;
       pollMs?: number;
       kindTimeoutMs?: Partial<Record<BackgroundJobKind, number>>;
       onDiagnostic?: (event: JobDiagnosticEvent) => void;
@@ -105,11 +113,20 @@ export class BackgroundJobRunner {
     this.leaseMs = options.leaseMs ?? 30_000;
     this.concurrency = options.concurrency ?? 6;
     this.appConcurrency = options.appConcurrency ?? 2;
+    this.mediaConcurrency = options.mediaConcurrency ?? 2;
     if (this.leaseMs < 1000 || this.leaseMs > 300_000 || !Number.isInteger(this.leaseMs))
       throw new Error('Invalid job lease duration.');
-    for (const limit of [this.concurrency, this.appConcurrency]) {
+    for (const limit of [this.concurrency, this.appConcurrency, this.mediaConcurrency]) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 16) throw new Error('Invalid job concurrency.');
     }
+  }
+  onJobTimedOut(
+    listener: (info: { ownerDid: string; jobId: string; kind: BackgroundJobKind; input: unknown }) => void,
+  ): () => void {
+    this.timeoutListeners.add(listener);
+    return () => {
+      this.timeoutListeners.delete(listener);
+    };
   }
   register(kind: BackgroundJobKind, handler: BackgroundJobHandler): this {
     this.handlers.set(kind, handler);
@@ -132,11 +149,16 @@ export class BackgroundJobRunner {
       }
       const kinds = [...this.handlers.keys()];
       const mainKinds = kinds.filter(
-        kind => !APP_JOB_KINDS.includes(kind) && !DREAM_JOB_KINDS.includes(kind) && !ROUTINE_JOB_KINDS.includes(kind),
+        kind =>
+          !APP_JOB_KINDS.includes(kind) &&
+          !MEDIA_JOB_KINDS.includes(kind) &&
+          !DREAM_JOB_KINDS.includes(kind) &&
+          !ROUTINE_JOB_KINDS.includes(kind),
       );
       const interactiveKinds = mainKinds.filter(kind => kind === 'assistant.turn');
       const passiveKinds = mainKinds.filter(kind => kind !== 'assistant.turn');
       const buildAppKinds = kinds.filter(kind => APP_JOB_KINDS.includes(kind));
+      const mediaKinds = kinds.filter(kind => MEDIA_JOB_KINDS.includes(kind));
       const dreamKinds = kinds.filter(kind => DREAM_JOB_KINDS.includes(kind));
       const routineKinds = kinds.filter(kind => ROUTINE_JOB_KINDS.includes(kind));
       try {
@@ -149,6 +171,11 @@ export class BackgroundJobRunner {
         this.fill(buildAppKinds, this.appConcurrency, 'app-build', buildAppKinds);
       } catch {
         this.options.onDiagnostic?.({ code: 'BACKGROUND_APP_BUILD_QUEUE_UNAVAILABLE' });
+      }
+      try {
+        this.fill(mediaKinds, this.mediaConcurrency, 'media', mediaKinds, this.mediaConcurrency);
+      } catch {
+        this.options.onDiagnostic?.({ code: 'BACKGROUND_MEDIA_QUEUE_UNAVAILABLE' });
       }
       try {
         this.fill(dreamKinds, 1, 'dream', dreamKinds);
@@ -170,10 +197,11 @@ export class BackgroundJobRunner {
     limit: number,
     lane: RunnerLane,
     conflictKinds: BackgroundJobKind[] = kinds,
+    maxPerOwner = 1,
   ): void {
     if (!kinds.length) return;
     while ([...this.active.values()].filter(job => job.lane === lane).length < limit) {
-      const lease = this.ledger.claim(this.leaseMs, kinds, [...this.active.keys()], conflictKinds);
+      const lease = this.ledger.claim(this.leaseMs, kinds, [...this.active.keys()], conflictKinds, maxPerOwner);
       if (!lease) return;
       const controller = new AbortController();
       // Defer execution until registered in active, even for synchronous handlers.
@@ -270,6 +298,20 @@ export class BackgroundJobRunner {
                     message: 'The background operation could not finish. It will retry when possible.',
                   };
           this.ledger.fail(lease, safe, { retryable: !(error instanceof JobExecutionError) || error.retryable });
+          if (timedOut) {
+            for (const listener of this.timeoutListeners) {
+              try {
+                listener({
+                  ownerDid: lease.ownerDid,
+                  jobId: lease.job.id,
+                  kind: lease.job.kind,
+                  input: lease.input,
+                });
+              } catch {
+                /* ignore timeout listener error */
+              }
+            }
+          }
           const failure = describeFailure(error);
           console.warn(
             JSON.stringify({ event: 'job_attempt_failed', kind: lease.job.kind, stage: lease.job.stage, ...failure }),

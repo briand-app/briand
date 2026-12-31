@@ -84,6 +84,7 @@ import {
   type ConfidentialMcpTunnelListener,
 } from './confidential-mcp/index.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
+import { ExternalMediaProxyClient, type ExternalMediaProxy } from './external-media/index.js';
 import { EntitlementError, TurnError } from './http-error.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
@@ -269,6 +270,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   queueClient?: ConfidentialQueueClient;
   /** Optional custom `fetch` used by the default `AccountQueueDO` HTTP client. */
   queueFetch?: typeof fetch;
+  /** Optional custom external media proxy client (injectable for tests; defaults to `ExternalMediaProxyClient`). */
+  externalMediaProxy?: ExternalMediaProxy;
   /** Optional PII-scrubbed public web search tools (queries contain zero private memories). */
   searchTools?: () => readonly InferenceTool[];
   /** Optional custom web fetch tool (defaults to `createWebFetchTool` sharing GCP outbound NAT IP). */
@@ -341,7 +344,7 @@ export interface ConfidentialWorkerRuntimeOptions {
 const DEFAULT_MCP_WAKE_DRAIN_MS = 120_000;
 
 const STATE_SYNC_RPC_PATH_RE =
-  /^\/(?:api\/)?(?:background\/(routines|briefings|memory\/dream|push\/(?:preferences|config|subscribe|subscriptions|test))|(connectors))(?:\/|\?|$)/i;
+  /^\/(?:api\/)?(?:background\/(routines|briefings|memory\/dream|push\/(?:preferences|config|subscribe|subscriptions|test)|media-orders)|(connectors))(?:\/|\?|$)/i;
 
 function stateSyncDomainForRpcPath(path: string): ConfidentialStateDomain | undefined {
   const match = STATE_SYNC_RPC_PATH_RE.exec(path);
@@ -351,6 +354,7 @@ function stateSyncDomainForRpcPath(path: string): ConfidentialStateDomain | unde
   if (segment === 'routines') return 'routines';
   if (segment === 'briefings') return 'briefings';
   if (segment === 'memory/dream') return 'dream';
+  if (segment === 'media-orders') return 'media';
   if (segment.startsWith('push/')) return 'notification-prefs';
   return undefined;
 }
@@ -596,6 +600,8 @@ export class ConfidentialWorkerRuntime {
 
   private relayClient?: ConfidentialRelayClient;
   private queueClient?: ConfidentialQueueClient;
+  private externalMediaProxyClient?: ExternalMediaProxy;
+  private externalMediaProxyBaseUrl?: string;
   private workerProxyToken?: string;
   private proxyBaseUrl?: string;
   private braveApiKey?: string;
@@ -1031,11 +1037,15 @@ export class ConfidentialWorkerRuntime {
         });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
-        // Handle interactive `session.seal` arriving before `relay_ready`: initialize WebPush & sync wake schedule now.
+        // Handle interactive `session.seal` arriving before `relay_ready`: initialize WebPush, wake schedule & media reconciliation now.
         if (this.ownerDid && this.coordinator) {
           this.getWebPush();
           if (this.stateSync?.isHydrated()) {
             void this.syncWakeScheduleToRelay();
+            if (this.workspace && this.stateSync.listActiveMedia().length > 0) {
+              this.workspace.externalMedia.syncReconcileTimer(this.ownerDid);
+              void this.workspace.externalMedia.reconcileActiveMedia(this.ownerDid).catch(() => {});
+            }
           }
         }
         if (this.pendingWake && !this.ownerDid && !this.wakeInFlight) {
@@ -2554,6 +2564,10 @@ export class ConfidentialWorkerRuntime {
         list: () => this.connectorStore?.list() ?? [],
         replaceAll: entries => this.connectorStore?.replaceAll(entries),
       },
+      onMediaChange: pointers => {
+        this.workspace?.externalMedia.syncReconcileTimer(boundOwnerDid);
+        void this.emitEncryptedEvent('media', { activeCount: pointers.length });
+      },
       getKUser: () => this.kUserBytes,
       nowMs: this.nowMs,
       ...(this.options.stateSyncHydrateRetryDelaysMs
@@ -2587,6 +2601,32 @@ export class ConfidentialWorkerRuntime {
       dataSources: this.appDataSources,
       now: this.nowMs,
       externalMediaEnabled: () => this.isExternalMediaEnabled(),
+      externalMedia: {
+        pointerStore: {
+          hasHydratedMedia: () => this.stateSync?.hasHydratedMedia() ?? false,
+          listActiveMedia: () => this.stateSync?.listActiveMedia() ?? [],
+          commitActiveMedia: (mutator, timeoutMs) => {
+            if (!this.stateSync) {
+              return Promise.reject(new TurnError(503, 'Encrypted active media storage is unavailable.'));
+            }
+            return this.stateSync.commitActiveMedia(mutator, timeoutMs);
+          },
+        },
+        getProxyClient: () => {
+          if (this.options.externalMediaProxy) return this.options.externalMediaProxy;
+          if (!this.proxyBaseUrl || !this.workerProxyToken) return undefined;
+          if (!this.externalMediaProxyClient || this.externalMediaProxyBaseUrl !== this.proxyBaseUrl) {
+            this.externalMediaProxyBaseUrl = this.proxyBaseUrl;
+            this.externalMediaProxyClient = new ExternalMediaProxyClient({
+              baseUrl: this.proxyBaseUrl,
+              sessionId: this.sessionId,
+              getToken: () => this.workerProxyToken,
+              fetchImpl: this.options.queueFetch ?? fetch,
+            });
+          }
+          return this.externalMediaProxyClient;
+        },
+      },
     });
     const shouldNotifyPushTransition = (key: string): boolean => {
       const now = this.nowMs();
@@ -2683,6 +2723,12 @@ export class ConfidentialWorkerRuntime {
     const hydrated = await this.stateSync.hydrate();
     this.workspace.start();
     if (hydrated) {
+      if (this.ownerDid && this.stateSync.listActiveMedia().length > 0) {
+        this.workspace.externalMedia.syncReconcileTimer(this.ownerDid);
+        if (this.options.externalMediaProxy || (this.proxyBaseUrl && this.workerProxyToken)) {
+          void this.workspace.externalMedia.reconcileActiveMedia(this.ownerDid).catch(() => {});
+        }
+      }
       if (unattended) {
         await this.syncWakeScheduleToRelay();
       } else {
@@ -3209,6 +3255,7 @@ export class ConfidentialWorkerRuntime {
     this.unsubscribeJobChanges = undefined;
     this.unsubscribeListingChanges?.();
     this.unsubscribeListingChanges = undefined;
+    this.workspace?.dispose();
     if (this.coordinator) {
       await this.coordinator.stopRunner().catch(() => {});
     }
@@ -3281,6 +3328,8 @@ export class ConfidentialWorkerRuntime {
     this.keyId = undefined;
     this.workerProxyToken = undefined;
     this.proxyBaseUrl = undefined;
+    this.externalMediaProxyClient = undefined;
+    this.externalMediaProxyBaseUrl = undefined;
     this.braveApiKey = undefined;
     this.vapidSecret = undefined;
     this.externalMediaEnabled = false;

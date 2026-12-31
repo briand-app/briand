@@ -18,8 +18,9 @@ import { CaptureService, validateCaptureInput } from '../capture/index.js';
 import { OwnerChangeListeners } from '../change-feed.js';
 import { BackgroundChatService, validateBackgroundChat } from '../chat/index.js';
 import { MemoryDreamService } from '../dream/index.js';
+import { ExternalMediaService } from '../external-media/index.js';
 import type { InferenceProvider } from '../inference.js';
-import { BackgroundJobError } from '../jobs/index.js';
+import { BackgroundJobError, type MediaApprovalOutcome } from '../jobs/index.js';
 import { validateSteeringText, validateTurnPlanDecision } from '../jobs/decisions.js';
 import { OpaqueCursorStore } from '../mcp/record-cursor.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
@@ -52,9 +53,11 @@ export class BackgroundWorkspace {
   readonly microapps: MicroAppService;
   readonly memoryDream: MemoryDreamService;
   readonly routines: RoutineService;
+  readonly externalMedia: ExternalMediaService;
   readonly semanticIndex?: MemorySemanticIndex;
   private readonly safety?: SafetyChecker;
   private readonly resolveExternalMediaEnabled: () => boolean;
+  private unsubscribeTimedOut?: () => void;
   /** @internal */ readonly connectorAccess?: ConnectorAccess;
   /** @internal */ readonly decidedGraceMs: number;
   /** @internal */ readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
@@ -104,6 +107,15 @@ export class BackgroundWorkspace {
       webFetchTool: options.webFetchTool,
       now: options.now,
     });
+    this.externalMedia = new ExternalMediaService(this, {
+      ...options.externalMedia,
+      safety: options.externalMedia?.safety ?? options.safety,
+      nowMs: options.externalMedia?.nowMs ?? options.now,
+      onMediaUpdated: (ownerDid, detail) => {
+        this.listingChanges.emit(ownerDid, 'media');
+        options.externalMedia?.onMediaUpdated?.(ownerDid, detail);
+      },
+    });
     const chat = new BackgroundChatService(this, {
       safety: options.safety,
       semanticIndex: options.semanticIndex,
@@ -121,6 +133,12 @@ export class BackgroundWorkspace {
       syncMemory: (input, context) => sync.memory(input, context),
       runDream: (input, context) => this.memoryDream.run(input, context),
       runRoutine: (input, context) => this.routines.run(input, context),
+      runMedia: (input, context) => this.externalMedia.runMediaGenerateJob(input, context),
+    });
+    this.unsubscribeTimedOut = this.coordinator.jobRunner.onJobTimedOut(event => {
+      if (event.kind === 'media.generate') {
+        void this.externalMedia.reconcileActiveMedia(event.ownerDid).catch(() => {});
+      }
     });
   }
 
@@ -238,6 +256,7 @@ export class BackgroundWorkspace {
       'memory.propose': 'Save memory proposal',
       'memory.dream': 'Consolidate memories',
       'routine.run': 'Run routine',
+      'media.generate': 'Generate media',
     };
     const job = this.coordinator.jobs.enqueue({
       ownerDid: owner,
@@ -351,8 +370,22 @@ export class BackgroundWorkspace {
     return workspaceApps.listOwnerApps(this, owner);
   }
 
+  decideMediaApproval(owner: string, jobId: string, request: unknown): MediaApprovalOutcome {
+    const result = this.coordinator.jobs.decideMediaApproval(owner, jobId, request);
+    if (result.outcome === 'decided' && !result.replayed) {
+      this.coordinator.jobRunner.tick();
+    }
+    return result;
+  }
+
   isExternalMediaEnabled(): boolean {
     return this.resolveExternalMediaEnabled();
+  }
+
+  dispose(): void {
+    this.unsubscribeTimedOut?.();
+    this.unsubscribeTimedOut = undefined;
+    this.externalMedia.dispose();
   }
 
   deleteApp(owner: string, appId: string): Promise<{ deleted: true; appId: string }> {

@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 import { requireExactFields as exact, TurnError, type OwnerAuth } from './http-error.js';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
+import { ExternalMediaProxyError } from './external-media/index.js';
+import { BackgroundJobError } from './jobs/index.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
@@ -84,8 +86,8 @@ export function createBackgroundRouter(options: {
     exact(req.body, ['kind', 'input', 'requestId']);
     const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
     if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
-    if (['conversation.sync', 'memory.propose', 'module.access'].includes(kind))
-      throw new TurnError(400, 'This job is submitted through its authenticated connector.');
+    if (['conversation.sync', 'memory.propose', 'module.access', 'media.generate'].includes(kind))
+      throw new TurnError(400, 'This job cannot be submitted directly.');
     let input = req.body.input;
     if (kind === 'capture.records') {
       if (!isRecord(input)) throw new TurnError(400, 'Provide capture evidence.');
@@ -156,6 +158,68 @@ export function createBackgroundRouter(options: {
     res.status(202).json({
       job: await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), req.body as any),
     });
+  });
+  router.post('/jobs/:id/media-approval', (req, res) => {
+    exact(req.body, [
+      'requestId',
+      'revision',
+      'action',
+      'prompt',
+      'model',
+      'aspectRatio',
+      'resolution',
+      'durationSeconds',
+      'generateAudio',
+      'filename',
+      'expectedCatalogVersion',
+      'expectedCeilingMicroUsd',
+      'expectedProviderOnly',
+      'expectedDataCollection',
+    ]);
+    const outcome = workspace.decideMediaApproval(owner(req), string(req.params.id, 'job ID'), req.body);
+    if (outcome.outcome === 'stale_quote') {
+      res.status(409).json({
+        code: 'STALE_MEDIA_QUOTE',
+        error: 'Pricing or provider terms updated. Review the refreshed quote before approving.',
+        pendingMedia: outcome.pendingMedia,
+        job: outcome.job,
+      });
+      return;
+    }
+    res.status(202).json({ job: outcome.job, replayed: outcome.replayed });
+  });
+  router.get('/media-orders', async (req, res) => {
+    const id = owner(req);
+    if (req.query.reconcile === '1' || req.query.reconcile === 'true') {
+      await workspace.externalMedia.reconcileActiveMedia(id).catch(() => {});
+    }
+    const orders = workspace.externalMedia.listActiveOrders(id);
+    res.json({
+      orders,
+      activeCount: orders.length,
+      externalMediaEnabled: workspace.isExternalMediaEnabled(),
+    });
+  });
+  router.post('/media-orders/:purchaseId/stop-waiting', async (req, res) => {
+    if (req.body !== undefined) {
+      exact(req.body, ['conversationId', 'assistantMessageRecordId']);
+    }
+    const hint = isRecord(req.body)
+      ? {
+          ...(req.body.conversationId !== undefined
+            ? { conversationId: string(req.body.conversationId, 'conversation ID', 240) }
+            : {}),
+          ...(req.body.assistantMessageRecordId !== undefined
+            ? { assistantMessageRecordId: string(req.body.assistantMessageRecordId, 'message record ID', 240) }
+            : {}),
+        }
+      : undefined;
+    const result = await workspace.externalMedia.stopWaiting(
+      owner(req),
+      string(req.params.purchaseId, 'purchase ID', 80),
+      hint,
+    );
+    res.json(result);
   });
   router.get('/session', async (req, res) => {
     const id = owner(req);
@@ -494,6 +558,13 @@ export function createBackgroundRouter(options: {
     if (error instanceof JobExecutionError) {
       const status =
         error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
+      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+    }
+    if (error instanceof BackgroundJobError) {
+      return next(Object.assign(new TurnError(error.status, error.message), { code: error.code }));
+    }
+    if (error instanceof ExternalMediaProxyError) {
+      const status = error.status >= 400 && error.status < 600 ? error.status : 503;
       return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
     }
     if (error instanceof MicroAppBuildError) {

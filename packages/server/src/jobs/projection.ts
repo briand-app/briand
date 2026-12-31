@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { BackgroundJob, JobSteeringNote, TurnPlanPreview } from '@briand/shared/background-jobs';
+import { projectPendingMedia, type MediaJobProgress, type PendingMediaCheckpoint } from '@briand/shared/external-media';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 import { iso, type JobRow } from './types.js';
 
@@ -14,11 +15,13 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
   const payload = ctx.unseal(row.owner_did, row.id, 'payload', row.payload);
   const notForgotten = row.stage !== 'forgotten';
   const rawCheckpoint =
-    row.checkpoint && (row.kind === 'assistant.turn' || (row.kind === 'apps.build' && notForgotten))
+    row.checkpoint &&
+    (row.kind === 'assistant.turn' || ((row.kind === 'apps.build' || row.kind === 'media.generate') && notForgotten))
       ? ctx.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint)
       : undefined;
   const checkpoint = row.kind === 'assistant.turn' ? rawCheckpoint : undefined;
   const appCheckpoint = row.kind === 'apps.build' ? rawCheckpoint : undefined;
+  const mediaCheckpoint = row.kind === 'media.generate' ? rawCheckpoint : undefined;
 
   const posInt = (v: unknown) => (typeof v === 'number' && v > 0 ? Math.floor(v) : undefined);
   const appRepairs = posInt(appCheckpoint?.sourceRepairs);
@@ -87,6 +90,42 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
     Array.isArray(checkpoint.plan.steps)
       ? (checkpoint.plan as TurnPlanPreview)
       : undefined;
+  const pendingMedia =
+    notForgotten &&
+    row.kind === 'assistant.turn' &&
+    checkpoint?.pendingMedia &&
+    typeof checkpoint.pendingMedia === 'object' &&
+    !Array.isArray(checkpoint.pendingMedia) &&
+    typeof checkpoint.pendingMedia.requestId === 'string' &&
+    checkpoint.pendingMedia.draft &&
+    typeof checkpoint.pendingMedia.draft === 'object'
+      ? projectPendingMedia(checkpoint.pendingMedia as PendingMediaCheckpoint)
+      : undefined;
+  const mediaSource =
+    notForgotten && row.kind === 'media.generate'
+      ? mediaCheckpoint && typeof mediaCheckpoint === 'object'
+        ? mediaCheckpoint
+        : payload?.input
+      : undefined;
+  const mediaProgress: MediaJobProgress | undefined =
+    mediaSource &&
+    typeof mediaSource === 'object' &&
+    typeof mediaSource.purchaseId === 'string' &&
+    (mediaSource.kind === 'image' || mediaSource.kind === 'video') &&
+    typeof mediaSource.model === 'string' &&
+    typeof mediaSource.conversationId === 'string' &&
+    typeof mediaSource.assistantMessageRecordId === 'string'
+      ? {
+          purchaseId: mediaSource.purchaseId,
+          kind: mediaSource.kind,
+          model: mediaSource.model,
+          filename: typeof mediaSource.filename === 'string' ? mediaSource.filename : '',
+          conversationId: mediaSource.conversationId,
+          assistantMessageRecordId: mediaSource.assistantMessageRecordId,
+          stage: typeof mediaSource.stage === 'string' ? mediaSource.stage : row.stage,
+          mode: mediaSource.mode === 'deliver_only' ? 'deliver_only' : 'submit_and_deliver',
+        }
+      : undefined;
 
   const progress = {
     ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
@@ -99,6 +138,8 @@ export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): Backgr
     ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
     ...(steerings.length ? { steerings } : {}),
     ...(planPreview ? { plan: planPreview } : {}),
+    ...(pendingMedia ? { pendingMedia } : {}),
+    ...(mediaProgress ? { mediaProgress } : {}),
     ...(conversationProgress ? { conversation: conversationProgress } : {}),
     ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
     ...(appName ? { appName } : {}),

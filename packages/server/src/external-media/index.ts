@@ -1,0 +1,38 @@
+export {
+  ExternalMediaProxyClient,
+  ExternalMediaProxyError,
+  MAX_IMAGE_PROXY_RESPONSE_BYTES,
+  type CancelPurchaseProxyRequest,
+  type CancelPurchaseProxyResponse,
+  type ExternalMediaProxy,
+  type ExternalMediaProxyClientOptions,
+  type ImageGenerateProxyRequest,
+  type ImageGenerateProxyResponse,
+  type ProxyMediaBillingReason,
+  type ProxyMediaBillingStatus,
+  type ProxyMediaProviderStatus,
+  type StoredProxyMediaPurchase,
+  type VideoSubmitProxyRequest,
+  type VideoSubmitProxyResponse,
+} from './proxy-client.js';
+export {
+  formatMediaStatusCopy,
+  formatMicroUsdAmount,
+  patchMediaResultOntoMessage,
+  type MediaMessagePatchOutcome,
+  type MediaMessagePatchUpdate,
+} from './message-patch.js';
+export {
+  ExternalMediaService,
+  InMemoryActiveMediaPointerStore,
+  externalMediaOperationId,
+  externalMediaUploadId,
+  type ActiveMediaOrderView,
+  type ActiveMediaPointerStore,
+  type ExternalMediaServiceOptions,
+  type MediaGenerateJobInput,
+  type OrphanMediaCandidate,
+  type PendingMediaHandoffEntry,
+  type ReconcileMediaReport,
+  type StopWaitingResult,
+} from './service.js';

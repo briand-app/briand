@@ -1,9 +1,161 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { BackgroundJob, JobSteeringNote, TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
+import {
+  EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
+  EXTERNAL_MEDIA_SUBMIT_DEADLINE_TTL_MS,
+  ExternalMediaCatalogError,
+  MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  projectPendingMedia,
+  quoteExternalMedia,
+  sanitizeMediaFilename,
+  stableExternalMediaJson,
+  verifyExternalMediaQuoteBinding,
+  type PendingMediaCheckpoint,
+  type PendingMediaDecision,
+  type PendingMediaProjection,
+} from '@briand/shared/external-media';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import { BackgroundJobQueue } from './queue.js';
 import { BackgroundJobError, boundedText, iso, type JobLease } from './types.js';
+
+export type MediaApprovalRequest =
+  | {
+      requestId: string;
+      revision: number;
+      action: 'cancel';
+    }
+  | {
+      requestId: string;
+      revision: number;
+      action: 'approve';
+      prompt: string;
+      model: string;
+      aspectRatio: string;
+      resolution?: string;
+      durationSeconds?: number;
+      generateAudio?: boolean;
+      filename?: string;
+      expectedCatalogVersion: string;
+      expectedCeilingMicroUsd: number;
+      expectedProviderOnly: string[];
+      expectedDataCollection: string;
+    };
+
+export type MediaApprovalOutcome =
+  | { outcome: 'decided'; job: BackgroundJob; replayed: boolean }
+  | { outcome: 'stale_quote'; job: BackgroundJob; pendingMedia: PendingMediaProjection };
+
+function sha256HexSync(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function computeMediaDecisionDigest(kind: 'image' | 'video', req: MediaApprovalRequest): string {
+  if (req.action === 'cancel') {
+    return sha256HexSync(
+      stableExternalMediaJson({
+        action: 'cancel',
+        requestId: req.requestId,
+        revision: req.revision,
+      }),
+    );
+  }
+  return sha256HexSync(
+    stableExternalMediaJson({
+      action: 'approve',
+      requestId: req.requestId,
+      revision: req.revision,
+      kind,
+      prompt: req.prompt.trim(),
+      model: req.model,
+      aspectRatio: req.aspectRatio,
+      ...(req.resolution !== undefined ? { resolution: req.resolution } : {}),
+      ...(req.durationSeconds !== undefined ? { durationSeconds: req.durationSeconds } : {}),
+      ...(req.generateAudio !== undefined ? { generateAudio: req.generateAudio } : {}),
+      ...(req.filename !== undefined ? { filename: sanitizeMediaFilename(req.filename, kind) } : {}),
+      expectedCatalogVersion: req.expectedCatalogVersion,
+      expectedCeilingMicroUsd: req.expectedCeilingMicroUsd,
+      expectedProviderOnly: req.expectedProviderOnly,
+      expectedDataCollection: req.expectedDataCollection,
+    }),
+  );
+}
+
+function parseMediaApprovalRequest(raw: unknown): MediaApprovalRequest {
+  if (!isRecord(raw)) {
+    throw new BackgroundJobError('Invalid media approval request.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  const requestId = typeof raw.requestId === 'string' ? raw.requestId.trim() : '';
+  const revision = raw.revision;
+  if (
+    !requestId ||
+    requestId.length > 160 ||
+    typeof revision !== 'number' ||
+    !Number.isInteger(revision) ||
+    revision < 1
+  ) {
+    throw new BackgroundJobError('Provide a valid requestId and revision.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  if (raw.action === 'cancel') {
+    return { requestId, revision, action: 'cancel' };
+  }
+  if (raw.action !== 'approve') {
+    throw new BackgroundJobError('Choose approve or cancel.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  if (
+    typeof raw.prompt !== 'string' ||
+    typeof raw.model !== 'string' ||
+    !raw.model.trim() ||
+    typeof raw.aspectRatio !== 'string' ||
+    !raw.aspectRatio.trim() ||
+    typeof raw.expectedCatalogVersion !== 'string' ||
+    !raw.expectedCatalogVersion.trim() ||
+    typeof raw.expectedCeilingMicroUsd !== 'number' ||
+    !Number.isSafeInteger(raw.expectedCeilingMicroUsd) ||
+    raw.expectedCeilingMicroUsd <= 0 ||
+    !Array.isArray(raw.expectedProviderOnly) ||
+    raw.expectedProviderOnly.length === 0 ||
+    raw.expectedProviderOnly.some(s => typeof s !== 'string' || !s.trim()) ||
+    typeof raw.expectedDataCollection !== 'string'
+  ) {
+    throw new BackgroundJobError(
+      'Provide complete media approval fields and expected quote.',
+      'INVALID_MEDIA_APPROVAL',
+      400,
+    );
+  }
+  if (raw.resolution !== undefined && typeof raw.resolution !== 'string') {
+    throw new BackgroundJobError('Invalid media resolution.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  if (
+    raw.durationSeconds !== undefined &&
+    (typeof raw.durationSeconds !== 'number' || !Number.isInteger(raw.durationSeconds))
+  ) {
+    throw new BackgroundJobError('Invalid video durationSeconds.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  if (raw.generateAudio !== undefined && typeof raw.generateAudio !== 'boolean') {
+    throw new BackgroundJobError('Invalid generateAudio flag.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  if (raw.filename !== undefined && (typeof raw.filename !== 'string' || raw.filename.length > 200)) {
+    throw new BackgroundJobError('Invalid media filename.', 'INVALID_MEDIA_APPROVAL', 400);
+  }
+  return {
+    requestId,
+    revision,
+    action: 'approve',
+    prompt: raw.prompt,
+    model: raw.model.trim(),
+    aspectRatio: raw.aspectRatio.trim(),
+    ...(raw.resolution !== undefined ? { resolution: raw.resolution.trim() } : {}),
+    ...(raw.durationSeconds !== undefined ? { durationSeconds: raw.durationSeconds } : {}),
+    ...(raw.generateAudio !== undefined ? { generateAudio: raw.generateAudio } : {}),
+    ...(raw.filename !== undefined ? { filename: raw.filename } : {}),
+    expectedCatalogVersion: raw.expectedCatalogVersion.trim(),
+    expectedCeilingMicroUsd: raw.expectedCeilingMicroUsd,
+    expectedProviderOnly: raw.expectedProviderOnly.map(s => s.trim()),
+    expectedDataCollection: raw.expectedDataCollection.trim(),
+  };
+}
 
 function badPlan(message: string): never {
   throw new BackgroundJobError(message, 'INVALID_PLAN', 400);
@@ -127,6 +279,14 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
         return { job: this.get(owner, id), retried: false, replayed: true };
       }
       if (row.status !== 'failed') {
+        const waitingError = row.error ? (this.unseal(owner, id, 'error', row.error) as { code?: unknown }) : undefined;
+        if (row.status === 'waiting_review' && waitingError?.code === MEDIA_GENERATION_APPROVAL_WAIT_CODE) {
+          throw new BackgroundJobError(
+            'Approve or cancel this media generation request from its approval card.',
+            'MEDIA_APPROVAL_REQUIRED',
+            409,
+          );
+        }
         throw new BackgroundJobError(
           row.status.startsWith('waiting_')
             ? 'This job is waiting for an owner or operator decision and cannot be retried directly.'
@@ -171,10 +331,250 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
   resume(owner: string, id: string): BackgroundJob {
     return this.tx(() => {
       const row = this.row(owner, id);
+      const storedError = row.error ? (this.unseal(owner, id, 'error', row.error) as { code?: unknown }) : undefined;
+      if (row.status === 'waiting_review' && storedError?.code === MEDIA_GENERATION_APPROVAL_WAIT_CODE) {
+        throw new BackgroundJobError(
+          'Approve or cancel this media generation request from its approval card.',
+          'MEDIA_APPROVAL_REQUIRED',
+          409,
+        );
+      }
       if (!['waiting_permission', 'waiting_review', 'waiting_configuration', 'failed'].includes(row.status)) {
         throw new BackgroundJobError('This job cannot be resumed.', 'JOB_NOT_WAITING', 409);
       }
       return this.requeue(owner, id, 'queued');
+    });
+  }
+
+  /**
+   * Atomically decides a staged media generation approval card inside a SQLite transaction.
+   * Exact check order (Rev 8 §4):
+   * 1. Validate owner, `origin.channel === 'site'`, and `kind === 'assistant.turn'`.
+   * 2. Check `pendingMedia.decision` FIRST (BEFORE requiring `waiting_review`) so exact replay of
+   *    both `approve` and `cancel` returns idempotently even after `requeue()` cleared `error`.
+   * 3. Require `waiting_review`, `MEDIA_GENERATION_APPROVAL_REQUIRED`, and matching `(requestId, revision)`.
+   * 4. On `approve`: validate allowlisted tuple, prompt bounds, `detectCredentialLeak`, and exact
+   *    quote/provider/dataCollection parity (bumping `revision += 1` + returning `stale_quote` on mismatch).
+   * 5. Freeze `submitDeadlineAtMs`, opaque `approvalDigest`, and `purchaseId`, persist decision, and `requeue`.
+   */
+  decideMediaApproval(owner: string, id: string, rawRequest: unknown): MediaApprovalOutcome {
+    const req = parseMediaApprovalRequest(rawRequest);
+    return this.tx(() => {
+      const row = this.row(owner, id);
+      const payload = this.unseal(owner, id, 'payload', row.payload) as {
+        origin?: { channel?: string };
+      };
+      if (row.kind !== 'assistant.turn' || payload?.origin?.channel !== 'site') {
+        throw new BackgroundJobError(
+          'Media generation approvals are only valid for interactive site assistant turns.',
+          'MEDIA_APPROVAL_FORBIDDEN',
+          403,
+        );
+      }
+      const checkpoint = (row.checkpoint ? this.unseal(owner, id, 'checkpoint', row.checkpoint) : {}) as Record<
+        string,
+        unknown
+      >;
+      const pendingMedia = checkpoint.pendingMedia as PendingMediaCheckpoint | undefined;
+      if (!pendingMedia || typeof pendingMedia !== 'object' || !pendingMedia.draft) {
+        throw new BackgroundJobError('No pending media approval exists on this turn.', 'STALE_MEDIA_APPROVAL', 409);
+      }
+
+      const kind = pendingMedia.draft.kind;
+      const decisionDigest = computeMediaDecisionDigest(kind, req);
+
+      // Step 2: Check existing immutable decision FIRST (before requiring `waiting_review`).
+      if (pendingMedia.decision) {
+        if (
+          pendingMedia.decision.requestId === req.requestId &&
+          pendingMedia.decision.revision === req.revision &&
+          pendingMedia.decision.decisionDigest === decisionDigest
+        ) {
+          return { outcome: 'decided', job: this.get(owner, id), replayed: true };
+        }
+        throw new BackgroundJobError(
+          'This media approval request has already been decided or superseded.',
+          'STALE_MEDIA_APPROVAL',
+          409,
+        );
+      }
+
+      // Step 3: Require active waiting_review + MEDIA_GENERATION_APPROVAL_REQUIRED + exact (requestId, revision).
+      const storedError = row.error ? (this.unseal(owner, id, 'error', row.error) as { code?: unknown }) : undefined;
+      if (
+        row.status !== 'waiting_review' ||
+        storedError?.code !== MEDIA_GENERATION_APPROVAL_WAIT_CODE ||
+        pendingMedia.requestId !== req.requestId ||
+        pendingMedia.revision !== req.revision
+      ) {
+        throw new BackgroundJobError(
+          'This media approval request is stale or no longer waiting for a decision.',
+          'STALE_MEDIA_APPROVAL',
+          409,
+        );
+      }
+
+      const now = this.now();
+      if (req.action === 'cancel') {
+        const decision: PendingMediaDecision = {
+          action: 'cancel',
+          requestId: req.requestId,
+          revision: req.revision,
+          decisionDigest,
+          decidedAt: iso(now),
+        };
+        const nextPending: PendingMediaCheckpoint = { ...pendingMedia, decision };
+        const job = this.requeue(owner, id, 'media_cancelled', {
+          column: 'checkpoint',
+          value: { ...checkpoint, pendingMedia: nextPending },
+        });
+        return { outcome: 'decided', job, replayed: false };
+      }
+
+      // Step 4: Validate prompt, secret screening, allowlisted options, and exact quote binding.
+      const trimmedPrompt = req.prompt.trim();
+      if (!trimmedPrompt || trimmedPrompt.length > EXTERNAL_MEDIA_MAX_PROMPT_CHARS) {
+        throw new BackgroundJobError(
+          `Prompt must be between 1 and ${EXTERNAL_MEDIA_MAX_PROMPT_CHARS} characters.`,
+          'INVALID_MEDIA_PROMPT',
+          400,
+        );
+      }
+      if (detectCredentialLeak(trimmedPrompt).leaked) {
+        throw new BackgroundJobError(
+          'Remove passwords, API keys, or secrets from the prompt before generating media.',
+          'MEDIA_PROMPT_CREDENTIAL_BLOCKED',
+          422,
+        );
+      }
+
+      if (kind === 'image' && (req.durationSeconds !== undefined || req.generateAudio !== undefined)) {
+        throw new BackgroundJobError(
+          'Image generation does not accept video-only options (durationSeconds, generateAudio).',
+          'INVALID_MEDIA_SELECTION',
+          400,
+        );
+      }
+
+      let quote;
+      try {
+        quote =
+          kind === 'image'
+            ? quoteExternalMedia({
+                kind: 'image',
+                model: req.model,
+                aspectRatio: req.aspectRatio,
+                ...(req.resolution !== undefined ? { resolution: req.resolution } : {}),
+              })
+            : quoteExternalMedia({
+                kind: 'video',
+                model: req.model,
+                aspectRatio: req.aspectRatio,
+                resolution: req.resolution ?? '',
+                durationSeconds: req.durationSeconds ?? Number.NaN,
+                ...(req.generateAudio !== undefined ? { generateAudio: req.generateAudio } : {}),
+              });
+      } catch (err) {
+        if (err instanceof ExternalMediaCatalogError) {
+          throw new BackgroundJobError(err.message, 'INVALID_MEDIA_SELECTION', 400);
+        }
+        throw err;
+      }
+
+      const binding = verifyExternalMediaQuoteBinding(quote, {
+        catalogVersion: req.expectedCatalogVersion,
+        ceilingMicroUsd: req.expectedCeilingMicroUsd,
+        providerOnly: req.expectedProviderOnly,
+        dataCollection: req.expectedDataCollection,
+      });
+      if (!binding.ok) {
+        const refreshedPending: PendingMediaCheckpoint = {
+          requestId: pendingMedia.requestId,
+          revision: pendingMedia.revision + 1,
+          draft: {
+            kind: quote.kind,
+            prompt: trimmedPrompt,
+            model: quote.model,
+            filename: sanitizeMediaFilename(req.filename ?? pendingMedia.draft.filename, quote.kind),
+            aspectRatio: quote.aspectRatio,
+            resolution: quote.resolution,
+            ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
+            ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
+            quote,
+          },
+        };
+        const projected = projectPendingMedia(refreshedPending);
+        this.db
+          .prepare('UPDATE background_jobs SET checkpoint=?,result=?,updated_at=? WHERE id=?')
+          .run(
+            this.seal(owner, id, 'checkpoint', { ...checkpoint, pendingMedia: refreshedPending }),
+            this.seal(owner, id, 'result', { pendingMedia: projected }),
+            now,
+            id,
+          );
+        this.emitChange(owner, id);
+        return { outcome: 'stale_quote', job: this.get(owner, id), pendingMedia: projected };
+      }
+
+      // Step 5: Freeze approved fields + submitDeadlineAtMs + approvalDigest + purchaseId, persist, and requeue.
+      const submitDeadlineAtMs = now + EXTERNAL_MEDIA_SUBMIT_DEADLINE_TTL_MS;
+      const purchaseId = `mp_${randomBytes(16).toString('hex')}`;
+      const filename = sanitizeMediaFilename(req.filename ?? pendingMedia.draft.filename, quote.kind);
+      const approvalDigest = sha256HexSync(
+        stableExternalMediaJson({
+          kind: quote.kind,
+          prompt: trimmedPrompt,
+          model: quote.model,
+          aspectRatio: quote.aspectRatio,
+          resolution: quote.resolution,
+          ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
+          ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
+          catalogVersion: quote.catalogVersion,
+          ceilingMicroUsd: quote.ceilingMicroUsd,
+          providerOnly: quote.providerOnly,
+          dataCollection: quote.dataCollection,
+          submitDeadlineAtMs,
+        }),
+      );
+      const decision: PendingMediaDecision = {
+        action: 'approve',
+        requestId: req.requestId,
+        revision: req.revision,
+        decisionDigest,
+        decidedAt: iso(now),
+        purchaseId,
+        approvedAtMs: now,
+        submitDeadlineAtMs,
+        approvalDigest,
+        prompt: trimmedPrompt,
+        model: quote.model,
+        filename,
+        aspectRatio: quote.aspectRatio,
+        resolution: quote.resolution,
+        ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
+        ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
+        quote,
+      };
+      const nextPending: PendingMediaCheckpoint = {
+        ...pendingMedia,
+        draft: {
+          kind: quote.kind,
+          prompt: trimmedPrompt,
+          model: quote.model,
+          filename,
+          aspectRatio: quote.aspectRatio,
+          resolution: quote.resolution,
+          ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
+          ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
+          quote,
+        },
+        decision,
+      };
+      const job = this.requeue(owner, id, 'media_approved', {
+        column: 'checkpoint',
+        value: { ...checkpoint, pendingMedia: nextPending },
+      });
+      return { outcome: 'decided', job, replayed: false };
     });
   }
 
