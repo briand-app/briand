@@ -44,7 +44,7 @@ const verdict = {
 };
 const response = (value: unknown = verdict, changes: Record<string, unknown> = {}) =>
   Response.json({
-    model: 'gemma4-31b',
+    model: 'inkling-2-small',
     choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
     usage: {
       prompt_tokens: 10,
@@ -59,7 +59,7 @@ const signal = () => new AbortController().signal;
 
 function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
   return {
-    models: { vision: 'gemma4-31b' },
+    models: { vision: 'inkling-2-small' },
     postJson,
   } as any;
 }
@@ -93,10 +93,12 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    assert.equal(result.model, 'gemma4-31b');
+    assert.equal(result.model, 'inkling-2-small');
     assert.equal(result.usage.totalTokens, 19);
-    assert.equal(sent.model, 'gemma4-31b');
+    assert.equal(sent.model, 'inkling-2-small');
     assert.equal(sent.stream, false);
+    assert.equal(sent.max_tokens, 8192);
+    assert.equal(sent.reasoning_effort, 'low');
     assert.equal(sent.tools, undefined);
     assert.equal(sent.plugins, undefined);
     assert.equal(sent.response_format.json_schema.strict, true);

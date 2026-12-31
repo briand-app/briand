@@ -231,6 +231,7 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
           stream: false,
           temperature: 0,
           max_tokens: 4096,
+          reasoning_effort: 'low',
           messages: [
             { role: 'system', content: POLICY + '\n\n' + STAGE_INSTRUCTIONS[input.stage] },
             { role: 'user', content },

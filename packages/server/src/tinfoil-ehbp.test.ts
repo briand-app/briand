@@ -16,6 +16,7 @@ import {
   buildTrustDisclosure,
   canonicalTinfoilRouterOrigin,
   isAllowedDefaultTinfoilRouterHost,
+  resolveDisabledReasoningEffort,
   sanitizeEhbpJsonBody,
   sanitizeProxyHeaders,
   validateEnclaveUrlHeader,
@@ -160,16 +161,17 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.equal(DEFAULT_TINFOIL_MODELS.appCode, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.webSearch, 'deepseek-v4-1-flash');
   assert.equal(DEFAULT_TINFOIL_MODELS.safety, 'gpt-oss-safeguard-120b');
-  assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'nomic-embed-text');
-  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'gemma4-31b');
+  assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'qwen-embed-text');
+  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechTranscription, 'whisper-large-v3-turbo');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechSynthesis, 'voxtral-tts');
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('gpt-oss-120b'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('kimi-k3-1-pro'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('glm-5-3'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('gemma4-31b'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('llama3-3-70b'));
-  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen-embed-text'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('nomic-embed-text'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen3-tts'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('voxtral-small-24b'));
   assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
@@ -480,6 +482,7 @@ test('safety classifier preserves policy parity across all stages and strips inp
     {
       handle: async req => {
         assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.safety);
+        assert.equal(req.json?.reasoning_effort, 'low');
         assert.equal(req.json?.tools, undefined);
         assert.equal(req.json?.response_format, undefined, 'safeguard model omits response_format');
         if (req.bodyText.includes('TRIGGER_DENY')) {
@@ -581,6 +584,8 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
         }
         if (req.path === '/v1/chat/completions') {
           assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.vision);
+          assert.equal(req.json?.reasoning_effort, 'low');
+          assert.equal(req.json?.max_tokens, 8192);
           assert.equal(req.json?.plugins, undefined, 'no hosted PDF/web plugins');
           return {
             body: JSON.stringify({
@@ -1470,4 +1475,81 @@ test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, 
     await transport?.close().catch(() => {});
     await server.stop();
   }
+});
+
+test('disableReasoning emits model-appropriate reasoning_effort on run() and generate()', async () => {
+  assert.equal(resolveDisabledReasoningEffort('deepseek-v4-1-flash-1214'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('deepseek-v4-1-flash'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('inkling-2-small'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('gemma4-31b'), 'none');
+  assert.equal(resolveDisabledReasoningEffort('kimi-k3-1-pro'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('glm-5-3'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('gpt-oss-120b'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('gpt-oss-safeguard-120b'), 'low');
+  assert.equal(resolveDisabledReasoningEffort('llama3-3-70b'), undefined);
+  assert.equal(resolveDisabledReasoningEffort('custom/test-model'), undefined);
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  await withMockServer(
+    {
+      handle: async req => {
+        seenBodies.push((req.json ?? {}) as Record<string, unknown>);
+        return {
+          streamChunks: [
+            sseLine({
+              choices: [{ index: 0, delta: { content: '{"ok":true}' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            'data: [DONE]\n\n',
+          ],
+        };
+      },
+    },
+    async ({ provider }) => {
+      await provider.run({
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.run({
+        modelOverride: 'kimi-k3-1-pro',
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.run({
+        modelOverride: 'llama3-3-70b',
+        messages: [{ role: 'user', content: 'Hi' }],
+        disableReasoning: true,
+      });
+      await provider.generate({
+        purpose: 'memory',
+        system: 'Extract memory JSON.',
+        prompt: 'User prefers tea.',
+      });
+      await provider.generate({
+        purpose: 'capture',
+        system: 'Draft plan JSON.',
+        prompt: 'Plan trip.',
+      });
+      await provider.generate({
+        purpose: 'app-code',
+        reasoningEffort: 'medium',
+        system: 'Generate TSX JSON.',
+        prompt: 'Build app.',
+      });
+    },
+  );
+
+  assert.equal(seenBodies.length, 6);
+  assert.equal(seenBodies[0]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[0]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[1]?.model, 'kimi-k3-1-pro');
+  assert.equal(seenBodies[1]?.reasoning_effort, 'low');
+  assert.equal(seenBodies[2]?.model, 'llama3-3-70b');
+  assert.equal(seenBodies[2]?.reasoning_effort, undefined);
+  assert.equal(seenBodies[3]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[3]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[4]?.model, 'deepseek-v4-1-flash-1214');
+  assert.equal(seenBodies[4]?.reasoning_effort, 'none');
+  assert.equal(seenBodies[5]?.model, 'inkling-2-small');
+  assert.equal(seenBodies[5]?.reasoning_effort, 'medium');
 });

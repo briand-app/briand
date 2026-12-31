@@ -52,6 +52,7 @@ test('TinfoilEhbpSafetyClassifier classifies data using separate trusted policy 
   assert.equal(request.tools, undefined);
   assert.equal(request.tool_choice, undefined);
   assert.equal(request.max_tokens, 4096);
+  assert.equal(request.reasoning_effort, 'low');
   assert.equal(request.messages.length, 2);
   assert.equal(request.messages[0].role, 'system');
   assert.equal(request.messages[1].role, 'user');

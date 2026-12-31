@@ -480,7 +480,8 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
           model: this.model,
           stream: false,
           temperature: 0,
-          max_tokens: 4096,
+          max_tokens: 8192,
+          reasoning_effort: 'low',
           messages: [
             { role: 'system', content: INSPECTION_POLICY },
             {

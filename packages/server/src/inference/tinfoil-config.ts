@@ -73,8 +73,8 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
   appCode: 'inkling-2-small',
   webSearch: 'deepseek-v4-1-flash',
   safety: 'gpt-oss-safeguard-120b',
-  embeddings: 'nomic-embed-text',
-  vision: 'gemma4-31b',
+  embeddings: 'qwen-embed-text',
+  vision: 'inkling-2-small',
   coding: 'inkling-2-small',
   speechTranscription: 'whisper-large-v3-turbo',
   speechSynthesis: 'voxtral-tts',
@@ -82,8 +82,9 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
     'gpt-oss-120b',
     'kimi-k3-1-pro',
     'glm-5-3',
+    'gemma4-31b',
     'llama3-3-70b',
-    'qwen-embed-text',
+    'nomic-embed-text',
     'qwen3-tts',
     'voxtral-small-24b',
   ]),
@@ -440,4 +441,32 @@ export function sanitizeEhbpJsonBody(
 
 export function isSafeguardModel(model: string): boolean {
   return /^(?:openai\/)?gpt-oss-safeguard\b/i.test(model);
+}
+
+/** Tinfoil chat models that accept `reasoning_effort: "none"` to disable thinking. */
+const REASONING_NONE_MODELS: ReadonlySet<string> = new Set([
+  'deepseek-v4-1-flash-1214',
+  'deepseek-v4-1-flash',
+  'inkling-2-small',
+  'gemma4-31b',
+]);
+
+/** Tinfoil reasoning models that reject `"none"` and only allow lowering effort to `"low"`. */
+const REASONING_LOW_MIN_MODELS: ReadonlySet<string> = new Set([
+  'kimi-k3-1-pro',
+  'glm-5-3',
+  'gpt-oss-120b',
+  'gpt-oss-safeguard-120b',
+]);
+
+/**
+ * Resolves the `reasoning_effort` value to send when a caller requests `disableReasoning`.
+ * Returns `"none"` for models that support disabling thinking, `"low"` for always-on reasoning
+ * models whose minimum effort is `"low"`, and `undefined` for non-reasoning or unknown models.
+ */
+export function resolveDisabledReasoningEffort(model: string): 'none' | 'low' | undefined {
+  const normalized = model.trim().toLowerCase();
+  if (REASONING_NONE_MODELS.has(normalized)) return 'none';
+  if (REASONING_LOW_MIN_MODELS.has(normalized)) return 'low';
+  return undefined;
 }

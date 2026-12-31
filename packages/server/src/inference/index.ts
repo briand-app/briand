@@ -49,6 +49,7 @@ export {
   isSafeguardModel,
   normalizeProxyUrl,
   resolveApprovedProxyPath,
+  resolveDisabledReasoningEffort,
   sanitizeEhbpJsonBody,
   type ApprovedBlindProxyPath,
   type SanitizeBodyResult,
