@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EncryptionModule } from '@enbox/dwn-sdk-js';
 import { BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI } from './briand-private-protocol.js';
 import { BRIAND_PROTOCOL_URI } from './briand-protocol.js';
 import {
@@ -234,11 +235,21 @@ test('validateKeyLockerDelegatedScope uses a strict allowlist and rejects every 
     {
       name: 'EncryptionModule.uri grant rejected',
       session: {
-        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: ENCRYPTION_PROTOCOL_URI })],
+        delegateGrants: [encodeGrant({ interface: 'Records', method: 'Read', module: EncryptionModule.uri })],
+      },
+      protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+    },
+    {
+      name: 'legacy dwn/encryption URI grant rejected',
+      session: {
+        delegateGrants: [
+          encodeGrant({ interface: 'Records', method: 'Read', module: 'https://identity.foundation/dwn/encryption' }),
+        ],
       },
       protocols: [BRIAND_PRIVATE_PROTOCOL_URI],
     },
   ];
+  assert.equal(ENCRYPTION_PROTOCOL_URI, EncryptionModule.uri);
   for (const tc of cases) {
     const res = validateKeyLockerDelegatedScope(tc.session, tc.protocols);
     assert.equal(res.ok, false, tc.name);
