@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  MAX_ASSISTANT_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS,
   MAX_ATTACHMENTS_TOTAL_BYTES,
   MAX_BACKGROUND_ATTACHMENT_BYTES,
   MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES,
   isVideoAttachment,
+  sanitizeAssistantAttachmentRefs,
+  sanitizeAttachmentRefs,
   sniffVideoMimeType,
 } from './attachments.js';
 import { getBackgroundDataOperationMeta } from './background-data.js';
@@ -38,12 +42,23 @@ function makeEbmlHeader(docType: string): Uint8Array {
 }
 
 test('scoped video and file storage cap constants preserve existing 12/16/30 MiB limits', () => {
+  assert.equal(MAX_ATTACHMENTS, 4);
+  assert.equal(MAX_ASSISTANT_ATTACHMENTS, 16);
   assert.equal(MAX_BACKGROUND_ATTACHMENT_BYTES, 12 * 1024 * 1024);
   assert.equal(MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES, 25 * 1024 * 1024);
   assert.equal(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
   assert.equal(MAX_ATTACHMENTS_TOTAL_BYTES, 30 * 1024 * 1024);
   assert.equal(MAX_BACKGROUND_FILE_BYTES, 16 * 1024 * 1024);
   assert.equal(MAX_PROMOTED_VIDEO_FILE_BYTES, 25 * 1024 * 1024);
+
+  const items = Array.from({ length: 18 }, (_, i) => ({
+    recordId: `shared_${i + 1}`,
+    filename: `item-${i + 1}.json`,
+    mimeType: 'application/json',
+    size: 64,
+  }));
+  assert.equal(sanitizeAttachmentRefs(items).length, 4);
+  assert.equal(sanitizeAssistantAttachmentRefs(items).length, 16);
 });
 
 test('sniffVideoMimeType accepts valid MP4 and WebM containers and rejects non-video / spoofed formats', () => {

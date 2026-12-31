@@ -1,6 +1,7 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { MEDIA_GENERATION_APPROVAL_WAIT_CODE, projectPendingMedia } from '@briand/shared/external-media';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
 import {
@@ -553,7 +554,11 @@ export class BackgroundChatService {
       hasAppContext: loaded.hasHistoryAppBuilds,
     });
     const hasSettledOrQueuedBuild = Boolean(state.queuedApps?.length) || Boolean(state.appBuildOutcomes?.length);
-    const tools = buildChatTools(turnCtx, { finishing, omitAppBuild: finishing && hasSettledOrQueuedBuild });
+    const tools = buildChatTools(turnCtx, {
+      finishing,
+      omitAppBuild: finishing && hasSettledOrQueuedBuild,
+      omitMediaGen: finishing || Boolean(state.pendingMedia),
+    });
     const disableReasoning =
       finishing ||
       (!state.attachments!.length &&
@@ -565,7 +570,7 @@ export class BackgroundChatService {
     const hasExplicitMutatingLookup = isExplicitUpdateRequest(input.text) || isExplicitDeleteRequest(input.text);
     const hasPendingToolWait = (wait: JobWaitError) =>
       turnCtx.hasNonSaveMutationWait ||
-      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w)) &&
+      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w) && w.code !== MEDIA_GENERATION_APPROVAL_WAIT_CODE) &&
         (wait.status !== 'waiting_review' || hasExplicitMutatingLookup));
 
     const answer = await inference
@@ -601,6 +606,9 @@ export class BackgroundChatService {
         // Never mask a hard turn timeout as a blank wallet permission prompt when no
         // proposed records or draft findings were staged for the user to inspect.
         if (turnCtx.waits.length && (!isTimeout || hasReviewWait)) {
+          if (state.pendingMedia && !state.userMessage) {
+            await session.ensureUserMessage();
+          }
           const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
           state.resumedFromWait = true;
           state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
@@ -613,6 +621,9 @@ export class BackgroundChatService {
     trace.setLastPassAnswer(answer);
     if (answer.systemPrompt) state.systemPrompt = answer.systemPrompt;
     if (turnCtx.waits.length) {
+      if (state.pendingMedia && !state.userMessage) {
+        await session.ensureUserMessage();
+      }
       state.draft = {
         content: answer.content.slice(0, 24_000),
         ...(answer.sources?.length ? { sources: answer.sources } : {}),
@@ -730,7 +741,10 @@ export class BackgroundChatService {
       session.isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
 
       const needsImmediateUserWrite =
-        Object.keys(state.saves ?? {}).length > 0 || Boolean(state.answer) || Boolean(state.plan);
+        Object.keys(state.saves ?? {}).length > 0 ||
+        Boolean(state.answer) ||
+        Boolean(state.plan) ||
+        Boolean(state.pendingMedia);
       if (!state.userMessage && needsImmediateUserWrite) {
         await session.ensureUserMessage();
       }
@@ -739,6 +753,28 @@ export class BackgroundChatService {
 
       const saveRecords = this.createSaveRecordsFn(session);
       await this.resumePendingSaves(session, saveRecords);
+
+      if (state.pendingMedia && !state.pendingMedia.decision) {
+        await session.ensureUserMessage();
+        throw new JobWaitError(
+          'waiting_review',
+          MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+          `Review and approve this ${state.pendingMedia.draft.kind} generation request before anything leaves your enclave.`,
+          { pendingMedia: projectPendingMedia(state.pendingMedia) },
+        );
+      }
+
+      if (!state.answer && state.pendingMedia?.decision?.action === 'approve') {
+        await session.ensureUserMessage();
+        await this.workspace.externalMedia.executeApprovedMediaTurn({
+          owner,
+          state,
+          decision: state.pendingMedia.decision,
+          context,
+          persist,
+          noteStep,
+        });
+      }
 
       if (!state.answer) {
         await this.runInferencePass(session, inference, isNewConversation, saveRecords);

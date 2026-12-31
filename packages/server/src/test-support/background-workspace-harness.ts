@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
-import type { BackgroundJob } from '@briand/shared/background-jobs';
+import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -176,6 +176,8 @@ export interface WorkspaceTestEnvOptions {
   now?: () => number;
   pollMs?: number;
   leaseMs?: number;
+  kindTimeoutMs?: Partial<Record<BackgroundJobKind, number>>;
+  jobTimeoutMs?: (job: BackgroundJob, input: unknown) => number | undefined;
   dwnMode?: 'store' | 'worker-runtime';
   autoSeal?: boolean;
   acquire?: (f: BackgroundDwnHarness) => BackgroundDwnHarness['acquire'];
@@ -303,6 +305,8 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
   const runnerOptions = {
     pollMs: options.pollMs ?? 10,
     ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
+    ...(options.kindTimeoutMs !== undefined ? { kindTimeoutMs: options.kindTimeoutMs } : {}),
+    ...(options.jobTimeoutMs !== undefined ? { jobTimeoutMs: options.jobTimeoutMs } : {}),
   };
   let runner = new BackgroundJobRunner(ledger, runnerOptions);
 

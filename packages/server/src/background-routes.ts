@@ -1,12 +1,19 @@
 import { registerLibraryRoutes } from './library-routes.js';
 import { Router, type Request } from 'express';
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
+import {
+  isValidMediaPurchaseId,
+  MAX_MEDIA_RECONCILE_CANDIDATES,
+  type VisibleMediaReconcileCandidate,
+} from '@briand/shared/external-media';
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
 import { requireExactFields as exact, TurnError, type OwnerAuth } from './http-error.js';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
+import { ExternalMediaProxyError } from './external-media/index.js';
+import { BackgroundJobError } from './jobs/index.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
@@ -84,8 +91,8 @@ export function createBackgroundRouter(options: {
     exact(req.body, ['kind', 'input', 'requestId']);
     const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
     if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
-    if (['conversation.sync', 'memory.propose', 'module.access'].includes(kind))
-      throw new TurnError(400, 'This job is submitted through its authenticated connector.');
+    if (['conversation.sync', 'memory.propose', 'module.access', 'media.generate'].includes(kind))
+      throw new TurnError(400, 'This job cannot be submitted directly.');
     let input = req.body.input;
     if (kind === 'capture.records') {
       if (!isRecord(input)) throw new TurnError(400, 'Provide capture evidence.');
@@ -102,9 +109,15 @@ export function createBackgroundRouter(options: {
     workspace.coordinator.jobRunner.tick();
     res.status(202).json({ job });
   });
-  router.post('/jobs/:id/cancel', (req, res) =>
-    res.json({ job: workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID')) }),
-  );
+  router.post('/jobs/:id/cancel', (req, res) => {
+    const job = workspace.coordinator.jobRunner.cancel(owner(req), string(req.params.id, 'job ID'));
+    if (job.kind === 'media.generate' && job.progress?.mediaProgress?.purchaseId) {
+      workspace.externalMedia.clearPendingHandoff(job.progress.mediaProgress.purchaseId);
+    } else if (job.kind === 'assistant.turn' && job.progress?.pendingMedia?.purchaseId) {
+      workspace.externalMedia.clearPendingHandoff(job.progress.pendingMedia.purchaseId);
+    }
+    res.json({ job });
+  });
   router.post('/jobs/:id/authorize', async (req, res) => {
     exact(req.body, ['modules', 'access', 'moduleAccess']);
     const { modules, access, moduleAccess } = req.body;
@@ -156,6 +169,109 @@ export function createBackgroundRouter(options: {
     res.status(202).json({
       job: await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), req.body as any),
     });
+  });
+  router.post('/jobs/:id/media-approval', (req, res) => {
+    exact(req.body, [
+      'requestId',
+      'revision',
+      'action',
+      'prompt',
+      'model',
+      'aspectRatio',
+      'resolution',
+      'durationSeconds',
+      'generateAudio',
+      'filename',
+      'expectedCatalogVersion',
+      'expectedCeilingMicroUsd',
+      'expectedProviderOnly',
+      'expectedDataCollection',
+    ]);
+    const outcome = workspace.decideMediaApproval(owner(req), string(req.params.id, 'job ID'), req.body);
+    if (outcome.outcome === 'stale_quote') {
+      res.status(409).json({
+        code: 'STALE_MEDIA_QUOTE',
+        error: 'Pricing or provider terms updated. Review the refreshed quote before approving.',
+        pendingMedia: outcome.pendingMedia,
+        job: outcome.job,
+      });
+      return;
+    }
+    res.status(202).json({ job: outcome.job, replayed: outcome.replayed });
+  });
+  router.get('/media-orders', async (req, res) => {
+    const id = owner(req);
+    if (req.query.reconcile === '1' || req.query.reconcile === 'true') {
+      await workspace.externalMedia.reconcileActiveMedia(id).catch(() => {});
+    }
+    const orders = workspace.externalMedia.listActiveOrders(id);
+    res.json({
+      orders,
+      activeCount: orders.length,
+      externalMediaEnabled: workspace.isExternalMediaEnabled(),
+    });
+  });
+  router.post('/media-orders/reconcile', async (req, res) => {
+    const id = owner(req);
+    if (req.body !== undefined) {
+      exact(req.body, ['conversationId', 'candidates']);
+    }
+    const body = isRecord(req.body) ? req.body : {};
+    const conversationId =
+      body.conversationId !== undefined ? string(body.conversationId, 'conversation ID', 240) : undefined;
+    let visibleCandidates: VisibleMediaReconcileCandidate[] | undefined;
+    if (body.candidates !== undefined) {
+      if (!Array.isArray(body.candidates) || body.candidates.length > MAX_MEDIA_RECONCILE_CANDIDATES) {
+        throw new TurnError(
+          400,
+          `Provide an array of at most ${MAX_MEDIA_RECONCILE_CANDIDATES} media reconcile candidates.`,
+        );
+      }
+      visibleCandidates = body.candidates.map(item => {
+        if (!isRecord(item)) throw new TurnError(400, 'Invalid media reconcile candidate.');
+        exact(item, ['assistantMessageRecordId', 'purchaseId']);
+        const assistantMessageRecordId = string(item.assistantMessageRecordId, 'message record ID', 240);
+        const purchaseId = string(item.purchaseId, 'purchase ID', 80);
+        if (!isValidMediaPurchaseId(purchaseId)) throw new TurnError(400, 'Invalid purchase ID.');
+        return { assistantMessageRecordId, purchaseId };
+      });
+      if (visibleCandidates.length > 0 && !conversationId) {
+        throw new TurnError(400, 'conversationId is required when candidates are provided.');
+      }
+    }
+    await workspace.externalMedia
+      .reconcileActiveMedia(
+        id,
+        conversationId && visibleCandidates?.length ? { conversationId, visibleCandidates } : undefined,
+      )
+      .catch(() => {});
+    const orders = workspace.externalMedia.listActiveOrders(id);
+    res.json({
+      orders,
+      activeCount: orders.length,
+      externalMediaEnabled: workspace.isExternalMediaEnabled(),
+    });
+  });
+  router.post('/media-orders/:purchaseId/stop-waiting', async (req, res) => {
+    if (req.body !== undefined) {
+      exact(req.body, ['conversationId', 'assistantMessageRecordId']);
+    }
+    const hint = isRecord(req.body)
+      ? {
+          ...(req.body.conversationId !== undefined
+            ? { conversationId: string(req.body.conversationId, 'conversation ID', 240) }
+            : {}),
+          ...(req.body.assistantMessageRecordId !== undefined
+            ? { assistantMessageRecordId: string(req.body.assistantMessageRecordId, 'message record ID', 240) }
+            : {}),
+        }
+      : undefined;
+    const result = await workspace.externalMedia.stopWaiting(
+      owner(req),
+      string(req.params.purchaseId, 'purchase ID', 80),
+      hint,
+    );
+    res.json(result);
   });
   router.get('/session', async (req, res) => {
     const id = owner(req);
@@ -494,6 +610,13 @@ export function createBackgroundRouter(options: {
     if (error instanceof JobExecutionError) {
       const status =
         error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
+      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+    }
+    if (error instanceof BackgroundJobError) {
+      return next(Object.assign(new TurnError(error.status, error.message), { code: error.code }));
+    }
+    if (error instanceof ExternalMediaProxyError) {
+      const status = error.status >= 400 && error.status < 600 ? error.status : 503;
       return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
     }
     if (error instanceof MicroAppBuildError) {

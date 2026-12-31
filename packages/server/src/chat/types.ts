@@ -1,6 +1,7 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
 import type { BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep, TurnPlanPreview } from '@briand/shared/background-jobs';
+import type { PendingMediaCheckpoint } from '@briand/shared/external-media';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
@@ -116,6 +117,7 @@ export interface ChatCheckpoint {
   referencedRecords?: TraceReferencedRecord[];
   appliedSteerings?: Array<{ id: string; text: string; createdAt: string; appliedAt: string }>;
   plan?: TurnPlanPreview;
+  pendingMedia?: PendingMediaCheckpoint;
   systemPrompt?: string;
 }
 

@@ -1,4 +1,5 @@
 import type { AppVerificationSummary } from './app-artifacts.js';
+import type { MediaJobProgress, PendingMediaProjection } from './external-media.js';
 import type { WebSource } from './web-sources.js';
 
 /** Public job contract. Queue leases and sealed inputs never cross this boundary. */
@@ -13,6 +14,7 @@ export const BACKGROUND_JOB_KINDS = [
   'memory.dream',
   'routine.run',
   'module.access',
+  'media.generate',
 ] as const;
 export type BackgroundJobKind = (typeof BACKGROUND_JOB_KINDS)[number];
 export type BackgroundJobStatus =
@@ -107,6 +109,8 @@ export interface BackgroundJob {
     maxFormatRepairs?: number;
     verification?: AppVerificationSummary;
     publicationState?: AppPublicationState;
+    pendingMedia?: PendingMediaProjection;
+    mediaProgress?: MediaJobProgress;
   };
 }
 

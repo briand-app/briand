@@ -7225,4 +7225,214 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('skips external media reconciliation during unattended Key Locker wakes and starts it on interactive device_join takeover', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-wake-media-'));
+    const ownerDid = 'did:dht:alice-wake-media-01';
+    const kUser = new Uint8Array(32).fill(0x6d);
+    const keyId = await deriveUserKeyId(kUser);
+    const narrowGrants = makeNarrowWakeGrants('grant-wake-media');
+    const purchaseId = 'mp_1234567890abcdef1234567890abcdef';
+    const klKeys = await generateX25519RawKeyPair();
+    const getPurchaseCalls: string[] = [];
+    const mediaCatalogRecord = {
+      id: 'rec-media-state-1',
+      module: BRIAND_PRIVATE_PROTOCOL_URI,
+      path: 'catalog',
+      dataCid: 'bafy-media-1',
+      createdAt: new Date(NOW_MS).toISOString(),
+      updatedAt: new Date(NOW_MS).toISOString(),
+      data: {
+        key: 'briand-state:media:v1',
+        updatedAt: new Date(NOW_MS).toISOString(),
+        value: {
+          schemaVersion: 1,
+          pointers: [
+            {
+              purchaseId,
+              kind: 'video',
+              model: 'google/gemini-omni-1.2-flash',
+              filename: 'clip.mp4',
+              conversationId: 'conv-wake-media-1',
+              assistantMessageRecordId: 'msg-wake-media-1',
+              submitDeadlineAtMs: NOW_MS + 300_000,
+              createdAt: new Date(NOW_MS).toISOString(),
+            },
+          ],
+        },
+      },
+    };
+    let messageStatus = 'pending';
+    const dwnBackend = makeMockDwn({
+      async execute(op) {
+        if (op.operation === 'query' && op.path === 'catalog') {
+          return { records: [mediaCatalogRecord] };
+        }
+        if (op.operation === 'query' && op.path === 'conversation') {
+          return {
+            records: [
+              {
+                id: 'conv-wake-media-1',
+                module: BRIAND_PRIVATE_PROTOCOL_URI,
+                path: 'conversation',
+                dataCid: 'bafy-conv-1',
+                createdAt: new Date(NOW_MS).toISOString(),
+                updatedAt: new Date(NOW_MS).toISOString(),
+                data: { title: 'Test', updatedAt: new Date(NOW_MS).toISOString() },
+              },
+            ],
+          };
+        }
+        if (op.operation === 'query' && op.path === 'message') {
+          return {
+            records: [
+              {
+                id: 'msg-wake-media-1',
+                module: BRIAND_PRIVATE_PROTOCOL_URI,
+                path: 'message',
+                dataCid: 'bafy-msg-1',
+                createdAt: new Date(NOW_MS).toISOString(),
+                updatedAt: new Date(NOW_MS).toISOString(),
+                data: {
+                  conversationId: 'conv-wake-media-1',
+                  role: 'assistant',
+                  content: 'Creating your video…',
+                  mediaOrder: {
+                    purchaseId,
+                    kind: 'video',
+                    model: 'google/gemini-omni-1.2-flash',
+                    filename: 'clip.mp4',
+                    submitDeadlineAtMs: NOW_MS + 300_000,
+                    status: messageStatus,
+                  },
+                },
+              },
+            ],
+          };
+        }
+        if (op.operation === 'find-attachment-by-upload-id') {
+          return {};
+        }
+        if (op.operation === 'commit' && op.path === 'message') {
+          messageStatus = String((op.data.mediaOrder as { status?: string } | undefined)?.status ?? messageStatus);
+          return { committed: true, recordId: 'msg-wake-media-1', dataCid: 'bafy-msg-2' };
+        }
+        if (op.operation === 'commit' && op.path === 'catalog') {
+          mediaCatalogRecord.data.value = op.data.value as typeof mediaCatalogRecord.data.value;
+          return { committed: true, recordId: 'rec-media-state-1', dataCid: 'bafy-media-2' };
+        }
+        return { committed: true, recordId: 'rec-generic', dataCid: 'bafy-generic' };
+      },
+      async refreshSession(creds) {
+        return { modules: creds.allowedProtocols };
+      },
+    });
+
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-wake-media-1',
+      relayUrl: 'wss://relay.example/v1/sessions/sess-wake-media-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inferenceProvider: makeMockInference(),
+      dwnBackend,
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+      externalMediaProxy: {
+        async generateImage() {
+          throw new Error('unused');
+        },
+        async ackImageDelivery() {
+          throw new Error('unused');
+        },
+        async submitVideo() {
+          throw new Error('unused');
+        },
+        async getPurchase(id) {
+          getPurchaseCalls.push(id);
+          return {
+            purchaseId: id,
+            kind: 'video',
+            model: 'google/gemini-omni-1.2-flash',
+            catalogVersion: '2026-12-31.v1',
+            providerOnly: ['google-ai-studio'],
+            dataCollection: 'deny',
+            submitDeadlineAtMs: NOW_MS + 300_000,
+            ceilingMicroUsd: 450_000,
+            estimatedMicroUsd: 350_000,
+            billing: 'released',
+            billingReason: 'failed_provider',
+            userDebitMicroUsd: 0,
+            provider: 'failed',
+          };
+        },
+        async downloadVideoContent() {
+          throw new Error('unused');
+        },
+        async cancelPurchase() {
+          throw new Error('unused');
+        },
+      },
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-wake-media-1',
+        workerProxyToken: 'bpt_wake_media_token',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+        externalMediaEnabled: true,
+      });
+
+      const wakeBundle = await sealDirectWakeBundle(runtime, {
+        sessionId: 'sess-wake-media-1',
+        ownerDid,
+        kUser,
+        keyId,
+        klPkB: klKeys.publicKeyBase64Url,
+        delegateUri: 'did:jwk:kl-wake-media',
+        leaseId: 'lease-wake-media-1',
+        quoteHashFill: 'cd',
+        narrowGrants,
+      });
+      await runtime.activateFromWakeGrant({ sealedBundle: wakeBundle });
+
+      // During unattended wake, reconciliation MUST NOT run or enqueue media.generate!
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(runtime.isUnattendedWakeActive(), true);
+      assert.equal(getPurchaseCalls.length, 0, 'Unattended wake must skip external media reconciliation');
+      assert.equal(
+        runtime.getWorkspace()?.coordinator.jobs.list(ownerDid, { kind: 'media.generate' }).length,
+        0,
+        'Unattended wake must not enqueue media.generate',
+      );
+      assert.equal(messageStatus, 'pending');
+
+      // Once an interactive browser takes over via device_join, reconciliation MUST start immediately!
+      const join = await sendDeviceJoin(harness, {
+        sessionId: 'sess-wake-media-1',
+        deviceId: 'dv_media_takeover',
+        requestId: 'join-media-1',
+        ownerDid,
+        delegateDid: 'did:jwk:interactive-media-1',
+        kUser,
+        keyId,
+      });
+      assert.equal(join.opened.type, 'join_accepted');
+      await waitUntil(() => getPurchaseCalls.includes(purchaseId) && messageStatus === 'failed');
+      assert.equal(runtime.isUnattendedWakeActive(), false);
+      assert.deepEqual(getPurchaseCalls, [purchaseId]);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

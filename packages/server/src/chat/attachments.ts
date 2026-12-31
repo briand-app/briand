@@ -1,4 +1,8 @@
-import { type AttachmentRef, MAX_ATTACHMENTS_TOTAL_BYTES, sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import {
+  type AttachmentRef,
+  MAX_ASSISTANT_ATTACHMENTS,
+  sanitizeAssistantAttachmentRefs,
+} from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
@@ -6,22 +10,7 @@ import { type AttachmentContext, projectAttachmentContexts } from '../inference.
 import { AttachmentAnalysisError } from '../media-analysis.js';
 import type { BackgroundChatInput, BackgroundChatServiceOptions, ChatCheckpoint } from './types.js';
 
-export const MAX_ASSISTANT_ATTACHMENTS = 16;
-
-/** Sanitizes assistant/message attachments up to `MAX_ASSISTANT_ATTACHMENTS` (16) without truncating files 5–16. */
-export function sanitizeAssistantAttachmentRefs(value: unknown, maxCount = MAX_ASSISTANT_ATTACHMENTS): AttachmentRef[] {
-  if (!Array.isArray(value) || !value.length) return [];
-  const result: AttachmentRef[] = [];
-  const seen = new Set<string>();
-  for (let total = 0, i = 0; i < value.length && result.length < maxCount; i++) {
-    const cleaned = sanitizeAttachmentRefs([value[i]])[0];
-    if (!cleaned || seen.has(cleaned.recordId) || total + cleaned.size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
-    seen.add(cleaned.recordId);
-    total += cleaned.size;
-    result.push(cleaned);
-  }
-  return result;
-}
+export { MAX_ASSISTANT_ATTACHMENTS, sanitizeAssistantAttachmentRefs };
 
 /** Media MIME types supported by the attachment analyzer (shared by initial analysis and `attachment_inspect`). */
 export const ANALYZABLE_ATTACHMENT_MIMES: readonly string[] = [

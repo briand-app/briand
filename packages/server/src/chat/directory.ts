@@ -1,3 +1,4 @@
+import { MEDIA_GENERATION_APPROVAL_WAIT_CODE } from '@briand/shared/external-media';
 import {
   captureDescriptors,
   captureReadablePaths,
@@ -380,7 +381,12 @@ export function chatModuleDirectory(
  * combined into one prompt.
  */
 export function combinedWait(waits: readonly JobWaitError[], directory: readonly DirectoryModule[]): JobWaitError {
-  const reviews = waits.filter(wait => wait.status === 'waiting_review');
+  const mediaWaits = waits.filter(
+    wait => wait.status === 'waiting_review' && wait.code === MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  );
+  const reviews = waits.filter(
+    wait => wait.status === 'waiting_review' && wait.code !== MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  );
   const reviewCoveredAccess = new Map<string, ModuleAccess>();
   for (const wait of reviews) {
     const req = isRecord(wait.result) && isRecord(wait.result.requiredAccess) ? wait.result.requiredAccess : undefined;
@@ -416,8 +422,11 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
     if (!reviews.length) return permissionWaits[0]!;
   }
   const mergedRequiredAccess = reviewCoveredAccess.size ? Object.fromEntries(reviewCoveredAccess.entries()) : undefined;
+  if (reviews.length === 0) {
+    return mediaWaits[0] ?? waits[0]!;
+  }
   if (reviews.length < 2) {
-    const single = reviews[0] ?? waits[0];
+    const single = reviews[0]!;
     if (mergedRequiredAccess && isRecord(single.result) && !isRecord(single.result.requiredAccess)) {
       return new JobWaitError(single.status, single.code, single.message, {
         ...single.result,
@@ -441,7 +450,7 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
   ];
   return new JobWaitError(
     'waiting_review',
-    reviews[0].code,
+    reviews[0]!.code,
     `${reviewIds.length} records are waiting for your review.`,
     {
       reviewId: reviewIds[0],

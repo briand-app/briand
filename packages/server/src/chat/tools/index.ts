@@ -12,9 +12,10 @@ import { buildRoutineTools } from './routines.js';
 /** Assembles chat tools for a single inference pass, omitting mutation tools on finishing passes. */
 export function buildChatTools(
   ctx: ChatTurnContext,
-  options?: { finishing?: boolean; omitAppBuild?: boolean },
+  options?: { finishing?: boolean; omitAppBuild?: boolean; omitMediaGen?: boolean },
 ): InferenceTool[] {
   const finishing = options?.finishing === true;
+  const omitMediaGen = options?.omitMediaGen === true || finishing;
   return [
     ...buildRecordReadTools(ctx),
     ...(finishing ? [] : buildRecordWriteTools(ctx)),
@@ -22,7 +23,7 @@ export function buildChatTools(
     ...buildRoutineTools(ctx),
     ...buildAppTools(ctx, { omitAppBuild: options?.omitAppBuild }),
     ...buildCodeSandboxTools(ctx),
-    ...buildMediaTools(ctx),
+    ...buildMediaTools(ctx, { omitMediaGen }),
     ...(ctx.options.webFetchTool ? [ctx.options.webFetchTool()] : []),
     ...(ctx.options.searchTools?.() ?? []),
   ];
@@ -56,7 +57,9 @@ export function chatToolLabel(
     case 'app_build':
       return 'Building app';
     case 'generate_image':
-      return 'Generating image';
+      return 'Drafting image request';
+    case 'generate_video':
+      return 'Drafting video request';
     case 'attachment_inspect':
       return 'Inspecting attached file';
     case 'files_save_attachment':

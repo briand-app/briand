@@ -1,4 +1,5 @@
 export { BackgroundJobLedger } from './ledger.js';
+export { type MediaApprovalOutcome, type MediaApprovalRequest } from './decisions.js';
 export {
   BackgroundJobError,
   JobLeaseLostError,
