@@ -260,7 +260,7 @@ export async function renderPdfPagesInSandbox(
         'PDF inspection is temporarily unavailable. Please try again.',
       );
     }
-    if (execResult.exitCode === 126 || execResult.exitCode === 127) {
+    if (execResult.exitCode === 126 || execResult.exitCode === 127 || execResult.exitCode === 128) {
       throw new AttachmentAnalysisError(
         'unavailable',
         zeroUsage(),

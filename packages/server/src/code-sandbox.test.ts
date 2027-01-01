@@ -446,3 +446,87 @@ test('executeCodeLocally rejects symlinked outputs directory without reading ext
     await rm(work, { recursive: true, force: true });
   }
 });
+
+test('executeCodeLocally maps SANDBOX_EXEC_ERROR, exit 128, and runsc startup stderr to clean retryable 503 without leaking runsc internals', async () => {
+  const rawRunscErr =
+    'running container: starting container: urpc method "containerManager.SetNetworkArgs" failed: connection reset by peer: the sandbox exited before the container started';
+
+  await assert.rejects(
+    () =>
+      executeCodeLocally(
+        { code: 'return 1 + 1;' },
+        {
+          sandboxExecutor: async () => {
+            throw new WorkerSandboxSecurityError('gVisor sandbox failed to start.', 'SANDBOX_EXEC_ERROR', 500);
+          },
+        },
+      ),
+    (err: unknown) =>
+      err instanceof WorkerSandboxSecurityError &&
+      err.code === 'SANDBOX_EXEC_ERROR' &&
+      err.status === 503 &&
+      /temporarily unavailable/i.test(err.message) &&
+      !err.message.includes('SetNetworkArgs'),
+  );
+
+  await assert.rejects(
+    () =>
+      executeCodeLocally(
+        { code: 'return 1 + 1;' },
+        {
+          sandboxExecutor: async (workDir, cmd, opts) => ({
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 128,
+            stdout: '',
+            stderr: rawRunscErr,
+            durationMs: 12,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          }),
+        },
+      ),
+    (err: unknown) =>
+      err instanceof WorkerSandboxSecurityError &&
+      err.code === 'SANDBOX_EXEC_ERROR' &&
+      err.status === 503 &&
+      /temporarily unavailable/i.test(err.message) &&
+      !err.message.includes('SetNetworkArgs'),
+  );
+
+  await assert.rejects(
+    () =>
+      executeCodeLocally(
+        { code: 'return 1 + 1;' },
+        {
+          sandboxExecutor: async (workDir, cmd, opts) => ({
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: 1,
+            stdout: '',
+            stderr: rawRunscErr,
+            durationMs: 12,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          }),
+        },
+      ),
+    (err: unknown) =>
+      err instanceof WorkerSandboxSecurityError &&
+      err.code === 'SANDBOX_EXEC_ERROR' &&
+      err.status === 503 &&
+      /temporarily unavailable/i.test(err.message) &&
+      !err.message.includes('SetNetworkArgs'),
+  );
+
+  const timedOut = await executeCodeLocally(
+    { code: 'return 1;', timeoutMs: 1000 },
+    {
+      sandboxExecutor: async () => {
+        throw new WorkerSandboxSecurityError('Sandbox command timed out after 1000ms.', 'SANDBOX_TIMEOUT', 408);
+      },
+    },
+  );
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error ?? '', /timed out/i);
+});

@@ -600,21 +600,27 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
       /exceeded the maximum preview size/i.test(err.message),
   );
 
-  await assert.rejects(
-    () =>
-      renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
-        signal: signal(),
-        sandboxExecutor: async (workDir, cmd, opts) => ({
-          command: [...cmd],
-          cwd: workDir,
-          exitCode: 127,
-          stdout: '',
-          stderr: 'not found',
-          durationMs: 1,
-          isolationMode: 'gvisor-runsc',
-          profile: opts.profile,
+  for (const infraExit of [126, 127, 128]) {
+    await assert.rejects(
+      () =>
+        renderPdfPagesInSandbox(Buffer.from('%PDF-1.4\n'), {
+          signal: signal(),
+          sandboxExecutor: async (workDir, cmd, opts) => ({
+            command: [...cmd],
+            cwd: workDir,
+            exitCode: infraExit,
+            stdout: '',
+            stderr:
+              infraExit === 128
+                ? 'running container: starting container: the sandbox exited before the container started'
+                : 'not found',
+            durationMs: 1,
+            isolationMode: 'gvisor-runsc',
+            profile: opts.profile,
+          }),
         }),
-      }),
-    err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
-  );
+      err => err instanceof AttachmentAnalysisError && err.code === 'unavailable' && err.status === 503,
+      `expected exit ${infraExit} to map to 503 unavailable`,
+    );
+  }
 });

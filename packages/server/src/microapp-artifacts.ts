@@ -32,6 +32,7 @@ import {
   executeHardenedSandbox,
   executeSandboxedCommand,
   readRegularFileInsideDirNoFollow,
+  type SandboxExecutionResult,
 } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
@@ -394,6 +395,8 @@ export class MicroAppArtifactStore {
       now?: () => number;
       /** When true (used by the stateless remote builder), do not retain completed artifact copies on disk. */
       ephemeralArtifacts?: boolean;
+      /** Optional hardened sandbox executor override for deterministic unit tests. */
+      sandboxExecutor?: typeof executeHardenedSandbox;
     },
   ) {}
 
@@ -521,17 +524,38 @@ export class MicroAppArtifactStore {
         activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
       };
-      const result = requireStrong
-        ? await executeHardenedSandbox(workDir, buildArgs, {
-            ...buildOpts,
-            profile: 'build_mjs',
-            requireStrongIsolation: true,
-            memoryLimitMb: 1536,
-            maxPids: 128,
-            maxOpenFiles: 512,
-            roBinds: [{ source: dependencyDir, destination: '/deps/node_modules' }],
-          })
-        : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
+      const sandboxExecutor = this.options.sandboxExecutor ?? executeHardenedSandbox;
+      let result: SandboxExecutionResult;
+      try {
+        result =
+          requireStrong || this.options.sandboxExecutor
+            ? await sandboxExecutor(workDir, buildArgs, {
+                ...buildOpts,
+                profile: 'build_mjs',
+                requireStrongIsolation: true,
+                memoryLimitMb: 1536,
+                maxPids: 128,
+                maxOpenFiles: 512,
+                roBinds: [{ source: dependencyDir, destination: '/deps/node_modules' }],
+              })
+            : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
+      } catch (error) {
+        if (buildOptions?.signal?.aborted) throw error;
+        if (error instanceof WorkerSandboxSecurityError && error.code === 'SANDBOX_TIMEOUT') {
+          throw new MicroAppBuildError('Sandboxed app build timed out.', 'APP_VERIFICATION_TIMEOUT', 504);
+        }
+        if (error instanceof WorkerSandboxSecurityError) {
+          throw new MicroAppBuildError(
+            'Sandboxed app builder is temporarily unavailable.',
+            'APP_BUILDER_UNAVAILABLE',
+            503,
+          );
+        }
+        throw error;
+      }
+      if (result.exitCode === 128) {
+        throw new MicroAppBuildError('Sandboxed app builder failed to start.', 'APP_BUILDER_UNAVAILABLE', 503);
+      }
       if (result.exitCode !== 0)
         throw new MicroAppBuildError(
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,
@@ -584,7 +608,7 @@ export class MicroAppArtifactStore {
         if (requireStrong) {
           const packagesDir = fileURLToPath(new URL('../../', import.meta.url));
           try {
-            const shotRes = await executeHardenedSandbox(
+            const shotRes = await sandboxExecutor(
               workDir,
               [
                 process.execPath,

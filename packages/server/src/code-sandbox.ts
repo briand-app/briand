@@ -26,6 +26,8 @@ const DEFAULT_CODE_TIMEOUT_MS = 8_000;
 const MAX_CODE_TIMEOUT_MS = 15_000;
 const MAX_RESULT_JSON_BYTES = 32_000;
 const SAFE_SANDBOX_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
+const RUNSC_STARTUP_ERROR_RE =
+  /(?:^|\n)\s*(?:running container:|creating container:|starting container:)|the sandbox exited before the container started/i;
 
 export interface CodeSandboxInput {
   code: string;
@@ -72,7 +74,7 @@ function validateSandboxFilename(name: unknown): string {
 
 export async function executeCodeLocally(
   input: CodeSandboxInput,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; sandboxExecutor?: typeof executeHardenedSandbox } = {},
 ): Promise<CodeSandboxOutput> {
   const started = Date.now();
   if (!input || typeof input.code !== 'string' || !input.code.trim() || input.code.length > MAX_CODE_CHARS) {
@@ -142,14 +144,16 @@ export async function executeCodeLocally(
       maxOutputBytes: 65_536,
       signal: options.signal,
     };
+    const sandboxExecutor = options.sandboxExecutor ?? executeHardenedSandbox;
     try {
-      execResult = requireStrong
-        ? await executeHardenedSandbox(workDir, sandboxCmd, {
-            ...sandboxOpts,
-            profile: 'run_code',
-            requireStrongIsolation: true,
-          })
-        : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
+      execResult =
+        requireStrong || options.sandboxExecutor
+          ? await sandboxExecutor(workDir, sandboxCmd, {
+              ...sandboxOpts,
+              profile: 'run_code',
+              requireStrongIsolation: true,
+            })
+          : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {
@@ -161,7 +165,29 @@ export async function executeCodeLocally(
           error: `Script timed out after ${timeoutMs}ms.`,
         };
       }
+      if (
+        err instanceof WorkerSandboxSecurityError &&
+        (err.code === 'SANDBOX_EXEC_ERROR' ||
+          err.code === 'SANDBOX_PREPARE_FAILED' ||
+          err.code === 'SANDBOX_MOUNT_FAILED' ||
+          err.code === 'SANDBOX_BUSY' ||
+          err.code === 'SHUTTING_DOWN')
+      ) {
+        throw new WorkerSandboxSecurityError(
+          'Code execution sandbox is temporarily unavailable. Please try again.',
+          err.code,
+          503,
+        );
+      }
       throw err;
+    }
+
+    if (execResult.exitCode === 128) {
+      throw new WorkerSandboxSecurityError(
+        'Code execution sandbox is temporarily unavailable. Please try again.',
+        'SANDBOX_EXEC_ERROR',
+        503,
+      );
     }
 
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
@@ -177,6 +203,13 @@ export async function executeCodeLocally(
         error?: string;
       };
     } catch {
+      if (execResult.exitCode !== 0 && RUNSC_STARTUP_ERROR_RE.test(execResult.stderr)) {
+        throw new WorkerSandboxSecurityError(
+          'Code execution sandbox is temporarily unavailable. Please try again.',
+          'SANDBOX_EXEC_ERROR',
+          503,
+        );
+      }
       parsedResult = {
         ok: false,
         error: execResult.stderr.trim() || `Sandbox process exited with code ${execResult.exitCode}.`,
