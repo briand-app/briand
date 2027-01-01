@@ -737,3 +737,93 @@ test('media mutation waits set hasNonSaveMutationWait and suppressed module_reco
     await env.cleanup();
   }
 });
+
+test('dismissing a review labels the step "Review dismissed" and Pass 2 omits attachment_inspect when finishing', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  let pass = 0;
+  let pass1ToolNames: string[] = [];
+  let pass2ToolNames: string[] = [];
+  let pass2Research: boolean | undefined;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'dismiss-polish',
+    approveModules: ['events'],
+    inference: createStubInference({
+      model: 'dismiss-polish-model',
+      run: async input => {
+        pass++;
+        const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
+        if (pass === 1) {
+          pass1ToolNames = toolNames;
+          await execTool(
+            input,
+            'records_save',
+            {
+              module: EVENTS,
+              path: 'event',
+              records: [{ title: 'Dentist Visit', startsOn: '2026-12-12' }],
+            },
+            'save-dismiss-1',
+          );
+          return inferenceResult('Review this event before saving.', {
+            model: 'dismiss-polish-model',
+            durationMs: 2,
+          });
+        }
+        pass2ToolNames = toolNames;
+        pass2Research = input.research;
+        return inferenceResult('Okay, I skipped saving that event.', {
+          model: 'dismiss-polish-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    await env.workspace.setPolicy(env.owner, EVENTS, 'review', 'events-review-dismiss');
+    const att = await env.dwn!.execute({
+      operation: 'write-attachment',
+      operationId: 'dismiss-att-1',
+      filename: 'card.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('Dentist Visit on Dec 12').toString('base64'),
+    });
+    env.workspace.start();
+    const waiting = await env.runTurn(
+      {
+        text: 'Save the event from this file.',
+        conversationKey: 'dismiss-polish-conv-1',
+        attachments: [
+          {
+            recordId: att.recordId!,
+            filename: 'card.txt',
+            mimeType: 'text/plain',
+            size: 23,
+            sha256: 'abc123',
+          },
+        ],
+      },
+      'dismiss-polish-turn-1',
+      'waiting_review',
+    );
+    const reviews = await env.decideJobReviews(waiting.id, 'dismissed', 'dismiss-polish-dec');
+    assert.equal(reviews.length, 1);
+    const completed = await env.untilJob(waiting.id, 'succeeded', 20_000);
+
+    assert.equal(pass, 2);
+    assert.equal(pass1ToolNames.includes('attachment_inspect'), true, 'Pass 1 keeps attachment_inspect available');
+    assert.equal(pass2Research, false, 'Pass 2 runs in finishing mode');
+    assert.equal(
+      pass2ToolNames.includes('attachment_inspect'),
+      false,
+      'Pass 2 finishing pass must omit attachment_inspect',
+    );
+    const steps = (completed.progress?.steps ?? []) as Array<{ id: string; label: string; status: string }>;
+    const saveStep = steps.find(step => step.id.startsWith('save-'));
+    assert.equal(saveStep?.label, 'Review dismissed');
+    assert.notEqual(saveStep?.label, 'Saved records');
+  } finally {
+    await env.cleanup();
+  }
+});

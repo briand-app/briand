@@ -44,7 +44,7 @@ const verdict = {
 };
 const response = (value: unknown = verdict, changes: Record<string, unknown> = {}) =>
   Response.json({
-    model: 'inkling-2-small',
+    model: 'deepseek-v4-1-flash',
     choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
     usage: {
       prompt_tokens: 10,
@@ -59,7 +59,7 @@ const signal = () => new AbortController().signal;
 
 function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
   return {
-    models: { vision: 'inkling-2-small', video: 'gemma4-31b' },
+    models: { vision: 'deepseek-v4-1-flash', video: 'gemma4-31b' },
     postJson,
   } as any;
 }
@@ -93,7 +93,7 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'inkling-2-small';
+    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'deepseek-v4-1-flash';
     assert.equal(result.model, expectedModel);
     assert.equal(result.usage.totalTokens, 19);
     assert.equal(sent.model, expectedModel);
@@ -104,13 +104,28 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(sent.plugins, undefined);
     assert.equal(sent.response_format.json_schema.strict, true);
     assert.equal(JSON.stringify(sent).includes('PRIVATE_FILENAME'), false);
-    const part = sent.messages[1].content[1];
+    assert.match(sent.messages[0].content, /character-by-character/i);
+    assert.match(sent.messages[0].content, /directional prefixes/i);
+    const contentParts = sent.messages[1].content;
+    const mediaPart = contentParts[0];
+    const textPart = contentParts.at(-1);
+    assert.equal(textPart.type, 'text');
+    assert.ok(textPart.text.includes('Describe this synthetic attachment.'));
+    assert.equal(textPart.text.includes('currentUserIntent'), false);
     if (mimeType === 'application/pdf') {
-      assert.equal(part.type, 'image_url');
-      assert.match(part.image_url.url, /^data:image\/jpeg;base64,/);
+      assert.equal(mediaPart.type, 'image_url');
+      assert.equal(mediaPart.image_url.detail, 'high');
+      assert.match(mediaPart.image_url.url, /^data:image\/jpeg;base64,/);
+    } else if (mimeType.startsWith('video/')) {
+      assert.deepEqual(mediaPart, {
+        type: 'video_url',
+        video_url: { url: `data:${mimeType};base64,${input(mimeType).data}` },
+      });
     } else {
-      const type = mimeType.startsWith('video/') ? 'video_url' : 'image_url';
-      assert.deepEqual(part, { type, [type]: { url: `data:${mimeType};base64,${input(mimeType).data}` } });
+      assert.deepEqual(mediaPart, {
+        type: 'image_url',
+        image_url: { url: `data:${mimeType};base64,${input(mimeType).data}`, detail: 'high' },
+      });
     }
     assert.equal(
       JSON.stringify(checks).includes(input(mimeType).data),
@@ -475,9 +490,13 @@ test('TinfoilEhbpAttachmentAnalyzer sends sandbox-rendered PDF page JPEGs withou
   assert.match(res.coverage, /Rendered 2 PDF pages locally inside the sandbox\./);
   assert.equal(sentBody.plugins, undefined);
   assert.equal(sentBody.messages[1].content.length, 3);
+  assert.equal(sentBody.messages[1].content[0].type, 'image_url');
+  assert.equal(sentBody.messages[1].content[0].image_url.detail, 'high');
+  assert.match(sentBody.messages[1].content[0].image_url.url, /^data:image\/jpeg;base64,/);
   assert.equal(sentBody.messages[1].content[1].type, 'image_url');
-  assert.match(sentBody.messages[1].content[1].image_url.url, /^data:image\/jpeg;base64,/);
-  assert.equal(sentBody.messages[1].content[2].type, 'image_url');
+  assert.equal(sentBody.messages[1].content[1].image_url.detail, 'high');
+  assert.equal(sentBody.messages[1].content[2].type, 'text');
+  assert.match(sentBody.messages[1].content[2].text, /2 rendered PDF pages/);
 
   // Zero rendered pages fails closed before hitting Tinfoil.
   let visionCalled = false;

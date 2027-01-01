@@ -99,27 +99,236 @@ const resolve = (schema: JsonSchema | undefined, root: JsonSchema | undefined): 
 };
 const childSchema = (schema: SchemaObject | undefined, key: string) => schema?.properties?.[key];
 
+const DECIMAL_AMOUNT_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+const MAX_DECIMAL_EXPONENT = 1000;
+
+/**
+ * Normalizes a finite decimal amount using pure string manipulation (no float conversion for strings):
+ * trims whitespace, strips leading `+`, leading integer zeros, and redundant trailing fractional zeros,
+ * normalizes `-0` / `-0.00` to `'0'`, and preserves arbitrary precision (including 80+ char decimals).
+ */
+export function normalizeDecimalAmount(raw: string | number): string | undefined {
+  let str: string;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return undefined;
+    if (raw === 0) return '0';
+    str = String(raw);
+  } else {
+    str = raw.trim();
+    if (!str) return undefined;
+  }
+
+  const match = DECIMAL_AMOUNT_RE.exec(str);
+  if (!match) return undefined;
+
+  const sign = match[1] === '-' ? '-' : '';
+  let intPart = match[2] ?? '';
+  let fracPart = match[3] ?? match[4] ?? '';
+  const expStr = match[5];
+
+  if (!/[1-9]/.test(intPart) && !/[1-9]/.test(fracPart)) return '0';
+
+  if (expStr !== undefined) {
+    const exp = Number.parseInt(expStr, 10);
+    if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_DECIMAL_EXPONENT) return undefined;
+    const digits = intPart + fracPart;
+    const point = intPart.length + exp;
+    if (point <= 0) {
+      intPart = '0';
+      fracPart = '0'.repeat(-point) + digits;
+    } else if (point >= digits.length) {
+      intPart = digits + '0'.repeat(point - digits.length);
+      fracPart = '';
+    } else {
+      intPart = digits.slice(0, point);
+      fracPart = digits.slice(point);
+    }
+  }
+
+  const normInt = intPart.replace(/^0+/, '') || '0';
+  const normFrac = fracPart.replace(/0+$/, '');
+  if (normInt === '0' && normFrac === '') return '0';
+  return normFrac ? `${sign}${normInt}.${normFrac}` : `${sign}${normInt}`;
+}
+
+function padDecimalFraction(normalized: string, minFractionDigits: number): string {
+  if (minFractionDigits <= 0) return normalized;
+  const dot = normalized.indexOf('.');
+  if (dot === -1) return `${normalized}.${'0'.repeat(minFractionDigits)}`;
+  const fracLen = normalized.length - dot - 1;
+  return fracLen < minFractionDigits ? `${normalized}${'0'.repeat(minFractionDigits - fracLen)}` : normalized;
+}
+
+/** Exact unrounded decimal amount with currency code, preserving all significant digits. */
+export function formatExactMoney(value: { amount: string | number; currency: string }): string {
+  const currency = value.currency.trim().toUpperCase();
+  const normalized = normalizeDecimalAmount(value.amount);
+  if (!normalized) {
+    const raw = String(value.amount).trim();
+    return currency ? `${currency} ${raw}`.trim() : raw;
+  }
+  let minFractionDigits = 0;
+  if (currency) {
+    try {
+      minFractionDigits =
+        new Intl.NumberFormat(undefined, { style: 'currency', currency }).resolvedOptions().minimumFractionDigits ?? 0;
+    } catch {
+      minFractionDigits = 0;
+    }
+  }
+  const amountText = padDecimalFraction(normalized, minFractionDigits);
+  return currency ? `${currency} ${amountText}` : amountText;
+}
+
 const isMoney = (value: unknown): value is { amount: string | number; currency: string } =>
   isFields(value) &&
   (typeof value.amount === 'string' || typeof value.amount === 'number') &&
   typeof value.currency === 'string';
 function formatMoney(value: { amount: string | number; currency: string }): string {
+  const currency = value.currency.trim().toUpperCase();
+  const normalized = normalizeDecimalAmount(value.amount);
+  if (!normalized || !currency) {
+    const raw = String(value.amount).trim();
+    return currency ? `${raw} ${currency}`.trim() : raw;
+  }
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency: value.currency }).format(
-      Number(value.amount),
-    );
+    const base = new Intl.NumberFormat(undefined, { style: 'currency', currency });
+    const { minimumFractionDigits = 0, maximumFractionDigits = 2 } = base.resolvedOptions();
+    const dot = normalized.indexOf('.');
+    const fracLen = dot === -1 ? 0 : normalized.length - dot - 1;
+    if (fracLen <= maximumFractionDigits) {
+      return base.format(normalized as Intl.StringNumericLiteral);
+    }
+    if (fracLen <= 20) {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency,
+        minimumFractionDigits,
+        maximumFractionDigits: fracLen,
+      }).format(normalized as Intl.StringNumericLiteral);
+    }
+    return `${currency} ${padDecimalFraction(normalized, minimumFractionDigits)}`;
   } catch {
-    return `${value.amount} ${value.currency}`;
+    return `${currency} ${normalized}`;
   }
 }
 
-function recurrenceText(value: Fields): string | undefined {
-  if (typeof value.frequency !== 'string') return undefined;
-  const every = Number(value.interval) > 1 ? Number(value.interval) : 1;
-  const unit = ({ daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' } as Record<string, string>)[
-    value.frequency
-  ];
-  return !unit || every === 1 ? humanize(value.frequency) : `Every ${every} ${unit}s`;
+const WEEKDAY_LABELS: Record<string, string> = {
+  MO: 'Mon',
+  TU: 'Tue',
+  WE: 'Wed',
+  TH: 'Thu',
+  FR: 'Fri',
+  SA: 'Sat',
+  SU: 'Sun',
+};
+
+const LINK_LABEL_FIELDS = ['label', 'title', 'name', 'displayName', 'filename'] as const;
+
+function formatWeekdayToken(token: unknown): string | undefined {
+  if (typeof token !== 'string') return undefined;
+  const trimmed = token.trim();
+  if (!trimmed) return undefined;
+  const upper = trimmed.toUpperCase();
+  if (WEEKDAY_LABELS[upper]) return WEEKDAY_LABELS[upper];
+  // Preserve ordinal RFC 5545 weekday tokens like "2MO" or "-1FR" as written.
+  if (/^[+-]?\d+[A-Z]{2}$/.test(upper)) return upper;
+  return humanize(trimmed);
+}
+
+function formatWeekdays(raw: unknown): string | undefined {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  const formatted = list.map(formatWeekdayToken).filter((day): day is string => Boolean(day));
+  return formatted.length ? formatted.join(', ') : undefined;
+}
+
+function recurrenceText(
+  value: Fields,
+  schema?: SchemaObject,
+  root?: JsonSchema,
+  depth = 0,
+  seen?: WeakSet<object>,
+): string | undefined {
+  if (typeof value.frequency !== 'string' || !value.frequency.trim()) return undefined;
+  const freq = value.frequency.trim().toLowerCase();
+  const rawInterval =
+    typeof value.interval === 'number' || typeof value.interval === 'string' ? Number(value.interval) : 1;
+  const every = Number.isFinite(rawInterval) && rawInterval > 1 ? rawInterval : 1;
+  const unit = ({ daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' } as Record<string, string>)[freq];
+  const base = !unit
+    ? every === 1
+      ? humanize(value.frequency)
+      : `${humanize(value.frequency)} (every ${every})`
+    : every === 1
+      ? humanize(value.frequency)
+      : `Every ${every} ${unit}s`;
+
+  const handled = new Set<string>(['frequency', 'interval']);
+
+  let weekdays: string | undefined;
+  if ('weekdays' in value) {
+    weekdays = formatWeekdays(value.weekdays);
+    handled.add('weekdays');
+  } else if ('byDay' in value) {
+    weekdays = formatWeekdays(value.byDay);
+    handled.add('byDay');
+  }
+
+  const headline = weekdays ? `${base} on ${weekdays}` : base;
+  const parts: string[] = [headline];
+
+  const untilKey = ['until', 'endDate', 'endsOn'].find(
+    key => typeof value[key] === 'string' && value[key].trim().length > 0,
+  );
+  if (untilKey) {
+    const rawUntil = String(value[untilKey]).trim();
+    parts.push(`until ${formatDate(rawUntil, /T\d/.test(rawUntil))}`);
+    handled.add(untilKey);
+  }
+
+  const rawCount =
+    typeof value.count === 'number' || typeof value.count === 'string' ? Number(value.count) : Number.NaN;
+  if (Number.isFinite(rawCount) && rawCount > 0) {
+    parts.push(`${rawCount.toLocaleString()} ${rawCount === 1 ? 'time' : 'times'}`);
+    handled.add('count');
+  }
+
+  const extraKeys = Object.keys(value)
+    .filter(key => !handled.has(key) && !HIDDEN_FIELDS.has(key))
+    .sort();
+  if (extraKeys.length) {
+    withVisit(value, seen, visited => {
+      for (const key of extraKeys) {
+        const text = displayValue(value[key], childSchema(schema, key), root, depth + 1, visited);
+        if (text) parts.push(`${humanize(key)}: ${text}`);
+      }
+    });
+  }
+
+  return parts.join(' · ');
+}
+
+/** Human-readable label embedded on a record link object, never exposing its raw recordId. */
+export function recordLinkLabel(value: Fields): string | undefined {
+  if (typeof value.recordId !== 'string') return undefined;
+  for (const field of LINK_LABEL_FIELDS) {
+    const label = value[field];
+    if (typeof label === 'string') {
+      const trimmed = label.trim().split('\n')[0]?.slice(0, 90);
+      if (trimmed && trimmed !== value.recordId) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function recordLinkText(value: Fields): string | undefined {
+  if (typeof value.recordId !== 'string') return undefined;
+  const explicit = recordLinkLabel(value);
+  if (explicit) return explicit;
+  const path = typeof value.modulePath === 'string' ? value.modulePath.trim() : '';
+  const segment = path ? path.split('/').filter(Boolean).at(-1) : undefined;
+  if (segment) return `Linked ${humanize(segment).toLowerCase()}`;
+  return 'Linked record';
 }
 
 /** Calendar dates are shown as written, never shifted by the viewer's timezone. */
@@ -173,10 +382,11 @@ export function displayValue(
     });
   }
   if (!isFields(value)) return undefined;
-  if (isMoney(value)) return formatMoney(value);
-  const recurrence = recurrenceText(value);
+  if (isMoney(value)) return formatMoney(value) || undefined;
+  const recurrence = recurrenceText(value, s, root, depth, seen);
   if (recurrence) return recurrence;
-  if (typeof value.recordId === 'string') return 'Linked record';
+  const link = recordLinkText(value);
+  if (link) return link;
   if (depth > 1) return undefined;
   return withVisit(value, seen, visited => {
     const parts = Object.entries(value)
@@ -240,7 +450,12 @@ export function recordFacts(data: unknown, schema?: JsonSchema, { summary = fals
     const raw = data[key],
       fieldSchema = childSchema(s, key);
     // A group such as an instrument reads as its values ("Alphabet · NASDAQ"), minus the title.
-    const group = summary && isFields(raw) && !isMoney(raw) && !recurrenceText(raw) && typeof raw.recordId !== 'string';
+    const group =
+      summary &&
+      isFields(raw) &&
+      !isMoney(raw) &&
+      !(typeof raw.frequency === 'string' && raw.frequency.trim()) &&
+      typeof raw.recordId !== 'string';
     const value = group
       ? Object.entries(raw)
           .filter(([field]) => !HIDDEN_FIELDS.has(field))

@@ -6,6 +6,7 @@ import { findModule, type ModuleCaptureHints } from '@briand/shared/module-direc
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture/index.js';
+import { JobExecutionError } from './background-job-runner.js';
 import { validateRecordReferences } from './capture/links.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { isExplicitUpdateRequest } from './chat/intent.js';
@@ -1687,5 +1688,186 @@ test('P2 regressions: getReceiptDetail surfaces DWN/403 read errors as unavailab
       [true, false, false, false],
     );
     assert.match(d?.live.reason ?? '', re);
+  }
+});
+
+test('unambiguous update and delete reviews accept matching selectedRecordId when recordChoices is absent and reject mismatched targets', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const env = await createWorkspaceTestEnv({
+    prefix: 'review-target-fix',
+    approveModules: ['events'],
+  });
+  const { owner, workspace } = env;
+  const dwn = env.dwn!;
+
+  try {
+    await env.f.approveModule(findModule('events')!.bundle, 'delete');
+    await workspace.setPolicy(owner, EVENTS, 'review', 'events-review-policy');
+    workspace.start();
+
+    // 1. Seed a record and stage an unambiguous update review (candidate.recordId set, recordChoices absent).
+    const seeded = await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'seed-unambiguous-upd',
+      data: { title: 'Quarterly Review', startsOn: '2026-12-01' },
+    });
+    assert.ok(seeded.recordId);
+
+    const updJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'unambiguous-upd-1',
+        text: 'Move Quarterly Review to Dec 15.',
+        candidates: [
+          {
+            operation: 'update',
+            module: EVENTS,
+            path: 'event',
+            recordId: seeded.recordId!,
+            data: { title: 'Quarterly Review', startsOn: '2026-12-15' },
+            excerpt: 'Move Quarterly Review to Dec 15.',
+            confidence: 1,
+          },
+        ],
+      },
+      'unambiguous-upd-job',
+    );
+    await env.untilJob(updJob.id, 'waiting_review', 15_000);
+    const updReview = (await workspace.reviews(owner)).find(r => r.jobId === updJob.id)!;
+    assert.equal(updReview.recordChoices, undefined);
+    assert.equal(updReview.candidate.recordId, seeded.recordId);
+
+    // Mismatched selectedRecordId is rejected with non-retryable INVALID_REVIEW_TARGET (HTTP 422).
+    await assert.rejects(
+      () =>
+        workspace.decideReviews(
+          owner,
+          [
+            {
+              reviewId: updReview.reviewId,
+              verdict: 'approved',
+              data: updReview.candidate.data,
+              recordId: 'wrong-record-id',
+            },
+          ],
+          'upd-wrong-target',
+        ),
+      (err: unknown) =>
+        err instanceof JobExecutionError && err.code === 'INVALID_REVIEW_TARGET' && err.retryable === false,
+    );
+
+    // Matching selectedRecordId === candidate.recordId succeeds and commits the update.
+    await workspace.decideReviews(
+      owner,
+      [
+        {
+          reviewId: updReview.reviewId,
+          verdict: 'approved',
+          data: updReview.candidate.data,
+          recordId: seeded.recordId!,
+        },
+      ],
+      'upd-matching-target',
+    );
+    await env.untilJob(updJob.id, 'succeeded', 15_000);
+    const updated = await workspace.capture.readRecordById(owner, EVENTS, 'event', seeded.recordId!);
+    assert.equal(updated?.data.startsOn, '2026-12-15');
+
+    // 2. Stage an unambiguous delete review (candidate.recordId set, recordChoices absent).
+    const delJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'unambiguous-del-1',
+        text: 'Delete Quarterly Review.',
+        candidates: [
+          {
+            operation: 'delete',
+            module: EVENTS,
+            path: 'event',
+            recordId: seeded.recordId!,
+            data: { title: 'Quarterly Review', startsOn: '2026-12-15' },
+            excerpt: 'Delete Quarterly Review.',
+            confidence: 1,
+          },
+        ],
+      },
+      'unambiguous-del-job',
+    );
+    await env.untilJob(delJob.id, 'waiting_review', 15_000);
+    const delReview = (await workspace.reviews(owner)).find(r => r.jobId === delJob.id)!;
+    assert.equal(delReview.recordChoices, undefined);
+    assert.equal(delReview.candidate.recordId, seeded.recordId);
+
+    // Mismatched selectedRecordId on delete is rejected with INVALID_REVIEW_TARGET (HTTP 422).
+    await assert.rejects(
+      () =>
+        workspace.decideReviews(
+          owner,
+          [{ reviewId: delReview.reviewId, verdict: 'approved', recordId: 'different-record-id' }],
+          'del-wrong-target',
+        ),
+      (err: unknown) =>
+        err instanceof JobExecutionError && err.code === 'INVALID_REVIEW_TARGET' && err.retryable === false,
+    );
+
+    // Matching selectedRecordId === candidate.recordId succeeds and deletes the record.
+    await workspace.decideReviews(
+      owner,
+      [{ reviewId: delReview.reviewId, verdict: 'approved', recordId: seeded.recordId! }],
+      'del-matching-target',
+    );
+    await env.untilJob(delJob.id, 'succeeded', 15_000);
+    const afterDelete = await workspace.capture.readRecordById(owner, EVENTS, 'event', seeded.recordId!);
+    assert.equal(afterDelete, undefined);
+
+    // 3. Create review (no candidate.recordId, no recordChoices) rejects any supplied selectedRecordId.
+    const createJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'unambiguous-create-1',
+        text: 'Add Team Offsite on Dec 20.',
+        candidates: [
+          {
+            module: EVENTS,
+            path: 'event',
+            data: { title: 'Team Offsite', startsOn: '2026-12-20' },
+            excerpt: 'Add Team Offsite on Dec 20.',
+            confidence: 1,
+          },
+        ],
+      },
+      'unambiguous-create-job',
+    );
+    await env.untilJob(createJob.id, 'waiting_review', 15_000);
+    const createReview = (await workspace.reviews(owner)).find(r => r.jobId === createJob.id)!;
+    assert.equal(createReview.candidate.recordId, undefined);
+    assert.equal(createReview.recordChoices, undefined);
+    await assert.rejects(
+      () =>
+        workspace.decideReviews(
+          owner,
+          [
+            {
+              reviewId: createReview.reviewId,
+              verdict: 'approved',
+              data: createReview.candidate.data,
+              recordId: 'unexpected-record-id',
+            },
+          ],
+          'create-unexpected-target',
+        ),
+      (err: unknown) =>
+        err instanceof JobExecutionError && err.code === 'INVALID_REVIEW_TARGET' && err.retryable === false,
+    );
+  } finally {
+    await env.cleanup();
   }
 });

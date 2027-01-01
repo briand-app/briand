@@ -261,18 +261,23 @@ export async function submitReviewDecisions({
     const decisions = deciding.map(review => {
       const draft = drafts[review.reviewId];
       if (!approving.includes(review)) return { reviewId: review.reviewId, verdict: 'dismissed' };
+      const chosenRecord = review.recordChoices?.length && draft?.recordId ? draft.recordId : undefined;
       const chosenParent = review.parentChoices?.length && draft?.parentContextId ? draft.parentContextId : undefined;
       const chosenFileLinks = Object.entries(draft?.fileLinks ?? {})
         .filter(([, item]) => Boolean(item?.recordId))
         .map(([field, item]) => ({ field, kind: item.kind, recordId: item.recordId }));
       const hasKeepChoice = Boolean(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length);
       return review.candidate.operation === 'delete'
-        ? { reviewId: review.reviewId, verdict: 'approved', ...(draft?.recordId ? { recordId: draft.recordId } : {}) }
+        ? {
+            reviewId: review.reviewId,
+            verdict: 'approved',
+            ...(chosenRecord ? { recordId: chosenRecord } : {}),
+          }
         : {
             reviewId: review.reviewId,
             verdict: 'approved',
             data: draft?.data ?? review.candidate.data,
-            ...(draft?.recordId ? { recordId: draft.recordId } : {}),
+            ...(chosenRecord ? { recordId: chosenRecord } : {}),
             ...(chosenParent ? { parentContextId: chosenParent } : {}),
             ...(chosenFileLinks.length ? { fileLinks: chosenFileLinks } : {}),
             ...(hasKeepChoice ? { keepOriginalFiles: draft?.keepOriginalFiles !== false } : {}),
