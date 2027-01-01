@@ -35,6 +35,23 @@ export function buildResumeContext(params: {
     !parentSetupNeeded.length &&
     !state.pendingToolWait;
 
+  const nbWrites = Object.values(state.notebookWrites ?? {});
+  const rtWrites = Object.values(state.routineWrites ?? {});
+  const completedNonSaveActions: string[] = [];
+  if (nbWrites.length) {
+    completedNonSaveActions.push(
+      `Notebook updates (${nbWrites.map(w => (w.title ? `"${w.title}"` : w.pageContextId)).join(', ')})`,
+    );
+  }
+  if (rtWrites.length) {
+    completedNonSaveActions.push(`scheduled routine updates (${rtWrites.length})`);
+  }
+  if (state.generatedAttachments?.length) {
+    completedNonSaveActions.push(
+      `saved generated files (${state.generatedAttachments.map(a => a.filename).join(', ')})`,
+    );
+  }
+
   if (finishing) {
     const anyCommitted = freshSaved.some(
       item => isRecord(item) && (item.status === 'saved' || item.status === 'duplicate' || item.status === 'deleted'),
@@ -45,6 +62,11 @@ export function buildResumeContext(params: {
         anyCommitted
           ? 'Those records are now settled, as the verified outcomes above say. Report the saved/duplicate/skipped record outcomes separately from any app status. Do not look anything up again.'
           : 'The user chose not to save those proposed records. Keep your helpful findings and briefly confirm that nothing was saved. Do not look anything up again.',
+      );
+    }
+    if (completedNonSaveActions.length) {
+      parts.push(
+        `Earlier in this turn you already completed: ${completedNonSaveActions.join('; ')}. Do not repeat or recreate those already-completed writes.`,
       );
     }
     if (mediaCancelled) {
@@ -100,23 +122,9 @@ export function buildResumeContext(params: {
     if (hasSettledSaves) {
       completedPriorActions.push('previously saved/updated/deleted records (already in recordResults)');
     }
-    const nbWrites = Object.values(state.notebookWrites ?? {});
-    if (nbWrites.length) {
-      completedPriorActions.push(
-        `Notebook updates (${nbWrites.map(w => (w.title ? `"${w.title}"` : w.pageContextId)).join(', ')})`,
-      );
-    }
-    const rtWrites = Object.values(state.routineWrites ?? {});
-    if (rtWrites.length) {
-      completedPriorActions.push(`scheduled routine updates (${rtWrites.length})`);
-    }
+    completedPriorActions.push(...completedNonSaveActions);
     if (queuedBuilds.length) {
       completedPriorActions.push(`queued app builds (${queuedBuilds.map(b => b.jobId).join(', ')})`);
-    }
-    if (state.generatedAttachments?.length) {
-      completedPriorActions.push(
-        `saved generated files (${state.generatedAttachments.map(a => a.filename).join(', ')})`,
-      );
     }
     if (completedPriorActions.length) {
       return {

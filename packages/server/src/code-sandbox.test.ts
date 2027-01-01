@@ -3,6 +3,7 @@ import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { findModule } from '@briand/shared/module-directory';
 import { JobWaitError } from './background-job-runner.js';
 import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
 import { defineChatTool, type ChatTurnContext } from './chat/types.js';
@@ -1342,4 +1343,382 @@ test('ordinary user script errors are not retried, count toward codeRunCount, re
   assert.equal(execCalls, 4, '5th call must be rejected by limit_reached without invoking sandbox');
   const fifthPayload = JSON.parse(roundState.messages.at(-1)?.content ?? '{}') as Record<string, unknown>;
   assert.equal(fifthPayload.status, 'limit_reached');
+});
+
+test('staged record review survives sandbox startup outage and resumes cleanly once on approval (unguarded and guarded) or dismissal without replaying prior writes', async () => {
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+
+  const runStagedReviewOutageScenario = async (opts: {
+    label: string;
+    guarded: boolean;
+    verdict: 'approved' | 'dismissed';
+    includePriorRoutineWrite?: boolean;
+    includeUnrelatedPermissionWait?: boolean;
+  }) => {
+    let sandboxHealthy = false;
+    let sandboxExecCalls = 0;
+    let modelRounds = 0;
+    let routineToolCalls = 0;
+    let saveToolCalls = 0;
+    let seenPass2Settlement = '';
+    let observedMixedReviewWait = false;
+    let observedMixedPermissionWait = false;
+
+    const rawProvider = createMockTinfoilProvider(async messages => {
+      modelRounds++;
+      const systemText = messages
+        .filter(m => m.role === 'system')
+        .map(m => String(m.content ?? ''))
+        .join('\n');
+      const isPass2 =
+        systemText.includes('Those records are now settled') ||
+        systemText.includes('The user chose not to save those proposed records');
+      if (isPass2) seenPass2Settlement = systemText;
+
+      const toolMsgs = messages.filter(m => m.role === 'tool');
+      if (!isPass2 && modelRounds === 2) {
+        observedMixedReviewWait = toolMsgs.some(m => m.content?.includes('"status":"waiting_review"'));
+        observedMixedPermissionWait = toolMsgs.some(m => m.content?.includes('"status":"waiting_permission"'));
+      }
+      const hasCalcResult = toolMsgs.some(m => m.content?.includes('"result":4'));
+
+      if (!isPass2 && modelRounds === 1) {
+        const calls: Completion['toolCalls'] = [];
+        if (opts.includePriorRoutineWrite) {
+          routineToolCalls++;
+          calls.push({
+            id: 'rt-prior-1',
+            type: 'function',
+            function: {
+              name: 'routine_save',
+              arguments: JSON.stringify({
+                name: 'Evening Digest',
+                kind: 'briefing',
+                prompt: 'Summarize my open tasks each evening.',
+                cadence: 'daily',
+                hourLocal: 19,
+              }),
+            },
+          });
+        }
+        saveToolCalls++;
+        calls.push({
+          id: 'save-milk-1',
+          type: 'function',
+          function: {
+            name: 'records_save',
+            arguments: JSON.stringify({
+              module: TASKS,
+              path: 'task',
+              records: [{ title: 'Buy milk', state: 'todo' }],
+              requireReview: true,
+            }),
+          },
+        });
+        if (opts.includeUnrelatedPermissionWait) {
+          calls.push({
+            id: 'nb-perm-1',
+            type: 'function',
+            function: { name: 'notebook_read', arguments: JSON.stringify({}) },
+          });
+        }
+        return {
+          content: '',
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+          finishReason: 'tool_calls',
+          toolCalls: calls,
+        };
+      }
+
+      if (!hasCalcResult) {
+        return {
+          content: '',
+          reasoningDetails: [],
+          usage: { promptTokens: 12, completionTokens: 6, totalTokens: 18 },
+          finishReason: 'tool_calls',
+          toolCalls: [
+            {
+              id: `calc-${modelRounds}`,
+              type: 'function',
+              function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+            },
+          ],
+        };
+      }
+
+      return {
+        content:
+          opts.verdict === 'approved' ? 'Saved Buy milk and calculated 4.' : 'Skipped Buy milk and calculated 4.',
+        reasoningDetails: [],
+        usage: { promptTokens: 14, completionTokens: 6, totalTokens: 20 },
+        finishReason: 'stop',
+        toolCalls: [],
+      };
+    });
+
+    const inference = opts.guarded ? new GuardedInferenceProvider(rawProvider, allowAllSafety()) : rawProvider;
+
+    const env = await createWorkspaceTestEnv({
+      prefix: `sbx-review-${opts.label}`,
+      inference,
+      approveModules: ['tasks'],
+      workspace: {
+        codeSandboxRetryDelaysMs: [2, 4],
+        codeSandbox: {
+          run: (input, signal) =>
+            executeCodeLocally(input, {
+              signal,
+              sandboxExecutor: async (workDir, cmd, execOpts) => {
+                sandboxExecCalls++;
+                if (!sandboxHealthy) {
+                  return {
+                    command: [...cmd],
+                    cwd: workDir,
+                    exitCode: 128,
+                    stdout: '',
+                    stderr: '',
+                    durationMs: 1,
+                    isolationMode: 'gvisor-runsc',
+                    profile: execOpts.profile,
+                  };
+                }
+                return executeSandboxedCommand(workDir, cmd, execOpts);
+              },
+            }),
+        },
+      },
+    });
+
+    try {
+      let resumeCalls = 0;
+      const origResume = env.workspace.coordinator.jobs.resume.bind(env.workspace.coordinator.jobs);
+      env.workspace.coordinator.jobs.resume = (ownerDid, jobId) => {
+        resumeCalls++;
+        return origResume(ownerDid, jobId);
+      };
+
+      env.workspace.start();
+      const job = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        {
+          text: 'Save a task to buy milk for my review and calculate 2+2 using code',
+          conversationKey: `conv-review-sbx-${opts.label}`,
+        },
+        `job-review-sbx-${opts.label}`,
+        { channel: 'site', actorId: env.owner },
+      );
+
+      // Must land in waiting_review (never failed and never overridden by waiting_permission).
+      const waiting = await env.untilJob(job.id, 'waiting_review', {
+        timeoutMs: 15_000,
+        failOnUnexpectedWaiting: true,
+      });
+      assert.equal(waiting.attempts, 1, `${opts.label}: waiting_review must not auto-retry`);
+      assert.equal(waiting.error?.code, 'CAPTURE_REVIEW_REQUIRED', opts.label);
+      assert.equal(sandboxExecCalls, 3, `${opts.label}: run_code must try 3 times before propagating`);
+      assert.equal(observedMixedReviewWait, true, `${opts.label}: records_save must have returned waiting_review`);
+      if (opts.includeUnrelatedPermissionWait) {
+        assert.equal(
+          observedMixedPermissionWait,
+          true,
+          `${opts.label}: notebook_read must have recorded an unrelated waiting_permission wait`,
+        );
+      }
+
+      const pendingReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
+      assert.deepEqual(
+        pendingReviews.map(r => r.status),
+        ['pending'],
+        `${opts.label}: staged review must remain pending`,
+      );
+      const tasksBefore = (await env.dwn!.execute({ operation: 'query', module: TASKS, path: 'task' })).records ?? [];
+      assert.equal(tasksBefore.length, 0, `${opts.label}: no task committed before decision`);
+      if (opts.includePriorRoutineWrite) {
+        assert.equal(
+          env.workspace.routines.list(env.owner).routines.length,
+          1,
+          `${opts.label}: prior routine saved once`,
+        );
+      }
+
+      // Sandbox recovers; user approves or dismisses the staged review -> job resumes ONCE and finishes with zero manual retry.
+      sandboxHealthy = true;
+      await env.decideJobReviews(job.id, opts.verdict, `decide-${opts.label}`);
+      const finished = await env.untilJob(job.id, 'succeeded', { timeoutMs: 15_000 });
+      assert.equal(resumeCalls, 1, `${opts.label}: decision must resume job exactly once`);
+      assert.equal(saveToolCalls, 1, `${opts.label}: records_save must never be replayed`);
+      assert.equal(sandboxExecCalls, 4, `${opts.label}: 3 failed starts on pass 1 + 1 healthy run on pass 2`);
+
+      const tasksAfter = (await env.dwn!.execute({ operation: 'query', module: TASKS, path: 'task' })).records ?? [];
+      assert.equal(
+        tasksAfter.length,
+        opts.verdict === 'approved' ? 1 : 0,
+        `${opts.label}: expected ${opts.verdict === 'approved' ? 1 : 0} stored tasks after ${opts.verdict}`,
+      );
+      if (opts.verdict === 'approved') {
+        assert.equal(tasksAfter[0]?.data.title, 'Buy milk');
+      }
+
+      const remainingActionable = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
+      assert.equal(remainingActionable.length, 0, `${opts.label}: no stranded review left after ${opts.verdict}`);
+
+      if (opts.includePriorRoutineWrite) {
+        assert.equal(routineToolCalls, 1, `${opts.label}: routine_save must not be re-invoked`);
+        assert.equal(
+          env.workspace.routines.list(env.owner).routines.length,
+          1,
+          `${opts.label}: prior routine write must never be duplicated`,
+        );
+        assert.match(
+          seenPass2Settlement,
+          /scheduled routine updates \(1\)/,
+          `${opts.label}: finishing resume context must note completed prior routine write`,
+        );
+      }
+
+      assert.match(
+        String((finished.result as { assistantMessage?: { content?: string } }).assistantMessage?.content),
+        /calculated 4/i,
+        opts.label,
+      );
+    } finally {
+      await env.cleanup();
+    }
+  };
+
+  // 1. Approval case (unguarded) with a prior completed routine write
+  await runStagedReviewOutageScenario({
+    label: 'approve-unguarded',
+    guarded: false,
+    verdict: 'approved',
+    includePriorRoutineWrite: true,
+  });
+
+  // 2. Approval case (GuardedInferenceProvider)
+  await runStagedReviewOutageScenario({
+    label: 'approve-guarded',
+    guarded: true,
+    verdict: 'approved',
+  });
+
+  // 3. Dismissal case (unguarded)
+  await runStagedReviewOutageScenario({
+    label: 'dismiss-unguarded',
+    guarded: false,
+    verdict: 'dismissed',
+  });
+
+  // 4. Mixed waiting_review (saveWaits) + unrelated waiting_permission (notebook_read) on sandbox outage:
+  //    waiting_permission must NEVER override waiting_review or strand the staged approval.
+  await runStagedReviewOutageScenario({
+    label: 'mixed-review-and-permission',
+    guarded: true,
+    verdict: 'approved',
+    includeUnrelatedPermissionWait: true,
+  });
+
+  // 5. Permission-only wait (NO staged record review) + sandbox outage must STILL propagate retryable 503
+  //    SANDBOX_EXEC_ERROR and must NOT mask the outage as waiting_permission.
+  let permOnlySandboxCalls = 0;
+  let permOnlyRounds = 0;
+  let permOnlySawPermissionWait = false;
+  const permOnlyProvider = createMockTinfoilProvider(async messages => {
+    permOnlyRounds++;
+    if (permOnlyRounds === 1) {
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'nb-only-1',
+            type: 'function',
+            function: { name: 'notebook_read', arguments: JSON.stringify({}) },
+          },
+        ],
+      };
+    }
+    if (permOnlyRounds === 2) {
+      permOnlySawPermissionWait = messages
+        .filter(m => m.role === 'tool')
+        .some(m => m.content?.includes('"status":"waiting_permission"'));
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'calc-only-1',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+          },
+        ],
+      };
+    }
+    return {
+      content: 'Should not reach round 3.',
+      reasoningDetails: [],
+      usage: { promptTokens: 8, completionTokens: 4, totalTokens: 12 },
+      finishReason: 'stop',
+      toolCalls: [],
+    };
+  });
+
+  const permOnlyEnv = await createWorkspaceTestEnv({
+    prefix: 'sbx-perm-only',
+    inference: new GuardedInferenceProvider(permOnlyProvider, allowAllSafety()),
+    workspace: {
+      codeSandboxRetryDelaysMs: [2, 4],
+      codeSandbox: {
+        run: (input, signal) =>
+          executeCodeLocally(input, {
+            signal,
+            sandboxExecutor: async (workDir, cmd, execOpts) => {
+              permOnlySandboxCalls++;
+              return {
+                command: [...cmd],
+                cwd: workDir,
+                exitCode: 128,
+                stdout: '',
+                stderr: '',
+                durationMs: 1,
+                isolationMode: 'gvisor-runsc',
+                profile: execOpts.profile,
+              };
+            },
+          }),
+      },
+    },
+  });
+
+  try {
+    permOnlyEnv.workspace.start();
+    const permOnlyJob = permOnlyEnv.workspace.coordinator.jobs.enqueue({
+      ownerDid: permOnlyEnv.owner,
+      kind: 'assistant.turn',
+      title: 'Read notebook and calculate 2+2',
+      input: {
+        text: 'Read my notebook and calculate 2+2 using code.',
+        conversationKey: 'conv-perm-only-sbx-1',
+      },
+      idempotencyKey: 'job-perm-only-sbx-1',
+      maxAttempts: 1,
+    });
+    permOnlyEnv.workspace.coordinator.jobRunner.tick();
+    const failedPermOnly = await permOnlyEnv.untilJob(permOnlyJob.id, 'failed', {
+      timeoutMs: 15_000,
+      failOnUnexpectedWaiting: true,
+    });
+    assert.equal(failedPermOnly.error?.code, 'SANDBOX_EXEC_ERROR');
+    assert.equal(failedPermOnly.error?.retryable, true);
+    assert.equal(permOnlySawPermissionWait, true, 'permission wait must have been recorded before run_code failed');
+    assert.equal(permOnlySandboxCalls, 3);
+    assert.equal(permOnlyRounds, 2);
+  } finally {
+    await permOnlyEnv.cleanup();
+  }
 });
