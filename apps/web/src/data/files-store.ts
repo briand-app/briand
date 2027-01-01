@@ -7,14 +7,16 @@ import {
   MAX_ATTACHMENT_BYTES,
   validAttachmentId,
 } from '@briand/shared/attachments';
-import { FILES_PROTOCOL_URI, isSafeInlineImageMime, isSafeInlineVideoMime } from '@briand/shared/files-protocol';
-import { isRecord, type ModuleAccess, type ProtocolBundle } from '@briand/shared/record-schema';
-import { updateRemoteRecord } from '@briand/shared/remote-records';
 import {
-  inspectAttachmentMimeType,
+  FILES_PROTOCOL_URI,
+  isSafeInlineImageMime,
+  isSafeInlineVideoMime,
   matchesPortableFileContentIdentity,
   normalizePortableFileSha256,
-} from '../attachment-store';
+} from '@briand/shared/files-protocol';
+import { isRecord, type ModuleAccess, type ProtocolBundle } from '@briand/shared/record-schema';
+import { updateRemoteRecord } from '@briand/shared/remote-records';
+import { inspectAttachmentMimeType } from '../attachment-store';
 import { findDirectoryBundle } from '../browser-protocols';
 import { mapWithConcurrency } from '../dwn-client-pacing';
 import { browserData, BrowserDataError } from '../enbox';

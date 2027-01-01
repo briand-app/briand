@@ -1,6 +1,10 @@
 import type { FileEnvelopeData } from '@enbox/api';
 import { getActiveBriandProtocol } from './confidential/vault';
-import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import {
+  FILES_PROTOCOL_URI,
+  matchesPortableFileContentIdentity,
+  normalizePortableFileSha256,
+} from '@briand/shared/files-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import {
   attachmentFilename,
@@ -39,99 +43,6 @@ const validUploadId = (value: string) => /^[A-Za-z0-9_-]{16,128}$/.test(value);
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
 async function digest(blob: Blob) {
   return hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
-}
-
-export function normalizePortableFileSha256(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-/**
- * Verifies that a returned `file/content` child record belongs to the selected `file` metadata record:
- * - `id` matches `expected.contentRecordId` (when specified)
- * - `parentId` (direct or in `rawMessage.descriptor`) matches `expected.fileRecordId`
- * - `contextId` (when expected or present on the child) matches `expected.contextId` (or `fileRecordId`) directly
- *   or as `${expectedContextId}/${contentRecord.id}`
- * - optional `module` / `modulePath` (when present) match `files/v1` `file/content`
- */
-export function matchesPortableFileContentIdentity(
-  contentRecord: unknown,
-  expected: {
-    fileRecordId: string;
-    contextId?: string;
-    contentRecordId?: string;
-  },
-): boolean {
-  if (!isRecord(contentRecord)) return false;
-  const contentId =
-    typeof contentRecord.id === 'string' && contentRecord.id.trim() ? contentRecord.id.trim() : undefined;
-  if (expected.contentRecordId && contentId !== expected.contentRecordId) return false;
-
-  const rawMessage = isRecord(contentRecord.rawMessage) ? contentRecord.rawMessage : undefined;
-  const rawDescriptor = rawMessage && isRecord(rawMessage.descriptor) ? rawMessage.descriptor : undefined;
-
-  const directModule =
-    typeof contentRecord.module === 'string' && contentRecord.module.trim() ? contentRecord.module.trim() : undefined;
-  const rawModule =
-    rawDescriptor && typeof rawDescriptor.module === 'string' && rawDescriptor.module.trim()
-      ? rawDescriptor.module.trim()
-      : undefined;
-  if ((directModule && directModule !== FILES_PROTOCOL_URI) || (rawModule && rawModule !== FILES_PROTOCOL_URI)) {
-    return false;
-  }
-
-  const directModulePath =
-    typeof contentRecord.modulePath === 'string' && contentRecord.modulePath.trim()
-      ? contentRecord.modulePath.trim()
-      : undefined;
-  const rawModulePath =
-    rawDescriptor && typeof rawDescriptor.modulePath === 'string' && rawDescriptor.modulePath.trim()
-      ? rawDescriptor.modulePath.trim()
-      : undefined;
-  if (
-    (directModulePath && directModulePath !== 'file/content') ||
-    (rawModulePath && rawModulePath !== 'file/content')
-  ) {
-    return false;
-  }
-
-  const directParentId =
-    typeof contentRecord.parentId === 'string' && contentRecord.parentId.trim()
-      ? contentRecord.parentId.trim()
-      : undefined;
-  const rawParentId =
-    rawDescriptor && typeof rawDescriptor.parentId === 'string' && rawDescriptor.parentId.trim()
-      ? rawDescriptor.parentId.trim()
-      : undefined;
-  if (directParentId && rawParentId && directParentId !== rawParentId) return false;
-  const parentId = directParentId ?? rawParentId;
-  if (!parentId || parentId !== expected.fileRecordId) return false;
-
-  const directContextId =
-    typeof contentRecord.contextId === 'string' && contentRecord.contextId.trim()
-      ? contentRecord.contextId.trim()
-      : undefined;
-  const rawContextId =
-    rawMessage && typeof rawMessage.contextId === 'string' && rawMessage.contextId.trim()
-      ? rawMessage.contextId.trim()
-      : undefined;
-  if (directContextId && rawContextId && directContextId !== rawContextId) return false;
-  const childContextId = directContextId ?? rawContextId;
-
-  const expectedContextId = expected.contextId?.trim() || undefined;
-  if (expectedContextId) {
-    if (!childContextId) return false;
-    const matchesDirect = childContextId === expectedContextId;
-    const matchesChild = contentId !== undefined && childContextId === `${expectedContextId}/${contentId}`;
-    if (!matchesDirect && !matchesChild) return false;
-  } else if (childContextId) {
-    const matchesDirect = childContextId === expected.fileRecordId;
-    const matchesChild = contentId !== undefined && childContextId === `${expected.fileRecordId}/${contentId}`;
-    if (!matchesDirect && !matchesChild) return false;
-  }
-
-  return true;
 }
 /** Inspect signatures before treating a claimed MIME type as inline media.
  * This is a render/type boundary, not malware scanning or a document parser. */
