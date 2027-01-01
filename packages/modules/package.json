@@ -9,8 +9,8 @@
     "./index.json": "./index.json"
   },
   "devDependencies": {
-    "@enbox/dwn-sdk-js": "0.5.3",
-    "@enbox/modules": "0.2.133"
+    "@enbox/dwn-sdk-js": "0.5.5",
+    "@enbox/modules": "0.2.136"
   },
   "scripts": {
     "refresh": "node scripts/refresh-module-directory.mjs"

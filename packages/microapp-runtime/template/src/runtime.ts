@@ -126,6 +126,9 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
     appName: boot.manifest.name,
     appIcon: new URL('./icon.svg', location.href).href,
     walletUrl: 'https://wallet.enbox.id',
+    wallets: [
+      { name: 'Enbox', url: 'https://wallet.enbox.id', description: 'Manage your digital identity and Enbox Node' },
+    ],
     relayWalletPath: '/connect/app',
   });
 

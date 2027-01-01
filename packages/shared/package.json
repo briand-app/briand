@@ -16,12 +16,12 @@
   },
   "dependencies": {
     "@briand/modules": "workspace:*",
-    "@enbox/api": "0.6.105",
-    "@enbox/common": "0.1.11",
+    "@enbox/api": "0.6.108",
+    "@enbox/common": "0.1.12",
     "@enbox/crdt": "0.3.1",
-    "@enbox/dids": "0.1.18",
-    "@enbox/dwn-sdk-js": "0.5.3",
-    "@enbox/modules": "0.2.133"
+    "@enbox/dids": "0.1.20",
+    "@enbox/dwn-sdk-js": "0.5.5",
+    "@enbox/modules": "0.2.136"
   },
   "scripts": {
     "check": "tsc --noEmit",
