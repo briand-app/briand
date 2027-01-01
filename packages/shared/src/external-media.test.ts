@@ -13,6 +13,7 @@ import {
   canonicalMediaQuotePayload,
   clampExternalMediaSelection,
   computeCatalogCanonicalSha256,
+  computeMediaImpactPct,
   enumerateValidExternalMediaQuotes,
   externalMediaOperationId,
   externalMediaUploadId,
@@ -20,6 +21,7 @@ import {
   getExternalVideoModel,
   listExternalImageModels,
   listExternalVideoModels,
+  mediaQuoteImpactKey,
   quoteExternalMedia,
   verifyExternalMediaQuoteBinding,
 } from './external-media.js';
@@ -440,4 +442,30 @@ test('externalMediaUploadId matches writeAttachment default bg-<sha256(opId).sli
   assert.equal(opId, `generated-media:${purchaseId}`);
   const expected = `bg-${createHash('sha256').update(opId).digest('hex').slice(0, 32)}`;
   assert.equal(await externalMediaUploadId(purchaseId), expected);
+});
+
+test('mediaQuoteImpactKey and computeMediaImpactPct match weekly allowance rules with Math.ceil maxPct', () => {
+  assert.equal(mediaQuoteImpactKey('image', 'google/gemini-nano-banana-3', '1K'), 'image:google/gemini-nano-banana-3');
+  assert.equal(mediaQuoteImpactKey('image', 'google/gemini-nano-banana-3'), 'image:google/gemini-nano-banana-3');
+  assert.equal(
+    mediaQuoteImpactKey('video', 'google/veo-3.1-lite', '720p', 6, true),
+    'video:google/veo-3.1-lite:720p:6:audio',
+  );
+  assert.equal(
+    mediaQuoteImpactKey('video', 'google/veo-3.1-lite', '720p', 6, false),
+    'video:google/veo-3.1-lite:720p:6:mute',
+  );
+  assert.equal(
+    mediaQuoteImpactKey('video', 'black-forest-labs/flux-3-1-video', '720p', 5, false),
+    'video:black-forest-labs/flux-3-1-video:720p:5:audio',
+  );
+
+  // Default Veo 6s: $0.30 est / $0.40 ceil against $7.50 weekly limit -> 4% est, 5.33% ceil -> { estPct: 4, maxPct: 6 }
+  assert.deepEqual(computeMediaImpactPct(300_000, 400_000, 7_500_000), { estPct: 4, maxPct: 6 });
+  // Default Nano Banana 3: $0.05 est / $0.15 ceil against $3.75 weekly limit -> 1.33% est -> 1%, 4.0% ceil -> 4%
+  assert.deepEqual(computeMediaImpactPct(50_000, 150_000, 3_750_000), { estPct: 1, maxPct: 4 });
+  // Exact integer ceiling without float overshoot
+  assert.deepEqual(computeMediaImpactPct(14, 14, 100), { estPct: 14, maxPct: 14 });
+  // Zero weekly limit fails closed to 100%
+  assert.deepEqual(computeMediaImpactPct(50_000, 150_000, 0), { estPct: 100, maxPct: 100 });
 });

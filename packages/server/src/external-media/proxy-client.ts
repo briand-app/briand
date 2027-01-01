@@ -125,14 +125,29 @@ export interface CancelPurchaseProxyResponse {
 }
 
 export class ExternalMediaProxyError extends Error {
+  readonly bucket?: 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
+  readonly resetsAt?: string;
+  readonly isFinalWeek?: boolean;
+  readonly aiExpiresAt?: string;
+
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
     readonly retryAfterSec?: number,
+    meta?: {
+      bucket?: 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
+      resetsAt?: string;
+      isFinalWeek?: boolean;
+      aiExpiresAt?: string;
+    },
   ) {
     super(message);
     this.name = 'ExternalMediaProxyError';
+    if (meta?.bucket !== undefined) this.bucket = meta.bucket;
+    if (meta?.resetsAt !== undefined) this.resetsAt = meta.resetsAt;
+    if (meta?.isFinalWeek !== undefined) this.isFinalWeek = meta.isFinalWeek;
+    if (meta?.aiExpiresAt !== undefined) this.aiExpiresAt = meta.aiExpiresAt;
   }
 }
 
@@ -261,6 +276,12 @@ async function parseErrorResponse(res: Response): Promise<ExternalMediaProxyErro
   const retryAfterSec = res.status === 429 ? parseRetryAfterSeconds(res) : undefined;
   let code = `PROXY_HTTP_${res.status}`;
   let message = `External media proxy returned HTTP ${res.status}.`;
+  const meta: {
+    bucket?: 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
+    resetsAt?: string;
+    isFinalWeek?: boolean;
+    aiExpiresAt?: string;
+  } = {};
   try {
     const bytes = await readBoundedBytes(res, 16 * 1024, 'ERROR_BODY_TOO_LARGE');
     if (bytes.byteLength > 0) {
@@ -268,11 +289,37 @@ async function parseErrorResponse(res: Response): Promise<ExternalMediaProxyErro
       if (typeof parsed.code === 'string' && parsed.code.trim()) code = parsed.code.trim();
       if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error.trim();
       else if (typeof parsed.message === 'string' && parsed.message.trim()) message = parsed.message.trim();
+      if (
+        parsed.bucket === 'private_ai' ||
+        parsed.bucket === 'image_gen' ||
+        parsed.bucket === 'video_gen' ||
+        parsed.bucket === 'dream' ||
+        parsed.bucket === 'safety'
+      ) {
+        meta.bucket = parsed.bucket;
+      }
+      if (
+        typeof parsed.resetsAt === 'string' &&
+        parsed.resetsAt.trim().length <= 64 &&
+        Number.isFinite(Date.parse(parsed.resetsAt))
+      ) {
+        meta.resetsAt = parsed.resetsAt.trim();
+      }
+      if (typeof parsed.isFinalWeek === 'boolean') {
+        meta.isFinalWeek = parsed.isFinalWeek;
+      }
+      if (
+        typeof parsed.aiExpiresAt === 'string' &&
+        parsed.aiExpiresAt.trim().length <= 64 &&
+        Number.isFinite(Date.parse(parsed.aiExpiresAt))
+      ) {
+        meta.aiExpiresAt = parsed.aiExpiresAt.trim();
+      }
     }
   } catch {
     /* ignore malformed error body */
   }
-  return new ExternalMediaProxyError(res.status, code, message, retryAfterSec);
+  return new ExternalMediaProxyError(res.status, code, message, retryAfterSec, meta);
 }
 
 function assertStoredPurchase(value: unknown): StoredProxyMediaPurchase {

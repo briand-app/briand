@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { isRecord as object } from '@briand/shared/record-schema';
 import { requireExactFields, requireText, TurnError, type OwnerAuth } from '../http-error.js';
+import { runWithMeteringContext } from '../inference.js';
 import { SpeechSynthesisError, type SpeechOutputFormat, type SpeechSynthesisProvider } from '../speech-synthesis.js';
 import type { SpeechAudioFormat, SpeechTranscriptionProvider } from '../speech-transcription.js';
 
@@ -120,7 +122,11 @@ export function mountSpeechRoutes(
         ...(language ? { language } : {}),
       };
       const controller = res.locals.speechController as AbortController;
-      const result = await speechTranscriber!.transcribe(input, { signal: controller.signal });
+      const rpcId = req.get('x-briand-loopback-rpc-id')?.trim();
+      const result = await runWithMeteringContext(
+        { taskId: `stt-${rpcId || randomUUID()}`, category: 'interactive', singleCall: true },
+        () => speechTranscriber!.transcribe(input, { signal: controller.signal }),
+      );
       res.json(result);
     },
   );
@@ -167,14 +173,19 @@ export function mountSpeechRoutes(
         speed = req.body.speed;
       }
       const controller = res.locals.ttsController as AbortController;
-      const result = await speechSynthesizer!.synthesize(
-        {
-          text: spokenText,
-          ...(voice ? { voice } : {}),
-          ...(format ? { format } : {}),
-          ...(speed !== undefined ? { speed } : {}),
-        },
-        { signal: controller.signal },
+      const rpcId = req.get('x-briand-loopback-rpc-id')?.trim();
+      const result = await runWithMeteringContext(
+        { taskId: `tts-${rpcId || randomUUID()}`, category: 'interactive', singleCall: true },
+        () =>
+          speechSynthesizer!.synthesize(
+            {
+              text: spokenText,
+              ...(voice ? { voice } : {}),
+              ...(format ? { format } : {}),
+              ...(speed !== undefined ? { speed } : {}),
+            },
+            { signal: controller.signal },
+          ),
       );
       const reader = result.audio.getReader();
       let wroteAudio = false;

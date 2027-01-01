@@ -9,6 +9,8 @@
     "./external-media-catalog.v1.json": "./src/external-media-catalog.v1.json",
     "./external-media.js": "./src/external-media.ts",
     "./external-media": "./src/external-media.ts",
+    "./tinfoil-pricing.js": "./src/tinfoil-pricing.ts",
+    "./tinfoil-pricing": "./src/tinfoil-pricing.ts",
     "./memory-extraction-rules.js": "./src/memory-extraction-rules.mjs",
     "./memory-extraction-rules": "./src/memory-extraction-rules.mjs",
     "./*.js": "./src/*.ts",

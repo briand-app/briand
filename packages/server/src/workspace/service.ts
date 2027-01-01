@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob, BackgroundJobKind, TurnPlanStep } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
@@ -19,7 +20,7 @@ import { OwnerChangeListeners } from '../change-feed.js';
 import { BackgroundChatService, validateBackgroundChat } from '../chat/index.js';
 import { MemoryDreamService } from '../dream/index.js';
 import { ExternalMediaService } from '../external-media/index.js';
-import type { InferenceProvider } from '../inference.js';
+import { runWithMeteringContext, type InferenceProvider } from '../inference.js';
 import { BackgroundJobError, type MediaApprovalOutcome } from '../jobs/index.js';
 import { validateSteeringText, validateTurnPlanDecision } from '../jobs/decisions.js';
 import { OpaqueCursorStore } from '../mcp/record-cursor.js';
@@ -293,11 +294,15 @@ export class BackgroundWorkspace {
   async steerJob(owner: string, jobId: string, text: string) {
     const trimmed = validateSteeringText(text);
     if (this.safety) {
-      const verdict = await this.safety.check({
-        stage: 'input',
-        intent: 'Mid-flight user steering guidance for an active assistant turn or app build.',
-        content: { text: trimmed },
-      });
+      const verdict = await runWithMeteringContext(
+        { taskId: `steer-${jobId}-${randomUUID().slice(0, 8)}`, category: 'interactive', singleCall: true },
+        () =>
+          this.safety!.check({
+            stage: 'input',
+            intent: 'Mid-flight user steering guidance for an active assistant turn or app build.',
+            content: { text: trimmed },
+          }),
+      );
       if (!verdict.allowed) {
         throw new BackgroundJobError(
           'That steering note could not pass safety checks.',
@@ -316,14 +321,18 @@ export class BackgroundWorkspace {
   ) {
     const validated = validateTurnPlanDecision(decision);
     if (this.safety && validated.action === 'approve' && (validated.steps?.length || validated.userNote)) {
-      const verdict = await this.safety.check({
-        stage: 'input',
-        intent: 'Owner-edited execution plan preview for a compound assistant request.',
-        content: {
-          steps: validated.steps ?? [],
-          ...(validated.userNote ? { userNote: validated.userNote } : {}),
-        },
-      });
+      const verdict = await runWithMeteringContext(
+        { taskId: `plan-${jobId}-${randomUUID().slice(0, 8)}`, category: 'interactive', singleCall: true },
+        () =>
+          this.safety!.check({
+            stage: 'input',
+            intent: 'Owner-edited execution plan preview for a compound assistant request.',
+            content: {
+              steps: validated.steps ?? [],
+              ...(validated.userNote ? { userNote: validated.userNote } : {}),
+            },
+          }),
+      );
       if (!verdict.allowed) {
         throw new BackgroundJobError('That plan update could not pass safety checks.', 'PLAN_POLICY_BLOCKED', 422);
       }

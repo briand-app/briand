@@ -8,8 +8,13 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
-import { readBoundedJson } from './http-utils.js';
-import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
+import {
+  computeTinfoilChatCostMicroUsd,
+  estimateAbortedChatCostMicroUsd,
+  type TinfoilCostResult,
+} from '@briand/shared/tinfoil-pricing';
+import { readBoundedJson, usageOf } from './http-utils.js';
+import { maybeThrowTinfoilEntitlementError, settleResponseMeter, type TinfoilEhbpTransport } from './inference.js';
 
 const MAX_EMBED_TEXT_CHARS = 1_200;
 const MAX_CANDIDATE_MEMORIES = 150;
@@ -63,22 +68,35 @@ export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
 
   async embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
     if (!texts.length) return [];
+    const promptChars = texts.reduce((sum, text) => sum + text.length, 0);
     const response = await this.transport.postJson(
       '/v1/embeddings',
       { model: this.model, input: texts },
-      { signal: options?.signal },
+      {
+        signal: options?.signal,
+        estimateFallbackCost: () => estimateAbortedChatCostMicroUsd(promptChars, 0, this.model),
+      },
     );
     if (!response.ok) {
-      if (response.status === 402) {
+      if (response.status === 402 || response.status === 403) {
         await maybeThrowTinfoilEntitlementError(response);
       }
       await response.body?.cancel().catch(() => {});
       throw new Error('Confidential embeddings provider could not complete the request.');
     }
-    const body = await readBoundedJson<unknown>(response, options?.signal, {
-      maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
-    });
-    return parseEmbeddingsPayload(body, texts.length);
+    let settledCost: TinfoilCostResult | undefined;
+    try {
+      const body = await readBoundedJson<unknown>(response, options?.signal, {
+        maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
+      });
+      const usage = usageOf((body as { usage?: unknown } | null)?.usage);
+      if (usage.promptTokens > 0 || usage.totalTokens > 0) {
+        settledCost = computeTinfoilChatCostMicroUsd(this.model, usage);
+      }
+      return parseEmbeddingsPayload(body, texts.length);
+    } finally {
+      await settleResponseMeter(response, settledCost ?? estimateAbortedChatCostMicroUsd(promptChars, 0, this.model));
+    }
   }
 }
 

@@ -52,6 +52,7 @@ import {
   EHBP_ENCAPSULATED_KEY_HEADER,
   EHBP_RESPONSE_NONCE_HEADER,
   ENCLAVE_URL_HEADER,
+  ensureMeteringContext,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   canonicalTinfoilRouterOrigin,
@@ -520,13 +521,19 @@ function createDevTinfoilInference(
   };
   const ttsCatalog = resolveTtsVoiceCatalog(DEFAULT_TINFOIL_MODELS.speechSynthesis);
   const speechTranscriber: Pick<SpeechTranscriptionProvider, 'transcribe'> = {
-    transcribe: async (input, opts) => (await get()).speechTranscriber.transcribe(input, opts),
+    transcribe: async (input, opts) =>
+      ensureMeteringContext({ taskId: `stt-${randomUUID()}`, category: 'interactive', singleCall: true }, async () =>
+        (await get()).speechTranscriber.transcribe(input, opts),
+      ),
   };
   const speechSynthesizer: Pick<SpeechSynthesisProvider, 'model' | 'defaultVoice' | 'voices' | 'synthesize'> = {
     model: DEFAULT_TINFOIL_MODELS.speechSynthesis,
     defaultVoice: ttsCatalog.defaultVoice,
     voices: ttsCatalog.voices,
-    synthesize: async (input, opts) => (await get()).speechSynthesizer.synthesize(input, opts),
+    synthesize: async (input, opts) =>
+      ensureMeteringContext({ taskId: `tts-${randomUUID()}`, category: 'interactive', singleCall: true }, async () =>
+        (await get()).speechSynthesizer.synthesize(input, opts),
+      ),
   };
   return {
     provider,

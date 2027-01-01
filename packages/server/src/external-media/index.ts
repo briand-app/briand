@@ -18,7 +18,6 @@ export {
 } from './proxy-client.js';
 export {
   formatMediaStatusCopy,
-  formatMicroUsdAmount,
   patchMediaResultOntoMessage,
   type MediaMessagePatchOutcome,
   type MediaMessagePatchUpdate,

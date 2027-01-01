@@ -9,7 +9,7 @@ import {
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
-import { requireExactFields as exact, TurnError, type OwnerAuth } from './http-error.js';
+import { isEntitlementErrorCode, requireExactFields as exact, TurnError, type OwnerAuth } from './http-error.js';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { ExternalMediaProxyError } from './external-media/index.js';
@@ -609,8 +609,17 @@ export function createBackgroundRouter(options: {
       );
     if (error instanceof JobExecutionError) {
       const status =
-        error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
-      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+        error.status ??
+        (isEntitlementErrorCode(error.code)
+          ? error.code === 'ACCOUNT_SUSPENDED'
+            ? 403
+            : 402
+          : error.retryable
+            ? 503
+            : 422);
+      return next(
+        Object.assign(new TurnError(status, error.message), { code: error.code, ...(error.entitlement ?? {}) }),
+      );
     }
     if (error instanceof BackgroundJobError) {
       return next(Object.assign(new TurnError(error.status, error.message), { code: error.code }));

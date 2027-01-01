@@ -337,7 +337,7 @@ export function useOnboardingInvite() {
               {},
               { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
             );
-            vmSeatActive = Boolean(overview.entitlements?.vmSeatActive);
+            vmSeatActive = Boolean(overview.vmSeatActive);
           } catch {
             vmSeatActive = false;
           }

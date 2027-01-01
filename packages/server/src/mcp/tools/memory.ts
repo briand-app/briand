@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import {
@@ -15,6 +15,7 @@ import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { withKeyedLock } from '../../async-lock.js';
+import { runWithMeteringContext } from '../../inference.js';
 import { hybridRecallMemories } from '../../memory.js';
 import { memoryCitationUrl } from '../presentation.js';
 import { presentJobOutcome } from '../server/jobs.js';
@@ -337,7 +338,13 @@ async function recallMemoryHistory(
   };
 }
 
-export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) => {
+export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) =>
+  runWithMeteringContext(
+    { taskId: `mcp-memory-recall-${randomUUID()}`, category: 'interactive', singleCall: true },
+    () => executeMemoryRecall(ctx, call, args),
+  );
+
+const executeMemoryRecall: McpToolHandler = async (ctx, call, args) => {
   const { entry } = call;
   ctx.checkReadRateLimit(entry);
   const query = String(args.query || '').trim();
@@ -545,17 +552,21 @@ async function proposeMemoryBatch(
   });
 }
 
-export const handleMemoryPropose: McpToolHandler = async (ctx, call, args) => {
-  if (!ctx.options.background) throw new MemoryMcpError('Background workspace is unavailable.', 503);
-  if (Array.isArray(args.items)) {
-    return proposeMemoryBatch(
-      ctx,
-      call.entry,
-      args,
-      args.items as Array<Record<string, unknown>>,
-      call.effectiveScopes,
-    );
-  }
-  const prepared = await prepareMemoryProposal(ctx, call.entry, args);
-  return commitPreparedMemoryProposal(ctx, call.entry, prepared, call.effectiveScopes);
-};
+export const handleMemoryPropose: McpToolHandler = async (ctx, call, args) =>
+  runWithMeteringContext(
+    { taskId: `mcp-memory-propose-${randomUUID()}`, category: 'interactive', singleCall: false },
+    async () => {
+      if (!ctx.options.background) throw new MemoryMcpError('Background workspace is unavailable.', 503);
+      if (Array.isArray(args.items)) {
+        return proposeMemoryBatch(
+          ctx,
+          call.entry,
+          args,
+          args.items as Array<Record<string, unknown>>,
+          call.effectiveScopes,
+        );
+      }
+      const prepared = await prepareMemoryProposal(ctx, call.entry, args);
+      return commitPreparedMemoryProposal(ctx, call.entry, prepared, call.effectiveScopes);
+    },
+  );

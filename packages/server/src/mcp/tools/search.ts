@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { isPlatformModule, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
@@ -7,6 +8,7 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { hybridRecallMemories } from '../../memory.js';
 import { abortable } from '../../http-utils.js';
+import { runWithMeteringContext } from '../../inference.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { connectorModuleScopes, loadFilteredMemoriesWithCoverage, readConnectedProfile } from '../server/profile.js';
@@ -370,7 +372,12 @@ async function searchSessionsSource(
   }
 }
 
-export const handleSearch: McpToolHandler = async (ctx, call, args) => {
+export const handleSearch: McpToolHandler = async (ctx, call, args) =>
+  runWithMeteringContext({ taskId: `mcp-search-${randomUUID()}`, category: 'interactive', singleCall: false }, () =>
+    executeSearch(ctx, call, args),
+  );
+
+const executeSearch: McpToolHandler = async (ctx, call, args) => {
   const { entry, effectiveScopes, signal } = call;
   ctx.checkReadRateLimit(entry);
   const query = String(args.query || '').trim();

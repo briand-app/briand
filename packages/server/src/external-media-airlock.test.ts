@@ -922,7 +922,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       const stopBodyA = (await stopResA.json()) as { outcome: string; billedMayApply: boolean; message: string };
       assert.equal(stopBodyA.outcome, 'closed_unsubmitted');
       assert.equal(stopBodyA.billedMayApply, false);
-      assert.match(stopBodyA.message, /Canceled before sending — you weren’t charged/);
+      assert.match(stopBodyA.message, /Canceled before sending — nothing was counted against your weekly allowance/);
+      assert.doesNotMatch(stopBodyA.message, /\$\d|credits/i);
       releaseSubmitA();
 
       const storedMsgA = (
@@ -957,7 +958,11 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       const stopBodyB = (await stopResB.json()) as { outcome: string; billedMayApply: boolean; message: string };
       assert.equal(stopBodyB.outcome, 'already_reserved');
       assert.equal(stopBodyB.billedMayApply, true);
-      assert.match(stopBodyB.message, /Stopped waiting — the request was already sent, so billing may still apply/);
+      assert.match(
+        stopBodyB.message,
+        /Stopped waiting — the request was already sent, so it may count against your weekly allowance/,
+      );
+      assert.doesNotMatch(stopBodyB.message, /\$\d|credits/i);
 
       // Attempt a late delivery CAS patch onto msgB -> MUST refuse and preserve `abandoned`!
       allowLateFinish = true;
@@ -1369,7 +1374,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         .assistantMessage;
       assert.equal(msg17.mediaOrder.status, 'failed');
       assert.equal(msg17.mediaOrder.failureCode, 'closed_unsubmitted');
-      assert.match(msg17.content, /weren’t charged/);
+      assert.match(msg17.content, /nothing was counted against your weekly allowance/i);
+      assert.doesNotMatch(msg17.content, /\$\d|credits/i);
 
       // Clear dummy pointers for subsequent targeted tests.
       await pointers.commitActiveMedia(() => []);
@@ -1689,9 +1695,10 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message', recordId: msgChgId })
       ).records![0]!;
       assert.equal((recInt.data.mediaOrder as MessageMediaOrder).failureCode, 'undelivered_not_charged');
-      assert.match(String(recInt.data.content), /weren’t charged/);
+      assert.match(String(recInt.data.content), /nothing was counted against your weekly allowance/i);
       assert.equal((recChg.data.mediaOrder as MessageMediaOrder).failureCode, 'undelivered_charged');
-      assert.match(String(recChg.data.content), /\$0\.05/);
+      assert.match(String(recChg.data.content), /counted against your weekly image allowance/i);
+      assert.doesNotMatch(String(recChg.data.content), /\$\d|credits/i);
     } finally {
       env.workspace.dispose();
       await env.cleanup();
@@ -1823,7 +1830,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         .assistantMessage;
       assert.equal(m1.mediaOrder.status, 'failed');
       assert.equal(m1.mediaOrder.failureCode, 'closed_unsubmitted');
-      assert.match(m1.content, /weren’t charged/);
+      assert.match(m1.content, /nothing was counted against your weekly allowance/i);
       assert.deepEqual(pointers.listActiveMedia(), []);
 
       // 2. Proxy 409 SUBMIT_DEADLINE_EXPIRED -> $0 closed_unsubmitted, pointer removed.
@@ -1842,7 +1849,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         .assistantMessage;
       assert.equal(m2.mediaOrder.status, 'failed');
       assert.equal(m2.mediaOrder.failureCode, 'closed_unsubmitted');
-      assert.match(m2.content, /weren’t charged/);
+      assert.match(m2.content, /nothing was counted against your weekly allowance/i);
       assert.deepEqual(pointers.listActiveMedia(), []);
 
       // 3. Video download HTTP 410 MEDIA_CONTENT_EXPIRED -> terminal expired with accurate debit copy & pointer removed.
@@ -1869,7 +1876,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ).records![0]!;
       assert.equal((storedM3.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((storedM3.data.mediaOrder as MessageMediaOrder).failureCode, 'expired');
-      assert.match(String(storedM3.data.content), /\$0\.35/);
+      assert.match(String(storedM3.data.content), /counted against your weekly video allowance/i);
+      assert.doesNotMatch(String(storedM3.data.content), /\$\d|credits/i);
       assert.deepEqual(pointers.listActiveMedia(), []);
 
       // 4. Reconcile Step B: failed DWN lookup (503 DWN_UNAVAILABLE) MUST NOT infer absence or call proxy!
@@ -2208,7 +2216,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ).records![0]!;
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((patchedOrphan.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
-      assert.match(String(patchedOrphan.data.content), /weren’t charged/);
+      assert.match(String(patchedOrphan.data.content), /nothing was counted against your weekly allowance/i);
     } finally {
       await http.close();
       env.workspace.dispose();
@@ -2292,7 +2300,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ).records![0]!;
       assert.equal((finalMsg.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((finalMsg.data.mediaOrder as MessageMediaOrder).failureCode, 'closed_unsubmitted');
-      assert.match(String(finalMsg.data.content), /weren’t charged/);
+      assert.match(String(finalMsg.data.content), /nothing was counted against your weekly allowance/i);
     } finally {
       env.workspace.dispose();
       await env.cleanup();
@@ -2447,7 +2455,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal((storedB.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((storedB.data.mediaOrder as MessageMediaOrder).failureCode, 'provider_failed');
       assert.match(String(storedB.data.content), /download link remained unavailable/i);
-      assert.match(String(storedB.data.content), /\$0\.35/);
+      assert.match(String(storedB.data.content), /counted against your weekly video allowance/i);
+      assert.doesNotMatch(String(storedB.data.content), /\$\d|credits/i);
       assert.equal(storedB.data.attachments, undefined);
     } finally {
       env.workspace.dispose();
@@ -2837,7 +2846,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ).records![0]!;
       assert.equal((stored1.data.mediaOrder as MessageMediaOrder).status, 'failed');
       assert.equal((stored1.data.mediaOrder as MessageMediaOrder).failureCode, 'undelivered_not_charged');
-      assert.match(String(stored1.data.content), /weren’t charged/);
+      assert.match(String(stored1.data.content), /nothing was counted against your weekly allowance/i);
 
       // Case B: Invalid/non-image bytes -> fails cleanly ($0), 0 write-attachment calls, 0 ack-delivery calls!
       mode = 'invalid_bytes';
@@ -2859,7 +2868,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal(ackCalls, 0, 'ack-delivery MUST NEVER be called on invalid/non-image bytes');
       assert.equal(msg2.mediaOrder.status, 'failed');
       assert.equal(msg2.mediaOrder.failureCode, 'provider_failed');
-      assert.match(msg2.content, /weren’t charged/);
+      assert.match(msg2.content, /nothing was counted against your weekly allowance/i);
       assert.deepEqual(pointers.listActiveMedia(), []);
 
       // Case C: write-attachment fails before saving -> 0 ack-delivery calls!
@@ -3634,29 +3643,30 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         return { content: String(assistant.content), ackAttempts };
       };
 
-      // 1. Settled ($0.05) -> reports exact "charged $0.05".
+      // 1. Settled -> reports dollar-free weekly allowance copy (NEVER "$0.05"!).
       const settled = await runCase('settled', 1);
       assert.equal(settled.ackAttempts, 1);
-      assert.match(settled.content, /charged \$0\.05/);
+      assert.match(settled.content, /counted against your weekly image allowance/i);
+      assert.doesNotMatch(settled.content, /\$\d|credits/i);
 
-      // 2. Released (cron released before late receipt) -> reports "you weren’t charged" (NEVER "charged $0.05"!).
+      // 2. Released (cron released before late receipt) -> reports nothing counted against allowance!
       const released = await runCase('released', 2);
       assert.equal(released.ackAttempts, 1);
-      assert.match(released.content, /you weren’t charged/i);
-      assert.doesNotMatch(released.content, /charged \$0\.05/i);
+      assert.match(released.content, /nothing was counted against your weekly allowance/i);
+      assert.doesNotMatch(released.content, /\$\d|credits/i);
 
       // 3. Deferred to cron (billing: 'reserved', settlement: 'deferred_to_cron') -> neutral copy!
       const deferred = await runCase('deferred', 3);
       assert.equal(deferred.ackAttempts, 1);
-      assert.doesNotMatch(deferred.content, /charged \$0\.05/i);
-      assert.doesNotMatch(deferred.content, /weren’t charged/i);
+      assert.doesNotMatch(deferred.content, /\$\d|credits/i);
+      assert.doesNotMatch(deferred.content, /nothing was counted/i);
       assert.match(deferred.content, /attachment size limit/i);
 
       // 4. All 3 ack attempts return 503 (unreachable) -> neutral copy, 3 ack retries, zero resubmission!
       const unreachable = await runCase('unreachable', 4);
       assert.equal(unreachable.ackAttempts, 3);
-      assert.doesNotMatch(unreachable.content, /charged \$0\.05/i);
-      assert.doesNotMatch(unreachable.content, /weren’t charged/i);
+      assert.doesNotMatch(unreachable.content, /\$\d|credits/i);
+      assert.doesNotMatch(unreachable.content, /nothing was counted/i);
       assert.match(unreachable.content, /attachment size limit/i);
     } finally {
       env.workspace.dispose();

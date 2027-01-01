@@ -104,15 +104,15 @@ export default function SettingsPage({
     };
   }, [connected, ownerDid, needsRenewal, tenantInactive, overviewRev]);
 
-  const entitlements = overview?.entitlements ?? null;
-  const walletCreditsHref = overview?.walletCreditsUrl || `${DEFAULT_WALLET_URL}/settings/credits`;
+  const entitlements = null;
+  const walletCreditsHref = overview?.walletUrl || `${DEFAULT_WALLET_URL}/settings/storage`;
   const safeWebsite = safeWebSourceUrl(profile?.data.website?.trim());
 
   const account = useRef<HTMLDivElement>(null);
   const preferences = useRef<HTMLDivElement>(null);
   const plan = useRef<HTMLDivElement>(null);
   const activity = useRef<HTMLDivElement>(null);
-  const hasPlan = connected && !needsRenewal && Boolean((ownerDid && !tenantInactive) || overview?.storage);
+  const hasPlan = connected && !needsRenewal && Boolean(ownerDid && !tenantInactive);
 
   function jumpTo(group: HTMLDivElement | null) {
     group?.focus({ preventScroll: true });
@@ -328,10 +328,7 @@ export default function SettingsPage({
               loadingOverview={loadingOverview}
               overviewError={overviewError}
               onReloadOverview={reloadOverview}
-              onRedeemedStatus={status => {
-                if (status) {
-                  setOverview(prev => (prev ? { ...prev, entitlements: status } : prev));
-                }
+              onRedeemedStatus={() => {
                 retrySignInNow();
                 void browserBackground.ensureReady().catch(() => {});
                 reloadOverview();
@@ -339,9 +336,8 @@ export default function SettingsPage({
             />
           )}
 
-          {connected && !needsRenewal && overview?.storage && (
+          {connected && !needsRenewal && (
             <NodeStorageSection
-              storage={overview.storage}
               walletCreditsHref={walletCreditsHref}
               loadingOverview={loadingOverview}
               onReloadOverview={reloadOverview}

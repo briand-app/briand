@@ -31,6 +31,11 @@ const APPROVED_PATH_SET: ReadonlySet<string> = new Set(APPROVED_BLIND_PROXY_PATH
  * All application/operator metadata headers (`X-Title`, `x-enbox-*`, `X-Generation-Id`, cookies, etc.)
  * are stripped before leaving the guest.
  */
+export const TASK_ID_HEADER = 'x-briand-task-id';
+export const TASK_CATEGORY_HEADER = 'x-briand-task-category';
+export const TASK_DONE_HEADER = 'x-briand-task-done';
+export const METER_ID_HEADER = 'x-briand-meter-id';
+
 export const OUTBOUND_PROXY_ALLOWED_HEADERS = [
   'authorization',
   'content-type',
@@ -38,6 +43,9 @@ export const OUTBOUND_PROXY_ALLOWED_HEADERS = [
   'ehbp-encapsulated-key',
   'accept',
   'x-briand-session-id',
+  TASK_ID_HEADER,
+  TASK_CATEGORY_HEADER,
+  TASK_DONE_HEADER,
 ] as const;
 export const OUTBOUND_PROXY_ALLOWED_HEADER_SET: ReadonlySet<string> = new Set(OUTBOUND_PROXY_ALLOWED_HEADERS);
 
@@ -46,6 +54,7 @@ export const OUTBOUND_PROXY_ALLOWED_HEADER_SET: ReadonlySet<string> = new Set(OU
  * `Ehbp-Response-Nonce` must be forwarded untouched by the blind proxy.
  */
 export const INBOUND_PROXY_REQUIRED_HEADERS = ['ehbp-response-nonce'] as const;
+export const INBOUND_PROXY_ALLOWED_HEADERS = ['ehbp-response-nonce', METER_ID_HEADER] as const;
 
 export const ENCLAVE_URL_HEADER = 'x-tinfoil-enclave-url';
 export const EHBP_ENCAPSULATED_KEY_HEADER = 'ehbp-encapsulated-key';

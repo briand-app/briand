@@ -2214,7 +2214,7 @@ export class ConfidentialWorkerRuntime {
             response = {
               requestId: rpcReq.requestId,
               status: err.status,
-              body: { error: err.message, code: err.code },
+              body: err.toResponseBody(),
             };
           } else {
             response = {

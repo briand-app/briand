@@ -24,13 +24,7 @@ export function WorkspaceSection({
         ? { tone: 'muted', label: 'Sleeping' }
         : { tone: 'muted', label: 'Ready on demand' };
 
-  const resourceParts = workspace
-    ? [
-        workspace.vcpus !== null ? `${workspace.vcpus} vCPU` : null,
-        workspace.memoryMb !== null ? `${workspace.memoryMb} MB memory` : null,
-        workspace.volumeGb !== null ? `${workspace.volumeGb} GB` : null,
-      ].filter(Boolean)
-    : [];
+  const activeHours = workspace ? workspace.activeComputeSeconds / 3600 : 0;
 
   async function stopBackground() {
     setStopping(true);
@@ -62,7 +56,7 @@ export function WorkspaceSection({
               <span className={`pill ${workspacePill.tone}`}>{workspacePill.label}</span>
               {workspace.provisioned && workspace.region && (
                 <span className="field-hint" style={{ margin: 0 }}>
-                  {workspace.provider === 'local' ? 'Local workspace' : 'Confidential VM'} · {workspace.region}
+                  Confidential VM · {workspace.region}
                 </span>
               )}
             </div>
@@ -71,12 +65,12 @@ export function WorkspaceSection({
                 <summary>Technical details</summary>
                 <dl className="overview-kv">
                   <div>
-                    <dt>{resourceParts.length > 0 ? 'Resources' : 'Runtime'}</dt>
-                    <dd>{resourceParts.length > 0 ? resourceParts.join(' · ') : 'Confidential Intel TDX VM'}</dd>
+                    <dt>Runtime</dt>
+                    <dd>Confidential Intel TDX VM</dd>
                   </div>
                   <div>
                     <dt>Active time</dt>
-                    <dd>{workspace.activeHours.toFixed(2)} hrs</dd>
+                    <dd>{activeHours.toFixed(2)} hrs</dd>
                   </div>
                 </dl>
               </details>
@@ -105,12 +99,10 @@ export function WorkspaceSection({
 }
 
 export function NodeStorageSection({
-  storage,
   walletCreditsHref,
   loadingOverview,
   onReloadOverview,
 }: {
-  storage: NonNullable<AccountOverviewResponse['storage']>;
   walletCreditsHref: string;
   loadingOverview: boolean;
   onReloadOverview(): void;
@@ -124,8 +116,6 @@ export function NodeStorageSection({
         <p>See how much space your chats, memories, and apps use. Manage storage in Enbox Wallet.</p>
       </div>
       <div className="settings-body">
-        {storage.resolutionError && <p className="field-hint">{storage.resolutionError}</p>}
-
         <p className="settings-note">
           Private mode does not inspect your Enbox Node from Cloudflare. Manage storage directly in Enbox Wallet.
         </p>

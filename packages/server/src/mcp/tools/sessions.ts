@@ -4,6 +4,7 @@ import { detectCredentialLeak } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
+import { runWithMeteringContext } from '../../inference.js';
 import { conversationCitationUrl } from '../presentation.js';
 import { cursorBindingDigest } from '../record-cursor.js';
 import { presentJobOutcome } from '../server/jobs.js';
@@ -544,33 +545,41 @@ async function syncConversationPayload(
   };
 }
 
-export const handleConversationSync: McpToolHandler = async (ctx, call, args) => {
-  const workspace = ctx.options.background;
-  if (!workspace) {
-    throw new MemoryMcpError('Background workspace is unavailable.', 503);
-  }
-  const { entry, effectiveScopes } = call;
-  if (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session')) {
-    throw new MemoryMcpError(
-      `Connector "${entry.clientId}" is not authorized to sync conversations.`,
-      403,
-      'FORBIDDEN_SCOPE',
-    );
-  }
-  const synced = await syncConversationPayload(ctx, entry, args, effectiveScopes);
-  if (!synced) {
-    throw new MemoryMcpError('Provide a title and at least one non-empty user or assistant message.', 400);
-  }
-  return {
-    ...presentJobOutcome(ctx, workspace.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
-    externalId: synced.externalId,
-    acceptedCount: synced.acceptedCount,
-    duplicateCount: synced.duplicateCount,
-    omittedCount: synced.omittedCount,
-  };
-};
+export const handleConversationSync: McpToolHandler = async (ctx, call, args) =>
+  runWithMeteringContext(
+    { taskId: `mcp-conversation-sync-${randomUUID()}`, category: 'interactive', singleCall: false },
+    async () => {
+      const workspace = ctx.options.background;
+      if (!workspace) {
+        throw new MemoryMcpError('Background workspace is unavailable.', 503);
+      }
+      const { entry, effectiveScopes } = call;
+      if (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session')) {
+        throw new MemoryMcpError(
+          `Connector "${entry.clientId}" is not authorized to sync conversations.`,
+          403,
+          'FORBIDDEN_SCOPE',
+        );
+      }
+      const synced = await syncConversationPayload(ctx, entry, args, effectiveScopes);
+      if (!synced) {
+        throw new MemoryMcpError('Provide a title and at least one non-empty user or assistant message.', 400);
+      }
+      return {
+        ...presentJobOutcome(ctx, workspace.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
+        externalId: synced.externalId,
+        acceptedCount: synced.acceptedCount,
+        duplicateCount: synced.duplicateCount,
+        omittedCount: synced.omittedCount,
+      };
+    },
+  );
 
-export const handleSessionSearch: McpToolHandler = async (ctx, call, args) => {
-  ctx.checkReadRateLimit(call.entry);
-  return runSessionSearch(ctx, call.entry, args, call.signal);
-};
+export const handleSessionSearch: McpToolHandler = async (ctx, call, args) =>
+  runWithMeteringContext(
+    { taskId: `mcp-session-search-${randomUUID()}`, category: 'interactive', singleCall: true },
+    async () => {
+      ctx.checkReadRateLimit(call.entry);
+      return runSessionSearch(ctx, call.entry, args, call.signal);
+    },
+  );

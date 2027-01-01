@@ -629,3 +629,56 @@ export function projectPendingMedia(pending: PendingMediaCheckpoint): PendingMed
     ...(pending.decision?.purchaseId ? { purchaseId: pending.decision.purchaseId } : {}),
   };
 }
+
+/**
+ * Deterministic lookup key matching `AccountOverviewResponse.plan.mediaImpactPct`:
+ * - Images: `image:${model}`
+ * - Videos: `video:${model}:${resolution}:${durationSeconds}:${audio|mute}`
+ */
+export function mediaQuoteImpactKey(
+  kind: ExternalMediaKind,
+  model: string,
+  resolution?: ExternalImageResolution | ExternalVideoResolution | string,
+  durationSeconds?: ExternalVideoDurationSeconds | number,
+  generateAudio?: boolean,
+): string {
+  if (kind === 'image') {
+    return `image:${model}`;
+  }
+  const spec = VIDEO_MODELS_BY_ID.get(model);
+  const resolvedRes = resolution ?? spec?.defaultResolution ?? '720p';
+  const resolvedDur = durationSeconds ?? spec?.defaultDurationSeconds ?? 6;
+  const resolvedAudio =
+    spec && !spec.audioToggleSupported
+      ? true
+      : typeof generateAudio === 'boolean'
+        ? generateAudio
+        : (spec?.defaultGenerateAudio ?? true);
+  return `video:${model}:${resolvedRes}:${resolvedDur}:${resolvedAudio ? 'audio' : 'mute'}`;
+}
+
+/**
+ * Computes percentage impact of a media quote against its weekly allowance bucket.
+ * `estPct` is rounded cleanly (`>= 1` for positive estimates) and `maxPct` uses `Math.ceil`
+ * (using exact integer ceiling arithmetic to avoid float-rounding overshoot), so default
+ * Veo 6s (`$0.30` est / `$0.40` ceil on `$7.50` weekly limit = `4%` / `5.33%`) yields `{ estPct: 4, maxPct: 6 }`.
+ */
+export function computeMediaImpactPct(
+  estMicroUsd: number,
+  ceilingMicroUsd: number,
+  weeklyLimitMicroUsd: number,
+): { estPct: number; maxPct: number } {
+  if (!Number.isFinite(weeklyLimitMicroUsd) || weeklyLimitMicroUsd <= 0) {
+    return { estPct: 100, maxPct: 100 };
+  }
+  const safeEst = Number.isFinite(estMicroUsd) && estMicroUsd > 0 ? estMicroUsd : 0;
+  const safeCeil =
+    Number.isFinite(ceilingMicroUsd) && ceilingMicroUsd > 0 ? Math.max(safeEst, ceilingMicroUsd) : safeEst;
+  const estPct = safeEst > 0 ? Math.min(100, Math.max(1, Math.round((safeEst * 100) / weeklyLimitMicroUsd))) : 0;
+  const rawMax =
+    Number.isSafeInteger(safeCeil) && Number.isSafeInteger(weeklyLimitMicroUsd)
+      ? Math.floor((safeCeil * 100 + weeklyLimitMicroUsd - 1) / weeklyLimitMicroUsd)
+      : Math.ceil((safeCeil * 100) / weeklyLimitMicroUsd);
+  const maxPct = safeCeil > 0 ? Math.min(100, Math.max(estPct, rawMax)) : 0;
+  return { estPct, maxPct };
+}

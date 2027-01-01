@@ -1,0 +1,1166 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { BackgroundDataRecord } from '@briand/shared/background-data';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import {
+  computeTinfoilChatCostMicroUsd,
+  computeTinfoilSttCostMicroUsd,
+  computeTinfoilTtsCostMicroUsd,
+} from '@briand/shared/tinfoil-pricing';
+import express from 'express';
+import { mountSpeechRoutes } from './app/speech-routes.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import type { JobExecutionContext } from './background-job-runner.js';
+import type { BackgroundWorkspace } from './background-workspace.js';
+import { createLoopbackErrorHandler } from './confidential-worker-main.js';
+import { MemoryDreamService, dreamScheduleId } from './dream/index.js';
+import { ExternalMediaProxyError, formatMediaStatusCopy, type ExternalMediaProxy } from './external-media/index.js';
+import { EntitlementError, type OwnerAuth } from './http-error.js';
+import {
+  DEFAULT_TINFOIL_MODELS,
+  TinfoilEhbpError,
+  TinfoilEhbpProvider,
+  TinfoilEhbpTransport,
+  getMeteringContext,
+  runWithMeteringContext,
+  type MeteringTaskCategory,
+} from './inference/index.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
+import { computeFirstRoutineRunAtOrAfterMs } from './jobs/schedules.js';
+import { MemoryMcpError, MemoryMcpServer } from './mcp/server/index.js';
+import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
+import { ALL_SERVER_DIRECTORY_BUNDLES } from './protocols.js';
+import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
+import { TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
+import { TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
+import { createWorkspaceTestEnv } from './test-support/background-workspace-harness.js';
+import { InMemoryMcpStore, createDefaultLocalConnectorEntry } from './test-support/in-memory-mcp-store.js';
+
+const SECRET = Buffer.from('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'hex');
+
+function makeWavBytes(payloadLen = 64): Buffer {
+  const buf = Buffer.alloc(44 + payloadLen);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + payloadLen, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24);
+  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(payloadLen, 40);
+  return buf;
+}
+
+async function createMockTransport(server: LocalEhbpMockServer, extraModels?: readonly string[]) {
+  return TinfoilEhbpTransport.createWithClientFactoryForTests(
+    {
+      proxyURL: server.proxyURL,
+      workerProxyToken: 'worker-proxy-test-token',
+      sessionId: 'sess-meter-01',
+      mode: 'router-ehbp',
+      allowLoopbackProxyForTests: true,
+      meteringRetryDelayMs: 5,
+      ...(extraModels
+        ? { models: { extraApproved: [...(DEFAULT_TINFOIL_MODELS.extraApproved ?? []), ...extraModels] } }
+        : {}),
+    },
+    ({ guardedFetch, proxyHref, verificationCheck }) =>
+      server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+  );
+}
+
+test('per-call Tinfoil chat settlement sends X-Briand-Task-* headers, settles with 1 retry on 500, and fires task-release on completion', async () => {
+  let settleAttempts = 0;
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: 200,
+        meterId: 'mtr-chat-001',
+        streamChunks: [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello world' } }] })}\n\n`,
+          `data: ${JSON.stringify({
+            choices: [{ delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 },
+          })}\n\n`,
+          'data: [DONE]\n\n',
+        ],
+      }),
+      handleSettle: async () => {
+        settleAttempts += 1;
+        return settleAttempts === 1
+          ? { status: 500, body: { error: 'transient' } }
+          : { status: 200, body: { ok: true } };
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+    const provider = new TinfoilEhbpProvider(transport);
+    await runWithMeteringContext({ taskId: 'task-chat-1', category: 'interactive', singleCall: false }, async () => {
+      const res = await provider.run({ messages: [{ role: 'user', content: 'Say hi' }] });
+      assert.equal(res.content, 'Hello world');
+    });
+
+    assert.equal(server.observedProxyHops.length, 1);
+    const hop = server.observedProxyHops[0]!;
+    assert.equal(hop.headers['x-briand-task-id'], 'task-chat-1');
+    assert.equal(hop.headers['x-briand-task-category'], 'interactive');
+    assert.equal(hop.headers['x-briand-task-done'], undefined);
+    assert.equal(hop.headers['x-briand-session-id'], 'sess-meter-01');
+
+    // Settle retried once after transient 500 with exact usage_calculated cost.
+    assert.equal(settleAttempts, 2);
+    assert.equal(server.observedSettles.length, 2);
+    const expected = computeTinfoilChatCostMicroUsd(DEFAULT_TINFOIL_MODELS.chat, {
+      promptTokens: 1000,
+      completionTokens: 500,
+      totalTokens: 1500,
+    });
+    assert.deepEqual(server.observedSettles[1]!.body, {
+      requestId: 'mtr-chat-001',
+      actualMicroUsd: expected.actualMicroUsd,
+      costSource: 'usage_calculated',
+    });
+    assert.equal(server.observedSettles[1]!.headers['x-briand-session-id'], 'sess-meter-01');
+
+    // Multi-round context fired exactly one task-release in finally.
+    assert.equal(server.observedTaskReleases.length, 1);
+    assert.deepEqual(server.observedTaskReleases[0]!.body, { taskId: 'task-chat-1' });
+    assert.equal(server.observedTaskReleases[0]!.headers['x-briand-session-id'], 'sess-meter-01');
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('per-call settlement handles uncatalogued model fallback ($0.60/$1.50), TTS, and STT (usage.seconds + byte-length fallback)', async () => {
+  let reqIndex = 0;
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        reqIndex += 1;
+        if (req.path === '/v1/chat/completions') {
+          return {
+            status: 200,
+            meterId: 'mtr-uncat-1',
+            streamChunks: [
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`,
+              `data: ${JSON.stringify({
+                choices: [{ delta: {}, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000 },
+              })}\n\n`,
+              'data: [DONE]\n\n',
+            ],
+          };
+        }
+        if (req.path === '/v1/audio/speech') {
+          return {
+            status: 200,
+            meterId: 'mtr-tts-1',
+            contentType: 'audio/mpeg',
+            body: new Uint8Array([0xff, 0xfb, 0x90, 0x00, 1, 2, 3]),
+          };
+        }
+        if (req.path === '/v1/audio/transcriptions') {
+          const withSeconds = reqIndex === 3;
+          return {
+            status: 200,
+            meterId: withSeconds ? 'mtr-stt-sec' : 'mtr-stt-bytes',
+            contentType: 'application/json',
+            body: JSON.stringify(
+              withSeconds
+                ? { text: 'Hello from audio', usage: { type: 'duration', seconds: 12 } }
+                : { text: 'Fallback audio' },
+            ),
+          };
+        }
+        throw new Error(`Unexpected path ${req.path}`);
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server, ['custom-uncatalogued-v1']);
+    const provider = new TinfoilEhbpProvider(transport);
+    await runWithMeteringContext({ taskId: 'task-uncat', category: 'interactive', singleCall: true }, () =>
+      provider.generate({ system: 's', prompt: 'p', purpose: 'capture', modelOverride: 'custom-uncatalogued-v1' }),
+    );
+
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
+    const ttsText = 'Speak this exact sentence.';
+    await runWithMeteringContext({ taskId: 'task-tts', category: 'interactive', singleCall: true }, async () => {
+      const out = await synth.synthesize({ text: ttsText }, { signal: new AbortController().signal });
+      await out.audio.cancel();
+    });
+
+    const transcriber = new TinfoilEhbpSpeechTranscriber({ transport });
+    const wavBytes = makeWavBytes(32_000);
+    const wavB64 = wavBytes.toString('base64');
+    await runWithMeteringContext({ taskId: 'task-stt-1', category: 'interactive', singleCall: true }, () =>
+      transcriber.transcribe({ audio: wavB64, format: 'wav' }, { signal: new AbortController().signal }),
+    );
+    await runWithMeteringContext({ taskId: 'task-stt-2', category: 'interactive', singleCall: true }, () =>
+      transcriber.transcribe({ audio: wavB64, format: 'wav' }, { signal: new AbortController().signal }),
+    );
+
+    assert.equal(
+      server.observedTaskReleases.length,
+      0,
+      'singleCall contexts send X-Briand-Task-Done: 1 and skip task-release',
+    );
+    for (const hop of server.observedProxyHops) {
+      assert.equal(hop.headers['x-briand-task-done'], '1');
+    }
+
+    assert.equal(server.observedSettles.length, 4);
+    assert.deepEqual(server.observedSettles[0]!.body, {
+      requestId: 'mtr-uncat-1',
+      actualMicroUsd: 2_100_000,
+      costSource: 'estimated',
+      taskDone: true,
+    });
+    assert.deepEqual(server.observedSettles[1]!.body, {
+      requestId: 'mtr-tts-1',
+      actualMicroUsd: computeTinfoilTtsCostMicroUsd(ttsText.length).actualMicroUsd,
+      costSource: 'usage_calculated',
+      taskDone: true,
+    });
+    assert.deepEqual(server.observedSettles[2]!.body, {
+      requestId: 'mtr-stt-sec',
+      actualMicroUsd: computeTinfoilSttCostMicroUsd(12, wavBytes.byteLength).actualMicroUsd,
+      costSource: 'usage_calculated',
+      taskDone: true,
+    });
+    assert.deepEqual(server.observedSettles[3]!.body, {
+      requestId: 'mtr-stt-bytes',
+      actualMicroUsd: computeTinfoilSttCostMicroUsd(undefined, wavBytes.byteLength).actualMicroUsd,
+      costSource: 'estimated',
+      taskDone: true,
+    });
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('aborted SSE chat stream and short-timeout aborted embedding call both capture X-Briand-Meter-Id on 2xx headers and settle estimated cost', async () => {
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        if (req.path === '/v1/chat/completions') {
+          return {
+            status: 200,
+            meterId: 'mtr-abort-sse',
+            streamChunks: [
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial answer before stop...' } }] })}\n\n`,
+            ],
+            // Truncated stream (no [DONE] and no usage chunk!) simulates mid-stream abort/interruption.
+          };
+        }
+        if (req.path === '/v1/embeddings') {
+          return {
+            status: 200,
+            meterId: 'mtr-abort-embed',
+            bodyDelayMs: 400,
+            body: JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0] }], usage: { prompt_tokens: 10 } }),
+          };
+        }
+        throw new Error(`Unexpected path ${req.path}`);
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+
+    // 1. Aborted/truncated SSE stream missing final usage settles as 'estimated' AND releases task slot.
+    const provider = new TinfoilEhbpProvider(transport);
+    await runWithMeteringContext({ taskId: 'task-abort-sse', category: 'interactive', singleCall: false }, async () => {
+      await assert.rejects(() => provider.run({ messages: [{ role: 'user', content: 'Tell me a long story.' }] }));
+    });
+    assert.equal(server.observedSettles.length, 1);
+    assert.equal(server.observedSettles[0]!.body.requestId, 'mtr-abort-sse');
+    assert.equal(server.observedSettles[0]!.body.costSource, 'estimated');
+    assert.ok(Number(server.observedSettles[0]!.body.actualMicroUsd) > 0);
+    assert.equal(server.observedTaskReleases.length, 1);
+    assert.deepEqual(server.observedTaskReleases[0]!.body, { taskId: 'task-abort-sse' });
+
+    // 2. Short-timeout embedding call receives 2xx headers with X-Briand-Meter-Id, aborts while awaiting body,
+    // fails open to [] in MemorySemanticIndex, and STILL fires settle so the $0.05 hold never leaks!
+    const embedProvider = new TinfoilEhbpEmbeddingProvider({ transport });
+    const semanticIndex = new MemorySemanticIndex({ provider: embedProvider, defaultTimeoutMs: 80 });
+    const ranked = await runWithMeteringContext(
+      { taskId: 'task-abort-embed', category: 'interactive', singleCall: true },
+      () =>
+        semanticIndex.rankItems({
+          ownerDid: 'did:dht:owner-embed-abort',
+          query: 'dentist appointment',
+          items: [{ id: 'rec-1', text: 'Dentist appointment at 3pm' }],
+          timeoutMs: 80,
+        }),
+    );
+    assert.deepEqual(ranked, []);
+    assert.equal(server.observedSettles.length, 2);
+    assert.equal(server.observedSettles[1]!.body.requestId, 'mtr-abort-embed');
+    assert.equal(server.observedSettles[1]!.body.costSource, 'estimated');
+    assert.equal(server.observedSettles[1]!.body.taskDone, true);
+    assert.ok(Number(server.observedSettles[1]!.body.actualMicroUsd) > 0);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('parses all structured 402/403 denial payloads with zero dollar/credit strings and maps operator breakers neutrally', async () => {
+  const cases: Array<{
+    status: number;
+    payload: Record<string, unknown>;
+    expectCode?: string;
+    expectNeutralProviderError?: boolean;
+  }> = [
+    {
+      status: 402,
+      payload: {
+        code: 'WEEKLY_LIMIT_REACHED',
+        bucket: 'private_ai',
+        resetsAt: '2027-01-08T00:00:00.000Z',
+        isFinalWeek: false,
+      },
+      expectCode: 'WEEKLY_LIMIT_REACHED',
+    },
+    {
+      status: 402,
+      payload: { code: 'BACKGROUND_RESERVE_REACHED', bucket: 'private_ai', resetsAt: '2027-01-08T00:00:00.000Z' },
+      expectCode: 'BACKGROUND_RESERVE_REACHED',
+    },
+    {
+      status: 402,
+      payload: {
+        code: 'COMPLETION_BUFFER_EXHAUSTED',
+        bucket: 'private_ai',
+        resetsAt: '2027-01-08T00:00:00.000Z',
+        isFinalWeek: true,
+      },
+      expectCode: 'COMPLETION_BUFFER_EXHAUSTED',
+    },
+    {
+      status: 402,
+      payload: { code: 'DREAM_SAFETY_CAP_REACHED', resetsAt: '2027-01-08T00:00:00.000Z' },
+      expectCode: 'DREAM_SAFETY_CAP_REACHED',
+    },
+    {
+      status: 402,
+      payload: { code: 'AI_PLAN_EXPIRED', bucket: 'private_ai', aiExpiresAt: '2027-04-02T00:00:00.000Z' },
+      expectCode: 'AI_PLAN_EXPIRED',
+    },
+    {
+      status: 403,
+      payload: { code: 'ACCOUNT_SUSPENDED' },
+      expectCode: 'ACCOUNT_SUSPENDED',
+    },
+    {
+      status: 402,
+      payload: { code: 'DAILY_SPEND_CAP_EXCEEDED' },
+      expectNeutralProviderError: true,
+    },
+  ];
+
+  let activeCase = cases[0]!;
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        status: activeCase.status,
+        contentType: 'application/json',
+        body: JSON.stringify(activeCase.payload),
+      }),
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+    for (const c of cases) {
+      activeCase = c;
+      if (c.expectNeutralProviderError) {
+        await assert.rejects(
+          () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+          (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_PROVIDER_ERROR',
+        );
+      } else {
+        await assert.rejects(
+          () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+          (err: unknown) => {
+            assert.ok(err instanceof EntitlementError, `expected EntitlementError for ${c.expectCode}`);
+            assert.equal(err.status, c.status);
+            assert.equal(err.code, c.expectCode);
+            assert.doesNotMatch(err.message, /\$\d|credits/i);
+            if (c.payload.bucket) assert.equal(err.bucket, c.payload.bucket);
+            if (c.payload.resetsAt) assert.equal(err.resetsAt, c.payload.resetsAt);
+            if (c.payload.isFinalWeek !== undefined) assert.equal(err.isFinalWeek, c.payload.isFinalWeek);
+            if (c.payload.aiExpiresAt) assert.equal(err.aiExpiresAt, c.payload.aiExpiresAt);
+            return true;
+          },
+        );
+      }
+    }
+    // Non-2xx denials never fire settle or task-release.
+    assert.equal(server.observedSettles.length, 0);
+    assert.equal(server.observedTaskReleases.length, 0);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('MemoryDreamService runs as category dream (inheriting into safety.check) and defers calmly on DREAM_SAFETY_CAP_REACHED and AI_PLAN_EXPIRED', async () => {
+  const owner = 'did:dht:dream-metering-owner';
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  const observedCategories: Array<{ source: string; category?: MeteringTaskCategory }> = [];
+  let mode: 'ok' | 'dream_cap' | 'expired' = 'ok';
+  const memories: BackgroundDataRecord[] = [
+    {
+      id: 'mem-1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-1',
+      dataCid: 'cid-1',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Likes dark roast coffee.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-2',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-2',
+      dataCid: 'cid-2',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Prefers dark roast coffee in the morning.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+  ];
+
+  const workspace = {
+    coordinator: { jobs: ledger },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        throw new Error('unexpected run');
+      },
+      generate: async () => {
+        observedCategories.push({ source: 'generate', category: getMeteringContext()?.category });
+        if (mode === 'dream_cap') {
+          throw new EntitlementError('Dream cap reached', 402, 'DREAM_SAFETY_CAP_REACHED', {
+            resetsAt: '2027-01-08T00:00:00.000Z',
+          });
+        }
+        if (mode === 'expired') {
+          throw new EntitlementError('Plan expired', 402, 'AI_PLAN_EXPIRED', {
+            bucket: 'private_ai',
+            aiExpiresAt: '2027-01-01T00:00:00.000Z',
+          });
+        }
+        return {
+          content: JSON.stringify({
+            merges: [
+              { keepId: 'mem-1', mergeIds: ['mem-2'], mergedContent: 'Prefers dark roast coffee.', reason: 'dup' },
+            ],
+            reconciliations: [],
+            archivals: [],
+            conflicts: [],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 100, completionTokens: 50, totalTokens: 150 },
+          finishReason: 'stop',
+          model: DEFAULT_TINFOIL_MODELS.chat,
+        };
+      },
+    },
+    capture: {
+      records: async (_o: string, _m: string, path: string) => (path === 'memory' ? memories : []),
+      directory: async () => [],
+    },
+    data: async (_o: string, req: { operation: string }) => {
+      if (req.operation === 'status') return { modules: [] };
+      return { committed: true, recordId: 'mem-1', dataCid: 'cid-updated' };
+    },
+  } as unknown as BackgroundWorkspace;
+
+  const dreamService = new MemoryDreamService(workspace, {
+    safety: {
+      check: async () => {
+        observedCategories.push({ source: 'safety', category: getMeteringContext()?.category });
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          model: DEFAULT_TINFOIL_MODELS.safety,
+          version: 'test',
+          durationMs: 1,
+        };
+      },
+    },
+  });
+
+  const makeCtx = (jobId: string): JobExecutionContext => ({
+    lease: {
+      ownerDid: owner,
+      job: { id: jobId, kind: 'memory.dream' } as JobExecutionContext['lease']['job'],
+      token: 'tok',
+      input: {},
+      generation: 1,
+      expiresAt: Date.now() + 60_000,
+      checkpoint: undefined,
+    },
+    signal: new AbortController().signal,
+    assertActive() {},
+    checkpoint() {},
+  });
+
+  try {
+    // 1. Both generate() and internal safety.check() inherit category: 'dream' via AsyncLocalStorage.
+    const okOutcome = await dreamService.run({ trigger: 'manual', force: true, mode: 'auto' }, makeCtx('dream-job-1'));
+    assert.equal((okOutcome.result as { status: string }).status, 'completed');
+    assert.deepEqual(observedCategories, [
+      { source: 'generate', category: 'dream' },
+      { source: 'safety', category: 'dream' },
+    ]);
+
+    // 2. DREAM_SAFETY_CAP_REACHED -> calm skipOutcome('deferred', ...), zero dollars/credits.
+    mode = 'dream_cap';
+    const capOutcome = await dreamService.run({ trigger: 'manual', force: true }, makeCtx('dream-job-2'));
+    assert.equal((capOutcome.result as { status: string }).status, 'skipped');
+    assert.equal((capOutcome.result as { skipReason: string }).skipReason, 'deferred');
+    assert.doesNotMatch((capOutcome.result as { summary: string }).summary, /\$\d|credits/i);
+
+    // 3. AI_PLAN_EXPIRED -> calm skipOutcome('deferred', ...), zero dollars/credits.
+    mode = 'expired';
+    const expOutcome = await dreamService.run({ trigger: 'manual', force: true }, makeCtx('dream-job-3'));
+    assert.equal((expOutcome.result as { status: string }).status, 'skipped');
+    assert.equal((expOutcome.result as { skipReason: string }).skipReason, 'deferred');
+    assert.doesNotMatch((expOutcome.result as { summary: string }).summary, /\$\d|credits/i);
+  } finally {
+    ledger.close();
+  }
+});
+
+test('RoutineService pauses at 90% reserve, reschedules nextRunAt >= resetsAt preserving cadence/tz/Dreaming wakes, tags scheduled capture followups as routine, and runs manual Run now as interactive', async () => {
+  // Unit-check computeFirstRoutineRunAtOrAfterMs across daily, weekdays, weekly, and hourly.
+  // Exact match at targetMs (Fri 08:00 America/New_York = 13:00 UTC in January EST)
+  const fri8amEstMs = Date.parse('2027-01-08T13:00:00.000Z');
+  assert.equal(
+    computeFirstRoutineRunAtOrAfterMs({
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+      targetMs: fri8amEstMs,
+      nowMs: Date.parse('2027-01-06T13:00:00.000Z'),
+    }),
+    fri8amEstMs,
+  );
+  // Weekdays: reset on Saturday -> jumps cleanly to Monday 08:00 EST (2027-01-11T13:00:00Z)
+  assert.equal(
+    computeFirstRoutineRunAtOrAfterMs({
+      cadence: 'weekdays',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+      targetMs: Date.parse('2027-01-09T15:00:00.000Z'),
+      nowMs: Date.parse('2027-01-08T13:00:00.000Z'),
+    }),
+    Date.parse('2027-01-11T13:00:00.000Z'),
+  );
+
+  // Full workspace integration test: scheduled routine + capture.records followup + 90% pause + manual Run now + AI_PLAN_EXPIRED.
+  const nowMs = Date.parse('2027-01-06T13:00:00.000Z'); // Wed 08:00 EST
+  const resetsAt = '2027-01-08T14:00:00.000Z'; // Fri 09:00 EST -> next daily 08:00 EST occurrence is Sat 2027-01-09T13:00:00Z
+  const expectedRescheduledIso = '2027-01-09T13:00:00.000Z';
+
+  let inferenceBehavior: 'ok_with_proposal' | 'reserve_90' | 'expired' = 'reserve_90';
+  const seenRunCategories: MeteringTaskCategory[] = [];
+  const seenCaptureSafetyCategories: MeteringTaskCategory[] = [];
+  const watchlistModule = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.id === 'stock-watchlists')!.definition.module;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'routine-metering',
+    now: () => nowMs,
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        const cat = getMeteringContext()?.category;
+        if (cat) seenRunCategories.push(cat);
+        if (inferenceBehavior === 'reserve_90' && cat === 'routine') {
+          throw new EntitlementError('Background reserve reached', 402, 'BACKGROUND_RESERVE_REACHED', {
+            bucket: 'private_ai',
+            resetsAt,
+          });
+        }
+        if (inferenceBehavior === 'expired') {
+          throw new EntitlementError('Plan expired', 402, 'AI_PLAN_EXPIRED', {
+            bucket: 'private_ai',
+            aiExpiresAt: '2027-01-06T00:00:00.000Z',
+          });
+        }
+        return {
+          content: JSON.stringify({
+            triggered: true,
+            headline: 'Morning update',
+            summary: 'One watchlist item found.',
+            markdown: 'Morning briefing body.',
+            proposedRecords: [
+              {
+                module: watchlistModule,
+                path: 'watchlist',
+                data: { name: 'Budget Watch' },
+              },
+            ],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+          model: DEFAULT_TINFOIL_MODELS.chat,
+          durationMs: 10,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          sources: [],
+        };
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
+    },
+    workspace: {
+      safety: {
+        check: async () => {
+          const cat = getMeteringContext()?.category;
+          if (cat) seenCaptureSafetyCategories.push(cat);
+          return {
+            allowed: true,
+            categories: [],
+            usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+            model: DEFAULT_TINFOIL_MODELS.safety,
+            version: 'test',
+            durationMs: 1,
+          };
+        },
+      },
+    },
+  });
+
+  try {
+    env.workspace.start();
+    // Create an earlier Dreaming schedule to prove routine pause never delays Dreaming!
+    const dreamSchedule = env.workspace.memoryDream.ensureDefaultSchedule(env.owner);
+    const dreamNextRunBefore = dreamSchedule.nextRunAt;
+
+    const routine = env.workspace.routines.create(env.owner, {
+      name: 'Morning Brief',
+      kind: 'briefing',
+      prompt: 'Summarize my day.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+      stageReviews: true,
+    });
+
+    // 1. Scheduled routine at 90% -> runs as 'routine', hits BACKGROUND_RESERVE_REACHED,
+    // sets status 'paused_limit', reschedules nextRunAt to first 08:00 EST >= resetsAt, preserves Dreaming schedule!
+    const schedJob1 = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-90-1',
+      { channel: 'system', actorId: env.owner },
+    );
+    const done1 = await env.untilJob(schedJob1.id, 'succeeded');
+    assert.equal((done1.result as { reason?: string }).reason, 'paused_limit');
+    assert.equal(seenRunCategories.at(-1), 'routine');
+
+    const listed1 = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.equal(listed1.lastStatus, 'paused_limit');
+    assert.equal(listed1.nextRunAt, expectedRescheduledIso);
+    assert.ok(Date.parse(listed1.nextRunAt!) >= Date.parse(resetsAt));
+    // Earlier Dreaming schedule is completely untouched!
+    const dreamAfter = env.ledger.listSchedules(env.owner).find(s => s.id === dreamScheduleId(env.owner))!;
+    assert.equal(dreamAfter.nextRunAt, dreamNextRunBefore);
+
+    // 2. Manual "Run now" while STILL at 95% (routine reserve blocked) -> runs as 'interactive' and SUCCEEDS!
+    const manualJob = env.workspace.routines.runNow(env.owner, routine.id, 'manual-95-1');
+    const doneManual = await env.untilJob(manualJob.id, 'succeeded');
+    assert.equal((doneManual.result as { routineId?: string }).routineId, routine.id);
+    assert.equal(seenRunCategories.at(-1), 'interactive');
+    assert.equal(
+      env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!.lastStatus,
+      'succeeded',
+    );
+
+    // 3. Scheduled routine succeeding with staged review spawns capture.records followup running as 'routine'!
+    inferenceBehavior = 'ok_with_proposal';
+    seenCaptureSafetyCategories.length = 0;
+    const schedJob2 = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-ok-followup-1',
+      { channel: 'system', actorId: env.owner },
+    );
+    await env.untilJob(schedJob2.id, 'succeeded');
+    const captureJobs = env.ledger
+      .list(env.owner, { kind: 'capture.records' })
+      .filter(j => j.title === 'Review from Morning Brief');
+    assert.ok(captureJobs.length >= 1);
+    const latestCapture = captureJobs[0]!;
+    await env.untilJob(latestCapture.id, 'waiting_review');
+    // Verify capture followup carried meteringCategory: 'routine' and ran safety checks under 'routine'!
+    const captureInput = env.ledger.input(env.owner, latestCapture.id) as { meteringCategory?: string };
+    assert.equal(captureInput.meteringCategory, 'routine');
+    assert.ok(
+      seenCaptureSafetyCategories.includes('routine'),
+      `expected scheduled routine capture followup to run safety checks under category 'routine', got ${JSON.stringify(seenCaptureSafetyCategories)}`,
+    );
+
+    // 4. Scheduled routine on AI_PLAN_EXPIRED -> sets status 'paused_expired'.
+    inferenceBehavior = 'expired';
+    const schedJob3 = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-expired-1',
+      { channel: 'system', actorId: env.owner },
+    );
+    const doneExp = await env.untilJob(schedJob3.id, 'succeeded');
+    assert.equal((doneExp.result as { reason?: string }).reason, 'paused_expired');
+    assert.equal(
+      env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!.lastStatus,
+      'paused_expired',
+    );
+  } finally {
+    env.workspace.dispose();
+    await env.cleanup();
+  }
+});
+
+test('MCP write safety screening uses category safety on AI_PLAN_EXPIRED while optional semanticIndex skips gracefully and copy uses manage your plan', async () => {
+  let failSafety = false;
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        const category = String(req.headers['x-briand-task-category'] ?? '');
+        if (req.path === '/v1/embeddings') {
+          // Simulate Weeks 14-52: aiActive === false returns 402 AI_PLAN_EXPIRED on interactive embeddings.
+          return {
+            status: 402,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              code: 'AI_PLAN_EXPIRED',
+              bucket: 'private_ai',
+              aiExpiresAt: '2027-01-01T00:00:00.000Z',
+            }),
+          };
+        }
+        if (req.path === '/v1/chat/completions') {
+          if (category !== 'safety') {
+            return {
+              status: 402,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                code: 'AI_PLAN_EXPIRED',
+                bucket: 'private_ai',
+                aiExpiresAt: '2027-01-01T00:00:00.000Z',
+              }),
+            };
+          }
+          if (failSafety) {
+            return {
+              status: 402,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                code: 'WEEKLY_LIMIT_REACHED',
+                bucket: 'safety',
+                resetsAt: '2027-01-08T00:00:00.000Z',
+              }),
+            };
+          }
+          return {
+            status: 200,
+            meterId: 'mtr-mcp-safety-1',
+            contentType: 'application/json',
+            body: JSON.stringify({
+              choices: [
+                { finish_reason: 'stop', message: { content: JSON.stringify({ allowed: true, categories: [] }) } },
+              ],
+              usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 },
+            }),
+          };
+        }
+        throw new Error(`Unexpected path ${req.path}`);
+      },
+    },
+  });
+
+  let transport: TinfoilEhbpTransport | undefined;
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  try {
+    transport = await createMockTransport(server);
+    const safety = new TinfoilEhbpSafetyClassifier({ transport });
+    const semanticIndex = new MemorySemanticIndex({ provider: new TinfoilEhbpEmbeddingProvider({ transport }) });
+
+    const ownerDid = 'did:dht:mcp-year1-owner';
+    const entry = await createDefaultLocalConnectorEntry({
+      ownerDid,
+      clientId: 'claude-desktop',
+      allowedMemoryScopes: ['*'],
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      grantedScopes: ['memory:read', 'memory:propose', 'session:read', 'conversation:sync', 'apps:manage'],
+    });
+    const store = new InMemoryMcpStore();
+    store.memories.push({
+      id: 'mem-lex-1',
+      content: 'User lives in Austin, Texas.',
+      category: 'profile',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+    });
+
+    const submittedJobs: Array<{ kind: string; input: unknown }> = [];
+    const fakeBg = {
+      coordinator: { jobs: ledger },
+      submit: (
+        owner: string,
+        kind: 'memory.propose' | 'conversation.sync',
+        input: unknown,
+        key: string,
+        origin: any,
+      ) => {
+        submittedJobs.push({ kind, input });
+        return ledger.enqueue({ ownerDid: owner, kind, title: kind, input, idempotencyKey: `${kind}:${key}`, origin });
+      },
+      apps: async () => {
+        throw new EntitlementError('Your Private AI plan has expired.', 402, 'AI_PLAN_EXPIRED', {
+          bucket: 'private_ai',
+          aiExpiresAt: '2027-01-01T00:00:00.000Z',
+        });
+      },
+    } as unknown as BackgroundWorkspace;
+
+    const mcp = new MemoryMcpServer({
+      ownerDid,
+      connectorEntry: entry,
+      siteOrigin: 'https://private.briand.app',
+      production: true,
+      store,
+      background: fakeBg,
+      safety,
+      semanticIndex,
+    });
+
+    // 1. memory_recall skips optional semanticIndex gracefully on AI_PLAN_EXPIRED and returns lexical match!
+    const recalled = (await mcp.callTool('memory_recall', { query: 'Austin' })) as {
+      memories: Array<{ id: string }>;
+    };
+    assert.equal(recalled.memories.length, 1);
+    assert.equal(recalled.memories[0]!.id, 'mem-lex-1');
+    const embedHop = server.observedProxyHops.find(h => h.path === '/v1/embeddings');
+    assert.ok(embedHop, 'attempted optional embedding under interactive category');
+    assert.equal(embedHop.headers['x-briand-task-category'], 'interactive');
+
+    // 2. memory_propose screens via category: 'safety' + X-Briand-Task-Done: 1 and SUCCEEDS even though AI plan expired!
+    const proposed = await mcp.callTool('memory_propose', {
+      content: 'Prefers window seats on flights.',
+      kind: 'preference',
+      idempotencyKey: 'mcp-year1-prop-1',
+    });
+    assert.ok(proposed);
+    assert.equal(submittedJobs.length, 1);
+    const safetyHop = server.observedProxyHops.find(h => h.path === '/v1/chat/completions');
+    assert.ok(safetyHop);
+    assert.equal(safetyHop.headers['x-briand-task-category'], 'safety');
+    assert.equal(safetyHop.headers['x-briand-task-done'], '1');
+    assert.equal(server.observedSettles.length, 1);
+    assert.equal(server.observedSettles[0]!.body.requestId, 'mtr-mcp-safety-1');
+    assert.equal(server.observedSettles[0]!.body.taskDone, true);
+
+    // 3. When safety screening fails, MCP writes STILL fail closed (SAFETY_UNAVAILABLE, never bypassed!).
+    failSafety = true;
+    await assert.rejects(
+      () =>
+        mcp.callTool('memory_propose', {
+          content: 'Another preference while safety is capped.',
+          kind: 'preference',
+          idempotencyKey: 'mcp-year1-prop-2',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    );
+
+    // 4. EntitlementError message uses "manage your plan" with ZERO "credits".
+    await assert.rejects(
+      () => mcp.callTool('app_list', {}),
+      (err: unknown) =>
+        err instanceof MemoryMcpError &&
+        err.status === 402 &&
+        err.code === 'AI_PLAN_EXPIRED' &&
+        err.message.includes('manage your plan') &&
+        !/\$\d|credits/i.test(err.message),
+    );
+  } finally {
+    ledger.close();
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('external-media receipts produce strictly zero dollar and zero credit copy across every failure and billing state', () => {
+  const failureCodes = [
+    'closed_unsubmitted',
+    'rejected',
+    'provider_cancelled',
+    'provider_failed',
+    'expired',
+    'unresolved_no_receipt',
+    'undelivered_not_charged',
+    'undelivered_charged',
+    'output_too_large',
+  ] as const;
+
+  for (const kind of ['image', 'video'] as const) {
+    for (const failureCode of failureCodes) {
+      for (const userDebitMicroUsd of [0, 50_000, 350_000]) {
+        for (const billing of ['reserved', 'settled', 'released'] as const) {
+          const copy = formatMediaStatusCopy({
+            status: 'failed',
+            kind,
+            failureCode,
+            userDebitMicroUsd,
+            billing,
+          });
+          assert.doesNotMatch(copy, /\$\d|credits/i, `unexpected $ or credits in (${kind}, ${failureCode}): ${copy}`);
+        }
+      }
+    }
+    for (const failureCode of [undefined, 'closed_unsubmitted'] as const) {
+      const copy = formatMediaStatusCopy({ status: 'abandoned', kind, failureCode });
+      assert.doesNotMatch(copy, /\$\d|credits/i, `unexpected $ or credits in abandoned copy: ${copy}`);
+    }
+  }
+});
+
+test('mountSpeechRoutes wraps transcribe and speak in singleCall interactive metering context and preserves structured 402 responses', async () => {
+  const seenContexts: Array<{ path: string; category?: MeteringTaskCategory; singleCall?: boolean; taskId?: string }> =
+    [];
+  let throwLimit = false;
+  const app = express();
+  const auth: OwnerAuth = {
+    account: () => 'did:dht:voice-owner',
+    principal: () => 'did:dht:voice-owner',
+    requireManagement: async () => 'did:dht:voice-owner',
+  };
+  mountSpeechRoutes(app, {
+    auth,
+    speechTranscriber: {
+      transcribe: async () => {
+        const ctx = getMeteringContext();
+        seenContexts.push({
+          path: 'transcribe',
+          category: ctx?.category,
+          singleCall: ctx?.singleCall,
+          taskId: ctx?.taskId,
+        });
+        if (throwLimit) {
+          throw new EntitlementError('You’ve reached your weekly Private AI allowance.', 402, 'WEEKLY_LIMIT_REACHED', {
+            bucket: 'private_ai',
+            resetsAt: '2027-01-08T00:00:00.000Z',
+            isFinalWeek: false,
+          });
+        }
+        return {
+          text: 'hello',
+          model: DEFAULT_TINFOIL_MODELS.speechTranscription,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        };
+      },
+    },
+    speechSynthesizer: {
+      model: DEFAULT_TINFOIL_MODELS.speechSynthesis,
+      defaultVoice: 'neutral_female',
+      voices: [{ id: 'neutral_female', label: 'Neutral Female' }],
+      synthesize: async () => {
+        const ctx = getMeteringContext();
+        seenContexts.push({ path: 'speak', category: ctx?.category, singleCall: ctx?.singleCall, taskId: ctx?.taskId });
+        return {
+          audio: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+              controller.close();
+            },
+          }),
+          contentType: 'audio/mpeg',
+          model: DEFAULT_TINFOIL_MODELS.speechSynthesis,
+          voice: 'neutral_female',
+        };
+      },
+    },
+  });
+  app.use(createLoopbackErrorHandler());
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => srv.once('listening', resolve));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  try {
+    const tRes = await fetch(`http://127.0.0.1:${port}/api/inference/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-briand-loopback-rpc-id': 'rpc-stt-1' },
+      body: JSON.stringify({ audio: makeWavBytes(64).toString('base64'), format: 'wav' }),
+    });
+    assert.equal(tRes.status, 200);
+
+    const sRes = await fetch(`http://127.0.0.1:${port}/api/inference/speak`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-briand-loopback-rpc-id': 'rpc-tts-1' },
+      body: JSON.stringify({ text: 'Hello!' }),
+    });
+    assert.equal(sRes.status, 200);
+    await sRes.arrayBuffer();
+
+    assert.deepEqual(seenContexts, [
+      { path: 'transcribe', category: 'interactive', singleCall: true, taskId: 'stt-rpc-stt-1' },
+      { path: 'speak', category: 'interactive', singleCall: true, taskId: 'tts-rpc-tts-1' },
+    ]);
+
+    throwLimit = true;
+    const blocked = await fetch(`http://127.0.0.1:${port}/api/inference/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ audio: makeWavBytes(64).toString('base64'), format: 'wav' }),
+    });
+    assert.equal(blocked.status, 402);
+    const body = (await blocked.json()) as Record<string, unknown>;
+    assert.equal(body.code, 'WEEKLY_LIMIT_REACHED');
+    assert.equal(body.bucket, 'private_ai');
+    assert.equal(body.resetsAt, '2027-01-08T00:00:00.000Z');
+    assert.equal(body.isFinalWeek, false);
+    assert.doesNotMatch(String(body.error ?? ''), /\$\d|credits/i);
+  } finally {
+    await new Promise<void>(resolve => srv.close(() => resolve()));
+  }
+});
+
+test('external-media service maps WEEKLY_LIMIT_REACHED, AI_PLAN_EXPIRED, ACCOUNT_SUSPENDED, and DAILY_SPEND_CAP_EXCEEDED with zero dollars or credits', async () => {
+  const denialCodes = [
+    { code: 'WEEKLY_LIMIT_REACHED', status: 402, expectPattern: /weekly image generation allowance/i },
+    { code: 'COMPLETION_BUFFER_EXHAUSTED', status: 402, expectPattern: /weekly image generation allowance is full/i },
+    { code: 'AI_PLAN_EXPIRED', status: 402, expectPattern: /plan has expired/i },
+    { code: 'ACCOUNT_SUSPENDED', status: 403, expectPattern: /suspended/i },
+    { code: 'DAILY_SPEND_CAP_EXCEEDED', status: 429, expectPattern: /temporarily unavailable/i },
+  ];
+  let activeDenial = denialCodes[0]!;
+  const proxy: ExternalMediaProxy = {
+    generateImage: async () => {
+      throw new ExternalMediaProxyError(activeDenial.status, activeDenial.code, 'Denied');
+    },
+    ackImageDelivery: async () => {
+      throw new Error('unused');
+    },
+    submitVideo: async () => {
+      throw new Error('unused');
+    },
+    getPurchase: async () => {
+      throw new Error('unused');
+    },
+    downloadVideoContent: async () => {
+      throw new Error('unused');
+    },
+    cancelPurchase: async () => {
+      throw new Error('unused');
+    },
+  };
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'ext-media-denials',
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async input => {
+        const genTool = input.tools?.find(t => t.definition.function.name === 'generate_image');
+        if (genTool) {
+          await genTool.execute(
+            { prompt: 'A quiet mountain lake at sunrise' },
+            { signal: new AbortController().signal, callId: 'c-img' },
+          );
+        }
+        return {
+          content: 'Drafted image.',
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          model: DEFAULT_TINFOIL_MODELS.chat,
+          durationMs: 1,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          sources: [],
+        };
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
+    },
+    workspace: {
+      externalMediaEnabled: true,
+      externalMedia: { getProxyClient: () => proxy },
+    },
+  });
+
+  try {
+    env.workspace.start();
+    for (const [idx, c] of denialCodes.entries()) {
+      activeDenial = c;
+      const turn = env.workspace.submit(
+        env.owner,
+        'assistant.turn',
+        { text: `Make image ${idx}`, conversationKey: `conversation-media-denial-${idx}` },
+        `req-denial-${idx}`,
+        { channel: 'site', actorId: env.owner },
+      );
+      const wait = await env.untilJob(turn.id, 'waiting_review');
+      const pm = wait.progress!.pendingMedia!;
+      env.workspace.decideMediaApproval(env.owner, turn.id, {
+        action: 'approve',
+        requestId: pm.requestId,
+        revision: pm.revision,
+        prompt: pm.draft.prompt,
+        model: pm.draft.model,
+        filename: pm.draft.filename,
+        aspectRatio: pm.draft.aspectRatio,
+        resolution: pm.draft.resolution,
+        expectedCatalogVersion: pm.draft.quote.catalogVersion,
+        expectedCeilingMicroUsd: pm.draft.quote.ceilingMicroUsd,
+        expectedProviderOnly: pm.draft.quote.providerOnly,
+        expectedDataCollection: pm.draft.quote.dataCollection,
+      });
+      const done = await env.untilJob(turn.id, 'succeeded', { failOnUnexpectedWaiting: true });
+      const content = String((done.result as { assistantMessage: { content: string } }).assistantMessage.content);
+      assert.match(content, c.expectPattern, `expected pattern for ${c.code}, got: ${content}`);
+      assert.doesNotMatch(content, /\$\d|credits/i, `found $ or credits in ${c.code}: ${content}`);
+    }
+  } finally {
+    env.workspace.dispose();
+    await env.cleanup();
+  }
+});

@@ -14,14 +14,6 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 
 const MAX_CAS_PATCH_ATTEMPTS = 5;
 
-export function formatMicroUsdAmount(microUsd: number): string {
-  const dollars = microUsd / 1_000_000;
-  if (dollars > 0 && dollars < 0.01) {
-    return `$${dollars.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
-  }
-  return `$${dollars.toFixed(2)}`;
-}
-
 export function formatMediaStatusCopy(params: {
   status: 'delivered' | 'abandoned' | 'failed';
   kind: ExternalMediaKind;
@@ -36,45 +28,44 @@ export function formatMediaStatusCopy(params: {
   }
   if (params.status === 'abandoned') {
     if (params.failureCode === 'closed_unsubmitted') {
-      return 'Canceled before sending — you weren’t charged.';
+      return 'Canceled before sending — nothing was counted against your weekly allowance.';
     }
-    return 'Stopped waiting — the request was already sent, so billing may still apply.';
+    return 'Stopped waiting — the request was already sent, so it may count against your weekly allowance.';
   }
   const billedPositive = typeof params.userDebitMicroUsd === 'number' && params.userDebitMicroUsd > 0;
-  const billedAmount = billedPositive ? formatMicroUsdAmount(params.userDebitMicroUsd!) : undefined;
   switch (params.failureCode) {
     case 'closed_unsubmitted':
-      return params.detail ? `${params.detail} You weren’t charged.` : 'Canceled before sending — you weren’t charged.';
+      return params.detail
+        ? `${params.detail} Nothing was counted against your weekly allowance.`
+        : 'Canceled before sending — nothing was counted against your weekly allowance.';
     case 'rejected':
       return params.detail
-        ? `${params.detail} You weren’t charged.`
-        : `The media provider couldn’t accept this ${mediaNoun} request — you weren’t charged.`;
+        ? `${params.detail} Nothing was counted against your weekly allowance.`
+        : `The media provider couldn’t accept this ${mediaNoun} request — nothing was counted against your weekly allowance.`;
     case 'provider_cancelled':
-      return billedAmount
-        ? `The provider canceled this ${mediaNoun} generation (charged ${billedAmount}).`
-        : `The provider canceled this ${mediaNoun} generation — you weren’t charged.`;
+      return billedPositive
+        ? `The provider canceled this ${mediaNoun} generation (counted against your weekly ${mediaNoun} allowance).`
+        : `The provider canceled this ${mediaNoun} generation — nothing was counted against your weekly allowance.`;
     case 'provider_failed':
-      return billedAmount
-        ? `Media generation failed at the provider (charged ${billedAmount}).`
-        : `Media generation failed at the provider — you weren’t charged.`;
+      return billedPositive
+        ? `Media generation failed at the provider (counted against your weekly ${mediaNoun} allowance).`
+        : `Media generation failed at the provider — nothing was counted against your weekly allowance.`;
     case 'expired':
-      return billedAmount
-        ? `The generated ${mediaNoun} expired before it could be saved to your wallet (charged ${billedAmount}).`
-        : `The generated ${mediaNoun} expired before it could be saved to your wallet — you weren’t charged.`;
+      return billedPositive
+        ? `The generated ${mediaNoun} expired before it could be saved to your wallet (counted against your weekly ${mediaNoun} allowance).`
+        : `The generated ${mediaNoun} expired before it could be saved to your wallet — nothing was counted against your weekly allowance.`;
     case 'unresolved_no_receipt':
-      return 'We couldn’t confirm whether the provider received this request, so your hold was released — you weren’t charged.';
+      return 'We couldn’t confirm whether the provider received this request, so your pending hold was released.';
     case 'undelivered_not_charged':
-      return `The generated ${mediaNoun} couldn’t be delivered to your wallet — you weren’t charged.`;
+      return `The generated ${mediaNoun} couldn’t be delivered to your wallet — nothing was counted against your weekly allowance.`;
     case 'undelivered_charged':
-      return billedAmount
-        ? `The generated ${mediaNoun} was billed (${billedAmount}) but could not be recovered to your wallet.`
-        : `The generated ${mediaNoun} was billed but could not be recovered to your wallet.`;
+      return `The generated ${mediaNoun} counted against your weekly ${mediaNoun} allowance, but could not be recovered to your wallet.`;
     case 'output_too_large':
-      if (params.billing === 'settled' && billedAmount) {
-        return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message (charged ${billedAmount}).`;
+      if (params.billing === 'settled' && billedPositive) {
+        return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message (counted against your weekly ${mediaNoun} allowance).`;
       }
       if (params.billing === 'released' || (params.billing !== 'reserved' && params.userDebitMicroUsd === 0)) {
-        return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message — you weren’t charged.`;
+        return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message — nothing was counted against your weekly allowance.`;
       }
       return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message.`;
     default:

@@ -4320,10 +4320,16 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     }
   });
 
-  it('createLoopbackErrorHandler preserves EntitlementError 402 and code', async () => {
+  it('createLoopbackErrorHandler preserves EntitlementError 402/403 structured code and metadata', async () => {
     const app = express();
-    app.get('/credits', (_req, _res, next) => {
-      next(new EntitlementError('Active LLM credits are required.', 402, 'LLM_CREDITS_REQUIRED'));
+    app.get('/limit', (_req, _res, next) => {
+      next(
+        new EntitlementError('You’ve reached your weekly Private AI allowance.', 402, 'WEEKLY_LIMIT_REACHED', {
+          bucket: 'private_ai',
+          resetsAt: '2027-01-08T00:00:00.000Z',
+          isFinalWeek: true,
+        }),
+      );
     });
     app.use(createLoopbackErrorHandler());
     const srv = app.listen(0, '127.0.0.1');
@@ -4331,10 +4337,20 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const addr = srv.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/credits`);
+      const res = await fetch(`http://127.0.0.1:${port}/limit`);
       assert.equal(res.status, 402);
-      const body = (await res.json()) as { code?: string };
-      assert.equal(body.code, 'LLM_CREDITS_REQUIRED');
+      const body = (await res.json()) as {
+        code?: string;
+        bucket?: string;
+        resetsAt?: string;
+        isFinalWeek?: boolean;
+        error?: string;
+      };
+      assert.equal(body.code, 'WEEKLY_LIMIT_REACHED');
+      assert.equal(body.bucket, 'private_ai');
+      assert.equal(body.resetsAt, '2027-01-08T00:00:00.000Z');
+      assert.equal(body.isFinalWeek, true);
+      assert.doesNotMatch(body.error ?? '', /\$\d|credits/i);
     } finally {
       await new Promise<void>(resolve => srv.close(() => resolve()));
     }

@@ -30,6 +30,16 @@ export interface ObservedProxyHop {
   readonly rawBodyText: string;
 }
 
+export interface ObservedMeteringSettle {
+  readonly headers: Record<string, string>;
+  readonly body: Record<string, unknown>;
+}
+
+export interface ObservedMeteringTaskRelease {
+  readonly headers: Record<string, string>;
+  readonly body: Record<string, unknown>;
+}
+
 export interface MockEnclaveBehavior {
   /** Override response status/headers/body (return plaintext — harness seals with EHBP). */
   handle: (req: DecryptedMockRequest) => Promise<{
@@ -37,6 +47,10 @@ export interface MockEnclaveBehavior {
     contentType?: string;
     body?: string | Uint8Array;
     streamChunks?: readonly (string | Uint8Array)[];
+    /** Optional `X-Briand-Meter-Id` header emitted by the simulated blind proxy on 2xx responses. */
+    meterId?: string;
+    /** Optional delay (ms) between sending 2xx response headers and streaming/ending body (for mid-body abort tests). */
+    bodyDelayMs?: number;
     /** Fault injection hooks for negative security tests. */
     redirectTo?: string;
     omitResponseNonce?: boolean;
@@ -46,6 +60,10 @@ export interface MockEnclaveBehavior {
     rawStatusWithoutNonce?: number;
     truncateAfterChunks?: number;
   }>;
+  /** Optional custom handler for `POST /v1/metering/settle` (default: 200 `{ ok: true }`). */
+  handleSettle?: (req: ObservedMeteringSettle) => Promise<{ status?: number; body?: unknown }>;
+  /** Optional custom handler for `POST /v1/metering/task-release` (default: 200 `{ ok: true }`). */
+  handleTaskRelease?: (req: ObservedMeteringTaskRelease) => Promise<{ status?: number; body?: unknown }>;
 }
 
 /**
@@ -59,6 +77,8 @@ export class LocalEhbpMockServer {
   readonly server: Server;
   readonly observedProxyHops: ObservedProxyHop[] = [];
   readonly decryptedRequests: DecryptedMockRequest[] = [];
+  readonly observedSettles: ObservedMeteringSettle[] = [];
+  readonly observedTaskReleases: ObservedMeteringTaskRelease[] = [];
   private identity!: Identity;
   private publicKeyHex = '';
   private kemId = 0x0020;
@@ -116,6 +136,8 @@ export class LocalEhbpMockServer {
   resetObservations(): void {
     this.observedProxyHops.length = 0;
     this.decryptedRequests.length = 0;
+    this.observedSettles.length = 0;
+    this.observedTaskReleases.length = 0;
   }
 
   /** Rotates the mock enclave's HPKE keypair (simulating an enclave key rotation). */
@@ -277,6 +299,37 @@ export class LocalEhbpMockServer {
       if (v !== undefined) observedHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(',') : v;
     }
     const urlPath = (req.url ?? '/').replace(/^\/tinfoil/, '');
+
+    // Plain JSON metering control endpoints (`POST /v1/metering/settle` & `POST /v1/metering/task-release`).
+    if (urlPath === '/v1/metering/settle' || urlPath === '/v1/metering/task-release') {
+      if (observedHeaders.authorization !== `Bearer ${this.expectedProxyToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      let parsedBody: Record<string, unknown> = {};
+      try {
+        parsedBody = JSON.parse(Buffer.from(rawBodyBytes).toString('utf8')) as Record<string, unknown>;
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_json' }));
+        return;
+      }
+      const entry = { headers: observedHeaders, body: parsedBody };
+      if (urlPath === '/v1/metering/settle') {
+        this.observedSettles.push(entry);
+        const custom = this.behavior.handleSettle ? await this.behavior.handleSettle(entry) : undefined;
+        res.writeHead(custom?.status ?? 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(custom?.body ?? { ok: true }));
+      } else {
+        this.observedTaskReleases.push(entry);
+        const custom = this.behavior.handleTaskRelease ? await this.behavior.handleTaskRelease(entry) : undefined;
+        res.writeHead(custom?.status ?? 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(custom?.body ?? { ok: true }));
+      }
+      return;
+    }
+
     this.observedProxyHops.push({
       path: urlPath,
       method: req.method ?? 'GET',
@@ -368,7 +421,22 @@ export class LocalEhbpMockServer {
         ? bytesToHex(randomBytes(32))
         : bytesToHex(responseNonce);
     }
+    if (reply.meterId && status >= 200 && status < 300) {
+      headers['X-Briand-Meter-Id'] = reply.meterId;
+    }
     res.writeHead(status, headers);
+    if (reply.bodyDelayMs && reply.bodyDelayMs > 0) {
+      res.flushHeaders();
+      await new Promise<void>(resolve => {
+        const t = setTimeout(resolve, reply.bodyDelayMs);
+        t.unref?.();
+        req.once('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (req.destroyed || res.destroyed) return;
+    }
 
     const chunks: Uint8Array[] = reply.streamChunks
       ? reply.streamChunks.map(c => (typeof c === 'string' ? new TextEncoder().encode(c) : c))

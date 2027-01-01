@@ -1,5 +1,4 @@
-import type { AccountEntitlementOverview } from '@briand/shared/account-overview';
-import type { RedeemEntitlementsResponse } from '../api';
+import type { AccountEntitlementOverview, RedeemEntitlementsResponse } from '../api';
 
 const rawMintEnv =
   typeof import.meta !== 'undefined' &&

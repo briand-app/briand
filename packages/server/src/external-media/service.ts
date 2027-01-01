@@ -41,12 +41,7 @@ import type { ChatCheckpoint } from '../chat/types.js';
 import { TurnError } from '../http-error.js';
 import type { InferenceResult } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-import {
-  formatMediaStatusCopy,
-  formatMicroUsdAmount,
-  patchMediaResultOntoMessage,
-  type MediaMessagePatchUpdate,
-} from './message-patch.js';
+import { formatMediaStatusCopy, patchMediaResultOntoMessage, type MediaMessagePatchUpdate } from './message-patch.js';
 import {
   ExternalMediaProxyError,
   type AckImageDeliveryResult,
@@ -282,11 +277,15 @@ function isMediaGenerateJobInput(raw: unknown): raw is MediaGenerateJobInput {
   );
 }
 
-function mapProxySubmitRejection(err: ExternalMediaProxyError): {
+function mapProxySubmitRejection(
+  err: ExternalMediaProxyError,
+  kind?: ExternalMediaKind,
+): {
   terminal: boolean;
   failureCode: MediaOrderFailureCode;
   detail?: string;
 } {
+  const bucketNoun = kind === 'video' ? 'video' : kind === 'image' ? 'image' : 'media';
   switch (err.code) {
     case 'SUBMIT_DEADLINE_EXPIRED':
       return {
@@ -304,7 +303,7 @@ function mapProxySubmitRejection(err: ExternalMediaProxyError): {
       return {
         terminal: true,
         failureCode: 'closed_unsubmitted',
-        detail: 'Pricing or provider configuration changed before sending.',
+        detail: 'Allowance or provider configuration changed before sending.',
       };
     case 'INTERACTIVE_TAB_REQUIRED':
       return {
@@ -312,17 +311,42 @@ function mapProxySubmitRejection(err: ExternalMediaProxyError): {
         failureCode: 'closed_unsubmitted',
         detail: 'Keep Private Briand open while starting a new media generation.',
       };
-    case 'LLM_CREDITS_REQUIRED':
+    case 'WEEKLY_LIMIT_REACHED':
       return {
         terminal: true,
         failureCode: 'closed_unsubmitted',
-        detail: 'You do not have enough Briand credits for this media request.',
+        detail: `You’ve reached your weekly ${bucketNoun} generation allowance.`,
+      };
+    case 'COMPLETION_BUFFER_EXHAUSTED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: `Your weekly ${bucketNoun} generation allowance is full until it resets.`,
+      };
+    case 'AI_PLAN_EXPIRED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: 'Your Private AI plan has expired. Redeem an invite code in Plan & Usage to continue.',
+      };
+    case 'ACCOUNT_SUSPENDED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: 'Your Briand account is currently suspended.',
+      };
+    case 'VM_SEAT_REQUIRED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: 'An active Briand plan is required for media generation.',
       };
     case 'DAILY_SPEND_CAP_EXCEEDED':
+    case 'SESSION_SPEND_CAP_EXCEEDED':
       return {
         terminal: true,
         failureCode: 'closed_unsubmitted',
-        detail: 'Your daily media spend limit was reached.',
+        detail: 'Media generation is temporarily unavailable right now. Please try again later.',
       };
     case 'EXTERNAL_MEDIA_DISABLED':
       return {
@@ -1165,7 +1189,7 @@ export class ExternalMediaService {
           return;
         }
         if (err instanceof ExternalMediaProxyError) {
-          const mapped = mapProxySubmitRejection(err);
+          const mapped = mapProxySubmitRejection(err, 'image');
           if (!mapped.terminal) {
             // 503 MEDIA_SUBMIT_PENDING or transient 5xx: leave ActiveMediaPointer for 60s reconciler!
             noteStep('media-image', 'Checking provider status', 'completed', 'answer_generated');
@@ -1629,7 +1653,7 @@ export class ExternalMediaService {
                 return { result: { purchaseId, status: 'abandoned', conversationId, assistantMessageRecordId } };
               }
               if (err instanceof ExternalMediaProxyError) {
-                const mapped = mapProxySubmitRejection(err);
+                const mapped = mapProxySubmitRejection(err, kind);
                 if (!mapped.terminal) {
                   // 503 MEDIA_SUBMIT_PENDING or transient 5xx: leave ActiveMediaPointer for 60s reconciler!
                   saveStage('awaiting_provider_receipt');
@@ -1900,10 +1924,10 @@ export class ExternalMediaService {
                       billing: purchase?.billing,
                     })
                   : billedPositive
-                    ? `The generated video finished at the provider, but its download link remained unavailable (charged ${formatMicroUsdAmount(purchase!.userDebitMicroUsd!)}).`
+                    ? 'The generated video finished at the provider, but its download link remained unavailable (counted against your weekly video allowance).'
                     : purchase?.billing === 'released' || purchase?.userDebitMicroUsd === 0
-                      ? 'The generated video could not be downloaded from the provider — you weren’t charged.'
-                      : 'The generated video finished at the provider, but its download link remained unavailable — billing may still apply.';
+                      ? 'The generated video could not be downloaded from the provider — nothing was counted against your weekly allowance.'
+                      : 'The generated video finished at the provider, but its download link remained unavailable — it may count against your weekly allowance.';
               await patchMediaResultOntoMessage({
                 workspace: this.workspace,
                 owner,

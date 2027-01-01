@@ -67,6 +67,18 @@ export interface TurnPlanPreview {
   userNote?: string;
 }
 
+export type EntitlementErrorBucket = 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
+
+export interface BackgroundJobError {
+  code: string;
+  message: string;
+  retryable?: boolean;
+  bucket?: EntitlementErrorBucket;
+  resetsAt?: string;
+  isFinalWeek?: boolean;
+  aiExpiresAt?: string;
+}
+
 export interface BackgroundJob {
   id: string;
   kind: BackgroundJobKind;
@@ -79,7 +91,7 @@ export interface BackgroundJob {
   updatedAt: string;
   nextAttemptAt: string;
   completedAt?: string;
-  error?: { code: string; message: string; retryable?: boolean };
+  error?: BackgroundJobError;
   result?: unknown;
   origin?: {
     channel: 'site' | 'mcp' | 'system';

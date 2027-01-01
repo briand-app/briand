@@ -1,3 +1,8 @@
+import {
+  computeTinfoilChatCostMicroUsd,
+  estimateAbortedChatCostMicroUsd,
+  type TinfoilCostResult,
+} from '@briand/shared/tinfoil-pricing';
 import { EntitlementError } from './http-error.js';
 import { readBoundedBody, usageOf, zeroUsage } from './http-utils.js';
 import {
@@ -5,6 +10,7 @@ import {
   isSafeguardModel,
   maybeThrowTinfoilEntitlementError,
   resolveReasoningEffort,
+  settleResponseMeter,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
@@ -230,6 +236,8 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
         this.model,
         UNTRUSTED_CONTENT_SAFETY_STAGES.has(input.stage) ? 'medium' : 'low',
       );
+      const systemPrompt = POLICY + '\n\n' + STAGE_INSTRUCTIONS[input.stage];
+      const promptChars = systemPrompt.length + content.length;
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {
@@ -239,7 +247,7 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
           max_tokens: 4096,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           messages: [
-            { role: 'system', content: POLICY + '\n\n' + STAGE_INSTRUCTIONS[input.stage] },
+            { role: 'system', content: systemPrompt },
             { role: 'user', content },
           ],
           ...(useResponseFormat
@@ -251,60 +259,82 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
               }
             : {}),
         },
-        { signal, isolateCache: input.isolateCache },
+        {
+          signal,
+          isolateCache: input.isolateCache,
+          estimateFallbackCost: () => estimateAbortedChatCostMicroUsd(promptChars, 0, this.model),
+        },
       );
       if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
         httpStatus = response.status;
       }
-      if (response.status === 402) {
+      if (response.status === 402 || response.status === 403) {
         await maybeThrowTinfoilEntitlementError(response);
       }
-      const bodyText = await readBoundedBody(response, signal, {
-        maxBytes: MAX_RESPONSE_BYTES,
-        missingBodyError: () => new SafetyClassifierError('invalid-verdict'),
-        tooLargeError: () => new SafetyClassifierError('invalid-verdict'),
-        mapAbort: () => new SafetyClassifierError('cancelled'),
-      });
-      let body: any;
+      let settledCost: TinfoilCostResult | undefined;
+      let streamedChars = 0;
       try {
-        body = JSON.parse(bodyText);
-      } catch {
-        throw new SafetyClassifierError(response.ok ? 'invalid-verdict' : 'unavailable', usage);
+        const bodyText = await readBoundedBody(response, signal, {
+          maxBytes: MAX_RESPONSE_BYTES,
+          missingBodyError: () => new SafetyClassifierError('invalid-verdict'),
+          tooLargeError: () => new SafetyClassifierError('invalid-verdict'),
+          mapAbort: () => new SafetyClassifierError('cancelled'),
+        });
+        streamedChars = bodyText.length;
+        let body: any;
+        try {
+          body = JSON.parse(bodyText);
+        } catch {
+          throw new SafetyClassifierError(response.ok ? 'invalid-verdict' : 'unavailable', usage);
+        }
+        const reason = body?.choices?.[0]?.finish_reason;
+        if (reason !== undefined) {
+          finishReason = ['stop', 'length', 'content_filter', 'tool_calls', 'error'].includes(reason)
+            ? reason
+            : 'other';
+        }
+        const callUsage = usageOf(body?.usage);
+        usage = addUsage(usage, callUsage);
+        if (callUsage.promptTokens > 0 || callUsage.completionTokens > 0 || callUsage.totalTokens > 0) {
+          settledCost = computeTinfoilChatCostMicroUsd(this.model, callUsage);
+        }
+        if (!response.ok || body?.error) {
+          throw new SafetyClassifierError('unavailable', usage);
+        }
+        const choice = body?.choices?.[0];
+        if (
+          !choice ||
+          choice.finish_reason !== 'stop' ||
+          typeof choice.message?.content !== 'string' ||
+          choice.message.refusal ||
+          choice.message.tool_calls?.length ||
+          choice.message.content.length > 4096
+        ) {
+          throw new SafetyClassifierError('invalid-verdict', usage);
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(choice.message.content);
+        } catch {
+          throw new SafetyClassifierError('invalid-verdict', usage);
+        }
+        const decision = verdict(parsed);
+        // Intentionally omit `generationId` on confidential safety decisions.
+        return {
+          ...decision,
+          usage,
+          model: this.model,
+          version: SAFETY_POLICY_VERSION,
+          durationMs: Date.now() - started,
+        };
+      } finally {
+        if (response.ok) {
+          await settleResponseMeter(
+            response,
+            settledCost ?? estimateAbortedChatCostMicroUsd(promptChars, streamedChars, this.model),
+          );
+        }
       }
-      const reason = body?.choices?.[0]?.finish_reason;
-      if (reason !== undefined) {
-        finishReason = ['stop', 'length', 'content_filter', 'tool_calls', 'error'].includes(reason) ? reason : 'other';
-      }
-      usage = addUsage(usage, usageOf(body?.usage));
-      if (!response.ok || body?.error) {
-        throw new SafetyClassifierError('unavailable', usage);
-      }
-      const choice = body?.choices?.[0];
-      if (
-        !choice ||
-        choice.finish_reason !== 'stop' ||
-        typeof choice.message?.content !== 'string' ||
-        choice.message.refusal ||
-        choice.message.tool_calls?.length ||
-        choice.message.content.length > 4096
-      ) {
-        throw new SafetyClassifierError('invalid-verdict', usage);
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(choice.message.content);
-      } catch {
-        throw new SafetyClassifierError('invalid-verdict', usage);
-      }
-      const decision = verdict(parsed);
-      // Intentionally omit `generationId` on confidential safety decisions.
-      return {
-        ...decision,
-        usage,
-        model: this.model,
-        version: SAFETY_POLICY_VERSION,
-        durationMs: Date.now() - started,
-      };
     } catch (error) {
       if (error instanceof EntitlementError) throw error;
       if (input.signal?.aborted) throw emitFailure(new SafetyClassifierError('cancelled', usage));

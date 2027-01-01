@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureReadablePaths, findModule } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
@@ -9,6 +10,7 @@ import {
 } from '@briand/shared/record-temporal';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
+import { ensureMeteringContext } from '../inference.js';
 import { BackgroundJobError } from '../jobs/index.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../mcp/record-cursor.js';
 import { toMcpRecordDto } from '../mcp/server/index.js';
@@ -215,18 +217,22 @@ export async function readConnectorRecords(
       const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
       const byId = new Map(existingLexical.map(rec => [rec.id, rec]));
       for (const rec of semanticCandidates) if (!byId.has(rec.id)) byId.set(rec.id, rec);
-      const fused = await hybridSearchRecords({
-        ownerDid: owner,
-        rows: [...byId.values()],
-        protocol: module,
-        pathOf: rec => rec.path,
-        bundleLabel,
-        query,
-        limit,
-        semanticIndex: host.semanticIndex,
-        ...(semanticTimeoutMs !== undefined ? { semanticTimeoutMs } : {}),
-        signal: options?.signal,
-      });
+      const fused = await ensureMeteringContext(
+        { taskId: `connector-search-${randomUUID()}`, category: 'interactive', singleCall: true },
+        () =>
+          hybridSearchRecords({
+            ownerDid: owner,
+            rows: [...byId.values()],
+            protocol: module,
+            pathOf: rec => rec.path,
+            bundleLabel,
+            query,
+            limit,
+            semanticIndex: host.semanticIndex,
+            ...(semanticTimeoutMs !== undefined ? { semanticTimeoutMs } : {}),
+            signal: options?.signal,
+          }),
+      );
       if (sortCollectAll) {
         const seen = new Set(collectedForSort.map(r => r.id));
         for (const rec of fused) {

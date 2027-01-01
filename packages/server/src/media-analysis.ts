@@ -2,11 +2,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isRecord } from '@briand/shared/record-schema';
+import {
+  computeTinfoilChatCostMicroUsd,
+  estimateAbortedChatCostMicroUsd,
+  type TinfoilCostResult,
+} from '@briand/shared/tinfoil-pricing';
 import { EntitlementError } from './http-error.js';
 import {
   addUsage,
+  estimatePromptCharsFromMessages,
   maybeThrowTinfoilEntitlementError,
   resolveReasoningEffort,
+  settleResponseMeter,
   type TinfoilEhbpTransport,
   type Usage,
 } from './inference.js';
@@ -499,6 +506,14 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
           : '';
       const userPrompt = `User request${pdfNote}: ${question}`;
       const reasoningEffort = resolveReasoningEffort(activeModel, 'low');
+      const messages = [
+        { role: 'system', content: INSPECTION_POLICY },
+        {
+          role: 'user',
+          content: [...mediaParts, { type: 'text', text: userPrompt }],
+        },
+      ];
+      const promptChars = estimatePromptCharsFromMessages(messages);
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {
@@ -507,29 +522,39 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
           temperature: 0,
           max_tokens: 8192,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-          messages: [
-            { role: 'system', content: INSPECTION_POLICY },
-            {
-              role: 'user',
-              content: [...mediaParts, { type: 'text', text: userPrompt }],
-            },
-          ],
+          messages,
           response_format: {
             type: 'json_schema',
             json_schema: { name: 'enbox_attachment_inspection', strict: true, schema: VERDICT_SCHEMA },
           },
         },
-        { signal },
+        {
+          signal,
+          estimateFallbackCost: () => estimateAbortedChatCostMicroUsd(promptChars, 0, activeModel),
+        },
       );
       if (!response.ok) {
-        if (response.status === 402) {
+        if (response.status === 402 || response.status === 403) {
           await maybeThrowTinfoilEntitlementError(response);
         }
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential media analysis failed');
       }
-      const body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
-      usage = addUsage(usage, usageOf(body?.usage));
+      let settledCost: TinfoilCostResult | undefined;
+      let body: any;
+      try {
+        body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
+        const callUsage = usageOf(body?.usage);
+        usage = addUsage(usage, callUsage);
+        if (callUsage.promptTokens > 0 || callUsage.completionTokens > 0 || callUsage.totalTokens > 0) {
+          settledCost = computeTinfoilChatCostMicroUsd(activeModel, callUsage);
+        }
+      } finally {
+        await settleResponseMeter(
+          response,
+          settledCost ?? estimateAbortedChatCostMicroUsd(promptChars, 0, activeModel),
+        );
+      }
       signal.throwIfAborted();
       const choice = body?.choices?.[0];
       if (

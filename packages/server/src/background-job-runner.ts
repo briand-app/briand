@@ -1,5 +1,6 @@
-import { errorOrigin } from './error-origin.js';
 import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
+import { errorOrigin } from './error-origin.js';
+import type { EntitlementErrorMeta } from './http-error.js';
 import { BackgroundJobLedger, JobLeaseLostError, type EnqueueJob, type JobLease } from './background-jobs.js';
 
 export class JobWaitError extends Error {
@@ -15,15 +16,17 @@ export class JobWaitError extends Error {
 export class JobExecutionError extends Error {
   readonly autoRetry?: boolean;
   readonly status?: number;
+  readonly entitlement?: EntitlementErrorMeta;
   constructor(
     readonly code: string,
     message: string,
     readonly retryable = true,
-    options?: { autoRetry?: boolean; status?: number },
+    options?: { autoRetry?: boolean; status?: number; entitlement?: EntitlementErrorMeta },
   ) {
     super(message);
     this.autoRetry = options?.autoRetry;
     this.status = options?.status;
+    this.entitlement = options?.entitlement;
   }
 }
 export interface JobExecutionContext {
@@ -296,7 +299,11 @@ export class BackgroundJobRunner {
           const timedOut = deadlineSignal.aborted && !controller.signal.aborted;
           const safe =
             error instanceof JobExecutionError
-              ? { code: error.code, message: error.message }
+              ? {
+                  code: error.code,
+                  message: error.message,
+                  ...(error.entitlement ?? {}),
+                }
               : timedOut
                 ? {
                     code: 'JOB_TIMED_OUT',

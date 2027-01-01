@@ -631,7 +631,14 @@ export class BackgroundJobQueue {
 
   fail(
     lease: JobLease,
-    error: { code: string; message: string },
+    error: {
+      code: string;
+      message: string;
+      bucket?: 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
+      resetsAt?: string;
+      isFinalWeek?: boolean;
+      aiExpiresAt?: string;
+    },
     options: { retryable?: boolean; autoRetry?: boolean; delayMs?: number } = {},
   ): void {
     this.tx(() => {
@@ -655,6 +662,10 @@ export class BackgroundJobQueue {
             code: error.code,
             message: error.message,
             retryable: isRetryable,
+            ...(error.bucket !== undefined ? { bucket: error.bucket } : {}),
+            ...(error.resetsAt !== undefined ? { resetsAt: error.resetsAt } : {}),
+            ...(error.isFinalWeek !== undefined ? { isFinalWeek: error.isFinalWeek } : {}),
+            ...(error.aiExpiresAt !== undefined ? { aiExpiresAt: error.aiExpiresAt } : {}),
           }),
           now + delay,
           now,

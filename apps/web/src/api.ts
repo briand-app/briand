@@ -221,8 +221,46 @@ export interface Run {
   pendingSync?: boolean;
 }
 
-import type { AccountEntitlementOverview, AccountOverviewResponse } from '@briand/shared/account-overview';
-export type { AccountEntitlementOverview, AccountOverviewResponse };
+import type {
+  AccountEntitlementRedeemResponse,
+  AccountOverviewResponse,
+  AccountPlanOverview,
+  AccountWorkspaceSummary,
+  UsageBucketAdmissionState,
+  UsageBucketSnapshot,
+} from '@briand/shared/account-overview';
+export type {
+  AccountEntitlementRedeemResponse,
+  AccountOverviewResponse,
+  AccountPlanOverview,
+  AccountWorkspaceSummary,
+  UsageBucketAdmissionState,
+  UsageBucketSnapshot,
+};
+
+/** Temporary legacy type kept local to apps/web until PR 5 replaces the pre-metering UI. */
+export interface AccountEntitlementOverview {
+  accountId: string;
+  suspended: boolean;
+  vmSeatExpiresAt: string | null;
+  vmSeatActive: boolean;
+  llmGrantedMicros: number;
+  llmSpentMicros: number;
+  llmRemainingMicros: number;
+  entitlementsEnforced: boolean;
+  notes?: string | null;
+  updatedAt?: string;
+  grants?: Array<{
+    grantId: string;
+    accountId: string;
+    kind: 'vm-seat' | 'llm-credit' | 'admin-adjustment';
+    unit: string;
+    amount: number;
+    source: 'blind-token' | 'admin';
+    createdAt: string;
+  }>;
+}
+
 export interface RedeemEntitlementsResponse {
   redeemed: {
     addedVmDays: number;

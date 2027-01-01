@@ -10,12 +10,30 @@ import {
 } from '../background-job-runner.js';
 import { validateCaptureInput } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
-import { InferenceError } from '../inference.js';
+import { InferenceError, runWithMeteringContext, type MeteringTaskCategory } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
 import type { BackgroundWorkspace } from './service.js';
 import { UNATTENDED_WAKE_WRITE_MESSAGE } from './sessions.js';
 import { requestedModule } from './types.js';
+
+function resolveJobMeteringCategory(kind: BackgroundJobKind, input: unknown): MeteringTaskCategory {
+  if (kind === 'memory.dream') return 'dream';
+  if (kind === 'routine.run') {
+    return isRecord(input) && input.trigger === 'manual' ? 'interactive' : 'routine';
+  }
+  if (kind === 'capture.records' && isRecord(input)) {
+    if (input.meteringCategory === 'routine') return 'routine';
+    if (
+      typeof input.sourceId === 'string' &&
+      input.sourceId.startsWith('routine:') &&
+      input.meteringCategory !== 'interactive'
+    ) {
+      return 'routine';
+    }
+  }
+  return 'interactive';
+}
 
 export function registerWrappedJobHandler(
   host: BackgroundWorkspace,
@@ -23,6 +41,7 @@ export function registerWrappedJobHandler(
   handler: BackgroundJobHandler,
 ): void {
   host.coordinator.jobRunner.register(kind, async (input, context) => {
+    const category = resolveJobMeteringCategory(kind, input);
     try {
       if (kind.startsWith('apps.') && context.lease.job.origin?.channel === 'mcp') {
         const actor = context.lease.job.origin;
@@ -36,10 +55,17 @@ export function registerWrappedJobHandler(
         };
         context.assertActive();
       }
-      return await handler(input, context);
+      return await runWithMeteringContext({ taskId: context.lease.job.id, category, singleCall: false }, () =>
+        handler(input, context),
+      );
     } catch (error) {
       if (error instanceof JobWaitError || error instanceof JobExecutionError) throw error;
-      if (error instanceof EntitlementError) throw new JobExecutionError(error.code, error.message, false);
+      if (error instanceof EntitlementError) {
+        throw new JobExecutionError(error.code, error.message, false, {
+          status: error.status,
+          entitlement: error.toEntitlementMeta(),
+        });
+      }
       const code = (error as { code?: string })?.code;
       if (code === 'UNATTENDED_WRITE_FORBIDDEN') {
         throw new JobExecutionError('UNATTENDED_WAKE_READ_ONLY', UNATTENDED_WAKE_WRITE_MESSAGE, false);

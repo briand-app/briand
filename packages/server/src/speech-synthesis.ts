@@ -1,7 +1,8 @@
 import { isRecord } from '@briand/shared/record-schema';
+import { computeTinfoilTtsCostMicroUsd } from '@briand/shared/tinfoil-pricing';
 import { EntitlementError } from './http-error.js';
 import { boundedStream } from './http-utils.js';
-import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
+import { maybeThrowTinfoilEntitlementError, settleResponseMeter, type TinfoilEhbpTransport } from './inference.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 export const DEFAULT_TTS_MODEL = 'voxtral-tts';
@@ -257,6 +258,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
 
     try {
       const explicitFormat = input.format !== undefined;
+      const ttsCost = computeTinfoilTtsCostMicroUsd(validated.text.length, this.model);
       const response = await this.options.transport.postJson(
         '/v1/audio/speech',
         {
@@ -268,7 +270,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
             ? { speed: validated.speed }
             : {}),
         },
-        { signal },
+        { signal, estimateFallbackCost: () => ttsCost },
       );
 
       if (!response.ok) {
@@ -276,6 +278,7 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
         void response.body?.cancel().catch(() => {});
         throw new Error('Confidential speech synthesis failed');
       }
+      await settleResponseMeter(response, ttsCost);
       const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       const declaredLength = Number(response.headers.get('content-length'));
       if (

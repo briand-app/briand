@@ -16,6 +16,8 @@ import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/t
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { readAuthorizedCollectionSnapshots } from '../capture/index.js';
+import { EntitlementError } from '../http-error.js';
+import { getMeteringContext, runWithMeteringContext } from '../inference.js';
 import { filterActiveOwnerMemories, suppressedDigestsFromPurgeRows } from '../memory.js';
 import { isGuardedInference } from '../policy.js';
 import type { SafetyChecker } from '../safety-classifier.js';
@@ -131,7 +133,8 @@ export class MemoryDreamService {
         signal,
       });
       return verdict.allowed;
-    } catch {
+    } catch (error) {
+      if (error instanceof EntitlementError) throw error;
       return false;
     }
   }
@@ -322,6 +325,17 @@ export class MemoryDreamService {
 
   /** Executes a periodic or manual memory consolidation ("dreaming") cycle. */
   async run(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
+    const traceId = context.lease.job.id;
+    const existingCtx = getMeteringContext();
+    if (existingCtx?.category === 'dream' && existingCtx.taskId === traceId) {
+      return this.executeDreamRun(raw, context);
+    }
+    return runWithMeteringContext({ taskId: traceId, category: 'dream', singleCall: false }, () =>
+      this.executeDreamRun(raw, context),
+    );
+  }
+
+  private async executeDreamRun(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
     const startedMs = this.now();
     const owner = context.lease.ownerDid;
     const input = isRecord(raw) ? raw : {};
@@ -445,7 +459,23 @@ export class MemoryDreamService {
     }
 
     // Reconciliation Pass
-    const passB = await runReconciliation(dream, structuredSummaries);
+    let passB: Awaited<ReturnType<typeof runReconciliation>>;
+    try {
+      passB = await runReconciliation(dream, structuredSummaries);
+    } catch (error) {
+      if (
+        error instanceof EntitlementError &&
+        (error.code === 'DREAM_SAFETY_CAP_REACHED' || error.code === 'AI_PLAN_EXPIRED')
+      ) {
+        return skipOutcome(
+          'deferred',
+          error.code === 'AI_PLAN_EXPIRED'
+            ? 'Memory consolidation paused because your Private AI plan has expired.'
+            : 'Memory consolidation deferred until your weekly allowance resets.',
+        );
+      }
+      throw error;
+    }
 
     // Phase 3: Journal Trace + Gateway SQLite State Persistence
     const appliedCount = dream.actions.filter(a => a.applied).length;

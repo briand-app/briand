@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { ValidateFunction } from 'ajv';
 import { parseDsmlToolCalls, stripDsmlMarkup, visibleBeforeDsml } from '@briand/shared/dsml';
+import { computeTinfoilChatCostMicroUsd, estimateAbortedChatCostMicroUsd } from '@briand/shared/tinfoil-pricing';
 import type { InferenceRoundTrace } from '@briand/shared/traces';
 import { isRetryableSandboxStartupError } from '../code-sandbox.js';
 import { EntitlementError } from '../http-error.js';
 import { addUsage, usageOf, zeroUsage } from '../http-utils.js';
 import { buildInitialMessages, validateInputMessages } from './context.js';
+import { estimatePromptCharsFromMessages } from './metering.js';
 import { buildRunSystemPrompt, CONTEXT_BOUNDARY } from './prompts.js';
 import {
   executeRoundToolCalls,
@@ -25,6 +27,7 @@ import {
   TinfoilEhbpTransport,
   maybeThrowTinfoilEntitlementError,
   redactTinfoilError,
+  settleResponseMeter,
   type TinfoilEhbpTransportOptions,
 } from './tinfoil-ehbp.js';
 import {
@@ -484,6 +487,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}),
     };
 
+    const promptChars = estimatePromptCharsFromMessages(messages);
     let response: Response;
     try {
       armIdle();
@@ -491,6 +495,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
         signal: attemptController.signal,
         accept: 'text/event-stream',
         ...(options.isolateCache ? { isolateCache: true } : {}),
+        estimateFallbackCost: () => estimateAbortedChatCostMicroUsd(promptChars, 0, options.model),
       });
     } catch (error) {
       clearIdle();
@@ -506,7 +511,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.ok) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
-      if (response.status === 402) {
+      if (response.status === 402 || response.status === 403) {
         await maybeThrowTinfoilEntitlementError(response);
       }
       // Cancel body immediately without decoding or logging provider error text.
@@ -520,6 +525,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.body) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
+      await settleResponseMeter(response, estimateAbortedChatCostMicroUsd(promptChars, 0, options.model));
       throw new InferenceError(
         'The confidential inference stream ended before completion.',
         502,
@@ -541,6 +547,8 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     let buffer = '';
     let bytes = 0;
     let terminal = false;
+    let sawUsage = false;
+    let streamedChars = 0;
 
     const consume = (event: string) => {
       const data = event
@@ -571,13 +579,20 @@ export class TinfoilEhbpProvider implements InferenceProvider {
         );
       }
       // Intentionally ignore `chunk.id` so provider generation IDs never leak into traces/logs.
-      if (chunk.usage) result.usage = usageOf(chunk.usage);
+      if (chunk.usage) {
+        const parsedUsage = usageOf(chunk.usage);
+        result.usage = parsedUsage;
+        if (parsedUsage.promptTokens > 0 || parsedUsage.completionTokens > 0 || parsedUsage.totalTokens > 0) {
+          sawUsage = true;
+        }
+      }
       const choice = chunk.choices?.[0];
       if (!choice) return;
       if (typeof choice.finish_reason === 'string') result.finishReason = choice.finish_reason;
       const delta = choice.delta ?? {};
       if (typeof delta.content === 'string') {
         result.content += delta.content;
+        streamedChars += delta.content.length;
         options.onDelta?.(delta.content);
       }
       if (Array.isArray(delta.reasoning_details)) {
@@ -593,17 +608,22 @@ export class TinfoilEhbpProvider implements InferenceProvider {
           }
           details.set(index, next);
           const visible = part.text ?? part.summary;
-          if (typeof visible === 'string') options.onReasoning?.(visible);
+          if (typeof visible === 'string') {
+            streamedChars += visible.length;
+            options.onReasoning?.(visible);
+          }
         }
       } else if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
         const previous = details.get(-1) ?? { type: 'reasoning.text', text: '' };
         previous.text = String(previous.text) + delta.reasoning_content;
         details.set(-1, previous);
+        streamedChars += delta.reasoning_content.length;
         options.onReasoning?.(delta.reasoning_content);
       } else if (typeof delta.reasoning === 'string' && delta.reasoning) {
         const previous = details.get(-1) ?? { type: 'reasoning.text', text: '' };
         previous.text = String(previous.text) + delta.reasoning;
         details.set(-1, previous);
+        streamedChars += delta.reasoning.length;
         options.onReasoning?.(delta.reasoning);
       }
       if (Array.isArray(delta.tool_calls)) {
@@ -611,8 +631,14 @@ export class TinfoilEhbpProvider implements InferenceProvider {
           const index = typeof part.index === 'number' ? part.index : 0;
           const call = calls.get(index) ?? { id: '', type: 'function', function: { name: '', arguments: '' } };
           if (typeof part.id === 'string') call.id += part.id;
-          if (typeof part.function?.name === 'string') call.function.name += part.function.name;
-          if (typeof part.function?.arguments === 'string') call.function.arguments += part.function.arguments;
+          if (typeof part.function?.name === 'string') {
+            call.function.name += part.function.name;
+            streamedChars += part.function.name.length;
+          }
+          if (typeof part.function?.arguments === 'string') {
+            call.function.arguments += part.function.arguments;
+            streamedChars += part.function.arguments.length;
+          }
           if (call.function.arguments.length > 32_000 || calls.size > MAX_TOOL_CALLS_PER_STEP) {
             throw new InferenceError(
               'The assistant returned an oversized tool request.',
@@ -720,6 +746,10 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       options.signal.removeEventListener('abort', onParentAbort);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
+      const cost = sawUsage
+        ? computeTinfoilChatCostMicroUsd(options.model, result.usage)
+        : estimateAbortedChatCostMicroUsd(promptChars, streamedChars, options.model);
+      await settleResponseMeter(response, cost);
     }
   }
 }

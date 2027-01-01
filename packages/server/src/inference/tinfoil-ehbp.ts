@@ -1,4 +1,10 @@
-import { randomBytes } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  MAX_TINFOIL_SETTLE_MICRO_USD,
+  type TinfoilCostResult,
+  type TinfoilMeterCostSource,
+} from '@briand/shared/tinfoil-pricing';
 import {
   AttestationError,
   ConfigurationError,
@@ -15,14 +21,19 @@ import {
   type VerificationReport,
   type VerifiedFacts,
 } from 'tinfoil';
-import { EntitlementError } from '../http-error.js';
+import { EntitlementError, type EntitlementErrorBucket, type EntitlementErrorMeta } from '../http-error.js';
+import { getMeteringContext } from './metering.js';
 import {
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
   DEFAULT_MAX_FRESHNESS_AGE_MS,
   DEFAULT_TINFOIL_MODELS,
   ENCLAVE_URL_HEADER,
+  METER_ID_HEADER,
   OUTBOUND_PROXY_ALLOWED_HEADER_SET,
   PINNED_TINFOIL_SDK_VERSION,
+  TASK_CATEGORY_HEADER,
+  TASK_DONE_HEADER,
+  TASK_ID_HEADER,
   TINFOIL_REALTIME_WS_GATE,
   approvedModelSet,
   buildTrustDisclosure,
@@ -154,6 +165,10 @@ export interface TinfoilEhbpTransportOptions {
   /** Optional verification-attempt callback (do NOT forward raw error messages to operator logs). */
   readonly onVerificationAttempt?: OnVerificationAttempt;
   readonly signal?: AbortSignal;
+  /** Optional timeout (ms) for `/v1/metering/settle` and `/v1/metering/task-release` (default 5000ms). */
+  readonly meteringTimeoutMs?: number;
+  /** Optional retry delay (ms) between metering attempts (default 150ms, 1 retry max). */
+  readonly meteringRetryDelayMs?: number;
   /**
    * Strictly for local EHBP mock enclave test harnesses. MUST remain false/unset in production.
    * Permits `http://127.0.0.1` / `localhost` proxyURLs and loopback enclave test hostnames.
@@ -261,56 +276,278 @@ export function sanitizeProxyHeaders(
   return clean;
 }
 
-const ALLOWED_ENTITLEMENT_ERROR_CODES = new Set(['LLM_CREDITS_REQUIRED', 'VM_SEAT_REQUIRED', 'QUOTA_EXCEEDED']);
+const ALLOWED_402_ENTITLEMENT_CODES = new Set([
+  'WEEKLY_LIMIT_REACHED',
+  'BACKGROUND_RESERVE_REACHED',
+  'COMPLETION_BUFFER_EXHAUSTED',
+  'DREAM_SAFETY_CAP_REACHED',
+  'AI_PLAN_EXPIRED',
+  'VM_SEAT_REQUIRED',
+]);
+const ALLOWED_403_ENTITLEMENT_CODES = new Set(['ACCOUNT_SUSPENDED']);
+const OPERATOR_BREAKER_CODES = new Set(['DAILY_SPEND_CAP_EXCEEDED', 'SESSION_SPEND_CAP_EXCEEDED']);
+const ALLOWED_ENTITLEMENT_BUCKETS = new Set<EntitlementErrorBucket>([
+  'private_ai',
+  'image_gen',
+  'video_gen',
+  'dream',
+  'safety',
+]);
 const MAX_ENTITLEMENT_ERROR_BODY_BYTES = 2_048;
 
-/** Converts an HTTP 402 blind-proxy response into a safe `EntitlementError` without echoing raw body text. */
-export async function maybeThrowTinfoilEntitlementError(response: Response): Promise<void> {
-  if (response.status !== 402) return;
-  let resolvedCode = 'LLM_CREDITS_REQUIRED';
-  if (response.body) {
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (total < MAX_ENTITLEMENT_ERROR_BODY_BYTES) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        const remaining = MAX_ENTITLEMENT_ERROR_BODY_BYTES - total;
-        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-        chunks.push(slice);
-        total += slice.byteLength;
-        if (value.byteLength >= remaining) break;
-      }
-    } catch {
-      /* Ignore unreadable error bodies and fall back to LLM_CREDITS_REQUIRED. */
-    } finally {
-      await reader.cancel().catch(() => {});
+function sanitizeIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
+
+function parseEntitlementBody(raw: Record<string, unknown>): {
+  code?: string;
+  meta: EntitlementErrorMeta;
+} {
+  const code = typeof raw.code === 'string' ? raw.code.trim() : undefined;
+  const bucket =
+    typeof raw.bucket === 'string' && ALLOWED_ENTITLEMENT_BUCKETS.has(raw.bucket as EntitlementErrorBucket)
+      ? (raw.bucket as EntitlementErrorBucket)
+      : undefined;
+  const resetsAt = sanitizeIsoTimestamp(raw.resetsAt);
+  const isFinalWeek = typeof raw.isFinalWeek === 'boolean' ? raw.isFinalWeek : undefined;
+  const aiExpiresAt = sanitizeIsoTimestamp(raw.aiExpiresAt);
+  return {
+    code,
+    meta: {
+      ...(bucket !== undefined ? { bucket } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      ...(isFinalWeek !== undefined ? { isFinalWeek } : {}),
+      ...(aiExpiresAt !== undefined ? { aiExpiresAt } : {}),
+    },
+  };
+}
+
+async function readBoundedErrorJson(response: Response): Promise<Record<string, unknown> | undefined> {
+  if (!response.body) return undefined;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < MAX_ENTITLEMENT_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = MAX_ENTITLEMENT_ERROR_BODY_BYTES - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (value.byteLength >= remaining) break;
     }
-    if (total > 0) {
+  } catch {
+    return undefined;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  if (total === 0) return undefined;
+  try {
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const parsed = JSON.parse(new TextDecoder().decode(combined));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeEntitlementMessage(code: string, meta: EntitlementErrorMeta): string {
+  switch (code) {
+    case 'WEEKLY_LIMIT_REACHED':
+      if (meta.bucket === 'image_gen') return 'You’ve reached your weekly image generation allowance.';
+      if (meta.bucket === 'video_gen') return 'You’ve reached your weekly video generation allowance.';
+      return 'You’ve reached your weekly Private AI allowance.';
+    case 'BACKGROUND_RESERVE_REACHED':
+      return 'Background routines are paused until your weekly Private AI allowance resets.';
+    case 'COMPLETION_BUFFER_EXHAUSTED':
+      return 'This task reached the weekly completion limit and paused until your allowance resets.';
+    case 'DREAM_SAFETY_CAP_REACHED':
+      return 'Memory consolidation is paused until your weekly allowance resets.';
+    case 'AI_PLAN_EXPIRED':
+      return 'Your Private AI plan has expired. Redeem an invite code to continue using Private AI.';
+    case 'VM_SEAT_REQUIRED':
+      return 'An active Briand workspace plan is required.';
+    case 'ACCOUNT_SUSPENDED':
+      return 'Your Briand account is currently suspended.';
+    default:
+      return 'You’ve reached your weekly Private AI allowance.';
+  }
+}
+
+/**
+ * Converts an HTTP 402 or structured 403 (`ACCOUNT_SUSPENDED`) blind-proxy response into a
+ * typed, dollar-free `EntitlementError` carrying `{ code, bucket, resetsAt, isFinalWeek, aiExpiresAt }`
+ * without echoing arbitrary provider body text.
+ */
+export async function maybeThrowTinfoilEntitlementError(response: Response): Promise<void> {
+  if (response.status !== 402 && response.status !== 403) return;
+  if (response.status === 403) {
+    let cloned: Response;
+    try {
+      cloned = response.clone();
+    } catch {
+      return;
+    }
+    const parsed = await readBoundedErrorJson(cloned);
+    if (!parsed) return;
+    const { code, meta } = parseEntitlementBody(parsed);
+    if (!code || !ALLOWED_403_ENTITLEMENT_CODES.has(code)) return;
+    await response.body?.cancel().catch(() => {});
+    throw new EntitlementError(safeEntitlementMessage(code, meta), 403, code, meta);
+  }
+  const parsed = await readBoundedErrorJson(response);
+  const { code: rawCode, meta } = parsed ? parseEntitlementBody(parsed) : { code: undefined, meta: {} };
+  if (rawCode && OPERATOR_BREAKER_CODES.has(rawCode)) {
+    throw new TinfoilEhbpError('TINFOIL_PROVIDER_ERROR', 503, true);
+  }
+  const resolvedCode = rawCode && ALLOWED_402_ENTITLEMENT_CODES.has(rawCode) ? rawCode : 'WEEKLY_LIMIT_REACHED';
+  throw new EntitlementError(safeEntitlementMessage(resolvedCode, meta), 402, resolvedCode, meta);
+}
+
+interface MeterCallSlot {
+  meterId?: string;
+  taskDone: boolean;
+  settled: boolean;
+}
+
+const meterCallSlotStorage = new AsyncLocalStorage<MeterCallSlot>();
+
+export interface MeterSettlementHandle {
+  readonly requestId: string;
+  readonly taskDone: boolean;
+  readonly settled: boolean;
+  settle(cost: TinfoilCostResult): Promise<void>;
+}
+
+const METER_HANDLES_BY_RESPONSE = new WeakMap<Response, MeterSettlementHandle>();
+
+export function getMeterHandleForResponse(response: Response): MeterSettlementHandle | undefined {
+  return METER_HANDLES_BY_RESPONSE.get(response);
+}
+
+/**
+ * Settles a metered Tinfoil call captured on `response` (idempotent; no-op if the response
+ * carried no `X-Briand-Meter-Id` header or was already settled).
+ */
+export async function settleResponseMeter(response: Response, cost: TinfoilCostResult): Promise<void> {
+  const handle = METER_HANDLES_BY_RESPONSE.get(response);
+  if (!handle) return;
+  await handle.settle(cost);
+}
+
+class TinfoilMeteringClient {
+  private readonly pending = new Set<Promise<void>>();
+  private readonly settleUrl: string;
+  private readonly taskReleaseUrl: string;
+  private readonly send: Fetch;
+  private readonly timeoutMs: number;
+  private readonly retryDelayMs: number;
+
+  constructor(
+    private readonly config: {
+      proxyHref: string;
+      resolveToken: () => Promise<string>;
+      sessionId?: string;
+      baseFetch?: Fetch;
+      timeoutMs?: number;
+      retryDelayMs?: number;
+    },
+  ) {
+    this.settleUrl = new URL('v1/metering/settle', config.proxyHref).href;
+    this.taskReleaseUrl = new URL('v1/metering/task-release', config.proxyHref).href;
+    this.send = config.baseFetch ?? ((input, init) => fetch(input, init));
+    this.timeoutMs = config.timeoutMs ?? 5_000;
+    this.retryDelayMs = config.retryDelayMs ?? 150;
+  }
+
+  readonly releaseTask = (taskId: string): Promise<void> => {
+    const trimmed = taskId.trim();
+    if (!trimmed) return Promise.resolve();
+    return this.track(this.postWithRetry(this.taskReleaseUrl, { taskId: trimmed }));
+  };
+
+  settle(input: {
+    requestId: string;
+    actualMicroUsd: number;
+    costSource: TinfoilMeterCostSource;
+    taskDone?: boolean;
+  }): Promise<void> {
+    const requestId = input.requestId.trim();
+    if (!requestId) return Promise.resolve();
+    const actualMicroUsd = Math.max(
+      0,
+      Math.min(
+        MAX_TINFOIL_SETTLE_MICRO_USD,
+        Number.isFinite(input.actualMicroUsd) ? Math.round(input.actualMicroUsd) : 0,
+      ),
+    );
+    const costSource: TinfoilMeterCostSource =
+      input.costSource === 'usage_calculated' ? 'usage_calculated' : 'estimated';
+    const body: Record<string, unknown> = {
+      requestId,
+      actualMicroUsd,
+      costSource,
+      ...(input.taskDone === true ? { taskDone: true } : {}),
+    };
+    return this.track(this.postWithRetry(this.settleUrl, body));
+  }
+
+  async flush(): Promise<void> {
+    if (!this.pending.size) return;
+    await Promise.allSettled([...this.pending]);
+  }
+
+  private track(op: Promise<void>): Promise<void> {
+    this.pending.add(op);
+    void op.finally(() => {
+      this.pending.delete(op);
+    });
+    return op;
+  }
+
+  private async postWithRetry(url: string, payload: Record<string, unknown>): Promise<void> {
+    const serialized = JSON.stringify(payload);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const combined = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          combined.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        const parsed = JSON.parse(new TextDecoder().decode(combined)) as { code?: unknown };
-        if (typeof parsed?.code === 'string' && ALLOWED_ENTITLEMENT_ERROR_CODES.has(parsed.code)) {
-          resolvedCode = parsed.code;
+        const token = await this.config.resolveToken();
+        const headers = new Headers({
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          ...(this.config.sessionId ? { 'x-briand-session-id': this.config.sessionId } : {}),
+        });
+        const res = await this.send(url, {
+          method: 'POST',
+          headers,
+          body: serialized,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+        await res.body?.cancel().catch(() => {});
+        if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) {
+          return;
         }
       } catch {
-        /* Ignore non-JSON bodies and keep safe default code. */
+        // Retry once on transient network/timeout errors; DO 10m TTL sweep backstops unreached settles.
+      }
+      if (attempt === 0 && this.retryDelayMs > 0) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, this.retryDelayMs);
+          timer.unref?.();
+        });
       }
     }
   }
-  const message =
-    resolvedCode === 'VM_SEAT_REQUIRED'
-      ? 'A Briand Workspace Pass is required to run your workspace.'
-      : resolvedCode === 'QUOTA_EXCEEDED'
-        ? 'Daily credit limit reached.'
-        : 'Active LLM credits are required for inference.';
-  throw new EntitlementError(message, 402, resolvedCode);
 }
 
 function findErrorInCauseChain<T extends Error>(error: unknown, ctor: new (...args: never[]) => T): T | undefined {
@@ -422,6 +659,7 @@ export class TinfoilEhbpTransport {
   private readonly useDefaultRouterHostMatcher: boolean;
   private readonly now: () => Date;
   private readonly pins?: TinfoilVerificationPins;
+  private readonly metering: TinfoilMeteringClient;
   #sessionCacheSecret: string;
   private closed = false;
 
@@ -439,6 +677,7 @@ export class TinfoilEhbpTransport {
       sessionCacheSecret: string;
       now: () => Date;
       pins?: TinfoilVerificationPins;
+      metering: TinfoilMeteringClient;
     },
   ) {
     this.mode = config.mode;
@@ -453,6 +692,7 @@ export class TinfoilEhbpTransport {
     this.#sessionCacheSecret = config.sessionCacheSecret;
     this.now = config.now;
     this.pins = config.pins;
+    this.metering = config.metering;
   }
 
   get enclaveHost(): string {
@@ -463,6 +703,14 @@ export class TinfoilEhbpTransport {
   static async create(options: TinfoilEhbpTransportOptions): Promise<TinfoilEhbpTransport> {
     verifyPinnedSdkVersion();
     const prepared = prepareTransportConfig(options);
+    const metering = new TinfoilMeteringClient({
+      proxyHref: prepared.proxyHref,
+      resolveToken: prepared.resolveToken,
+      sessionId: prepared.sessionId,
+      baseFetch: options.fetch,
+      timeoutMs: options.meteringTimeoutMs,
+      retryDelayMs: options.meteringRetryDelayMs,
+    });
     let activeClient: TinfoilUnderlyingClient | undefined;
     const guardedFetch = createGuardedProxyFetch({
       proxyOrigin: prepared.proxyOrigin,
@@ -475,6 +723,7 @@ export class TinfoilEhbpTransport {
       getEnclaveHost: () => activeClient?.enclave || '',
       baseFetch: options.fetch,
       onTelemetry: options.onTelemetry,
+      metering,
     });
 
     const verificationCheck = async (facts: VerifiedFacts) => {
@@ -505,6 +754,7 @@ export class TinfoilEhbpTransport {
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
       pins: options.pins,
+      metering,
     });
   }
 
@@ -527,6 +777,14 @@ export class TinfoilEhbpTransport {
     }
     verifyPinnedSdkVersion();
     const prepared = prepareTransportConfig(options);
+    const metering = new TinfoilMeteringClient({
+      proxyHref: prepared.proxyHref,
+      resolveToken: prepared.resolveToken,
+      sessionId: prepared.sessionId,
+      baseFetch: options.fetch,
+      timeoutMs: options.meteringTimeoutMs,
+      retryDelayMs: options.meteringRetryDelayMs,
+    });
     let activeClient: TinfoilUnderlyingClient | undefined;
     const guardedFetch = createGuardedProxyFetch({
       proxyOrigin: prepared.proxyOrigin,
@@ -539,6 +797,7 @@ export class TinfoilEhbpTransport {
       getEnclaveHost: () => activeClient?.enclave || '',
       baseFetch: options.fetch,
       onTelemetry: options.onTelemetry,
+      metering,
     });
     const verificationCheck = async (facts: VerifiedFacts) => {
       await verifyTinfoilFacts(facts, options.pins, prepared.now);
@@ -558,6 +817,7 @@ export class TinfoilEhbpTransport {
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
       pins: options.pins,
+      metering,
     });
   }
 
@@ -600,11 +860,41 @@ export class TinfoilEhbpTransport {
     }
   }
 
+  private attachMeterHandle(response: Response, slot: MeterCallSlot): void {
+    const requestId = slot.meterId;
+    if (!requestId) return;
+    const taskDone = slot.taskDone;
+    const metering = this.metering;
+    const handle: MeterSettlementHandle = {
+      requestId,
+      taskDone,
+      get settled() {
+        return slot.settled;
+      },
+      settle: async (cost: TinfoilCostResult) => {
+        if (slot.settled) return;
+        slot.settled = true;
+        await metering.settle({
+          requestId,
+          actualMicroUsd: cost.actualMicroUsd,
+          costSource: cost.costSource,
+          ...(taskDone ? { taskDone: true } : {}),
+        });
+      },
+    };
+    METER_HANDLES_BY_RESPONSE.set(response, handle);
+  }
+
   /** Sends a sanitized JSON request over the verified EHBP transport. */
   async postJson(
     path: ApprovedBlindProxyPath,
     body: Record<string, unknown>,
-    options: { signal?: AbortSignal; accept?: string; isolateCache?: boolean } = {},
+    options: {
+      signal?: AbortSignal;
+      accept?: string;
+      isolateCache?: boolean;
+      estimateFallbackCost?: () => TinfoilCostResult;
+    } = {},
   ): Promise<Response> {
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     await this.ensureVerified(options.signal);
@@ -631,19 +921,37 @@ export class TinfoilEhbpTransport {
       'Content-Type': 'application/json',
       ...(options.accept ? { Accept: options.accept } : {}),
     });
+    const callSlot: MeterCallSlot = { taskDone: false, settled: false };
     try {
-      const response = await this.client.fetch(url.href, {
-        method: 'POST',
-        headers,
-        body: serializedBody,
-        redirect: 'manual',
-        signal: options.signal,
-      });
-      if (response.status === 402) {
+      const response = await meterCallSlotStorage.run(callSlot, () =>
+        this.client.fetch(url.href, {
+          method: 'POST',
+          headers,
+          body: serializedBody,
+          redirect: 'manual',
+          signal: options.signal,
+        }),
+      );
+      if (response.status === 402 || response.status === 403) {
         await maybeThrowTinfoilEntitlementError(response);
+      }
+      if (callSlot.meterId) {
+        this.attachMeterHandle(response, callSlot);
       }
       return response;
     } catch (error) {
+      if (callSlot.meterId && !callSlot.settled) {
+        callSlot.settled = true;
+        const fallback = options.estimateFallbackCost
+          ? options.estimateFallbackCost()
+          : { actualMicroUsd: 0, costSource: 'estimated' as const };
+        await this.metering.settle({
+          requestId: callSlot.meterId,
+          actualMicroUsd: fallback.actualMicroUsd,
+          costSource: fallback.costSource,
+          ...(callSlot.taskDone ? { taskDone: true } : {}),
+        });
+      }
       const entitlement = findEntitlementError(error);
       if (entitlement) throw entitlement;
       throw redactTinfoilError(error, options.signal);
@@ -654,7 +962,11 @@ export class TinfoilEhbpTransport {
   async postFormData(
     path: ApprovedBlindProxyPath,
     form: FormData,
-    options: { model: string; signal?: AbortSignal },
+    options: {
+      model: string;
+      signal?: AbortSignal;
+      estimateFallbackCost?: () => TinfoilCostResult;
+    },
   ): Promise<Response> {
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     this.assertModelAllowed(options.model);
@@ -664,27 +976,51 @@ export class TinfoilEhbpTransport {
     await this.ensureVerified(options.signal);
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     const url = new URL(path.replace(/^\//, ''), this.proxyHref);
+    const callSlot: MeterCallSlot = { taskDone: false, settled: false };
     try {
-      const response = await this.client.fetch(url.href, {
-        method: 'POST',
-        body: form,
-        redirect: 'manual',
-        signal: options.signal,
-      });
-      if (response.status === 402) {
+      const response = await meterCallSlotStorage.run(callSlot, () =>
+        this.client.fetch(url.href, {
+          method: 'POST',
+          body: form,
+          redirect: 'manual',
+          signal: options.signal,
+        }),
+      );
+      if (response.status === 402 || response.status === 403) {
         await maybeThrowTinfoilEntitlementError(response);
+      }
+      if (callSlot.meterId) {
+        this.attachMeterHandle(response, callSlot);
       }
       return response;
     } catch (error) {
+      if (callSlot.meterId && !callSlot.settled) {
+        callSlot.settled = true;
+        const fallback = options.estimateFallbackCost
+          ? options.estimateFallbackCost()
+          : { actualMicroUsd: 0, costSource: 'estimated' as const };
+        await this.metering.settle({
+          requestId: callSlot.meterId,
+          actualMicroUsd: fallback.actualMicroUsd,
+          costSource: fallback.costSource,
+          ...(callSlot.taskDone ? { taskDone: true } : {}),
+        });
+      }
       const entitlement = findEntitlementError(error);
       if (entitlement) throw entitlement;
       throw redactTinfoilError(error, options.signal);
     }
   }
 
+  /** Explicitly releases a multi-round `admittedTasks[taskId]` slot on the proxy. */
+  async releaseTask(taskId: string): Promise<void> {
+    await this.metering.releaseTask(taskId);
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.metering.flush();
     this.#sessionCacheSecret = '';
     await this.client.close();
   }
@@ -774,6 +1110,7 @@ function createGuardedProxyFetch(config: {
   getEnclaveHost: () => string;
   baseFetch?: Fetch;
   onTelemetry?: (event: TinfoilProxyTelemetryEvent) => void;
+  metering: TinfoilMeteringClient;
 }): Fetch {
   const send = config.baseFetch ?? ((input, init) => fetch(input, init));
   const emit = (event: TinfoilProxyTelemetryEvent) => {
@@ -842,6 +1179,11 @@ function createGuardedProxyFetch(config: {
       throw new TinfoilEhbpError('TINFOIL_REALTIME_GATED', 501, false);
     }
 
+    const activeMeterCtx = getMeteringContext();
+    const effectiveTaskId = activeMeterCtx?.taskId ?? `call-${randomUUID()}`;
+    const effectiveCategory = activeMeterCtx?.category ?? 'interactive';
+    const effectiveSingleCall = activeMeterCtx ? activeMeterCtx.singleCall : true;
+
     let cleanHeaders: Headers;
     try {
       const token = await config.resolveToken();
@@ -857,6 +1199,13 @@ function createGuardedProxyFetch(config: {
         cleanHeaders.set('x-briand-session-id', config.sessionId);
       } else {
         cleanHeaders.delete('x-briand-session-id');
+      }
+      cleanHeaders.set(TASK_ID_HEADER, effectiveTaskId);
+      cleanHeaders.set(TASK_CATEGORY_HEADER, effectiveCategory);
+      if (effectiveSingleCall) {
+        cleanHeaders.set(TASK_DONE_HEADER, '1');
+      } else {
+        cleanHeaders.delete(TASK_DONE_HEADER);
       }
     } catch (error) {
       const redacted = redactTinfoilError(error);
@@ -914,6 +1263,21 @@ function createGuardedProxyFetch(config: {
       throw new TinfoilEhbpError('TINFOIL_PROXY_REDIRECT', 502, false);
     }
 
+    if (response.status >= 200 && response.status < 300) {
+      if (activeMeterCtx && !activeMeterCtx.singleCall) {
+        activeMeterCtx.dispatchedCalls += 1;
+        activeMeterCtx.releasers.add(config.metering.releaseTask);
+      }
+      // Capture X-Briand-Meter-Id immediately upon receiving 2xx response headers
+      // before response decryption or body streaming so short-timeout/aborted calls never leak holds.
+      const meterId = response.headers.get(METER_ID_HEADER)?.trim();
+      const callSlot = meterCallSlotStorage.getStore();
+      if (meterId && callSlot) {
+        callSlot.meterId = meterId;
+        callSlot.taskDone = effectiveSingleCall;
+      }
+    }
+
     emit({
       path: approvedPath,
       status: response.status,
@@ -921,8 +1285,8 @@ function createGuardedProxyFetch(config: {
       ok: response.ok,
       ...(!response.ok ? { errorCategory: 'http' as const } : {}),
     });
-    // Return 402 untouched through `tinfoil`'s EHBP `deliver()` (which wraps non-TinfoilError
-    // throws into NetworkError); `TinfoilEhbpTransport.postJson`/`postFormData` handles 402.
+    // Return 402/403 untouched through `tinfoil`'s EHBP `deliver()` (which wraps non-TinfoilError
+    // throws into NetworkError); `TinfoilEhbpTransport.postJson`/`postFormData` handles 402/403.
     return response;
   };
 }

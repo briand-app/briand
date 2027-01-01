@@ -54,6 +54,8 @@ export interface CaptureInput {
   messageId?: string;
   actorId?: string;
   mcpRequestDigest?: string;
+  /** Internal metering category hint (e.g. `'routine'` for followups spawned by scheduled routines). */
+  meteringCategory?: 'interactive' | 'routine';
   candidates?: Array<{
     operation?: 'save' | 'update' | 'delete';
     replaceData?: boolean;

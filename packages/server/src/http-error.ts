@@ -1,7 +1,30 @@
+import type { EntitlementErrorBucket } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Request } from 'express';
 
 export { FixedWindowRateLimiter, type RateLimitCheckResult } from '@briand/shared/rate-limit';
+export type { EntitlementErrorBucket };
+
+export interface EntitlementErrorMeta {
+  bucket?: EntitlementErrorBucket;
+  resetsAt?: string;
+  isFinalWeek?: boolean;
+  aiExpiresAt?: string;
+}
+
+export const ENTITLEMENT_ERROR_CODES = new Set([
+  'WEEKLY_LIMIT_REACHED',
+  'BACKGROUND_RESERVE_REACHED',
+  'COMPLETION_BUFFER_EXHAUSTED',
+  'DREAM_SAFETY_CAP_REACHED',
+  'AI_PLAN_EXPIRED',
+  'ACCOUNT_SUSPENDED',
+  'VM_SEAT_REQUIRED',
+]);
+
+export function isEntitlementErrorCode(code?: string): boolean {
+  return typeof code === 'string' && ENTITLEMENT_ERROR_CODES.has(code);
+}
 
 export class TurnError extends Error {
   constructor(
@@ -13,13 +36,47 @@ export class TurnError extends Error {
 }
 
 export class EntitlementError extends Error {
+  readonly bucket?: EntitlementErrorBucket;
+  readonly resetsAt?: string;
+  readonly isFinalWeek?: boolean;
+  readonly aiExpiresAt?: string;
+
   constructor(
     message: string,
     public readonly status = 402,
-    public readonly code = 'ENTITLEMENT_REQUIRED',
+    public readonly code = 'WEEKLY_LIMIT_REACHED',
+    meta?: EntitlementErrorMeta,
   ) {
     super(message);
     this.name = 'EntitlementError';
+    if (meta?.bucket !== undefined) this.bucket = meta.bucket;
+    if (meta?.resetsAt !== undefined) this.resetsAt = meta.resetsAt;
+    if (meta?.isFinalWeek !== undefined) this.isFinalWeek = meta.isFinalWeek;
+    if (meta?.aiExpiresAt !== undefined) this.aiExpiresAt = meta.aiExpiresAt;
+  }
+
+  toEntitlementMeta(): EntitlementErrorMeta {
+    return {
+      ...(this.bucket !== undefined ? { bucket: this.bucket } : {}),
+      ...(this.resetsAt !== undefined ? { resetsAt: this.resetsAt } : {}),
+      ...(this.isFinalWeek !== undefined ? { isFinalWeek: this.isFinalWeek } : {}),
+      ...(this.aiExpiresAt !== undefined ? { aiExpiresAt: this.aiExpiresAt } : {}),
+    };
+  }
+
+  toResponseBody(): {
+    error: string;
+    code: string;
+    bucket?: EntitlementErrorBucket;
+    resetsAt?: string;
+    isFinalWeek?: boolean;
+    aiExpiresAt?: string;
+  } {
+    return {
+      error: this.message,
+      code: this.code,
+      ...this.toEntitlementMeta(),
+    };
   }
 }
 

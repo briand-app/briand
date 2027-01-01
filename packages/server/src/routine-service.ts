@@ -20,13 +20,20 @@ import {
 } from '@briand/shared/routines';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { InferenceError, type InferenceTool, type MemoryContext } from './inference.js';
+import { EntitlementError } from './http-error.js';
+import {
+  getMeteringContext,
+  InferenceError,
+  runWithMeteringContext,
+  type InferenceTool,
+  type MemoryContext,
+} from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { parseGeneratedJson, readAuthorizedCollectionSnapshots, type CaptureInput } from './capture/index.js';
 import { recallTurnMemories } from './chat/memories.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
-import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
+import { computeAnchoredRoutineRunMs, computeFirstRoutineRunAtOrAfterMs } from './jobs/schedules.js';
 import type { WebPushService } from './web-push.js';
 import { isGuardedInference } from './policy.js';
 
@@ -132,6 +139,35 @@ export class RoutineService {
       ...routine,
       ...(sched ? { nextRunAt: sched.nextRunAt, enabled: sched.enabled } : {}),
     };
+  }
+
+  private rescheduleRoutineAtOrAfter(
+    ownerDid: string,
+    routine: RoutineDefinition,
+    targetMs: number,
+  ): RoutineDefinition {
+    const schedId = routineScheduleId(ownerDid, routine.id);
+    const existingSched = this.workspace.coordinator.jobs.listSchedules(ownerDid).find(item => item.id === schedId);
+    const anchorMs = existingSched ? Date.parse(existingSched.nextRunAt) : Date.parse(routine.createdAt);
+    const nextRunAt = computeFirstRoutineRunAtOrAfterMs({
+      cadence: routine.cadence,
+      hourLocal: routine.hourLocal,
+      timeZone: routine.timeZone,
+      targetMs,
+      nowMs: this.now(),
+      ...(anchorMs && Number.isFinite(anchorMs) ? { anchorMs } : {}),
+    });
+    const sched = this.workspace.coordinator.jobs.upsertSchedule({
+      ownerDid,
+      id: schedId,
+      kind: 'routine.run',
+      title: routine.name,
+      input: { trigger: 'schedule', routineId: routine.id },
+      intervalMs: cadenceIntervalMs(routine.cadence),
+      enabled: routine.enabled,
+      nextRunAt,
+    });
+    return { ...routine, nextRunAt: sched.nextRunAt };
   }
 
   private syncSchedule(ownerDid: string, routine: RoutineDefinition, preserveAnchor = false): RoutineDefinition {
@@ -306,7 +342,7 @@ export class RoutineService {
     const owner = context.lease.ownerDid;
     const input = isRecord(rawInput) ? rawInput : {};
     const routineId = typeof input.routineId === 'string' ? input.routineId.trim() : '';
-    const trigger = input.trigger === 'manual' ? 'manual' : 'schedule';
+    const trigger: 'manual' | 'schedule' = input.trigger === 'manual' ? 'manual' : 'schedule';
     const routine = this.workspace.coordinator.jobs.getRoutine(owner, routineId);
     if (!routine) {
       return { result: { skipped: true, reason: 'routine_deleted' } };
@@ -315,6 +351,22 @@ export class RoutineService {
       return { result: { skipped: true, reason: 'routine_disabled' } };
     }
 
+    const category = trigger === 'manual' ? 'interactive' : 'routine';
+    const existingCtx = getMeteringContext();
+    if (existingCtx?.category === category && existingCtx.taskId === context.lease.job.id) {
+      return this.executeRoutineRun(owner, routine, trigger, context);
+    }
+    return runWithMeteringContext({ taskId: context.lease.job.id, category, singleCall: false }, () =>
+      this.executeRoutineRun(owner, routine, trigger, context),
+    );
+  }
+
+  private async executeRoutineRun(
+    owner: string,
+    routine: RoutineDefinition,
+    trigger: 'manual' | 'schedule',
+    context: JobExecutionContext,
+  ): Promise<JobOutcome> {
     let rescheduled = false;
     const rescheduleNext = () => {
       if (rescheduled || trigger !== 'schedule') return;
@@ -512,6 +564,7 @@ export class RoutineService {
               sourceId: `routine:${routine.id}:${context.lease.job.id}`,
               actorId: owner,
               text: `Proposed by routine "${routine.name}": ${rawSummary}`,
+              meteringCategory: trigger === 'schedule' ? 'routine' : 'interactive',
               candidates,
             },
             idempotencyKey,
@@ -575,6 +628,62 @@ export class RoutineService {
         },
         followups,
       };
+    } catch (error) {
+      if (error instanceof EntitlementError) {
+        const nowIso = new Date(this.now()).toISOString();
+        if (
+          error.code === 'BACKGROUND_RESERVE_REACHED' ||
+          error.code === 'WEEKLY_LIMIT_REACHED' ||
+          error.code === 'COMPLETION_BUFFER_EXHAUSTED'
+        ) {
+          const patched = this.patchRoutineRunStatus(owner, routine.id, {
+            lastRunAt: nowIso,
+            lastStatus: 'paused_limit',
+            lastSummary: 'Paused until your weekly Private AI allowance resets.',
+          });
+          if (patched) {
+            const resetsAtMs = error.resetsAt ? Date.parse(error.resetsAt) : Number.NaN;
+            if (patched.enabled && Number.isFinite(resetsAtMs)) {
+              this.rescheduleRoutineAtOrAfter(owner, patched, resetsAtMs);
+              rescheduled = true;
+            }
+            this.emitChanged(owner);
+          }
+          if (trigger === 'schedule') {
+            rescheduled = true;
+            return {
+              result: {
+                skipped: true,
+                reason: 'paused_limit',
+                routineId: routine.id,
+                ...(error.resetsAt ? { resetsAt: error.resetsAt } : {}),
+              },
+            };
+          }
+          throw error;
+        }
+        if (error.code === 'AI_PLAN_EXPIRED') {
+          const patched = this.patchRoutineRunStatus(owner, routine.id, {
+            lastRunAt: nowIso,
+            lastStatus: 'paused_expired',
+            lastSummary: 'Paused because your Private AI plan has expired.',
+          });
+          if (patched) this.emitChanged(owner);
+          if (trigger === 'schedule') {
+            rescheduled = true;
+            return {
+              result: {
+                skipped: true,
+                reason: 'paused_expired',
+                routineId: routine.id,
+                ...(error.aiExpiresAt ? { aiExpiresAt: error.aiExpiresAt } : {}),
+              },
+            };
+          }
+          throw error;
+        }
+      }
+      throw error;
     } finally {
       rescheduleNext();
     }

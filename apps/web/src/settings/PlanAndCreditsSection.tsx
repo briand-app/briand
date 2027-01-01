@@ -95,12 +95,6 @@ export function PlanAndCreditsSection({
           <>
             <div className="overview-head-row">
               <span className={`pill ${creditPill.tone}`}>{creditPill.label}</span>
-              {overview?.llmUsage && overview.llmUsage.periodCalls > 0 && (
-                <span className="field-hint" style={{ margin: 0 }}>
-                  30-day usage: {formatUsd(overview.llmUsage.periodSpentMicros)} across {overview.llmUsage.periodCalls}{' '}
-                  {overview.llmUsage.periodCalls === 1 ? 'call' : 'calls'}
-                </span>
-              )}
             </div>
 
             <div className="overview-metrics">

@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { join } from 'node:path';
@@ -72,6 +72,7 @@ import {
 } from './confidential-worker-runtime.js';
 import {
   DEFAULT_TINFOIL_MODELS,
+  ensureMeteringContext,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   type InferenceProvider,
@@ -353,7 +354,10 @@ export class LazyTinfoilSuite {
 
   asSpeechTranscriber(): Pick<SpeechTranscriptionProvider, 'transcribe'> {
     return {
-      transcribe: async (input, opts) => (await this.get()).speechTranscriber.transcribe(input, opts),
+      transcribe: async (input, opts) =>
+        ensureMeteringContext({ taskId: `stt-${randomUUID()}`, category: 'interactive', singleCall: true }, async () =>
+          (await this.get()).speechTranscriber.transcribe(input, opts),
+        ),
     };
   }
 
@@ -364,7 +368,10 @@ export class LazyTinfoilSuite {
       model,
       defaultVoice: catalog.defaultVoice,
       voices: catalog.voices,
-      synthesize: async (input, opts) => (await this.get()).speechSynthesizer.synthesize(input, opts),
+      synthesize: async (input, opts) =>
+        ensureMeteringContext({ taskId: `tts-${randomUUID()}`, category: 'interactive', singleCall: true }, async () =>
+          (await this.get()).speechSynthesizer.synthesize(input, opts),
+        ),
     };
   }
 
@@ -394,15 +401,28 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
       return;
     }
     if (err instanceof TurnError) {
-      const code = (err as TurnError & { code?: unknown }).code;
+      const extra = err as TurnError & {
+        code?: unknown;
+        bucket?: unknown;
+        resetsAt?: unknown;
+        isFinalWeek?: unknown;
+        aiExpiresAt?: unknown;
+      };
       res.status(err.status).json({
         error: err.message,
-        ...(typeof code === 'string' && code ? { code } : {}),
+        ...(typeof extra.code === 'string' && extra.code ? { code: extra.code } : {}),
+        ...(typeof extra.bucket === 'string' && extra.bucket ? { bucket: extra.bucket } : {}),
+        ...(typeof extra.resetsAt === 'string' && extra.resetsAt ? { resetsAt: extra.resetsAt } : {}),
+        ...(typeof extra.isFinalWeek === 'boolean' ? { isFinalWeek: extra.isFinalWeek } : {}),
+        ...(typeof extra.aiExpiresAt === 'string' && extra.aiExpiresAt ? { aiExpiresAt: extra.aiExpiresAt } : {}),
       });
       return;
     }
+    if (err instanceof EntitlementError) {
+      res.status(err.status).json(err.toResponseBody());
+      return;
+    }
     if (
-      err instanceof EntitlementError ||
       err instanceof ConfidentialSecurityError ||
       err instanceof KeyLockerError ||
       err instanceof SpeechTranscriptionError ||
