@@ -1,6 +1,7 @@
 import type { FileEnvelopeData } from '@enbox/api';
 import { getActiveBriandProtocol } from './confidential/vault';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { isRecord } from '@briand/shared/record-schema';
 import {
   attachmentFilename,
   attachmentMimeType,
@@ -38,6 +39,99 @@ const validUploadId = (value: string) => /^[A-Za-z0-9_-]{16,128}$/.test(value);
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
 async function digest(blob: Blob) {
   return hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+}
+
+export function normalizePortableFileSha256(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Verifies that a returned `file/content` child record belongs to the selected `file` metadata record:
+ * - `id` matches `expected.contentRecordId` (when specified)
+ * - `parentId` (direct or in `rawMessage.descriptor`) matches `expected.fileRecordId`
+ * - `contextId` (when expected or present on the child) matches `expected.contextId` (or `fileRecordId`) directly
+ *   or as `${expectedContextId}/${contentRecord.id}`
+ * - optional `module` / `modulePath` (when present) match `files/v1` `file/content`
+ */
+export function matchesPortableFileContentIdentity(
+  contentRecord: unknown,
+  expected: {
+    fileRecordId: string;
+    contextId?: string;
+    contentRecordId?: string;
+  },
+): boolean {
+  if (!isRecord(contentRecord)) return false;
+  const contentId =
+    typeof contentRecord.id === 'string' && contentRecord.id.trim() ? contentRecord.id.trim() : undefined;
+  if (expected.contentRecordId && contentId !== expected.contentRecordId) return false;
+
+  const rawMessage = isRecord(contentRecord.rawMessage) ? contentRecord.rawMessage : undefined;
+  const rawDescriptor = rawMessage && isRecord(rawMessage.descriptor) ? rawMessage.descriptor : undefined;
+
+  const directModule =
+    typeof contentRecord.module === 'string' && contentRecord.module.trim() ? contentRecord.module.trim() : undefined;
+  const rawModule =
+    rawDescriptor && typeof rawDescriptor.module === 'string' && rawDescriptor.module.trim()
+      ? rawDescriptor.module.trim()
+      : undefined;
+  if ((directModule && directModule !== FILES_PROTOCOL_URI) || (rawModule && rawModule !== FILES_PROTOCOL_URI)) {
+    return false;
+  }
+
+  const directModulePath =
+    typeof contentRecord.modulePath === 'string' && contentRecord.modulePath.trim()
+      ? contentRecord.modulePath.trim()
+      : undefined;
+  const rawModulePath =
+    rawDescriptor && typeof rawDescriptor.modulePath === 'string' && rawDescriptor.modulePath.trim()
+      ? rawDescriptor.modulePath.trim()
+      : undefined;
+  if (
+    (directModulePath && directModulePath !== 'file/content') ||
+    (rawModulePath && rawModulePath !== 'file/content')
+  ) {
+    return false;
+  }
+
+  const directParentId =
+    typeof contentRecord.parentId === 'string' && contentRecord.parentId.trim()
+      ? contentRecord.parentId.trim()
+      : undefined;
+  const rawParentId =
+    rawDescriptor && typeof rawDescriptor.parentId === 'string' && rawDescriptor.parentId.trim()
+      ? rawDescriptor.parentId.trim()
+      : undefined;
+  if (directParentId && rawParentId && directParentId !== rawParentId) return false;
+  const parentId = directParentId ?? rawParentId;
+  if (!parentId || parentId !== expected.fileRecordId) return false;
+
+  const directContextId =
+    typeof contentRecord.contextId === 'string' && contentRecord.contextId.trim()
+      ? contentRecord.contextId.trim()
+      : undefined;
+  const rawContextId =
+    rawMessage && typeof rawMessage.contextId === 'string' && rawMessage.contextId.trim()
+      ? rawMessage.contextId.trim()
+      : undefined;
+  if (directContextId && rawContextId && directContextId !== rawContextId) return false;
+  const childContextId = directContextId ?? rawContextId;
+
+  const expectedContextId = expected.contextId?.trim() || undefined;
+  if (expectedContextId) {
+    if (!childContextId) return false;
+    const matchesDirect = childContextId === expectedContextId;
+    const matchesChild = contentId !== undefined && childContextId === `${expectedContextId}/${contentId}`;
+    if (!matchesDirect && !matchesChild) return false;
+  } else if (childContextId) {
+    const matchesDirect = childContextId === expected.fileRecordId;
+    const matchesChild = contentId !== undefined && childContextId === `${expected.fileRecordId}/${contentId}`;
+    if (!matchesDirect && !matchesChild) return false;
+  }
+
+  return true;
 }
 /** Inspect signatures before treating a claimed MIME type as inline media.
  * This is a render/type boundary, not malware scanning or a document parser. */
@@ -241,48 +335,133 @@ export class BrowserAttachmentStore {
     if (!validAttachmentId(recordId)) throw new BrowserDataError('Invalid file reference.');
     const api = await this.data.localAccess(owner);
     await this.fence(owner, signal);
-    const readMeta = await api.dwn.records.read({
-      from: owner,
-      filter: { recordId, module: FILES_PROTOCOL_URI, modulePath: 'file' },
-    });
-    await this.fence(owner, signal);
-    if (readMeta.status.code === 401 || readMeta.status.code === 403)
-      throw new BrowserDataError('Files access is not enabled for this wallet.', 403);
-    if (readMeta.status.code !== 200 || !readMeta.record)
-      throw new BrowserDataError('This file is unavailable in your data store.', 404);
-    const meta = (await readMeta.record.data.json()) as {
-      name?: string;
-      mediaType?: string;
-      currentContent?: { recordId?: string };
+
+    const loadMetadata = async () => {
+      const readMeta = await api.dwn.records.read({
+        from: owner,
+        filter: { recordId, module: FILES_PROTOCOL_URI, modulePath: 'file' },
+      });
+      await this.fence(owner, signal);
+      if (readMeta.status.code === 401 || readMeta.status.code === 403)
+        throw new BrowserDataError('Files access is not enabled for this wallet.', readMeta.status.code);
+      if (readMeta.status.code !== 200 || !readMeta.record)
+        throw new BrowserDataError(
+          'This file is unavailable in your data store.',
+          readMeta.status.code === 404 ? 404 : 503,
+        );
+      if (readMeta.record.id !== recordId || typeof readMeta.record.data?.json !== 'function')
+        throw new BrowserDataError('File metadata does not match the selected file identity.', 409);
+      const rawMeta = await readMeta.record.data.json();
+      await this.fence(owner, signal);
+      if (!isRecord(rawMeta)) throw new BrowserDataError('File metadata is invalid.', 422);
+      const meta = rawMeta as {
+        name?: string;
+        mediaType?: string;
+        sha256?: string;
+        currentContent?: { recordId?: string };
+      };
+      const contextId =
+        typeof readMeta.record.contextId === 'string' && readMeta.record.contextId.trim()
+          ? readMeta.record.contextId.trim()
+          : undefined;
+      const contentId =
+        isRecord(meta.currentContent) &&
+        typeof meta.currentContent.recordId === 'string' &&
+        validAttachmentId(meta.currentContent.recordId)
+          ? meta.currentContent.recordId
+          : undefined;
+      return {
+        meta,
+        contextId,
+        contentId,
+        expectedSha256: normalizePortableFileSha256(meta.sha256),
+      };
     };
-    await this.fence(owner, signal);
-    let contentId = meta?.currentContent?.recordId;
-    if (!contentId) {
+
+    const resolveFallbackContentId = async (contextId?: string): Promise<string | undefined> => {
       const children = await api.dwn.records.query({
         from: owner,
         filter: {
           module: FILES_PROTOCOL_URI,
           modulePath: 'file/content',
-          contextId: readMeta.record.contextId ?? recordId,
+          contextId: contextId ?? recordId,
         },
-        pagination: { limit: 1 },
+        pagination: { limit: 10 },
       });
       await this.fence(owner, signal);
-      contentId = children.records?.[0]?.id;
-    }
+      if (children.status.code === 401 || children.status.code === 403)
+        throw new BrowserDataError('Files access is not enabled for this wallet.', children.status.code);
+      return (children.records ?? []).find(child =>
+        matchesPortableFileContentIdentity(child, { fileRecordId: recordId, contextId }),
+      )?.id;
+    };
+
+    let state = await loadMetadata();
+    let contentId = state.contentId ?? (await resolveFallbackContentId(state.contextId));
     if (!contentId) throw new BrowserDataError('This file has no stored content.', 404);
-    const readContent = await api.dwn.records.read({
-      from: owner,
-      filter: { recordId: contentId, module: FILES_PROTOCOL_URI, modulePath: 'file/content' },
-    });
-    await this.fence(owner, signal);
+
+    const fetchContent = async (targetContentId: string) => {
+      const res = await api.dwn.records.read({
+        from: owner,
+        filter: { recordId: targetContentId, module: FILES_PROTOCOL_URI, modulePath: 'file/content' },
+      });
+      await this.fence(owner, signal);
+      return res;
+    };
+
+    let readContent = await fetchContent(contentId);
+    const contentValid = (res: typeof readContent, expectedContentId: string, contextId?: string) =>
+      res.status.code === 200 &&
+      Boolean(res.record) &&
+      matchesPortableFileContentIdentity(res.record, {
+        fileRecordId: recordId,
+        contextId,
+        contentRecordId: expectedContentId,
+      });
+
+    if (
+      readContent.status.code === 404 ||
+      (readContent.status.code === 200 &&
+        Boolean(readContent.record) &&
+        !contentValid(readContent, contentId, state.contextId))
+    ) {
+      const hadMismatchedContent = readContent.status.code === 200 && Boolean(readContent.record);
+      state = await loadMetadata();
+      contentId = state.contentId ?? (await resolveFallbackContentId(state.contextId));
+      if (!contentId) {
+        throw new BrowserDataError(
+          hadMismatchedContent
+            ? 'File content does not match the selected file identity.'
+            : 'This file has no stored content.',
+          hadMismatchedContent ? 409 : 404,
+        );
+      }
+      readContent = await fetchContent(contentId);
+    }
+
+    if (readContent.status.code === 401 || readContent.status.code === 403)
+      throw new BrowserDataError('Files access is not enabled for this wallet.', readContent.status.code);
     if (readContent.status.code !== 200 || !readContent.record)
-      throw new BrowserDataError('File content is unavailable.', 404);
+      throw new BrowserDataError('File content is unavailable.', readContent.status.code === 404 ? 404 : 503);
+    if (!contentValid(readContent, contentId, state.contextId))
+      throw new BrowserDataError('File content does not match the selected file identity.', 409);
+
     const rawBlob = await readContent.record.data.blob();
     await this.fence(owner, signal);
-    const filename = attachmentFilename(typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'file');
+    if (state.expectedSha256) {
+      const actualSha256 = await digest(rawBlob);
+      await this.fence(owner, signal);
+      if (actualSha256 !== state.expectedSha256) {
+        throw new BrowserDataError('File integrity check failed: content digest does not match file metadata.', 422);
+      }
+    }
+    const filename = attachmentFilename(
+      typeof state.meta.name === 'string' && state.meta.name.trim() ? state.meta.name.trim() : 'file',
+    );
     const declared = attachmentMimeType(
-      typeof meta.mediaType === 'string' && meta.mediaType.trim() ? meta.mediaType.trim() : 'application/octet-stream',
+      typeof state.meta.mediaType === 'string' && state.meta.mediaType.trim()
+        ? state.meta.mediaType.trim()
+        : 'application/octet-stream',
     );
     const mimeType = await inspectAttachmentMimeType(rawBlob.slice(0, rawBlob.size, declared), filename);
     await this.fence(owner, signal);

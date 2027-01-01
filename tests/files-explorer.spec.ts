@@ -10,11 +10,14 @@ interface SeedFile {
   mediaType: string;
   base64: string;
   byteLength?: number;
+  sha256?: string;
   description?: string;
   notes?: string;
   labels?: string[];
   createdAt: string;
   updatedAt?: string;
+  contentParentId?: string;
+  contentContextId?: string;
 }
 
 async function setupFilesFixture(
@@ -22,6 +25,8 @@ async function setupFilesFixture(
   options: {
     initialAccess?: Array<'read' | 'write' | 'delete'>;
     files?: SeedFile[];
+    deleteMode?: 'normal' | 'conflict-then-503';
+    unreadableFirstPage?: boolean;
   } = {},
 ) {
   await mockWorkspace(page, { granted: [] });
@@ -54,6 +59,7 @@ async function setupFilesFixture(
       name: seed.name,
       mediaType: seed.mediaType,
       byteLength: seed.byteLength ?? rawBytes.byteLength,
+      ...(seed.sha256 ? { sha256: seed.sha256 } : {}),
       createdAt: seed.createdAt,
       ...(seed.description ? { description: seed.description } : {}),
       ...(seed.notes ? { notes: seed.notes } : {}),
@@ -79,8 +85,8 @@ async function setupFilesFixture(
     });
     remote.set(contentId, {
       id: contentId,
-      contextId: `${seed.id}/${contentId}`,
-      parentId: seed.id,
+      contextId: seed.contentContextId ?? `${seed.id}/${contentId}`,
+      parentId: seed.contentParentId ?? seed.id,
       module: FILES_PROTOCOL_URI,
       modulePath: 'file/content',
       dataFormat: 'application/octet-stream',
@@ -90,6 +96,8 @@ async function setupFilesFixture(
       base64: seed.base64,
     });
   }
+  let deleteMode = options.deleteMode ?? 'normal';
+  const conflictVerify503Ids = new Set<string>();
 
   // Run the REAL `BrowserFilesStore` and all pure helpers against a controlled DWN records backend.
   await page.route('**/src/data/files-store.ts*', route => {
@@ -227,6 +235,25 @@ export const browserFiles = new actual.BrowserFilesStore(fixtureClient);
       if (path === '/__files-dwn/query') {
         if (!granted.has('read')) return json({ status: { code: 403, detail: 'Forbidden' }, records: [] });
         const filter = body.filter ?? {};
+        if (options.unreadableFirstPage && filter.modulePath === 'file' && !body.pagination?.cursor) {
+          return json({
+            status: { code: 200, detail: 'OK' },
+            records: [
+              {
+                id: 'unreadable_meta_1',
+                contextId: 'unreadable_meta_1',
+                module: FILES_PROTOCOL_URI,
+                modulePath: 'file',
+                dataFormat: 'application/json',
+                dateCreated: '2027-01-04T00:00:00.000Z',
+                timestamp: '2027-01-04T00:00:00.000Z',
+                dataCid: 'cid-unreadable',
+                base64: Buffer.from('{not valid json', 'utf8').toString('base64'),
+              },
+            ],
+            cursor: { value: 'page-2-cursor' },
+          });
+        }
         const records = [...remote.values()]
           .filter(rec => {
             if (filter.module && rec.module !== filter.module) return false;
@@ -239,7 +266,12 @@ export const browserFiles = new actual.BrowserFilesStore(fixtureClient);
       }
       if (path === '/__files-dwn/read') {
         if (!granted.has('read')) return json({ status: { code: 403, detail: 'Forbidden' } });
-        const rec = body.filter?.recordId ? remote.get(body.filter.recordId) : undefined;
+        const recordId = body.filter?.recordId;
+        if (body.from && recordId && conflictVerify503Ids.has(recordId)) {
+          conflictVerify503Ids.delete(recordId);
+          return json({ status: { code: 503, detail: 'Service Unavailable' } });
+        }
+        const rec = recordId ? remote.get(recordId) : undefined;
         if (!rec) return json({ status: { code: 404, detail: 'Not Found' } });
         if (body.filter?.module && rec.module !== body.filter.module) {
           return json({ status: { code: 404, detail: 'Not Found' } });
@@ -273,6 +305,10 @@ export const browserFiles = new actual.BrowserFilesStore(fixtureClient);
       if (path === '/__files-dwn/delete') {
         deleteCalls.push({ from: body.from, recordId: body.recordId, prune: body.prune });
         if (!granted.has('delete')) return json({ status: { code: 403, detail: 'Forbidden' } });
+        if (body.from && deleteMode === 'conflict-then-503') {
+          conflictVerify503Ids.add(body.recordId);
+          return json({ status: { code: 409, detail: 'Conflict' } });
+        }
         if (!remote.has(body.recordId)) return json({ status: { code: 404, detail: 'Not Found' } });
         remote.delete(body.recordId);
         if (body.prune) {
@@ -286,7 +322,15 @@ export const browserFiles = new actual.BrowserFilesStore(fixtureClient);
     },
   );
 
-  return { remote, granted, connectCalls, deleteCalls };
+  return {
+    remote,
+    granted,
+    connectCalls,
+    deleteCalls,
+    setDeleteMode: (mode: 'normal' | 'conflict-then-503') => {
+      deleteMode = mode;
+    },
+  };
 }
 
 const SAMPLE_FILES: SeedFile[] = [
@@ -459,4 +503,69 @@ test('Files Explorer handles deep links (?view=data&module=...files/v1&record=<i
   await page.goto(`/?view=data&module=${encodeURIComponent(FILES_PROTOCOL_URI)}&record=missing_file_id`);
   await expect(page.getByTestId('file-unavailable')).toContainText('This linked file is no longer available.');
   await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('Files Explorer handles unreadable page 1, keeps row on inconclusive 409/503 delete, and blocks mismatched file content on preview and download', async ({
+  page,
+}) => {
+  const fixture = await setupFilesFixture(page, {
+    initialAccess: ['read', 'write', 'delete'],
+    deleteMode: 'conflict-then-503',
+    unreadableFirstPage: true,
+    files: [
+      {
+        id: 'doc_valid',
+        name: 'valid-page2.md',
+        mediaType: 'text/markdown',
+        base64: Buffer.from('# Page 2 survived\n', 'utf8').toString('base64'),
+        createdAt: '2027-01-03T12:00:00.000Z',
+      },
+      {
+        id: 'doc_mismatched',
+        name: 'wrong-parent.txt',
+        mediaType: 'text/plain',
+        base64: Buffer.from('secret from file B', 'utf8').toString('base64'),
+        contentParentId: 'some_other_file',
+        contentContextId: 'some_other_file/doc_mismatched_content',
+        createdAt: '2027-01-02T12:00:00.000Z',
+      },
+    ],
+  });
+
+  await page.goto('/?view=data&tab=files');
+  const cards = page.locator('.file-card');
+  await expect(cards).toHaveCount(2, { timeout: 15_000 });
+  await expect(page.getByTestId('files-partial-notice')).toContainText('1 file couldn’t be read and was skipped.');
+
+  // 1. Delete with 409 + 503 verification fails cleanly, keeps row, shows retryable error, and does not prune locally.
+  await page.getByRole('button', { name: 'Delete valid-page2.md' }).click();
+  const deleteDialog = page.getByRole('dialog');
+  await deleteDialog.getByRole('button', { name: 'Delete file' }).click();
+  await expect(deleteDialog.getByRole('alert')).toContainText(/retry/i);
+  await expect(deleteDialog.getByRole('button', { name: 'Retry delete' })).toBeVisible();
+  expect(fixture.deleteCalls.some(c => c.from === undefined && c.recordId === 'doc_valid')).toBe(false);
+  await deleteDialog.getByRole('button', { name: 'Keep file' }).click();
+  await expect(cards.filter({ hasText: 'valid-page2.md' })).toHaveCount(1);
+
+  // 2. Retry delete once remote confirms deletion -> removes row cleanly.
+  fixture.setDeleteMode('normal');
+  await page.getByRole('button', { name: 'Delete valid-page2.md' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete file' }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(cards.filter({ hasText: 'valid-page2.md' })).toHaveCount(0);
+
+  // 3. Mismatched parent/context blocks BOTH preview AND download (never exposes 'secret from file B').
+  await page.getByRole('button', { name: 'Preview wrong-parent.txt' }).first().click();
+  const previewDialog = page.getByRole('dialog');
+  await expect(previewDialog.getByRole('alert')).toContainText(/identity/i);
+  await expect(previewDialog).not.toContainText('secret from file B');
+  await previewDialog.getByRole('button', { name: 'Close', exact: true }).click();
+
+  let downloadTriggered = false;
+  page.once('download', () => {
+    downloadTriggered = true;
+  });
+  await page.getByRole('button', { name: 'Download wrong-parent.txt' }).click();
+  await expect(page.getByRole('alert')).toContainText(/identity/i);
+  expect(downloadTriggered).toBe(false);
 });

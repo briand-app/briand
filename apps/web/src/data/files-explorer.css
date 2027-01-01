@@ -101,6 +101,17 @@
   color: var(--ink-3);
 }
 
+.files-partial-notice {
+  margin: 0;
+  padding: 9px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .files-empty-actions {
   display: flex;
   flex-wrap: wrap;

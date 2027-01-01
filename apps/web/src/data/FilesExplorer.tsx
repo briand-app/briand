@@ -26,11 +26,14 @@ import { observeRecords } from './library-reader';
 import {
   browserFiles,
   classifyFileCategory,
+  createFilePreviewMetadataCache,
+  extractFilePreviewMetadata,
   FILES_URL_STORE_MAX_BYTES,
   FILES_URL_STORE_MAX_ENTRIES,
   matchesFileSearch,
   type FileCategory,
-  type LoadedPortableFile,
+  type FilePreviewMetadataCache,
+  type PortableFilePreviewMetadata,
   type PortableFileRecord,
 } from './files-store';
 import './files-explorer.css';
@@ -42,7 +45,11 @@ interface UrlStoreRequest {
   contextId?: string;
   name: string;
   mediaType: string;
+  sha256?: string;
 }
+
+const urlStoreCacheKey = (req: UrlStoreRequest): string =>
+  JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '', req.contextId ?? '', req.sha256 ?? '']);
 
 const FILTER_OPTIONS: ReadonlyArray<{ id: FileCategory; label: string }> = [
   { id: 'all', label: 'All' },
@@ -101,6 +108,10 @@ export default function FilesExplorer({
 }) {
   const [authorized, setAuthorized] = useState<boolean | null>(null);
   const [files, setFiles] = useState<PortableFileRecord[]>([]);
+  const [listPartial, setListPartial] = useState<{ skippedCount: number; truncated: boolean }>({
+    skippedCount: 0,
+    truncated: false,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -115,7 +126,7 @@ export default function FilesExplorer({
   // Preview modal state
   const [previewFile, setPreviewFile] = useState<PortableFileRecord | null>(null);
   const [previewLease, setPreviewLease] = useState<FileEnvelopeUrlLease | null>(null);
-  const [previewMeta, setPreviewMeta] = useState<LoadedPortableFile | null>(null);
+  const [previewMeta, setPreviewMeta] = useState<PortableFilePreviewMetadata | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [missingFocusedId, setMissingFocusedId] = useState<string | null>(null);
@@ -129,10 +140,11 @@ export default function FilesExplorer({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const activeLeaseRef = useRef<FileEnvelopeUrlLease | null>(null);
+  const activeLeaseKeyRef = useRef<string | null>(null);
   const previewGenRef = useRef(0);
   const afterMutationRef = useRef<(() => void) | undefined>(undefined);
   const handledFocusRef = useRef<string | undefined>(undefined);
-  const loadedMetaCacheRef = useRef<Map<string, LoadedPortableFile>>(new Map());
+  const previewMetaCacheRef = useRef<FilePreviewMetadataCache>(createFilePreviewMetadataCache());
 
   const [urlStoreResource, setUrlStoreResource] = useState<{
     owner: string;
@@ -144,28 +156,25 @@ export default function FilesExplorer({
     videoRef.current?.pause();
     activeLeaseRef.current?.release();
     activeLeaseRef.current = null;
+    activeLeaseKeyRef.current = null;
     setPreviewLease(null);
   }, []);
 
   useEffect(() => {
-    const metaCache = loadedMetaCacheRef.current;
+    const metaCache = previewMetaCacheRef.current;
     metaCache.clear();
     const store = createFileEnvelopeUrlStore<UrlStoreRequest>({
-      key: req => JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '']),
+      key: urlStoreCacheKey,
       read: async (req, signal) => {
         const loaded = await browserFiles.read(req.owner, req.recordId, {
           contentRecordId: req.contentRecordId,
           contextId: req.contextId,
           name: req.name,
           mediaType: req.mediaType,
+          sha256: req.sha256,
           signal,
         });
-        const cacheKey = JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '']);
-        if (metaCache.size >= FILES_URL_STORE_MAX_ENTRIES * 2) {
-          const oldest = metaCache.keys().next().value;
-          if (oldest !== undefined) metaCache.delete(oldest);
-        }
-        metaCache.set(cacheKey, loaded);
+        metaCache.set(urlStoreCacheKey(req), extractFilePreviewMetadata(loaded));
         return {
           filename: loaded.filename,
           mimeType: loaded.mimeType,
@@ -196,12 +205,14 @@ export default function FilesExplorer({
         setAuthorized(allowed);
         if (!allowed) {
           setFiles([]);
+          setListPartial({ skippedCount: 0, truncated: false });
           setError('');
           return;
         }
-        const rows = await browserFiles.list(ownerDid, signal);
+        const result = await browserFiles.list(ownerDid, signal);
         if (signal?.aborted) return;
-        setFiles(rows);
+        setFiles(result.files);
+        setListPartial({ skippedCount: result.skippedCount, truncated: result.truncated });
         setError('');
       } catch (problem) {
         if (signal?.aborted) return;
@@ -209,6 +220,7 @@ export default function FilesExplorer({
         if (status === 401 || status === 403) {
           setAuthorized(false);
           setFiles([]);
+          setListPartial({ skippedCount: 0, truncated: false });
           setError('');
         } else {
           setError(errorText(problem));
@@ -247,6 +259,7 @@ export default function FilesExplorer({
       contextId: file.contextId,
       name: file.name,
       mediaType: file.mediaType,
+      sha256: file.sha256,
     }),
     [ownerDid],
   );
@@ -265,6 +278,7 @@ export default function FilesExplorer({
       }
       if (!urlStore) return;
       const req = requestKey(file);
+      const cacheKey = urlStoreCacheKey(req);
       let acquired: FileEnvelopeUrlLease | undefined;
       try {
         acquired = await urlStore.acquire(req);
@@ -273,10 +287,27 @@ export default function FilesExplorer({
           return;
         }
         if (!acquired) throw new Error('This file is unavailable in your data store.');
-        const cacheKey = JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '']);
         activeLeaseRef.current = acquired;
+        activeLeaseKeyRef.current = cacheKey;
         setPreviewLease(acquired);
-        setPreviewMeta(loadedMetaCacheRef.current.get(cacheKey) ?? null);
+        const cachedMeta = previewMetaCacheRef.current.get(cacheKey);
+        if (cachedMeta) {
+          setPreviewMeta(cachedMeta);
+        } else {
+          const fallbackKind = isSafeInlineImageMime(acquired.mimeType)
+            ? 'image'
+            : isSafeInlineVideoMime(acquired.mimeType)
+              ? 'video'
+              : 'download';
+          setPreviewMeta({
+            filename: acquired.filename,
+            declaredMimeType: file.mediaType,
+            mimeType: acquired.mimeType,
+            byteLength: file.byteLength ?? 0,
+            previewKind: fallbackKind,
+            downloadOnly: fallbackKind === 'download',
+          });
+        }
       } catch (problem) {
         acquired?.release();
         if (previewGenRef.current === gen) {
@@ -323,8 +354,10 @@ export default function FilesExplorer({
   const handleDownload = useCallback(
     async (file: PortableFileRecord) => {
       if (downloadingId === file.id || !urlStore) return;
-      // Reuse open preview lease directly if this file is currently previewed.
-      if (previewFile?.id === file.id && activeLeaseRef.current) {
+      const req = requestKey(file);
+      const cacheKey = urlStoreCacheKey(req);
+      // Reuse open preview lease directly if this exact verified file revision is currently previewed.
+      if (previewFile?.id === file.id && activeLeaseRef.current && activeLeaseKeyRef.current === cacheKey) {
         triggerAnchorDownload(activeLeaseRef.current.url, activeLeaseRef.current.filename);
         return;
       }
@@ -332,13 +365,17 @@ export default function FilesExplorer({
       setError('');
       let lease: FileEnvelopeUrlLease | undefined;
       try {
-        lease = await urlStore.acquire(requestKey(file));
+        lease = await urlStore.acquire(req);
         if (!lease) throw new Error('This file is unavailable in your data store.');
         triggerAnchorDownload(lease.url, lease.filename);
         lease.releaseAfter(1000);
       } catch (problem) {
         lease?.release();
-        setError(errorText(problem));
+        const message = errorText(problem);
+        setError(message);
+        if (previewFile?.id === file.id) {
+          setPreviewError(message);
+        }
       } finally {
         setDownloadingId(current => (current === file.id ? null : current));
       }
@@ -392,7 +429,7 @@ export default function FilesExplorer({
       await browserFiles.remove(ownerDid, target.id);
       const req = requestKey(target);
       urlStore?.invalidate(req);
-      loadedMetaCacheRef.current.delete(JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '']));
+      previewMetaCacheRef.current.delete(urlStoreCacheKey(req));
       if (previewFile?.id === target.id) closePreview();
       setFiles(prev => prev.filter(item => item.id !== target.id));
       setDeletingFile(null);
@@ -578,6 +615,20 @@ export default function FilesExplorer({
             : `${visibleFiles.length} of ${files.length} files`}
         </span>
       </div>
+
+      {(listPartial.skippedCount > 0 || listPartial.truncated) && (
+        <p className="files-partial-notice" role="note" data-testid="files-partial-notice">
+          {listPartial.skippedCount > 0 && listPartial.truncated
+            ? `Showing the first ${files.length} readable files. ${listPartial.skippedCount} ${
+                listPartial.skippedCount === 1 ? 'entry' : 'entries'
+              } couldn’t be read and older files aren’t listed here.`
+            : listPartial.skippedCount > 0
+              ? `${listPartial.skippedCount} ${
+                  listPartial.skippedCount === 1 ? 'file couldn’t' : 'files couldn’t'
+                } be read and ${listPartial.skippedCount === 1 ? 'was' : 'were'} skipped.`
+              : `Showing the newest ${files.length} files. Additional older files aren’t listed here.`}
+        </p>
+      )}
 
       {loading && files.length === 0 ? (
         <p className="directory-message" role="status">
@@ -889,7 +940,7 @@ export default function FilesExplorer({
               onClick={() => void handleConfirmDelete()}
             >
               {deletingBusy ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />}{' '}
-              {deletingBusy ? 'Deleting…' : 'Delete file'}
+              {deletingBusy ? 'Deleting…' : deleteError ? 'Retry delete' : 'Delete file'}
             </button>
           </div>
         </Modal>

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
+import { createFileEnvelopeUrlStore } from '@enbox/browser';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserAttachmentStore } from '../src/attachment-store';
@@ -7,6 +9,9 @@ import {
   BrowserFilesStore,
   buildSafeLoadedPortableFile,
   classifyFileCategory,
+  createFilePreviewMetadataCache,
+  extractFilePreviewMetadata,
+  MAX_FILES_QUERY_PAGES,
   MAX_PORTABLE_FILE_UPLOAD_BYTES,
   MAX_TEXT_PREVIEW_BYTES,
   matchesFileSearch,
@@ -16,6 +21,7 @@ import {
 } from '../src/data/files-store';
 
 const OWNER = 'did:jwk:files-owner';
+const sha256Hex = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 
 // Valid minimal PNG, MP4 (`ftypisom`), WebM (EBML + DocType webm), and PDF headers.
 const PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
@@ -87,6 +93,7 @@ function makeFakeFilesEnv(
       name: string;
       mediaType: string;
       bytes: Uint8Array;
+      sha256?: string;
       description?: string;
       notes?: string;
       labels?: string[];
@@ -102,6 +109,7 @@ function makeFakeFilesEnv(
       name: input.name,
       mediaType: input.mediaType,
       byteLength: input.bytes.byteLength,
+      ...(input.sha256 ? { sha256: input.sha256 } : {}),
       createdAt,
       ...(input.description ? { description: input.description } : {}),
       ...(input.notes ? { notes: input.notes } : {}),
@@ -425,9 +433,11 @@ describe('BrowserFilesStore DWN list, read, upload, delete & grant upgrades', ()
       updatedAt: '2027-01-02T00:00:00.000Z',
     });
     const offlineStore = new BrowserFilesStore(offlineEnv.client);
-    const rows = await offlineStore.list(OWNER);
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0]!.name, 'offline-clip.mp4');
+    const listed = await offlineStore.list(OWNER);
+    assert.equal(listed.files.length, 1);
+    assert.equal(listed.files[0]!.name, 'offline-clip.mp4');
+    assert.equal(listed.skippedCount, 0);
+    assert.equal(listed.truncated, false);
 
     const loaded = await offlineStore.read(OWNER, 'local_clip');
     assert.equal(loaded.previewKind, 'video');
@@ -534,9 +544,398 @@ describe('BrowserFilesStore DWN list, read, upload, delete & grant upgrades', ()
     const store = new BrowserFilesStore(env.client);
     await assert.rejects(() => store.remove(OWNER, 'stubborn_1'), { status: 503 });
   });
+
+  it('requires definitive missing-record proof after 409 delete before pruning locally', async () => {
+    const runDeleteScenario = async (
+      verifyImpl: () => Promise<unknown>,
+    ): Promise<{ error?: unknown; localDeleteCount: number }> => {
+      let localDeleteCount = 0;
+      const api = {
+        connectedDid: OWNER,
+        dwn: {
+          records: {
+            delete: async (req: { from?: string; recordId: string; prune?: boolean }) => {
+              if (!req.from) localDeleteCount += 1;
+              return { status: { code: req.from ? 409 : 202 } };
+            },
+            read: async () => verifyImpl(),
+          },
+        },
+      };
+      const store = new BrowserFilesStore({
+        getSnapshot: () => ({ did: OWNER, phase: 'connected', connection: 'active' }),
+        isAuthorized: async () => true,
+        localAccess: async () => api as never,
+        access: async () => api as never,
+        connect: async () => ({ phase: 'connected', did: OWNER, connection: 'active' }),
+      });
+      try {
+        await store.remove(OWNER, 'file_conflict_1');
+        return { localDeleteCount };
+      } catch (error) {
+        return { error, localDeleteCount };
+      }
+    };
+
+    // 409 + 503 -> retryable error, zero local prunes
+    const on503 = await runDeleteScenario(async () => ({ status: { code: 503, detail: 'Service Unavailable' } }));
+    assert.ok(on503.error instanceof Error);
+    assert.equal((on503.error as { status?: number }).status, 503);
+    assert.match(on503.error.message, /retry/i);
+    assert.equal(on503.localDeleteCount, 0);
+
+    // 409 + 403 -> permission/retryable error, zero local prunes
+    const on403 = await runDeleteScenario(async () => ({ status: { code: 403, detail: 'Forbidden' } }));
+    assert.ok(on403.error instanceof Error);
+    assert.equal((on403.error as { status?: number }).status, 403);
+    assert.match(on403.error.message, /retry/i);
+    assert.equal(on403.localDeleteCount, 0);
+
+    // 409 + network error during verify -> retryable error, zero local prunes
+    const onNetwork = await runDeleteScenario(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    assert.ok(onNetwork.error instanceof Error);
+    assert.equal((onNetwork.error as { status?: number }).status, 503);
+    assert.match(onNetwork.error.message, /retry/i);
+    assert.equal(onNetwork.localDeleteCount, 0);
+
+    // 409 + 200 still-present record -> retryable error, zero local prunes
+    const on200Present = await runDeleteScenario(async () => ({
+      status: { code: 200, detail: 'OK' },
+      record: {
+        id: 'file_conflict_1',
+        deleted: false,
+        rawMessage: { descriptor: { method: 'Write' } },
+      },
+    }));
+    assert.ok(on200Present.error instanceof Error);
+    assert.equal((on200Present.error as { status?: number }).status, 503);
+    assert.match(on200Present.error.message, /retry/i);
+    assert.equal(on200Present.localDeleteCount, 0);
+
+    // 409 + confirmed 404 -> succeeds & prunes locally
+    const on404 = await runDeleteScenario(async () => ({ status: { code: 404, detail: 'Not Found' } }));
+    assert.equal(on404.error, undefined);
+    assert.equal(on404.localDeleteCount, 1);
+
+    // 409 + confirmed 410 -> succeeds & prunes locally
+    const on410 = await runDeleteScenario(async () => ({ status: { code: 410, detail: 'Gone' } }));
+    assert.equal(on410.error, undefined);
+    assert.equal(on410.localDeleteCount, 1);
+
+    // 409 + explicit deleted tombstone record -> succeeds & prunes locally
+    const onExplicitDeleted = await runDeleteScenario(async () => ({
+      status: { code: 200, detail: 'OK' },
+      record: {
+        id: 'file_conflict_1',
+        deleted: true,
+        rawMessage: { descriptor: { method: 'Delete' } },
+      },
+    }));
+    assert.equal(onExplicitDeleted.error, undefined);
+    assert.equal(onExplicitDeleted.localDeleteCount, 1);
+  });
+
+  it('verifies file/content parentId, contextId, and sha256 with single metadata refresh on mismatch for preview and download', async () => {
+    // 1. Stale caller pointer to file B's content -> single metadata refresh resolves file A's true content.
+    const env = makeFakeFilesEnv({ initialAccess: ['read'] });
+    const bytesA = new TextEncoder().encode('contents A');
+    const bytesB = new TextEncoder().encode('contents B');
+    env.seedFile(env.remoteRecords, {
+      id: 'file_A',
+      contentId: 'content_A',
+      name: 'file-A.txt',
+      mediaType: 'text/plain',
+      bytes: bytesA,
+      sha256: sha256Hex(bytesA),
+    });
+    env.seedFile(env.remoteRecords, {
+      id: 'file_B',
+      contentId: 'content_B',
+      name: 'file-B.txt',
+      mediaType: 'text/plain',
+      bytes: bytesB,
+      sha256: sha256Hex(bytesB),
+    });
+
+    let metaReads = 0;
+    const origRead = env.api.dwn.records.read;
+    env.api.dwn.records.read = async req => {
+      if (req.filter?.modulePath === 'file' && req.filter?.recordId === 'file_A') metaReads += 1;
+      return origRead(req);
+    };
+
+    const store = new BrowserFilesStore(env.client);
+    const recovered = await store.read(OWNER, 'file_A', {
+      name: 'file-A.txt',
+      mediaType: 'text/plain',
+      contextId: 'file_A',
+      contentRecordId: 'content_B', // stale pointer to file B!
+      sha256: sha256Hex(bytesB),
+    });
+    assert.equal(metaReads, 1, 'mismatch must trigger exactly one metadata refresh');
+    assert.equal(recovered.filename, 'file-A.txt');
+    assert.equal(recovered.textPreview, 'contents A');
+    assert.equal(await recovered.blob.text(), 'contents A');
+
+    // 2. Persistent parentId mismatch (metadata itself points to file B's content) -> refreshes once, then fails cleanly.
+    const poisonedMeta = {
+      name: 'file-A.txt',
+      mediaType: 'text/plain',
+      byteLength: bytesB.byteLength,
+      createdAt: '2027-01-01T00:00:00.000Z',
+      currentContent: {
+        recordId: 'content_B',
+        moduleUri: FILES_PROTOCOL_URI,
+        modulePath: 'file/content',
+        contextId: 'file_B/content_B',
+      },
+    };
+    env.remoteRecords.get('file_A')!.blob = new Blob([JSON.stringify(poisonedMeta)], { type: 'application/json' });
+    metaReads = 0;
+    await assert.rejects(
+      () =>
+        store.read(OWNER, 'file_A', {
+          name: 'file-A.txt',
+          mediaType: 'text/plain',
+          contextId: 'file_A',
+          contentRecordId: 'content_B',
+        }),
+      error =>
+        error instanceof Error && (error as { status?: number }).status === 409 && /identity/i.test(error.message),
+    );
+    assert.equal(metaReads, 1, 'persistent mismatch must refresh metadata at most once');
+
+    // 3. Verify BOTH preview and download URL-store paths reject mismatched parentId/contextId and never return B's bytes.
+    const urlStore = createFileEnvelopeUrlStore<{
+      owner: string;
+      recordId: string;
+      contentRecordId?: string;
+      contextId?: string;
+      name: string;
+      mediaType: string;
+      sha256?: string;
+    }>({
+      key: req =>
+        JSON.stringify([req.owner, req.recordId, req.contentRecordId ?? '', req.contextId ?? '', req.sha256 ?? '']),
+      read: async (req, signal) => {
+        const loaded = await store.read(req.owner, req.recordId, {
+          contentRecordId: req.contentRecordId,
+          contextId: req.contextId,
+          name: req.name,
+          mediaType: req.mediaType,
+          sha256: req.sha256,
+          signal,
+        });
+        return { filename: loaded.filename, mimeType: loaded.mimeType, blob: loaded.blob };
+      },
+      blobForUrl: value => value.blob,
+    });
+    const poisonedReq = {
+      owner: OWNER,
+      recordId: 'file_A',
+      contentRecordId: 'content_B',
+      contextId: 'file_A',
+      name: 'file-A.txt',
+      mediaType: 'text/plain',
+    };
+    // Preview acquisition fails
+    await assert.rejects(() => urlStore.acquire(poisonedReq), { status: 409 });
+    // Download acquisition also fails (errors are not bypassed or cached)
+    await assert.rejects(() => urlStore.acquire(poisonedReq), { status: 409 });
+    urlStore.dispose();
+
+    // 4. Matching parentId but mismatched contextId fails cleanly after single refresh.
+    const ctxEnv = makeFakeFilesEnv({ initialAccess: ['read'] });
+    ctxEnv.seedFile(ctxEnv.remoteRecords, {
+      id: 'file_ctx',
+      contentId: 'content_ctx',
+      name: 'ctx.txt',
+      mediaType: 'text/plain',
+      bytes: bytesA,
+    });
+    ctxEnv.remoteRecords.get('content_ctx')!.contextId = 'other_file/content_ctx';
+    const ctxStore = new BrowserFilesStore(ctxEnv.client);
+    await assert.rejects(() => ctxStore.read(OWNER, 'file_ctx'), { status: 409 });
+
+    // 5. Digest (sha256) mismatch fails cleanly on BOTH direct read (preview) and download path.
+    const digestEnv = makeFakeFilesEnv({ initialAccess: ['read'] });
+    digestEnv.seedFile(digestEnv.remoteRecords, {
+      id: 'file_bad_hash',
+      contentId: 'content_bad_hash',
+      name: 'tampered.txt',
+      mediaType: 'text/plain',
+      bytes: new TextEncoder().encode('tampered bytes'),
+      sha256: sha256Hex('original expected bytes'),
+    });
+    const digestStore = new BrowserFilesStore(digestEnv.client);
+    await assert.rejects(
+      () => digestStore.read(OWNER, 'file_bad_hash'),
+      error =>
+        error instanceof Error &&
+        (error as { status?: number }).status === 422 &&
+        /digest|integrity/i.test(error.message),
+    );
+    await assert.rejects(
+      () =>
+        digestStore.read(OWNER, 'file_bad_hash', {
+          name: 'tampered.txt',
+          mediaType: 'text/plain',
+          contextId: 'file_bad_hash',
+          contentRecordId: 'content_bad_hash',
+          sha256: sha256Hex('original expected bytes'),
+        }),
+      { status: 422 },
+    );
+  });
+
+  it('continues pagination past unreadable pages, reports skippedCount & truncated, and guards repeated cursors', async () => {
+    const makeListStore = (
+      queryImpl: (req: { pagination?: { cursor?: unknown; limit?: number } }) => Promise<unknown>,
+    ) => {
+      const api = {
+        connectedDid: OWNER,
+        dwn: { records: { query: queryImpl } },
+      };
+      return new BrowserFilesStore({
+        getSnapshot: () => ({ did: OWNER, phase: 'connected', connection: 'active' }),
+        isAuthorized: async () => true,
+        localAccess: async () => api as never,
+        access: async () => api as never,
+        connect: async () => ({ phase: 'connected', did: OWNER, connection: 'active' }),
+      });
+    };
+
+    // 1. Unreadable page 1 (0 decoded) + fresh cursor -> fetches page 2 and reports skippedCount > 0.
+    const partialStore = makeListStore(async req => {
+      if (!req.pagination?.cursor) {
+        return {
+          status: { code: 200 },
+          records: [
+            {
+              id: 'unreadable_1',
+              data: {
+                json: async () => {
+                  throw new Error('decryption error');
+                },
+              },
+            },
+            {
+              id: 'invalid_shape_2',
+              data: { json: async () => ({ broken: true }) },
+            },
+          ],
+          cursor: { value: 'cursor1' },
+        };
+      }
+      return {
+        status: { code: 200 },
+        records: [
+          {
+            id: 'meta_B',
+            contextId: 'meta_B',
+            dateCreated: '2027-01-02T00:00:00.000Z',
+            timestamp: '2027-01-02T00:00:00.000Z',
+            data: { json: async () => ({ name: 'fileB.txt', mediaType: 'text/plain' }) },
+          },
+        ],
+      };
+    });
+    const partialResult = await partialStore.list(OWNER);
+    assert.deepEqual(
+      partialResult.files.map(f => f.id),
+      ['meta_B'],
+    );
+    assert.equal(partialResult.skippedCount, 2);
+    assert.equal(partialResult.truncated, false);
+
+    // 2. Page limit reached while fresh cursors remain -> sets truncated: true and caps queries at MAX_FILES_QUERY_PAGES.
+    let pageCalls = 0;
+    const cappedStore = makeListStore(async () => {
+      pageCalls += 1;
+      return {
+        status: { code: 200 },
+        records: [
+          {
+            id: `file_p_${pageCalls}`,
+            contextId: `file_p_${pageCalls}`,
+            timestamp: `2027-01-01T00:${String(Math.floor(pageCalls / 60)).padStart(2, '0')}:${String(pageCalls % 60).padStart(2, '0')}.000Z`,
+            data: { json: async () => ({ name: `p-${pageCalls}.txt`, mediaType: 'text/plain' }) },
+          },
+        ],
+        cursor: { value: `cursor_${pageCalls}` },
+      };
+    });
+    const cappedResult = await cappedStore.list(OWNER);
+    assert.equal(pageCalls, MAX_FILES_QUERY_PAGES);
+    assert.equal(cappedResult.files.length, MAX_FILES_QUERY_PAGES);
+    assert.equal(cappedResult.skippedCount, 0);
+    assert.equal(cappedResult.truncated, true);
+
+    // 3. Repeated cursor guard terminates cleanly without infinite looping.
+    let loopCalls = 0;
+    const loopingStore = makeListStore(async () => {
+      loopCalls += 1;
+      return {
+        status: { code: 200 },
+        records: [
+          {
+            id: 'file_repeat',
+            contextId: 'file_repeat',
+            data: { json: async () => ({ name: 'repeat.txt', mediaType: 'text/plain' }) },
+          },
+        ],
+        cursor: { value: 'stuck-cursor' },
+      };
+    });
+    const loopResult = await loopingStore.list(OWNER);
+    assert.equal(loopCalls, 2);
+    assert.equal(loopResult.files.length, 1);
+    assert.equal(loopResult.truncated, true);
+  });
+
+  it('keeps only lightweight preview metadata in cache without retaining raw Blob references', async () => {
+    const cache = createFilePreviewMetadataCache(2);
+    const pngLoaded = await buildSafeLoadedPortableFile(new Blob([PNG_BYTES]), 'photo.png', 'image/png');
+    const mp4Loaded = await buildSafeLoadedPortableFile(new Blob([MP4_BYTES]), 'clip.mp4', 'video/mp4');
+    const txtLoaded = await buildSafeLoadedPortableFile(new Blob(['hello preview']), 'note.txt', 'text/plain');
+    const pdfLoaded = await buildSafeLoadedPortableFile(new Blob([PDF_BYTES]), 'doc.pdf', 'application/pdf');
+
+    const extracted = extractFilePreviewMetadata(mp4Loaded);
+    assert.equal('blob' in extracted, false);
+    assert.equal(
+      Object.values(extracted).some(value => value instanceof Blob),
+      false,
+    );
+    assert.equal(extracted.previewKind, 'video');
+    assert.equal(extracted.mimeType, 'video/mp4');
+    assert.equal(extracted.byteLength, MP4_BYTES.byteLength);
+    assert.equal(extracted.downloadOnly, false);
+
+    const storedPng = cache.set('k1', pngLoaded);
+    const storedTxt = cache.set('k2', txtLoaded);
+    assert.equal('blob' in storedPng, false);
+    assert.equal('blob' in storedTxt, false);
+    assert.equal(storedTxt.previewKind, 'text');
+    assert.equal(storedTxt.textPreview, 'hello preview');
+    assert.equal(storedTxt.downloadOnly, false);
+
+    // LRU cap of 2 evicts k1 after touching k2 and inserting k3.
+    assert.ok(cache.get('k2'));
+    const storedPdf = cache.set('k3', pdfLoaded);
+    assert.equal(cache.size, 2);
+    assert.equal(cache.get('k1'), undefined);
+    assert.equal(storedPdf.downloadOnly, true);
+    assert.equal(storedPdf.previewKind, 'download');
+    assert.equal(
+      Object.values(storedPdf).some(value => value instanceof Blob),
+      false,
+    );
+  });
 });
 
-describe('BrowserAttachmentStore.readPortableFile XSS hardening', () => {
+describe('BrowserAttachmentStore.readPortableFile XSS hardening & identity checks', () => {
   it('sniffs magic bytes instead of trusting declared file metadata MIME type', async () => {
     const env = makeFakeFilesEnv({ initialAccess: ['read'] });
     env.seedFile(env.remoteRecords, {
@@ -549,5 +948,54 @@ describe('BrowserAttachmentStore.readPortableFile XSS hardening', () => {
     const loaded = await store.readPortableFile(OWNER, 'spoofed_img');
     assert.equal(loaded.mimeType, 'application/octet-stream');
     assert.equal(loaded.blob.type, 'application/octet-stream');
+  });
+
+  it('rejects mismatched parentId/contextId and sha256 digest mismatches in readPortableFile', async () => {
+    const env = makeFakeFilesEnv({ initialAccess: ['read'] });
+    const bytesA = new TextEncoder().encode('file A bytes');
+    const bytesB = new TextEncoder().encode('file B bytes');
+    env.seedFile(env.remoteRecords, {
+      id: 'att_A',
+      contentId: 'att_A_content',
+      name: 'a.txt',
+      mediaType: 'text/plain',
+      bytes: bytesA,
+      sha256: sha256Hex(bytesA),
+    });
+    env.seedFile(env.remoteRecords, {
+      id: 'att_B',
+      contentId: 'att_B_content',
+      name: 'b.txt',
+      mediaType: 'text/plain',
+      bytes: bytesB,
+      sha256: sha256Hex(bytesB),
+    });
+    // Point att_A's currentContent to att_B's content record.
+    env.remoteRecords.get('att_A')!.blob = new Blob(
+      [
+        JSON.stringify({
+          name: 'a.txt',
+          mediaType: 'text/plain',
+          currentContent: { recordId: 'att_B_content', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file/content' },
+        }),
+      ],
+      { type: 'application/json' },
+    );
+    const store = new BrowserAttachmentStore(env.client as never);
+    await assert.rejects(() => store.readPortableFile(OWNER, 'att_A'), { status: 409 });
+
+    // Point att_A back to att_A_content, but with a mismatched sha256 digest.
+    env.remoteRecords.get('att_A')!.blob = new Blob(
+      [
+        JSON.stringify({
+          name: 'a.txt',
+          mediaType: 'text/plain',
+          sha256: sha256Hex('completely different bytes'),
+          currentContent: { recordId: 'att_A_content', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file/content' },
+        }),
+      ],
+      { type: 'application/json' },
+    );
+    await assert.rejects(() => store.readPortableFile(OWNER, 'att_A'), { status: 422 });
   });
 });
