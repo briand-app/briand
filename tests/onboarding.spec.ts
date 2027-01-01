@@ -1231,3 +1231,93 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toHaveCount(0);
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeVisible();
 });
+
+test('Round 2 P1 #1: applyOnboardingInvite clears pendingInviteCode after Mint commit so retrying transient /entitlements/redeem 503 never double-consumes', async ({
+  page,
+}) => {
+  const { blindSign, config } = await makeOnboardingMintFixture();
+  let mintRedeemCalls = 0;
+  let gatewayCalls = 0;
+
+  await setupOnboardingFixture(page, { connected: true });
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: 5, // Multi-use invite that WOULD double-consume if pendingInviteCode lingered!
+        expiresAt: null,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: { signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(o.blindedMsg) })) },
+    });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayCalls += 1;
+    if (gatewayCalls === 1) {
+      return route.fulfill({ status: 503, json: { error: 'Workspace waking up', code: 'SERVICE_WAKING' } });
+    }
+    return route.fulfill({ json: makeRedeemSuccess() });
+  });
+
+  await page.goto('/?invite=ENBOX-MULTI-GW-503');
+  const retryBtn = page.getByRole('button', { name: 'Retry applying invite' });
+  await expect(retryBtn).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+  expect(gatewayCalls).toBe(1);
+
+  // pendingInviteCode in sessionStorage MUST already be cleared after Mint commit!
+  const remainingCode = await page.evaluate(() => sessionStorage.getItem('briand:pending-invite-code:v1'));
+  expect(remainingCode).toBeNull();
+
+  // Clicking Retry applying invite retries ONLY the saved pending AI token on gateway — ZERO 2nd Mint call!
+  await retryBtn.click();
+  await expect.poll(() => gatewayCalls).toBe(2);
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+  await page.waitForTimeout(150);
+  expect(mintRedeemCalls).toBe(1);
+  expect(gatewayCalls).toBe(2);
+});
+
+test('Round 2 P2 #5: editing a prefilled ?invite= code while starterPrepared is true keeps the input open until emptied', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-unbound-edit',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'm-edit', sig: 's-edit' },
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+  });
+  await setupOnboardingFixture(page, { connected: false });
+  await page.route('https://mint.enbox.id/v1/invites/info', route => route.fulfill({ json: STORAGE_ONLY_INFO }));
+
+  await page.goto('/?invite=ENBOX-EDIT-1');
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  const input = onboarding.getByRole('textbox', { name: 'Invite code' });
+  await expect(input).toBeVisible();
+  await expect(input).toHaveValue('ENBOX-EDIT-1');
+
+  // Pressing Backspace and typing a replacement MUST NOT collapse the input under the user's cursor!
+  await input.focus();
+  await input.press('Backspace');
+  await expect(input).toBeVisible();
+  await expect(input).toHaveValue('ENBOX-EDIT-');
+  await input.type('2');
+  await expect(input).toHaveValue('ENBOX-EDIT-2');
+
+  // Clearing the input completely returns cleanly to "Finish setting up your wallet"
+  await input.fill('');
+  await expect(onboarding).toContainText('Finish setting up your wallet');
+});

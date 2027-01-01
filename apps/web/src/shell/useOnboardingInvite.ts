@@ -24,6 +24,8 @@ import {
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   retryPendingAiRedeem,
+  samePendingAiRedeem,
+  samePendingStorageHandoff,
   setPendingInviteCode,
   subscribeInviteStateChanges,
   type StorageLike,
@@ -259,6 +261,10 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
   pendingInvitePreviewRef.current = pendingInvitePreview;
   const applyingInvitePromiseRef = useRef<{ did: string; promise: Promise<boolean> } | null>(null);
   const connectedSetupRef = useRef<{ did: string; promise: Promise<void> } | null>(null);
+  const focusReconcileRef = useRef<{ inFlight: Promise<void> | null; lastAtMs: number }>({
+    inFlight: null,
+    lastAtMs: 0,
+  });
   const sessionFenceRef = useRef(0);
 
   const syncLocalReadyFlags = useCallback(() => {
@@ -366,35 +372,47 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
           }
 
           if (code) {
-            const result = await redeemInviteForAccount({
-              ownerDid,
-              inviteCode: code,
-              inviteInfo: pendingInvitePreviewRef.current,
-              apiBase: API_BASE || window.location.origin,
-              redeemOnGateway,
-            });
-            if (isStale()) return false;
-            if (result.pendingExisting) {
-              setInviteApplyError(
-                'A previous Private AI plan activation is still waiting. Retry applying it before redeeming another invite.',
-              );
-              return false;
-            }
-            pendingInviteCodeRef.current = null;
-            pendingInvitePreviewRef.current = null;
-            setPendingInviteCode(null);
-            setPendingInviteState(null);
-            setPendingInvitePreviewState(null);
-            syncLocalReadyFlags();
-            if (result.overview) {
-              onOverviewUpdatedRef.current?.(result.overview);
-            }
-            if (result.appliedAi && result.redeemed) {
-              setInviteAppliedNote(formatPlanRedemptionNote(result.redeemed.addedWeeks, result.redeemed.totalWeeks));
-            } else if (result.storageHandoff) {
-              setInviteAppliedNote(
-                'Cloud storage invite ready — open Settings → Plan & Usage to claim in Enbox Wallet.',
-              );
+            const aiBefore = getPendingAiRedeem(ownerDid);
+            const storageBefore = getPendingStorageHandoff(ownerDid);
+            try {
+              const result = await redeemInviteForAccount({
+                ownerDid,
+                inviteCode: code,
+                inviteInfo: pendingInvitePreviewRef.current,
+                apiBase: API_BASE || window.location.origin,
+                redeemOnGateway,
+              });
+              if (isStale()) return false;
+              pendingInviteCodeRef.current = null;
+              pendingInvitePreviewRef.current = null;
+              setPendingInviteCode(null);
+              setPendingInviteState(null);
+              setPendingInvitePreviewState(null);
+              syncLocalReadyFlags();
+              if (result.overview) {
+                onOverviewUpdatedRef.current?.(result.overview);
+              }
+              if (result.appliedAi && result.redeemed) {
+                setInviteAppliedNote(formatPlanRedemptionNote(result.redeemed.addedWeeks, result.redeemed.totalWeeks));
+              } else if (result.storageHandoff) {
+                setInviteAppliedNote(
+                  'Cloud storage invite ready — open Settings → Plan & Usage to claim in Enbox Wallet.',
+                );
+              }
+            } finally {
+              const aiNow = getPendingAiRedeem(ownerDid);
+              const storageNow = getPendingStorageHandoff(ownerDid);
+              const aiCommitted = Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow));
+              const storageCommitted = Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
+              if (aiCommitted || storageCommitted) {
+                if (!isStale() || pendingInviteCodeRef.current?.trim() === code) {
+                  pendingInviteCodeRef.current = null;
+                  pendingInvitePreviewRef.current = null;
+                  setPendingInviteCode(null);
+                  setPendingInviteState(null);
+                  setPendingInvitePreviewState(null);
+                }
+              }
             }
           }
           return true;
@@ -466,14 +484,23 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     const reconcileIfPending = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (!hasUnresolvedOnboardingHandoff(undefined, owner)) return;
-      void reconcileOnboardingStorageHandoff({ ownerDid: owner })
+      const now = Date.now();
+      if (focusReconcileRef.current.inFlight || now - focusReconcileRef.current.lastAtMs < 250) return;
+      focusReconcileRef.current.lastAtMs = now;
+      const task = reconcileOnboardingStorageHandoff({ ownerDid: owner })
         .then(res => {
           if (res.claimed || !hasUnresolvedOnboardingHandoff(undefined, owner)) {
             syncLocalReadyFlags();
             setStorageHandoffVersion(v => v + 1);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (focusReconcileRef.current.inFlight === task) {
+            focusReconcileRef.current.inFlight = null;
+          }
+        });
+      focusReconcileRef.current.inFlight = task;
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible') reconcileIfPending();

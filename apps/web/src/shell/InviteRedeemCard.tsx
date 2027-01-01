@@ -19,6 +19,7 @@ import {
   samePendingAiRedeem,
   samePendingStorageHandoff,
   setPendingInviteCode,
+  subscribeInviteStateChanges,
   summarizeInviteGrants,
   type BlindToken,
   type PendingAiRedeem,
@@ -71,6 +72,8 @@ export function InviteRedeemCard({
   clearableRef.current = clearablePending;
   const confirmClearStorageRef = useRef(confirmClearStorage);
   confirmClearStorageRef.current = confirmClearStorage;
+  const pendingStorageRef = useRef(pendingStorage);
+  pendingStorageRef.current = pendingStorage;
 
   const invite = useInviteCodePreview({
     initialDraft: (initialInviteCode ?? getPendingInviteCode() ?? '').trim(),
@@ -100,11 +103,9 @@ export function InviteRedeemCard({
   }, [ownerDid, syncLocalPending, setError]);
 
   useEffect(() => {
-    if (!ownerDid || typeof window === 'undefined') return;
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== PENDING_AI_REDEEM_KEY && event.key !== PENDING_STORAGE_HANDOFF_KEY) {
-        return;
-      }
+    if (!ownerDid) return;
+    const handleInviteStateChange = () => {
+      const hadStorage = Boolean(pendingStorageRef.current);
       const { nextAi, nextStorage } = syncLocalPending(ownerDid);
       if (clearableRef.current && !samePendingAiRedeem(clearableRef.current, nextAi)) {
         setClearablePending(null);
@@ -114,40 +115,24 @@ export function InviteRedeemCard({
         setConfirmClearStorage(null);
         setError('');
       }
+      if (hadStorage && !nextStorage) {
+        setStorageBannerDismissed(false);
+      }
+    };
+    const unsubscribe = subscribeInviteStateChanges(handleInviteStateChange);
+    if (typeof window === 'undefined') return unsubscribe;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== PENDING_AI_REDEEM_KEY && event.key !== PENDING_STORAGE_HANDOFF_KEY) {
+        return;
+      }
+      handleInviteStateChange();
     };
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, [ownerDid, syncLocalPending, setError]);
-
-  const pendingStorageVisible = Boolean(pendingStorage && !storageBannerDismissed);
-  useEffect(() => {
-    if (!ownerDid || !pendingStorageVisible || typeof window === 'undefined') return;
-    let active = true;
-    const reconcileOnReturn = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void reconcileOnboardingStorageHandoff({ ownerDid })
-        .then(res => {
-          if (!active || ownerDidRef.current !== ownerDid) return;
-          const { nextStorage } = syncLocalPending(ownerDid);
-          if (res.claimed || !nextStorage) {
-            setConfirmClearStorage(null);
-            setStorageBannerDismissed(false);
-            setSuccessNote('Cloud storage claimed in Enbox Wallet.');
-          }
-        })
-        .catch(() => {});
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') reconcileOnReturn();
-    };
-    window.addEventListener('focus', reconcileOnReturn);
-    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      active = false;
-      window.removeEventListener('focus', reconcileOnReturn);
-      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+      window.removeEventListener('storage', onStorage);
     };
-  }, [ownerDid, pendingStorageVisible, syncLocalPending]);
+  }, [ownerDid, syncLocalPending, setError]);
 
   const redeemOnGateway = useCallback(
     (blindTokens: readonly BlindToken[], intentId: string) =>
@@ -194,6 +179,8 @@ export function InviteRedeemCard({
     }
 
     const activeOwner = ownerDid;
+    const aiBefore = getPendingAiRedeem(activeOwner);
+    const storageBefore = getPendingStorageHandoff(activeOwner);
     inFlightRef.current = true;
     setApplying(true);
     setError('');
@@ -219,12 +206,6 @@ export function InviteRedeemCard({
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalPending(activeOwner);
       invite.refreshResumable();
-
-      if (result.pendingExisting) {
-        setError('Finish activating your pending plan above before redeeming another invite.');
-        return;
-      }
-
       invite.reset('');
       setPendingInviteCode(null);
 
@@ -241,7 +222,18 @@ export function InviteRedeemCard({
         onRedeemed(result.overview);
       }
     } catch (err) {
+      const aiNow = getPendingAiRedeem(activeOwner);
+      const storageNow = getPendingStorageHandoff(activeOwner);
+      const committed =
+        Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow)) ||
+        Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
+      if (committed && getPendingInviteCode() === trimmed) {
+        setPendingInviteCode(null);
+      }
       if (ownerDidRef.current !== activeOwner) return;
+      if (committed) {
+        invite.reset('');
+      }
       const { nextStorage } = syncLocalPending(activeOwner);
       if (nextStorage && !nextStorage.openerClaimed) {
         setStorageBannerDismissed(false);
@@ -249,6 +241,14 @@ export function InviteRedeemCard({
       invite.refreshResumable();
       setError(errorText(err));
     } finally {
+      const aiNow = getPendingAiRedeem(activeOwner);
+      const storageNow = getPendingStorageHandoff(activeOwner);
+      const committed =
+        Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow)) ||
+        Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
+      if (committed && getPendingInviteCode() === trimmed) {
+        setPendingInviteCode(null);
+      }
       inFlightRef.current = false;
       setApplying(false);
     }
@@ -321,9 +321,13 @@ export function InviteRedeemCard({
         apiBase: API_BASE || window.location.origin,
         walletUrl: activeWalletUrl,
       });
-      syncLocalPending(ownerDid);
+      const { nextStorage } = syncLocalPending(ownerDid);
       if (fresh?.walletClaimUrl) {
         window.open(fresh.walletClaimUrl, '_blank', 'noopener,noreferrer');
+      } else if (!nextStorage) {
+        setConfirmClearStorage(null);
+        setStorageBannerDismissed(false);
+        setSuccessNote('Cloud storage claimed in Enbox Wallet.');
       }
     } catch (err) {
       setError(errorText(err));

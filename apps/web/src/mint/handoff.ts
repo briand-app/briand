@@ -1,13 +1,13 @@
 import type { AccountEntitlementRedeemResponse } from '@briand/shared/account-overview';
-import { toBase64Url } from '@briand/shared/capability-contract';
+import { sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { withBrowserLock } from '../browser-lock';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import {
   MintProtocolError,
-  findMatchingPreparedBatch,
   grantsFromPreparedStates,
   inspectInviteForRedemption,
   normalizeBaseUrl,
+  readPreparedBlindBatch,
   redeemTypedInvite,
   resolveStorage,
   type RedeemTypedInviteResult,
@@ -148,15 +148,6 @@ export function getPendingStorageHandoff(ownerDid?: string, storage?: StorageLik
 
 export function setPendingStorageHandoff(record: PendingStorageHandoff | null, storage?: StorageLike): void {
   writeJson(PENDING_STORAGE_HANDOFF_KEY, record, resolveStorage(storage));
-}
-
-export function clearPendingStorageHandoff(ownerDid?: string, storage?: StorageLike): boolean {
-  const resolved = resolveStorage(storage);
-  const current = readJson(PENDING_STORAGE_HANDOFF_KEY, resolved, isPendingStorageHandoff);
-  if (!current) return false;
-  if (ownerDid && current.boundOwnerDid && current.boundOwnerDid !== ownerDid) return false;
-  removeKey(PENDING_STORAGE_HANDOFF_KEY, resolved);
-  return true;
 }
 
 export function getPendingAiRedeem(ownerDid?: string, storage?: StorageLike): PendingAiRedeem | null {
@@ -405,18 +396,18 @@ async function resolveInviteGrantProfile(params: {
       hasAiPlan: grantsIncludeAiPlan(info.grants),
     };
   }
-  const matchingBatch = await findMatchingPreparedBatch(params.code, {
-    mintUrl: params.mintUrl,
-    storage: params.storage,
-  });
-  if (matchingBatch) {
-    const grants = grantsFromPreparedStates(matchingBatch.states);
-    return {
-      info,
-      grants,
-      hasDwnStorage: grantsIncludeDwnStorage(grants),
-      hasAiPlan: grantsIncludeAiPlan(grants),
-    };
+  const savedBatch = readPreparedBlindBatch(params.storage);
+  if (savedBatch && savedBatch.mintUrl === params.mintUrl) {
+    const codeHash = await sha256Hex(params.code.trim());
+    if (savedBatch.inviteCodeHash === codeHash) {
+      const grants = grantsFromPreparedStates(savedBatch.states);
+      return {
+        info,
+        grants,
+        hasDwnStorage: grantsIncludeDwnStorage(grants),
+        hasAiPlan: grantsIncludeAiPlan(grants),
+      };
+    }
   }
   return { info, grants: [], hasDwnStorage: false, hasAiPlan: false };
 }
@@ -426,6 +417,7 @@ async function resolveInviteGrantProfile(params: {
  * invite consumption entry points (`prepareOnboardingStorageHandoff`, `redeemInviteForAccount`,
  * and popup `enbox:claim-starter-storage`).
  *
+ * - Fails closed (`400 EmptyInviteGrants`) when `grants` contains no valid positive-count grants.
  * - Refuses BEFORE hitting Mint whenever `grants` includes a Briand AI plan (`briand:*`) and ANY
  *   `PENDING_AI_REDEEM_KEY` record exists (bound OR unbound), with distinct messages for foreign
  *   wallets vs same-browser pending AI activation.
@@ -441,6 +433,10 @@ export async function assertCanConsumeInviteGrantsLocked(params: {
   storage: StorageLike;
   fetchFn?: typeof fetch;
 }): Promise<void> {
+  if (!params.grants.some(grant => Number.isInteger(grant.count) && grant.count > 0)) {
+    throw new MintProtocolError('This invite does not contain any valid grants.', 400, 'EmptyInviteGrants');
+  }
+
   if (grantsIncludeAiPlan(params.grants)) {
     const existingAi = readJson(PENDING_AI_REDEEM_KEY, params.storage, isPendingAiRedeem);
     if (existingAi) {
@@ -606,7 +602,21 @@ export async function prepareOnboardingStorageHandoff(params: {
       },
     });
     if (!createdStorageHandoff || redeemed.dwnTokens.length === 0) {
-      return null;
+      await reconcilePendingStorageHandoffLocked({
+        storage,
+        fetchFn: params.fetchFn,
+        bindToOwner: false,
+      });
+      const existingHandoff = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
+      if (!existingHandoff || existingHandoff.boundOwnerDid || existingHandoff.tokens.length === 0) {
+        return null;
+      }
+      return uploadStorageHandoffTokens({
+        handoff: existingHandoff,
+        apiBase,
+        storage,
+        fetchFn: params.fetchFn,
+      });
     }
 
     return uploadStorageHandoffTokens({
@@ -621,6 +631,7 @@ export async function prepareOnboardingStorageHandoff(params: {
 /**
  * Ensures an existing `briand:pending-storage-handoff` (for onboarding or Settings) has a fresh
  * relay `handoffToken` for opening Enbox Wallet (`?st=<handoffToken>`).
+ * Reconciles first so a handoff already claimed on another device is cleared instead of re-uploaded.
  */
 export async function ensureFreshStorageHandoffLink(params: {
   ownerDid?: string;
@@ -631,6 +642,12 @@ export async function ensureFreshStorageHandoffLink(params: {
 }): Promise<{ handoff: PendingStorageHandoff; walletClaimUrl: string } | null> {
   return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const storage = resolveStorage(params.storage);
+    await reconcilePendingStorageHandoffLocked({
+      ownerDid: params.ownerDid,
+      storage,
+      fetchFn: params.fetchFn,
+      bindToOwner: false,
+    });
     const handoff = getPendingStorageHandoff(params.ownerDid, storage);
     if (!handoff || handoff.openerClaimed) return null;
     const uploaded = await uploadStorageHandoffTokens({
@@ -714,7 +731,6 @@ export async function retryPendingAiRedeem(params: {
 
 export interface RedeemInviteForAccountResult {
   appliedAi: boolean;
-  pendingExisting?: boolean;
   redeemed?: AccountEntitlementRedeemResponse['redeemed'];
   overview?: AccountEntitlementRedeemResponse['overview'];
   storageHandoff?: PendingStorageHandoff | null;
@@ -932,12 +948,11 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
             }
             return;
           }
+          const code = options.getInviteCode()?.trim();
+          if (!code) return;
           let info = options.getInviteInfo?.() ?? null;
           if (!info) {
-            const code = options.getInviteCode()?.trim();
-            if (code) {
-              info = await inspectInviteForRedemption(code, { mintUrl, fetchFn: options.fetchFn, storage });
-            }
+            info = await inspectInviteForRedemption(code, { mintUrl, fetchFn: options.fetchFn, storage });
           }
           if (!info || (!info.resumable && (!info.valid || info.remainingUses <= 0))) return;
           const dwnGrants = info.grants.filter(g => isDwnAudience(g.aud) && g.count > 0);

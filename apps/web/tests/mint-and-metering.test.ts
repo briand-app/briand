@@ -44,6 +44,7 @@ import {
   getPendingStorageHandoff,
   hasMatchingPreparedBatch,
   inspectInviteForRedemption,
+  MintProtocolError,
   prepareOnboardingStorageHandoff,
   readPreparedBlindBatch,
   reconcileOnboardingStorageHandoff,
@@ -2020,5 +2021,238 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
     );
     assert.match(planHtml, /data-testid="plan-storage-unavailable"/);
     assert.match(planHtml, /Cloud Storage: Unavailable/);
+  });
+
+  it('Round 2 P2 #3/#4 & cleanup: fail-closed EmptyInviteGrants, >5m batch TTL parity, AI-only onboarding preserves unbound ?st=, ensureFreshStorageHandoffLink reconciles first, and check-starter-storage requires invite code', async () => {
+    clearMintConfigCache();
+    const keys = await makeEpochKeys('2027-Q1');
+    const config: MintConfigDocument = {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: [...ALL_SPECS],
+      templates: TEMPLATES,
+      currentEpoch: '2027-Q1',
+      keys: [...keys.values()].map(k => k.jwk),
+    };
+
+    // 1. P2 #3a: assertCanConsumeInviteGrantsLocked fails closed on empty grants (400 EmptyInviteGrants)
+    const emptyStorage = createMemoryStorage();
+    await assert.rejects(
+      () => assertCanConsumeInviteGrantsLocked({ grants: [], ownerDid: undefined, storage: emptyStorage }),
+      err => err instanceof MintProtocolError && err.status === 400 && err.code === 'EmptyInviteGrants',
+    );
+
+    // 2. P2 #3b: >5m PreparedBlindBatch with empty info.grants still resolves grants & blocks overwriting pending AI!
+    const skewStorage = createMemoryStorage();
+    const staleCode = 'ENBOX-SKEW-301S';
+    const staleCodeHash = createHash('sha256').update(staleCode).digest('hex');
+    skewStorage.setItem(
+      PENDING_AI_REDEEM_KEY,
+      JSON.stringify({
+        intentId: 'existing-ai-intent',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'm-existing', sig: 's-existing' },
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    writePreparedBlindBatch(
+      {
+        inviteCodeHash: staleCodeHash,
+        mintUrl: 'https://mint.enbox.id',
+        createdAtMs: Date.now() - (PREPARED_BLIND_RECOVERY_TTL_MS + 10_000),
+        states: [
+          {
+            inviteCodeHash: staleCodeHash,
+            kid: 'briand:plan-13w:2027-Q1',
+            aud: 'briand',
+            unit: 'plan-13w',
+            preparedMsg: 'pm',
+            blindedMsg: 'bm',
+            inv: 'inv',
+          },
+        ],
+      },
+      skewStorage,
+    );
+    let mintRedeemCalls = 0;
+    const baseFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        const tpl = TEMPLATES['briand-ai-13w']!;
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            template: tpl.id,
+            label: tpl.label,
+            grants: tpl.grants,
+            remainingUses: 1,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        mintRedeemCalls += 1;
+        const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+        return new Response(
+          JSON.stringify({
+            signatures: body.outputs.map(o => ({
+              kid: o.kid,
+              blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg),
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === `${DEFAULT_PUBLIC_API_ORIGIN}/api/onboarding/storage-handoff`) {
+        return new Response(
+          JSON.stringify({
+            handoffId: 'handoff_ai_plus_existing_dwn',
+            reclaimSecret: 'sec_reused',
+            expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.includes('/api/onboarding/storage-handoff/')) {
+        return new Response(JSON.stringify({ available: true, claimed: false }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    await assert.rejects(
+      () =>
+        prepareOnboardingStorageHandoff({
+          inviteCode: staleCode,
+          inviteInfo: {
+            valid: true,
+            template: '',
+            label: 'Resume',
+            grants: [],
+            remainingUses: 0,
+            expiresAt: null,
+            resumable: true,
+          },
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage: skewStorage,
+          fetchFn: baseFetch,
+        }),
+      /Finish activating your pending Private AI plan/i,
+    );
+    assert.equal(mintRedeemCalls, 0);
+    assert.equal(getPendingAiRedeem(undefined, skewStorage)?.intentId, 'existing-ai-intent');
+
+    // 3. P2 #4: Redeeming AI-only briand-ai-13w while an unbound PENDING_STORAGE_HANDOFF_KEY exists
+    //    uploads & returns the existing storage handoff so ?st= stays attached on phone/QR onboarding!
+    const qrStorage = createMemoryStorage();
+    qrStorage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'unbound-dwn-msg', sig: 'unbound-dwn-sig' }],
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    const returnedHandoff = await prepareOnboardingStorageHandoff({
+      inviteCode: 'ENBOX-AI-QR',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage: qrStorage,
+      fetchFn: baseFetch,
+    });
+    assert.equal(mintRedeemCalls, 1);
+    assert.ok(returnedHandoff);
+    assert.equal(returnedHandoff.handoffId, 'handoff_ai_plus_existing_dwn');
+    assert.equal(returnedHandoff.handoffToken, 'handoff_ai_plus_existing_dwn');
+    assert.ok(getPendingAiRedeem(undefined, qrStorage));
+
+    // Bound foreign storage handoff MUST NOT be returned when redeeming AI-only invite
+    const foreignStorage = createMemoryStorage();
+    foreignStorage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'foreign-dwn', sig: 'foreign-sig' }],
+        boundOwnerDid: 'did:dht:other-wallet',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    const foreignResult = await prepareOnboardingStorageHandoff({
+      inviteCode: 'ENBOX-AI-FOREIGN-ST',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage: foreignStorage,
+      fetchFn: baseFetch,
+    });
+    assert.equal(foreignResult, null);
+    assert.ok(getPendingAiRedeem(undefined, foreignStorage));
+
+    // 4. ensureFreshStorageHandoffLink reconciles first: claimed:true clears slot & does NOT re-upload!
+    const claimedStorage = createMemoryStorage();
+    claimedStorage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'claimed-phone', sig: 'claimed-sig' }],
+        handoffId: 'handoff_phone_claimed',
+        apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+        boundOwnerDid: 'did:dht:alice',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    let uploadPosts = 0;
+    const claimedResult = await ensureFreshStorageHandoffLink({
+      ownerDid: 'did:dht:alice',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage: claimedStorage,
+      fetchFn: async input => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/api/onboarding/storage-handoff/handoff_phone_claimed')) {
+          return new Response(JSON.stringify({ available: false, claimed: true }), { status: 200 });
+        }
+        uploadPosts += 1;
+        throw new Error('Must not re-upload already claimed tokens');
+      },
+    });
+    assert.equal(claimedResult, null);
+    assert.equal(uploadPosts, 0);
+    assert.equal(claimedStorage.getItem(PENDING_STORAGE_HANDOFF_KEY), null);
+
+    // 5. enbox:check-starter-storage ignores stale getInviteInfo when getInviteCode() is empty
+    const listeners: Array<(event: MessageEvent) => void> = [];
+    const prevWindow = setGlobalProp('window', {
+      addEventListener: (_type: string, fn: (event: MessageEvent) => void) => listeners.push(fn),
+      removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    });
+    try {
+      const posted: Array<Record<string, unknown>> = [];
+      const stop = createStarterStorageMessageListener({
+        getInviteCode: () => null,
+        getInviteInfo: () => ({
+          valid: true,
+          template: 'briand-early-access',
+          label: 'Early Access',
+          grants: TEMPLATES['briand-early-access']!.grants,
+          remainingUses: 1,
+          expiresAt: null,
+        }),
+        storage: createMemoryStorage(),
+        allowedOrigins: ['https://wallet.enbox.id'],
+      });
+      for (const fn of [...listeners]) {
+        fn({
+          origin: 'https://wallet.enbox.id',
+          source: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+          data: { type: 'enbox:check-starter-storage', requestId: 'req-empty-code' },
+        } as unknown as MessageEvent);
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(posted.length, 0);
+      stop();
+    } finally {
+      restoreGlobalProp('window', prevWindow);
+    }
   });
 });

@@ -77,8 +77,10 @@ export function OnboardingFlow({
   onDismissReady,
 }: OnboardingFlowProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [editingWhilePrepared, setEditingWhilePrepared] = useState(false);
   const lastAutoCheckedRef = useRef<string | null>(null);
   const lastSyncedIncomingRef = useRef<string>(pendingInviteCode?.trim() ?? '');
+  const starterPrepared = storageHandoffReady || aiRedeemReady;
 
   // Keep user-typed draft text separate from confirmed invite state so edits never trigger
   // auto-validation or clobber unresolved storage handoffs.
@@ -89,6 +91,11 @@ export function OnboardingFlow({
         ? pendingInviteCode.trim()
         : '',
     initialPreview: pendingInvitePreview ?? null,
+    onDraftChange: next => {
+      if (starterPrepared) {
+        setEditingWhilePrepared(next.trim().length > 0);
+      }
+    },
     onInvalidate: () => {
       lastSyncedIncomingRef.current = '';
       onPendingInvitePreviewChange?.(null);
@@ -99,6 +106,9 @@ export function OnboardingFlow({
     },
     onCheckError: error => {
       onPendingInvitePreviewChange?.(null);
+      if (starterPrepared) {
+        setEditingWhilePrepared(true);
+      }
       if (error.includes('invalid')) {
         setPendingInviteCode(null);
         onPendingInviteChange?.(null);
@@ -106,6 +116,7 @@ export function OnboardingFlow({
     },
     onVerified: (code, preview) => {
       lastSyncedIncomingRef.current = code;
+      setEditingWhilePrepared(false);
       onPendingInvitePreviewChange?.(preview);
       setPendingInviteCode(code);
       onPendingInviteChange?.(code);
@@ -116,8 +127,7 @@ export function OnboardingFlow({
     ? (invite.preview ??
       (pendingInvitePreview && pendingInviteCode?.trim() === invite.confirmedCode ? pendingInvitePreview : null))
     : null;
-  const starterPrepared = storageHandoffReady || aiRedeemReady;
-  const showPrepared = starterPrepared && !pendingInviteCode;
+  const showPrepared = starterPrepared && !pendingInviteCode && !editingWhilePrepared;
   const isResumableInvite = Boolean(invitePreview?.resumable || invite.resumable);
   const preConnectBusy = preparingStorage || walletConnecting;
 
@@ -141,14 +151,15 @@ export function OnboardingFlow({
     const incoming = pendingInviteCode?.trim() ?? '';
     if (incoming && incoming !== lastSyncedIncomingRef.current) {
       lastSyncedIncomingRef.current = incoming;
+      setEditingWhilePrepared(false);
       invite.syncDraft(incoming);
     } else if (!incoming) {
       lastSyncedIncomingRef.current = '';
-      if (starterPrepared) {
+      if (showPrepared) {
         invite.reset('');
       }
     }
-  }, [pendingInviteCode, starterPrepared, invite.syncDraft, invite.reset]);
+  }, [pendingInviteCode, showPrepared, invite.syncDraft, invite.reset]);
 
   // Auto-check a deep-linked or prefilled invite code at most once.
   useEffect(() => {
@@ -175,6 +186,7 @@ export function OnboardingFlow({
     }
     const currentDraft = invite.draftRef.current.trim();
     if (!currentDraft && starterPrepared) {
+      setEditingWhilePrepared(false);
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
@@ -183,11 +195,13 @@ export function OnboardingFlow({
       invite.matchesConfirmed &&
       invite.confirmedCode === currentDraft
     ) {
+      setEditingWhilePrepared(false);
       onConnect({ mode: 'starter', inviteCode: invite.confirmedCode, invitePreview });
       return;
     }
     const checked = await invite.check(currentDraft);
     if ((checked?.preview.valid || checked?.preview.resumable) && invite.draftRef.current.trim() === checked.code) {
+      setEditingWhilePrepared(false);
       onConnect({ mode: 'starter', inviteCode: checked.code, invitePreview: checked.preview });
     }
   }
@@ -338,6 +352,7 @@ export function OnboardingFlow({
             className={hasStarterReady ? 'button secondary' : 'button primary'}
             disabled={preConnectBusy}
             onClick={() => {
+              setEditingWhilePrepared(false);
               invite.reset();
               if (onConnectWithoutInvite) onConnectWithoutInvite();
               else onConnect();
@@ -546,10 +561,12 @@ export function OnboardingFlow({
             initialInviteCode={pendingInviteCode}
             onRedeemed={() => {
               setPendingInviteCode(null);
+              onPendingInvitePreviewChange?.(null);
               onPendingInviteChange?.(null);
             }}
             onDismissPending={() => {
               setPendingInviteCode(null);
+              onPendingInvitePreviewChange?.(null);
               onPendingInviteChange?.(null);
             }}
           />

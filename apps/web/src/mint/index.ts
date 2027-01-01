@@ -60,7 +60,6 @@ export {
   assertCanConsumeInviteGrantsLocked,
   buildWalletStorageClaimUrl,
   clearPendingAiRedeem,
-  clearPendingStorageHandoff,
   clearPendingStorageHandoffForOwner,
   createStarterStorageMessageListener,
   encodeStarterHandoffToken,

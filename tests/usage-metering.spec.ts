@@ -1157,3 +1157,83 @@ test('P2 #22: expired plan does not fire a duplicate overview fetch on mount or 
   await page.waitForTimeout(200);
   expect(overviewCalls).toBe(callsAfterMount);
 });
+
+test('Round 2 P2 #2: InviteRedeemCard syncs same-tab AI auto-recovery and dedupes focus/visibilitychange storage reconciliation after Dismiss', async ({
+  page,
+}) => {
+  let resolveRedeem!: () => void;
+  const redeemGate = new Promise<void>(resolve => {
+    resolveRedeem = resolve;
+  });
+  let relayClaimed = false;
+  let reconcileGets = 0;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_sync_e2e', plan: null }),
+  });
+
+  await page.route('**/api/entitlements/redeem', async route => {
+    await redeemGate;
+    return route.fulfill({
+      json: {
+        redeemed: { addedWeeks: 13, totalWeeks: 13, aiExpiresAt: null, vmSeatExpiresAt: null },
+        overview: makeAccountOverview({ accountId: 'ac_sync_e2e', plan: { currentWeek: 1, totalWeeks: 13 } }),
+      },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff/*', route => {
+    reconcileGets += 1;
+    return route.fulfill({ json: { available: !relayClaimed, claimed: relayClaimed } });
+  });
+
+  await page.goto('/?view=settings');
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-same-tab-1',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'ai-same-tab', sig: 'sig-same-tab' },
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    localStorage.setItem(
+      'briand:pending-storage-handoff',
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'st-same-tab', sig: 'sig-st-same-tab' }],
+        handoffId: 'handoff_same_tab_1',
+        apiBase: window.location.origin,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        handoffToken: 'handoff_same_tab_1',
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+  });
+  await page.reload();
+
+  // Part A: InviteRedeemCard starts with pendingAi locking the form; same-tab auto-recovery unlocks it immediately!
+  await expect(page.getByTestId('pending-ai-redeem-box')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeDisabled();
+  resolveRedeem();
+  await expect(page.getByTestId('pending-ai-redeem-box')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeEnabled();
+
+  // Part B: Dismiss pending storage banner, claim in Wallet, fire BOTH visibilitychange + focus ->
+  // strictly 1 deduped reconcile GET clears pending-storage-minimized via subscribeInviteStateChanges!
+  const box = page.getByTestId('pending-storage-handoff-box');
+  await expect(box).toBeVisible();
+  await box.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(page.getByTestId('pending-storage-minimized')).toBeVisible();
+
+  relayClaimed = true;
+  reconcileGets = 0;
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(page.getByTestId('pending-storage-minimized')).toHaveCount(0);
+  await page.waitForTimeout(150);
+  expect(reconcileGets).toBe(1);
+});
