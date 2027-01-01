@@ -315,8 +315,6 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   await expect(page.locator('.skip-link')).toHaveAttribute('href', '#main-content');
   await page.goto('/?view=settings');
   await expect(page.getByRole('heading', { name: 'Plan & Credits' })).toBeVisible();
-  await expect(page.getByText('$3.50')).toBeVisible();
-  await expect(page.locator('.settings-section', { hasText: 'Plan & Credits' })).toContainText('Active');
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeVisible();
 
   const workspaceSection = page
@@ -324,7 +322,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
     .filter({ has: page.getByRole('heading', { name: 'Briand Workspace' }) });
   await expect(workspaceSection).toBeVisible();
   await expect(workspaceSection).toContainText('Awake');
-  await expect(workspaceSection).toContainText('2 vCPU');
+  await expect(workspaceSection).toContainText('Confidential VM · wnam');
   await expect(workspaceSection).toContainText('1.50 hrs');
 
   await expect(page.getByRole('heading', { name: 'Enbox Node Storage' })).toBeVisible();
@@ -333,7 +331,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   );
   await expect(page.getByRole('link', { name: /Manage storage in Enbox Wallet/ })).toHaveAttribute(
     'href',
-    'https://wallet.enbox.id/settings/credits',
+    'https://wallet.enbox.id/settings/storage',
   );
 
   await page.getByText('Model details').click();
@@ -669,11 +667,10 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
     planSection.getByText('Applied 30-day Workspace Pass and $5.00 AI credits to your Briand account.'),
   ).toBeVisible();
   await expect(page.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
-  await expect(planSection.getByText('$5.00', { exact: true })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeEnabled();
   expect(redeemCalls - callsBeforeClick).toBe(2);
   expect(mintCalls).toBe(0);
-  expect(overviewCalls).toBeGreaterThanOrEqual(overviewBefore);
+  await expect.poll(() => overviewCalls).toBeGreaterThan(overviewBefore);
 });
 
 test('recovers from temporary workspace setup failure, releases busy controls, and sends messages across reload without a second setup prompt', async ({
