@@ -1,6 +1,8 @@
-import { constants, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
+import { constants, createHash, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
 import { test, expect, type Page } from '@playwright/test';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { MEDIA_GENERATION_APPROVAL_WAIT_CODE, quoteExternalMedia } from '@briand/shared/external-media';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { mockBrowserData } from './browser-data-mock';
 import { makeAccountOverview, makeJob, mockStandardApiRoutes } from './background-api-mock';
 
@@ -634,5 +636,372 @@ test('Settings redeems briand-ai-13w directly without Wallet handoff and redeems
   expect(handoffCalls).toBe(1);
   expect(redeemCalls).toBe(1);
 
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+async function makeMintKeyFixture() {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+    true,
+    ['sign', 'verify'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const privateKey = createPrivateKey({ key: privJwk as never, format: 'jwk' });
+  const future = new Date(Date.now() + 90 * 86_400_000).toISOString();
+  const specs = [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr' },
+    { aud: 'briand', unit: 'plan-13w' },
+  ];
+  const keys = specs.map(s => ({
+    kty: 'RSA',
+    n: pubJwk.n,
+    e: pubJwk.e,
+    alg: 'PS384',
+    use: 'sig',
+    kid: `${s.aud}:${s.unit}:2027-Q1`,
+    aud: s.aud,
+    unit: s.unit,
+    epoch: '2027-Q1',
+    notAfter: future,
+    redeemBefore: future,
+    active: true,
+  }));
+  return {
+    privateKey,
+    specs,
+    config: {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: specs,
+      templates: {},
+      currentEpoch: '2027-Q1',
+      keys,
+    },
+  };
+}
+
+test('Finding #2: Settings blocks second storage invite (same & foreign identity), permits AI-only invite, and offline Dismiss retains tokens across 15m link expiry', async ({
+  page,
+}) => {
+  const { privateKey, specs, config } = await makeMintKeyFixture();
+  const dwnGrants = specs.filter(s => s.aud.startsWith('dwn-')).map(s => ({ ...s, count: 1 }));
+  let mintRedeemCalls = 0;
+  let handoffPosts = 0;
+  let gatewayAiCalls = 0;
+  let relayOffline = false;
+  let relayClaimed = false;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_slot_e2e', plan: { currentWeek: 1, totalWeeks: 13 } }),
+  });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route => {
+    const body = route.request().postDataJSON() as { inviteCode: string };
+    if (body.inviteCode === 'ENBOX-AI-EXT') {
+      return route.fulfill({
+        json: {
+          valid: true,
+          template: 'briand-ai-13w',
+          label: '13-Week Private AI',
+          grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+          remainingUses: 1,
+          expiresAt: null,
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        valid: true,
+        template: 'dwn-storage-1gb-1yr',
+        label: '1 GB Cloud Storage',
+        grants: dwnGrants,
+        remainingUses: 1,
+        expiresAt: null,
+      },
+    });
+  });
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: {
+        signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(privateKey, o.blindedMsg) })),
+      },
+    });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayAiCalls += 1;
+    return route.fulfill({
+      json: {
+        redeemed: { addedWeeks: 13, totalWeeks: 26, aiExpiresAt: null, vmSeatExpiresAt: null },
+        overview: makeAccountOverview({
+          accountId: 'ac_slot_e2e',
+          plan: { currentWeek: 1, totalWeeks: 26, weeksRemaining: 26 },
+        }),
+      },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff', route => {
+    handoffPosts += 1;
+    return route.fulfill({
+      status: 201,
+      json: {
+        handoffId: `handoff_e2e_${handoffPosts}`,
+        reclaimSecret: `sec_${handoffPosts}`,
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff/*', route => {
+    if (relayOffline) return route.abort('failed');
+    return route.fulfill({ json: { available: true, claimed: relayClaimed } });
+  });
+
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+
+  // 1. Redeem first storage invite
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DWN-FIRST');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+  expect(handoffPosts).toBe(1);
+
+  // 2. Dismiss while offline -> inline box hides, localStorage tokens MUST remain intact!
+  relayOffline = true;
+  await page.getByTestId('pending-storage-handoff-box').getByRole('button', { name: 'Dismiss' }).click();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toHaveCount(0);
+  await expect(page.getByTestId('pending-storage-minimized')).toBeVisible();
+  const storedAfterDismiss = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('briand:pending-storage-handoff') || 'null'),
+  );
+  expect(storedAfterDismiss?.tokens).toHaveLength(4);
+
+  // 3. Second storage invite MUST be blocked BEFORE Mint /redeem and re-surface the claim banner!
+  relayOffline = false;
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DWN-SECOND');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection.getByRole('alert')).toContainText(/Finish claiming your pending 1 GB cloud storage/i);
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+
+  // 4. AI-only invite MUST still succeed while storage #1 is pending!
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-AI-EXT');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection).toContainText('Added 13 weeks of Private AI (26 weeks total)');
+  expect(mintRedeemCalls).toBe(2);
+  expect(gatewayAiCalls).toBe(1);
+
+  // 5. Expire the 15-minute link + reload -> retained tokens reissue a brand new relay link!
+  await page.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem('briand:pending-storage-handoff') || 'null');
+    localStorage.setItem(
+      'briand:pending-storage-handoff',
+      JSON.stringify({ ...raw, expiresAt: new Date(Date.now() - 60_000).toISOString() }),
+    );
+  });
+  await page.reload();
+  await page.evaluate(() => {
+    (window as unknown as { __openedUrls?: string[] }).__openedUrls = [];
+    window.open = ((url?: string | URL) => {
+      (window as unknown as { __openedUrls: string[] }).__openedUrls.push(String(url ?? ''));
+      return null;
+    }) as typeof window.open;
+  });
+  const claimBtn = page.getByTestId('pending-storage-handoff-box').getByRole('button', {
+    name: /Claim in Enbox Wallet/,
+  });
+  await expect(claimBtn).toBeVisible();
+  await claimBtn.click();
+  await expect.poll(() => handoffPosts).toBe(2);
+  const opened = await page.evaluate(() => (window as unknown as { __openedUrls: string[] }).__openedUrls);
+  expect(opened[0]).toContain('/settings/storage?st=handoff_e2e_2');
+
+  // 6. Switch to foreign-owned pending storage -> blocks storage invite BEFORE Mint with distinct foreign message!
+  await page.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem('briand:pending-storage-handoff') || 'null');
+    localStorage.setItem(
+      'briand:pending-storage-handoff',
+      JSON.stringify({ ...raw, boundOwnerDid: 'did:jwk:other-wallet' }),
+    );
+  });
+  await page.reload();
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DWN-FOREIGN');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection.getByRole('alert')).toContainText(
+    /Another wallet’s cloud storage handoff is still pending/i,
+  );
+  expect(mintRedeemCalls).toBe(2);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('Finding #4: Settings InviteRedeemCard recovers dropped 200 after page reload with Resume activation (1 grant, 1 consumed use)', async ({
+  page,
+}) => {
+  const { privateKey, config } = await makeMintKeyFixture();
+  const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
+  let consumedUses = 0;
+  let gatewayGrants = 0;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_resume_e2e', plan: null }),
+  });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route => {
+    const body = route.request().postDataJSON() as { inviteCode: string };
+    const isTarget = body.inviteCode === 'ENBOX-DROP-SETTINGS';
+    const valid = isTarget && consumedUses === 0;
+    return route.fulfill({
+      json: {
+        valid,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: valid ? 1 : 0,
+        expiresAt: null,
+      },
+    });
+  });
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    const body = route.request().postDataJSON() as {
+      inviteCode: string;
+      outputs: Array<{ kid: string; blindedMsg: string }>;
+    };
+    const key = createHash('sha256')
+      .update(`redeem:${body.inviteCode}:${JSON.stringify(body.outputs)}`)
+      .digest('hex');
+    if (!receipts.has(key)) {
+      consumedUses += 1;
+      receipts.set(
+        key,
+        body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(privateKey, o.blindedMsg) })),
+      );
+      // Drop the HTTP 200 response AFTER Mint committed!
+      return route.abort('failed');
+    }
+    return route.fulfill({ json: { signatures: receipts.get(key) } });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayGrants += 1;
+    return route.fulfill({
+      json: {
+        redeemed: { addedWeeks: 13, totalWeeks: 13, aiExpiresAt: null, vmSeatExpiresAt: null },
+        overview: makeAccountOverview({ accountId: 'ac_resume_e2e', plan: { currentWeek: 1, totalWeeks: 13 } }),
+      },
+    });
+  });
+
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DROP-SETTINGS');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect.poll(() => consumedUses).toBe(1);
+  expect(gatewayGrants).toBe(0);
+
+  // Page reload while Mint /info now returns { valid: false, remainingUses: 0 }!
+  await page.reload();
+
+  // Verify unrelated exhausted code is still rejected normally and does NOT show Resume activation
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-OTHER-EXHAUSTED');
+  await expect(planSection.getByRole('button', { name: 'Apply invite' })).toBeVisible();
+  await planSection.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(planSection.getByRole('alert')).toContainText('invalid, already used, or expired');
+
+  // Re-enter the interrupted code -> shows Resume activation -> recovers cleanly with 1 grant & 1 consumed use!
+  const resumeBtn = planSection.getByRole('button', { name: 'Resume activation' });
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DROP-SETTINGS');
+  await expect(resumeBtn).toBeVisible();
+  await resumeBtn.click();
+  await expect(planSection).toContainText(/13-week Private AI plan/i);
+  expect(consumedUses).toBe(1);
+  expect(gatewayGrants).toBe(1);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('Finding #8: delegated browser queries authorized Briand & Files modules explicitly and renders Unavailable when storage query fails', async ({
+  page,
+}) => {
+  const seenModules: string[] = [];
+  let failStorageQuery = false;
+
+  await mockBrowserData(page, { connected: true });
+  const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
+  await mockStandardApiRoutes(page, records, {
+    overview: makeAccountOverview({ accountId: 'ac_storage_mod_1' }),
+    background: { jobs: [] },
+    onRoute: async ({ path, url, json }) => {
+      if (path === '/__dwn-test/storage-records') {
+        if (failStorageQuery) {
+          await json({ error: 'Local DWN storage unavailable' }, 500);
+          return true;
+        }
+        const mod = url.searchParams.get('module');
+        if (mod) seenModules.push(mod);
+        // Simulate delegated grant enforcement: unscoped queries omit all private records!
+        if (mod === BRIAND_PRIVATE_PROTOCOL_URI) {
+          await json({
+            records: [{ id: 'priv-att-1', descriptor: { dataSize: 18 * 1024 * 1024 } }],
+          });
+          return true;
+        }
+        if (mod === FILES_PROTOCOL_URI) {
+          await json({
+            records: [{ id: 'priv-file-1', descriptor: { dataSize: 6 * 1024 * 1024 } }],
+          });
+          return true;
+        }
+        await json({ records: [] });
+        return true;
+      }
+      if (path === '/api/background/routines') {
+        await json({ routines: [], briefings: [], unreadCount: 0 });
+        return true;
+      }
+      if (path === '/api/background/push/config') {
+        await json({
+          vapidPublicKey: '',
+          subscriptions: [],
+          preferences: {
+            pushEnabled: true,
+            notifyRoutineBriefing: true,
+            notifyWatchAlert: true,
+            notifyJobNeedsYou: true,
+            notifyAppReady: true,
+          },
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  await page.goto('/');
+  await page.getByTestId('sidebar-usage-widget').click();
+  await expect(page.getByTestId('usage-popover-storage')).toContainText('~24 MB / 1 GB');
+  expect(seenModules).toContain(BRIAND_PRIVATE_PROTOCOL_URI);
+  expect(seenModules).toContain(FILES_PROTOCOL_URI);
+
+  // Now simulate storage query failure -> widget, popover, and Settings Cloud Storage render "Unavailable"!
+  failStorageQuery = true;
+  await page.getByTestId('usage-popover').getByRole('button', { name: 'Refresh usage' }).click();
+  await expect(page.getByTestId('usage-popover-storage')).toContainText('Unavailable');
+  await expect(page.getByTestId('usage-popover-storage')).not.toContainText('~0 MB / 1 GB');
+  await expect(page.getByTestId('usage-widget-storage-unavailable')).toContainText('Unavailable');
+  await assertZeroDollarsOrCreditsInChrome(page);
+
+  await page
+    .getByTestId('usage-popover')
+    .getByRole('button', { name: /Plan & Usage/ })
+    .click();
+  const storageSection = page.getByTestId('node-storage-section');
+  await expect(storageSection).toContainText('Unavailable');
+  await expect(storageSection).not.toContainText('~0 MB / 1 GB');
   await assertZeroDollarsOrCreditsInChrome(page);
 });

@@ -1,3 +1,4 @@
+import { constants, createHash, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import {
@@ -880,4 +881,112 @@ test('two-tab stale Clear pending preserves replacement pending AI activation', 
   } finally {
     await context.close();
   }
+});
+
+test('Finding #4: OnboardingForm recovers dropped 200 after page reload with Resume activation (1 grant, 1 consumed use)', async ({
+  page,
+}) => {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+    true,
+    ['sign', 'verify'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const privateKey: KeyObject = createPrivateKey({ key: privJwk as never, format: 'jwk' });
+  const future = new Date(Date.now() + 90 * 86_400_000).toISOString();
+  const specs = [{ aud: 'briand', unit: 'plan-13w' }];
+  const keys = specs.map(s => ({
+    kty: 'RSA',
+    n: pubJwk.n,
+    e: pubJwk.e,
+    alg: 'PS384',
+    use: 'sig',
+    kid: `${s.aud}:${s.unit}:2027-Q1`,
+    aud: s.aud,
+    unit: s.unit,
+    epoch: '2027-Q1',
+    notAfter: future,
+    redeemBefore: future,
+    active: true,
+  }));
+
+  const blindSign = (blindedMsgB64u: string) => {
+    const bytes = Buffer.from(blindedMsgB64u, 'base64url');
+    const sig = privateEncrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, bytes);
+    return Buffer.from(sig).toString('base64url');
+  };
+
+  const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
+  let consumedUses = 0;
+  let gatewayGrants = 0;
+
+  await setupOnboardingFixture(page, { connected: false });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
+    route.fulfill({
+      json: {
+        version: 2,
+        issuer: 'https://mint.enbox.id',
+        suite: 'RSABSSA-SHA384-PSS-Randomized',
+        units: specs,
+        templates: {},
+        currentEpoch: '2027-Q1',
+        keys,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/info', route => {
+    const body = route.request().postDataJSON() as { inviteCode: string };
+    const valid = body.inviteCode === 'ENBOX-DROP-ONBOARD' && consumedUses === 0;
+    return route.fulfill({
+      json: {
+        valid,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: valid ? 1 : 0,
+        expiresAt: null,
+      },
+    });
+  });
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    const body = route.request().postDataJSON() as {
+      inviteCode: string;
+      outputs: Array<{ kid: string; blindedMsg: string }>;
+    };
+    const key = createHash('sha256')
+      .update(`redeem:${body.inviteCode}:${JSON.stringify(body.outputs)}`)
+      .digest('hex');
+    if (!receipts.has(key)) {
+      consumedUses += 1;
+      receipts.set(
+        key,
+        body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(o.blindedMsg) })),
+      );
+      return route.abort('failed');
+    }
+    return route.fulfill({ json: { signatures: receipts.get(key) } });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayGrants += 1;
+    return route.fulfill({ json: makeRedeemSuccess() });
+  });
+
+  await page.goto('/');
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  await onboarding.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DROP-ONBOARD');
+  await onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
+  await expect.poll(() => consumedUses).toBe(1);
+  expect(gatewayGrants).toBe(0);
+
+  // Page reload while Mint /info reports { valid: false, remainingUses: 0 }!
+  await page.reload();
+  const resumeBtn = onboarding.getByRole('button', { name: /Resume activation/ });
+  await expect(resumeBtn).toBeVisible();
+  await resumeBtn.click();
+
+  await expect.poll(() => gatewayGrants).toBe(1);
+  expect(consumedUses).toBe(1);
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
 });

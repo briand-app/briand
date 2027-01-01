@@ -7,6 +7,7 @@ export interface ClientStorageEstimate {
   limitBytes: number;
   recordCount: number;
   truncated: boolean;
+  unavailable?: boolean;
 }
 
 export const EMPTY_STORAGE_ESTIMATE: ClientStorageEstimate = {
@@ -14,6 +15,15 @@ export const EMPTY_STORAGE_ESTIMATE: ClientStorageEstimate = {
   limitBytes: CLOUD_STORAGE_LIMIT_BYTES,
   recordCount: 0,
   truncated: false,
+  unavailable: false,
+};
+
+export const UNAVAILABLE_STORAGE_ESTIMATE: ClientStorageEstimate = {
+  usedBytes: 0,
+  limitBytes: CLOUD_STORAGE_LIMIT_BYTES,
+  recordCount: 0,
+  truncated: false,
+  unavailable: true,
 };
 
 export function formatShortDate(iso: string | null | undefined): string {
@@ -58,6 +68,13 @@ export function formatStorageEstimate(usedBytes: number, limitBytes: number = CL
     return `~<1 MB / ${limitGb} GB`;
   }
   return `~${usedMb} MB / ${limitGb} GB`;
+}
+
+export function formatStorageEstimateLabel(
+  estimate: Pick<ClientStorageEstimate, 'usedBytes' | 'limitBytes' | 'unavailable'>,
+): string {
+  if (estimate.unavailable) return 'Unavailable';
+  return formatStorageEstimate(estimate.usedBytes, estimate.limitBytes);
 }
 
 export function storagePercentUsed(usedBytes: number, limitBytes: number = CLOUD_STORAGE_LIMIT_BYTES): number {

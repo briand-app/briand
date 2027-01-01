@@ -10,7 +10,7 @@ import {
   formatPlanCycleBadge,
   formatResetCountdown,
   formatShortDate,
-  formatStorageEstimate,
+  formatStorageEstimateLabel,
   storagePercentUsed,
 } from './usage-copy';
 
@@ -218,20 +218,22 @@ export function UsagePopover({
           <span className="usage-meter-label">
             <HardDrive size={13} aria-hidden="true" /> Cloud Storage
           </span>
-          <span className="usage-storage-value">
-            {formatStorageEstimate(storageEstimate.usedBytes, storageEstimate.limitBytes)}
-          </span>
+          <span className="usage-storage-value">{formatStorageEstimateLabel(storageEstimate)}</span>
         </div>
-        <div
-          className={`usage-meter-bar is-${storageTone}`}
-          role="progressbar"
-          aria-label="Cloud Storage estimate"
-          aria-valuenow={storagePct}
-          aria-valuemin={0}
-          aria-valuemax={100}
-        >
-          <span style={{ width: `${storagePct}%` }} />
-        </div>
+        {storageEstimate.unavailable ? (
+          <small className="usage-meter-sub">Local vault estimate unavailable right now.</small>
+        ) : (
+          <div
+            className={`usage-meter-bar is-${storageTone}`}
+            role="progressbar"
+            aria-label="Cloud Storage estimate"
+            aria-valuenow={storagePct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <span style={{ width: `${storagePct}%` }} />
+          </div>
+        )}
         <a className="text-button usage-wallet-link" href={walletStorageHref} target="_blank" rel="noopener noreferrer">
           Manage in Enbox Wallet <ExternalLink size={12} />
         </a>

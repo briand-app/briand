@@ -9,6 +9,8 @@ import {
   formatBucketSubtitle,
   formatPlanCycleBadge,
   formatShortDate,
+  formatStorageEstimateLabel,
+  type ClientStorageEstimate,
 } from '../shell/usage-copy';
 
 function BucketCard({
@@ -48,6 +50,7 @@ export function PlanAndUsageSection({
   overview,
   loadingOverview,
   overviewError,
+  storageEstimate,
   onReloadOverview,
   onRedeemedOverview,
 }: {
@@ -55,6 +58,7 @@ export function PlanAndUsageSection({
   overview: AccountOverviewResponse | null;
   loadingOverview: boolean;
   overviewError: string;
+  storageEstimate?: ClientStorageEstimate;
   onReloadOverview(): void;
   onRedeemedOverview(next?: AccountOverviewResponse): void;
 }) {
@@ -177,6 +181,12 @@ export function PlanAndUsageSection({
               </p>
             )}
           </>
+        )}
+
+        {storageEstimate?.unavailable && (
+          <p className="field-hint" role="status" data-testid="plan-storage-unavailable" style={{ marginTop: 0 }}>
+            Cloud Storage: {formatStorageEstimateLabel(storageEstimate)}
+          </p>
         )}
 
         <InviteRedeemCard

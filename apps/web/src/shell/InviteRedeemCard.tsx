@@ -8,7 +8,6 @@ import {
   PENDING_STORAGE_HANDOFF_KEY,
   buildWalletStorageClaimUrl,
   clearPendingAiRedeem,
-  clearPendingStorageHandoff,
   ensureFreshStorageHandoffLink,
   getPendingAiRedeem,
   getPendingInviteCode,
@@ -55,6 +54,7 @@ export function InviteRedeemCard({
   const [pendingStorage, setPendingStorage] = useState<PendingStorageHandoff | null>(() =>
     getPendingStorageHandoff(ownerDid),
   );
+  const [storageBannerDismissed, setStorageBannerDismissed] = useState(false);
   const [clearablePending, setClearablePending] = useState<PendingAiRedeem | null>(null);
   const canClearPending = Boolean(clearablePending && samePendingAiRedeem(clearablePending, pendingAi));
   const inFlightRef = useRef(false);
@@ -81,6 +81,7 @@ export function InviteRedeemCard({
 
   useEffect(() => {
     syncLocalPending(ownerDid);
+    setStorageBannerDismissed(false);
     setClearablePending(null);
     setError('');
     setSuccessNote('');
@@ -117,7 +118,10 @@ export function InviteRedeemCard({
   }, [initialInviteCode, invite.check, invite.syncDraft]);
 
   const grantSummary = useMemo(
-    () => (invite.preview?.valid ? summarizeInviteGrants(invite.preview.grants) : null),
+    () =>
+      invite.preview && (invite.preview.valid || invite.preview.resumable)
+        ? summarizeInviteGrants(invite.preview.grants)
+        : null,
     [invite.preview],
   );
 
@@ -168,6 +172,7 @@ export function InviteRedeemCard({
 
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalPending(activeOwner);
+      invite.refreshResumable();
 
       if (result.pendingExisting) {
         setError('Finish activating your pending plan above before redeeming another invite.');
@@ -179,17 +184,23 @@ export function InviteRedeemCard({
 
       if (result.appliedAi && result.redeemed) {
         const aiNote = formatPlanRedemptionNote(result.redeemed.addedWeeks, result.redeemed.totalWeeks);
+        if (result.storageHandoff) setStorageBannerDismissed(false);
         setSuccessNote(
           result.storageHandoff ? `${aiNote} Claim your 1 GB cloud storage in Enbox Wallet below.` : aiNote,
         );
         onRedeemed(result.overview);
       } else if (result.storageHandoff) {
+        setStorageBannerDismissed(false);
         setSuccessNote('Cloud storage tokens are ready — open Enbox Wallet below to add 1 GB to your nodes.');
         onRedeemed(result.overview);
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalPending(activeOwner);
+      const { nextStorage } = syncLocalPending(activeOwner);
+      if (nextStorage && !nextStorage.openerClaimed) {
+        setStorageBannerDismissed(false);
+      }
+      invite.refreshResumable();
       setError(errorText(err));
     } finally {
       inFlightRef.current = false;
@@ -277,14 +288,18 @@ export function InviteRedeemCard({
 
   async function checkOrDismissStorageHandoff() {
     const res = await reconcileOnboardingStorageHandoff({ ownerDid }).catch(() => ({
-      found: false,
+      found: true,
       claimed: false,
-      pending: false,
+      pending: true,
     }));
-    if (!res.claimed) {
-      clearPendingStorageHandoff(ownerDid);
+    const { nextStorage } = syncLocalPending(ownerDid);
+    if (res.claimed || !nextStorage || nextStorage.openerClaimed) {
+      setStorageBannerDismissed(false);
+      return;
     }
-    syncLocalPending(ownerDid);
+    // Never delete unclaimed storage tokens locally — only hide the inline banner in this view
+    // so tokens remain intact for reissuing a fresh Enbox Wallet link after link expiry.
+    setStorageBannerDismissed(true);
   }
 
   return (
@@ -338,12 +353,24 @@ export function InviteRedeemCard({
         </div>
       )}
 
-      {pendingStorage && (
+      {pendingStorage && !storageBannerDismissed && (
         <div className="invite-recovery-box" role="status" data-testid="pending-storage-handoff-box">
           <span>Your 1 GB cloud storage tokens are ready to claim in Enbox Wallet.</span>
           <div className="invite-recovery-actions">
             {storageClaimHref ? (
-              <a className="button primary small" href={storageClaimHref} target="_blank" rel="noopener noreferrer">
+              <a
+                className="button primary small"
+                href={storageClaimHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => {
+                  const expMs = pendingStorage.expiresAt ? Date.parse(pendingStorage.expiresAt) : NaN;
+                  if (Number.isFinite(expMs) && expMs - Date.now() <= 60_000) {
+                    e.preventDefault();
+                    void openWalletStorageClaim();
+                  }
+                }}
+              >
                 Claim in Enbox Wallet <ExternalLink size={12} />
               </a>
             ) : (
@@ -366,6 +393,15 @@ export function InviteRedeemCard({
             </button>
           </div>
         </div>
+      )}
+
+      {pendingStorage && storageBannerDismissed && (
+        <p className="field-hint" role="status" data-testid="pending-storage-minimized">
+          Unclaimed 1 GB cloud storage tokens are still saved in this browser.{' '}
+          <button type="button" className="text-button" onClick={() => setStorageBannerDismissed(false)}>
+            Show claim link
+          </button>
+        </p>
       )}
 
       <form className="invite-redeem-form" onSubmit={e => void applyInvite(e)}>
@@ -393,10 +429,12 @@ export function InviteRedeemCard({
           </button>
         </div>
 
-        {invite.preview?.valid && grantSummary && (
+        {invite.preview && (invite.preview.valid || invite.preview.resumable) && grantSummary && (
           <div className="invite-preview-box" data-testid="invite-preview-box">
             <div className="invite-preview-badges">
-              <span className="pill success">{invite.preview.label || 'Valid invite'}</span>
+              <span className="pill success">
+                {invite.preview.resumable ? 'Resume activation' : invite.preview.label || 'Valid invite'}
+              </span>
             </div>
             <ul className="onboarding-included-list">
               {grantSummary.items.map(item => (
@@ -405,10 +443,19 @@ export function InviteRedeemCard({
                 </li>
               ))}
             </ul>
-            {grantSummary.hasDwnStorage && !grantSummary.hasAiPlan && (
+            {invite.preview.resumable ? (
               <p className="field-hint">
-                This invite adds cloud storage in Enbox Wallet. Applying it prepares a one-click handoff to your wallet.
+                Your previous activation was interrupted. Resume within 5 minutes to finish applying this invite without
+                losing it.
               </p>
+            ) : (
+              grantSummary.hasDwnStorage &&
+              !grantSummary.hasAiPlan && (
+                <p className="field-hint">
+                  This invite adds cloud storage in Enbox Wallet. Applying it prepares a one-click handoff to your
+                  wallet.
+                </p>
+              )
             )}
           </div>
         )}
@@ -420,7 +467,7 @@ export function InviteRedeemCard({
             disabled={applying || invite.checking || Boolean(pendingAi) || !invite.trimmed}
           >
             {applying && <LoaderCircle size={13} className="spin" />}
-            Apply invite
+            {invite.resumable ? 'Resume activation' : 'Apply invite'}
           </button>
           <span className="invite-privacy-note">
             <Lock size={12} aria-hidden="true" /> Private redemption — your invite code is never linked to your

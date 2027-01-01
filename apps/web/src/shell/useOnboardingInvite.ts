@@ -11,16 +11,18 @@ import {
   createStarterStorageMessageListener,
   getPendingAiRedeem,
   getPendingInviteCode,
+  hasMatchingPreparedBatch,
   hasUnboundOnboardingStorageHandoff,
   hasUnboundPendingAiRedeem,
   hasUnresolvedOnboardingHandoff,
-  inspectInvite,
+  inspectInviteForRedemption,
   type InvitePreview,
   prepareOnboardingStorageHandoff,
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   retryPendingAiRedeem,
   setPendingInviteCode,
+  type StorageLike,
 } from '../mint';
 import { setStarterHandoffToken } from '../wallet-approval';
 import type { OnboardingConnectIntent } from './types';
@@ -41,13 +43,15 @@ export async function redeemBlindTokensOnGateway(
 
 export async function verifyMintInviteCode(
   code: string,
-  options?: { mintUrl?: string },
+  options?: { mintUrl?: string; fetchFn?: typeof fetch; storage?: StorageLike; nowMs?: number },
 ): Promise<{ ok: true; code: string; preview: InvitePreview } | { ok: false; error: string }> {
   const trimmed = code.trim();
   if (!trimmed) return { ok: false, error: 'Enter an invite code first.' };
   try {
-    const preview = await inspectInvite(trimmed, options);
-    if (!preview.valid || preview.remainingUses <= 0) return { ok: false, error: INVALID_INVITE_MESSAGE };
+    const preview = await inspectInviteForRedemption(trimmed, options);
+    if (!preview.resumable && (!preview.valid || preview.remainingUses <= 0)) {
+      return { ok: false, error: INVALID_INVITE_MESSAGE };
+    }
     return { ok: true, code: trimmed, preview };
   } catch (err) {
     return { ok: false, error: errorText(err) };
@@ -79,6 +83,8 @@ export function useInviteCodePreview({
   const [draft, setDraftState] = useState(initialDraft);
   const [confirmedCode, setConfirmedCode] = useState(initialConfirmedCode);
   const [localPreview, setLocalPreview] = useState<InvitePreview | null>(initialPreview);
+  const [resumableMatch, setResumableMatch] = useState(false);
+  const [resumableEpoch, setResumableEpoch] = useState(0);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
 
@@ -91,6 +97,27 @@ export function useInviteCodePreview({
   const trimmed = draft.trim();
   const matchesConfirmed = Boolean(trimmed) && trimmed === confirmedCode;
   const preview = matchesConfirmed ? localPreview : null;
+  const resumable = Boolean(preview?.resumable || resumableMatch);
+
+  useEffect(() => {
+    let active = true;
+    if (!trimmed) {
+      setResumableMatch(false);
+      return;
+    }
+    void hasMatchingPreparedBatch(trimmed, mintUrl).then(matched => {
+      if (active && draftRef.current.trim() === trimmed) {
+        setResumableMatch(matched);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [trimmed, mintUrl, resumableEpoch]);
+
+  const refreshResumable = useCallback(() => {
+    setResumableEpoch(prev => prev + 1);
+  }, []);
 
   const setDraft = useCallback(
     (next: string) => {
@@ -162,6 +189,7 @@ export function useInviteCodePreview({
     confirmedCode,
     matchesConfirmed,
     preview,
+    resumable,
     checking,
     error,
     setError,
@@ -169,6 +197,7 @@ export function useInviteCodePreview({
     syncDraft,
     reset,
     check,
+    refreshResumable,
   };
 }
 
@@ -240,8 +269,9 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     setPendingInvitePreviewState(preview);
   }, []);
 
+  const listenForStarterStorage = !dataConnected || browser.phase === 'connecting';
   useEffect(() => {
-    if (dataConnected && browser.phase !== 'connecting') return;
+    if (!listenForStarterStorage) return;
     return createStarterStorageMessageListener({
       getInviteCode: () => pendingInviteCodeRef.current,
       getInviteInfo: () => pendingInvitePreviewRef.current,
@@ -254,7 +284,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
         syncLocalReadyFlags();
       },
     });
-  }, [dataConnected, browser.phase, syncLocalReadyFlags]);
+  }, [listenForStarterStorage, syncLocalReadyFlags]);
 
   const applyOnboardingInvite = useCallback(
     async (ownerDid: string): Promise<boolean> => {

@@ -18,7 +18,8 @@ export function UsageWidget({
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const { overview, plan, loading } = usage;
+  const { overview, plan, loading, storageEstimate } = usage;
+  const storageUnavailable = Boolean(storageEstimate?.unavailable);
 
   const privateAi = plan?.buckets.privateAi;
   const imageGen = plan?.buckets.imageGen;
@@ -69,6 +70,10 @@ export function UsageWidget({
       : `Usage: Private AI ${percent}%`
     : 'Usage and storage';
 
+  const compactTitle = storageUnavailable
+    ? `${compactLabel} — ${secondaryText} · Cloud Storage: Unavailable`
+    : `${compactLabel} — ${secondaryText}`;
+
   return (
     <div className="usage-widget-wrap">
       {open && (
@@ -86,7 +91,7 @@ export function UsageWidget({
           type="button"
           className={`usage-widget-compact is-${tone}${open ? ' is-open' : ''}`}
           aria-label={compactLabel}
-          title={`${compactLabel} — ${secondaryText}`}
+          title={compactTitle}
           aria-expanded={open}
           aria-haspopup="dialog"
           data-testid="sidebar-usage-widget-compact"
@@ -136,6 +141,11 @@ export function UsageWidget({
           )}
           <small className="usage-widget-sub">{secondaryText}</small>
           {mediaHint && <small className="usage-widget-media-hint">{mediaHint}</small>}
+          {storageUnavailable && (
+            <small className="usage-widget-media-hint" data-testid="usage-widget-storage-unavailable">
+              Cloud Storage: Unavailable
+            </small>
+          )}
         </button>
       )}
     </div>

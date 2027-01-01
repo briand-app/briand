@@ -3,6 +3,7 @@ import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability
 import {
   CONFIG_CACHE_TTL_MS,
   DEFAULT_MINT_URL,
+  PREPARED_BLIND_RECOVERY_TTL_MS,
   PREPARED_BLIND_STATE_KEY,
   RAW_TOKEN_BYTES,
   RSA_MODULUS_BYTES,
@@ -289,6 +290,104 @@ export function writePreparedBlindBatch(batch: StoredPreparedBlindBatch | null, 
   else resolved.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify(batch));
 }
 
+export function grantsFromPreparedStates(states: readonly PreparedBlindState[]): MintGrantSpec[] {
+  const counts = new Map<string, MintGrantSpec>();
+  for (const state of states) {
+    const key = `${state.aud}:${state.unit}`;
+    const existing = counts.get(key);
+    if (existing) existing.count += 1;
+    else counts.set(key, { aud: state.aud, unit: state.unit, count: 1 });
+  }
+  return [...counts.values()];
+}
+
+/**
+ * Returns the saved `StoredPreparedBlindBatch` if it matches `inviteCode` and `mintUrl`
+ * and is still within Mint's 5-minute `redeemIdempotency` recovery window.
+ */
+export async function findMatchingPreparedBatch(
+  inviteCode: string,
+  options: { mintUrl?: string; storage?: StorageLike; nowMs?: number } = {},
+): Promise<StoredPreparedBlindBatch | null> {
+  const code = inviteCode.trim();
+  if (!code) return null;
+  const batch = readPreparedBlindBatch(options.storage);
+  if (!batch) return null;
+  const mintUrl = normalizeBaseUrl(options.mintUrl || DEFAULT_MINT_URL);
+  if (batch.mintUrl !== mintUrl) return null;
+  const nowMs = options.nowMs ?? Date.now();
+  if (!Number.isFinite(batch.createdAtMs) || nowMs - batch.createdAtMs > PREPARED_BLIND_RECOVERY_TTL_MS) {
+    return null;
+  }
+  const codeHash = await sha256Hex(code);
+  return batch.inviteCodeHash === codeHash ? batch : null;
+}
+
+export async function hasMatchingPreparedBatch(
+  inviteCode: string,
+  mintUrl?: string,
+  storage?: StorageLike,
+  nowMs?: number,
+): Promise<boolean> {
+  return Boolean(await findMatchingPreparedBatch(inviteCode, { mintUrl, storage, nowMs }));
+}
+
+/**
+ * Inspects an invite code for UI verification and redemption.
+ * Checks for a matching saved `PreparedBlindBatch` within Mint's 5-minute recovery window
+ * BEFORE rejecting `valid: false` or `remainingUses <= 0` so a page reload after a dropped
+ * Mint commit response can resume activation via `redeemTypedInvite` without losing the invite.
+ */
+export async function inspectInviteForRedemption(
+  inviteCode: string,
+  options: { mintUrl?: string; fetchFn?: typeof fetch; storage?: StorageLike; nowMs?: number } = {},
+): Promise<InviteInfo> {
+  const code = inviteCode.trim();
+  if (!code) {
+    throw new MintProtocolError('Enter an invite code first.', 400, 'InviteCodeRequired');
+  }
+  const matchingBatch = await findMatchingPreparedBatch(code, options);
+  try {
+    const info = await inspectInvite(code, options);
+    if (matchingBatch) {
+      const batchGrants = grantsFromPreparedStates(matchingBatch.states);
+      const grants = info.grants.length > 0 ? info.grants : batchGrants;
+      const grantsCompatible =
+        info.grants.length === 0 ||
+        multisetSignature(matchingBatch.states) === multisetSignature(expandGrantSpecs(info.grants));
+      if (grantsCompatible && (!info.valid || info.remainingUses <= 0)) {
+        return {
+          ...info,
+          valid: true,
+          grants,
+          resumable: true,
+        };
+      }
+      if (grantsCompatible) {
+        return {
+          ...info,
+          grants,
+          resumable: true,
+        };
+      }
+    }
+    return info;
+  } catch (err) {
+    if (matchingBatch) {
+      return {
+        valid: true,
+        template: '',
+        label: 'Resume activation',
+        grants: grantsFromPreparedStates(matchingBatch.states),
+        remainingUses: 0,
+        expiresAt: null,
+        resumable: true,
+      };
+    }
+    throw err;
+  }
+}
+
 function multisetSignature(items: ReadonlyArray<{ aud: string; unit: string }>): string {
   return items
     .map(item => `${item.aud}:${item.unit}`)
@@ -501,17 +600,7 @@ export async function redeemTypedInvite(params: {
       writePreparedBlindBatch(null, storage);
       config = await fetchMintConfig(mintUrl, fetchFn, { forceRefresh: true, cache: 'no-store' });
       const grantsForRetry: MintGrantSpec[] =
-        info && info.grants.length > 0
-          ? info.grants
-          : Object.values(
-              states.reduce<Record<string, MintGrantSpec>>((acc, s) => {
-                const k = `${s.aud}:${s.unit}`;
-                const existing = acc[k];
-                if (existing) existing.count += 1;
-                else acc[k] = { aud: s.aud, unit: s.unit, count: 1 };
-                return acc;
-              }, {}),
-            );
+        info && info.grants.length > 0 ? info.grants : grantsFromPreparedStates(states);
       states = await createPreparedStates(inviteCodeHash, grantsForRetry, config);
       reusedState = false;
       writePreparedBlindBatch({ inviteCodeHash, mintUrl, createdAtMs: Date.now(), states }, storage);

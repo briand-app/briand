@@ -3,15 +3,19 @@ import { toBase64Url } from '@briand/shared/capability-contract';
 import { withBrowserLock } from '../browser-lock';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import {
-  inspectInvite,
+  MintProtocolError,
+  findMatchingPreparedBatch,
+  inspectInviteForRedemption,
   normalizeBaseUrl,
   redeemTypedInvite,
   resolveStorage,
   type RedeemTypedInviteResult,
 } from './protocol';
 import {
+  BRIAND_PLAN_UNIT_13W,
   DEFAULT_MINT_URL,
   DEFAULT_PUBLIC_API_ORIGIN,
+  INVITE_STATE_LOCK_NAME,
   PENDING_AI_REDEEM_KEY,
   PENDING_INVITE_CODE_KEY,
   PENDING_STORAGE_HANDOFF_KEY,
@@ -24,6 +28,11 @@ import {
   type PendingStorageHandoff,
   type StorageLike,
 } from './types';
+
+const SAME_OWNER_PENDING_STORAGE_ERROR =
+  'Finish claiming your pending 1 GB cloud storage in Enbox Wallet before redeeming another storage invite.';
+const FOREIGN_OWNER_PENDING_STORAGE_ERROR =
+  'Another wallet’s cloud storage handoff is still pending in this browser. Sign back into that wallet to finish claiming it in Enbox Wallet before redeeming another storage invite.';
 
 function isBlindToken(item: unknown): item is BlindToken {
   return Boolean(
@@ -174,7 +183,7 @@ export async function clearPendingAiRedeem(
   storage?: StorageLike,
 ): Promise<boolean> {
   if (!ownerDid || !expected?.intentId) return false;
-  return withBrowserLock('enbox-mint:ai-redeem', async () => {
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const resolved = resolveStorage(storage);
     const current = readJson(PENDING_AI_REDEEM_KEY, resolved, isPendingAiRedeem);
     if (!current) return false;
@@ -287,14 +296,118 @@ async function uploadStorageHandoffTokens(params: {
   return updated;
 }
 
+function storageTokensFingerprint(tokens: readonly BlindToken[]): string {
+  return tokens.map(token => `${token.kid}:${token.msg}`).join('|');
+}
+
+function grantsIncludeDwnStorage(grants: readonly MintGrantSpec[]): boolean {
+  return grants.some(grant => isDwnAudience(grant.aud) && grant.count > 0);
+}
+
+function grantsIncludeAiPlan(grants: readonly MintGrantSpec[]): boolean {
+  return grants.some(grant => grant.aud === 'briand' && grant.unit === BRIAND_PLAN_UNIT_13W && grant.count > 0);
+}
+
+async function resolveInviteGrantProfile(params: {
+  code: string;
+  inviteInfo?: InviteInfo | null;
+  mintUrl: string;
+  storage: StorageLike;
+  fetchFn?: typeof fetch;
+}): Promise<{ info: InviteInfo; hasDwnStorage: boolean; hasAiPlan: boolean }> {
+  const info =
+    params.inviteInfo ??
+    (await inspectInviteForRedemption(params.code, {
+      mintUrl: params.mintUrl,
+      fetchFn: params.fetchFn,
+      storage: params.storage,
+    }));
+  if (info.grants.length > 0) {
+    return {
+      info,
+      hasDwnStorage: grantsIncludeDwnStorage(info.grants),
+      hasAiPlan: grantsIncludeAiPlan(info.grants),
+    };
+  }
+  const matchingBatch = await findMatchingPreparedBatch(params.code, {
+    mintUrl: params.mintUrl,
+    storage: params.storage,
+  });
+  if (matchingBatch) {
+    return {
+      info,
+      hasDwnStorage: matchingBatch.states.some(state => isDwnAudience(state.aud)),
+      hasAiPlan: matchingBatch.states.some(state => state.aud === 'briand' && state.unit === BRIAND_PLAN_UNIT_13W),
+    };
+  }
+  return { info, hasDwnStorage: false, hasAiPlan: false };
+}
+
+/**
+ * Unlocked helper used inside `withBrowserLock(INVITE_STATE_LOCK_NAME, ...)` so callers never
+ * deadlock by re-entering the same Web Lock.
+ * ONLY removes `PENDING_STORAGE_HANDOFF_KEY` when `openerClaimed === true` or the relay explicitly
+ * confirms `claimed === true` (strictly after durable Wallet vault import).
+ */
+async function reconcilePendingStorageHandoffLocked(params: {
+  ownerDid?: string;
+  storage: StorageLike;
+  fetchFn?: typeof fetch;
+  bindToOwner: boolean;
+}): Promise<ReconcileStorageHandoffResult> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const record = readJson(PENDING_STORAGE_HANDOFF_KEY, params.storage, isPendingStorageHandoff);
+  if (!record) return { found: false, claimed: false, pending: false };
+
+  const isForeign = Boolean(record.boundOwnerDid && (!params.ownerDid || record.boundOwnerDid !== params.ownerDid));
+
+  if (record.openerClaimed === true) {
+    params.storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
+    return { found: !isForeign, claimed: true, pending: false };
+  }
+
+  if (record.handoffId && record.apiBase) {
+    try {
+      const res = await fetchFn(
+        `${normalizeBaseUrl(record.apiBase)}/api/onboarding/storage-handoff/${encodeURIComponent(record.handoffId)}`,
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { available?: boolean; claimed?: boolean };
+        if (data?.claimed === true) {
+          params.storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
+          return { found: !isForeign, claimed: true, pending: false };
+        }
+      }
+    } catch {
+      /* Keep pending record intact until relay confirms claimed: true */
+    }
+  }
+
+  if (isForeign) {
+    return { found: false, claimed: false, pending: false, ownerMismatch: true };
+  }
+
+  if (params.bindToOwner && params.ownerDid && !record.boundOwnerDid) {
+    writeJson(
+      PENDING_STORAGE_HANDOFF_KEY,
+      { ...record, boundOwnerDid: params.ownerDid } satisfies PendingStorageHandoff,
+      params.storage,
+    );
+  }
+  return { found: true, claimed: false, pending: true };
+}
+
 /**
  * Onboarding pre-connect preparation:
  * - Redeems `inviteCode` in 1 RT via Mint v2 (persisting `briand:pending-storage-handoff` and/or
  *   `briand:pending-ai-redeem` BEFORE wiping `inv`).
+ * - Before consuming any storage-bearing invite, reconciles any existing pending storage handoff
+ *   under the unified `enbox-mint:invite-state` lock and refuses if a storage claim is still pending.
  * - If the invite contains typed DWN storage tokens (`briand-early-access` or `dwn-storage-1gb-1yr`),
  *   posts `{ mintUrl, tokens }` to `POST /api/onboarding/storage-handoff` and returns the `?st=` handoff.
  * - If the invite is AI-only (`briand-ai-13w`), bypasses the Wallet storage handoff completely and
- *   returns `null` (leaving `briand:pending-ai-redeem` ready for post-connect redemption).
+ *   returns `null` (leaving `briand:pending-ai-redeem` ready for post-connect redemption, even if a
+ *   storage handoff is pending).
  */
 export async function prepareOnboardingStorageHandoff(params: {
   inviteCode?: string | null;
@@ -306,38 +419,74 @@ export async function prepareOnboardingStorageHandoff(params: {
 }): Promise<PendingStorageHandoff | null> {
   const apiBase = normalizeBaseUrl(params.apiBase);
   if (!apiBase) return null;
+  const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
 
-  return withBrowserLock('enbox-mint:onboarding', async () => {
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const storage = resolveStorage(params.storage);
-    if (hasForeignPendingStorageHandoff(undefined, storage) || hasForeignPendingAiRedeem(undefined, storage)) {
+    const code = params.inviteCode?.trim() || '';
+
+    const reconciled = await reconcilePendingStorageHandoffLocked({
+      storage,
+      fetchFn: params.fetchFn,
+      bindToOwner: false,
+    });
+    const existingHandoff = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
+
+    if (!code) {
+      if (!existingHandoff || existingHandoff.boundOwnerDid || existingHandoff.tokens.length === 0) {
+        return null;
+      }
+      return uploadStorageHandoffTokens({
+        handoff: existingHandoff,
+        apiBase,
+        storage,
+        fetchFn: params.fetchFn,
+      });
+    }
+
+    const { info, hasDwnStorage, hasAiPlan } = await resolveInviteGrantProfile({
+      code,
+      inviteInfo: params.inviteInfo,
+      mintUrl,
+      storage,
+      fetchFn: params.fetchFn,
+    });
+
+    if (!info.resumable && (!info.valid || info.remainingUses <= 0)) {
+      throw new MintProtocolError('That invite code is invalid, already used, or expired.', 409, 'InviteExhausted');
+    }
+
+    if (hasAiPlan && hasForeignPendingAiRedeem(undefined, storage)) {
+      throw new Error(
+        'Another wallet’s plan activation is still pending in this browser. Sign back into that wallet to finish it first.',
+      );
+    }
+
+    if (hasDwnStorage && existingHandoff) {
+      if (reconciled.ownerMismatch || existingHandoff.boundOwnerDid) {
+        throw new Error(FOREIGN_OWNER_PENDING_STORAGE_ERROR);
+      }
+      throw new Error(SAME_OWNER_PENDING_STORAGE_ERROR);
+    }
+
+    let createdStorageHandoff: PendingStorageHandoff | null = null;
+    const redeemed = await redeemTypedInvite({
+      inviteCode: code,
+      inviteInfo: info,
+      mintUrl,
+      fetchFn: params.fetchFn,
+      storage,
+      onTokensUnblinded: result => {
+        const saved = persistRedeemedOutputs(result, storage);
+        createdStorageHandoff = saved.storageHandoff;
+      },
+    });
+    if (!createdStorageHandoff || redeemed.dwnTokens.length === 0) {
       return null;
     }
 
-    let handoff = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
-    const code = params.inviteCode?.trim() || '';
-
-    if (!handoff && !code) return null;
-
-    if (!handoff && code) {
-      const redeemed = await redeemTypedInvite({
-        inviteCode: code,
-        inviteInfo: params.inviteInfo ?? undefined,
-        mintUrl: params.mintUrl || DEFAULT_MINT_URL,
-        fetchFn: params.fetchFn,
-        storage,
-        onTokensUnblinded: result => {
-          const saved = persistRedeemedOutputs(result, storage);
-          handoff = saved.storageHandoff;
-        },
-      });
-      if (!handoff && redeemed.dwnTokens.length === 0) {
-        return null;
-      }
-    }
-
-    if (!handoff || handoff.tokens.length === 0) return null;
     return uploadStorageHandoffTokens({
-      handoff,
+      handoff: createdStorageHandoff,
       apiBase,
       storage,
       fetchFn: params.fetchFn,
@@ -356,7 +505,7 @@ export async function ensureFreshStorageHandoffLink(params: {
   storage?: StorageLike;
   fetchFn?: typeof fetch;
 }): Promise<{ handoff: PendingStorageHandoff; walletClaimUrl: string } | null> {
-  return withBrowserLock('enbox-mint:onboarding', async () => {
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const storage = resolveStorage(params.storage);
     const handoff = getPendingStorageHandoff(params.ownerDid, storage);
     if (!handoff || handoff.openerClaimed) return null;
@@ -382,8 +531,10 @@ export interface ReconcileStorageHandoffResult {
 }
 
 /**
- * Checks whether a pending storage handoff has been claimed by Enbox Wallet (`GET .../storage-handoff/:id`).
- * Clears `briand:pending-storage-handoff` once Wallet confirms `claimed: true` (or `openerClaimed`).
+ * Checks whether a pending storage handoff has been durably imported by Enbox Wallet
+ * (`GET .../storage-handoff/:id`).
+ * Clears `briand:pending-storage-handoff` ONLY once Wallet confirms `claimed: true`
+ * (or legacy `openerClaimed === true`). Never clears on `claimed: false` or network errors.
  * If still unclaimed, binds it to `ownerDid` so the user can finish claiming in Enbox Wallet without losing tokens.
  */
 export async function reconcileOnboardingStorageHandoff(params: {
@@ -391,45 +542,14 @@ export async function reconcileOnboardingStorageHandoff(params: {
   storage?: StorageLike;
   fetchFn?: typeof fetch;
 }): Promise<ReconcileStorageHandoffResult> {
-  return withBrowserLock('enbox-mint:onboarding', async () => {
-    const storage = resolveStorage(params.storage);
-    const fetchFn = params.fetchFn ?? fetch;
-    const record = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
-    if (!record) return { found: false, claimed: false, pending: false };
-    if (record.boundOwnerDid && record.boundOwnerDid !== params.ownerDid) {
-      return { found: false, claimed: false, pending: false, ownerMismatch: true };
-    }
-    if (record.openerClaimed) {
-      storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
-      return { found: true, claimed: true, pending: false };
-    }
-
-    if (record.handoffId && record.apiBase) {
-      try {
-        const res = await fetchFn(
-          `${normalizeBaseUrl(record.apiBase)}/api/onboarding/storage-handoff/${encodeURIComponent(record.handoffId)}`,
-        );
-        if (res.ok) {
-          const data = (await res.json()) as { available?: boolean; claimed?: boolean };
-          if (data?.claimed === true) {
-            storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
-            return { found: true, claimed: true, pending: false };
-          }
-        }
-      } catch {
-        /* Keep pending record bound to ownerDid until confirmed */
-      }
-    }
-
-    if (!record.boundOwnerDid) {
-      writeJson(
-        PENDING_STORAGE_HANDOFF_KEY,
-        { ...record, boundOwnerDid: params.ownerDid } satisfies PendingStorageHandoff,
-        storage,
-      );
-    }
-    return { found: true, claimed: false, pending: true };
-  });
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () =>
+    reconcilePendingStorageHandoffLocked({
+      ownerDid: params.ownerDid,
+      storage: resolveStorage(params.storage),
+      fetchFn: params.fetchFn,
+      bindToOwner: true,
+    }),
+  );
 }
 
 export type RedeemAiTokenOnGatewayFn = (
@@ -448,7 +568,7 @@ export async function retryPendingAiRedeem(params: {
   storage?: StorageLike;
 }): Promise<AccountEntitlementRedeemResponse | null> {
   if (!params.ownerDid) return null;
-  return withBrowserLock('enbox-mint:ai-redeem', async () => {
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const storage = resolveStorage(params.storage);
     const pending = readJson(PENDING_AI_REDEEM_KEY, storage, isPendingAiRedeem);
     if (!pending) return null;
@@ -481,11 +601,12 @@ export interface RedeemInviteForAccountResult {
 
 /**
  * Connected-account invite redemption (Settings → Plan & Usage):
- * - `briand-ai-13w`: 1-RT Mint redeem -> direct `POST /api/entitlements/redeem` (bypasses Wallet completely!).
- * - `briand-early-access`: 1-RT Mint redeem -> direct `POST /api/entitlements/redeem` AND prepares
- *   `POST /api/onboarding/storage-handoff` link so existing wallets can claim their 1 GB storage.
- * - `dwn-storage-1gb-1yr`: 1-RT Mint redeem -> prepares `POST /api/onboarding/storage-handoff` link
- *   (no AI redeem call).
+ * - `briand-ai-13w`: 1-RT Mint redeem -> direct `POST /api/entitlements/redeem` (bypasses Wallet completely,
+ *   and stays permitted even while a storage handoff is pending!).
+ * - `briand-early-access`: reconciles & protects the single storage slot first, then 1-RT Mint redeem ->
+ *   direct `POST /api/entitlements/redeem` AND prepares `POST /api/onboarding/storage-handoff` link.
+ * - `dwn-storage-1gb-1yr`: reconciles & protects the single storage slot first, then 1-RT Mint redeem ->
+ *   prepares `POST /api/onboarding/storage-handoff` link (no AI redeem call).
  */
 export async function redeemInviteForAccount(params: {
   ownerDid: string;
@@ -505,8 +626,9 @@ export async function redeemInviteForAccount(params: {
   if (!code) {
     throw new Error('Enter an invite code first.');
   }
+  const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
 
-  return withBrowserLock('enbox-mint:ai-redeem', async () => {
+  return withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
     const storage = resolveStorage(params.storage);
     const existingPending = getPendingAiRedeem(params.ownerDid, storage);
     if (existingPending) {
@@ -518,13 +640,43 @@ export async function redeemInviteForAccount(params: {
       );
     }
 
+    const { info, hasDwnStorage } = await resolveInviteGrantProfile({
+      code,
+      inviteInfo: params.inviteInfo,
+      mintUrl,
+      storage,
+      fetchFn: params.fetchFn,
+    });
+
+    if (!info.resumable && (!info.valid || info.remainingUses <= 0)) {
+      throw new MintProtocolError('That invite code is invalid, already used, or expired.', 409, 'InviteExhausted');
+    }
+
+    if (hasDwnStorage) {
+      const existingStorage = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
+      if (existingStorage) {
+        const reconciled = await reconcilePendingStorageHandoffLocked({
+          ownerDid: params.ownerDid,
+          storage,
+          fetchFn: params.fetchFn,
+          bindToOwner: false,
+        });
+        if (reconciled.ownerMismatch) {
+          throw new Error(FOREIGN_OWNER_PENDING_STORAGE_ERROR);
+        }
+        if (reconciled.pending) {
+          throw new Error(SAME_OWNER_PENDING_STORAGE_ERROR);
+        }
+      }
+    }
+
     let savedAi: PendingAiRedeem | null = null;
     let savedStorage: PendingStorageHandoff | null = null;
 
     const minted = await redeemTypedInvite({
       inviteCode: code,
-      inviteInfo: params.inviteInfo ?? undefined,
-      mintUrl: params.mintUrl || DEFAULT_MINT_URL,
+      inviteInfo: info,
+      mintUrl,
       fetchFn: params.fetchFn,
       storage,
       onTokensUnblinded: result => {
@@ -616,22 +768,44 @@ export interface StarterStorageMessageListenerOptions {
 }
 
 /**
- * Popup `window.opener.postMessage` bridge matching `enboxorg/web-wallet` PR 2 (`starter-storage-handoff.ts`):
+ * Popup `window.opener.postMessage` bridge matching `enboxorg/web-wallet` PR #272 (`starter-storage-handoff.ts`):
  * - `enbox:check-starter-storage` -> `enbox:starter-storage-available` (`{ mintUrl, grants }` — strictly `dwn-*`)
- * - `enbox:claim-starter-storage` -> `enbox:starter-storage-tokens` (`{ mintUrl, tokens }` — strictly `dwn-*`)
+ * - `enbox:claim-starter-storage` -> `enbox:starter-storage-tokens` (`{ mintUrl, tokens }` — strictly `dwn-*`,
+ *   keeping `PENDING_STORAGE_HANDOFF_KEY` intact until Wallet durably imports them!)
+ * - `enbox:starter-storage-confirmed` (`{ requestId }`) -> removes `PENDING_STORAGE_HANDOFF_KEY` under
+ *   `enbox-mint:invite-state` lock and invokes `options.onStorageClaimed?.()`.
  */
 export function createStarterStorageMessageListener(options: StarterStorageMessageListenerOptions): () => void {
   if (typeof window === 'undefined') return () => {};
+  const pendingIssuedRequests = new Map<string, { origin: string; fingerprint: string }>();
 
   const handler = (event: MessageEvent) => {
     if (!isAllowedWalletOrigin(event.origin, options.allowedOrigins)) return;
-    if (!event.source || typeof (event.source as Window).postMessage !== 'function') return;
     const data = event.data as Record<string, unknown> | null;
     const requestId = data && typeof data === 'object' && typeof data.requestId === 'string' ? data.requestId : '';
     if (!data || !requestId) return;
-    const target = event.source as Window;
     const targetOrigin = event.origin;
     const mintUrl = normalizeBaseUrl(options.mintUrl || DEFAULT_MINT_URL);
+
+    if (data.type === 'enbox:starter-storage-confirmed') {
+      const issued = pendingIssuedRequests.get(requestId);
+      if (!issued || issued.origin !== targetOrigin) return;
+      pendingIssuedRequests.delete(requestId);
+      void withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
+        const storage = resolveStorage(options.storage);
+        const current = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
+        if (!current) return false;
+        if (storageTokensFingerprint(current.tokens) !== issued.fingerprint) return false;
+        storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
+        return true;
+      }).then(cleared => {
+        if (cleared) options.onStorageClaimed?.();
+      });
+      return;
+    }
+
+    if (!event.source || typeof (event.source as Window).postMessage !== 'function') return;
+    const target = event.source as Window;
 
     if (data.type === 'enbox:check-starter-storage') {
       void (async () => {
@@ -658,10 +832,10 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
           if (!info) {
             const code = options.getInviteCode()?.trim();
             if (code) {
-              info = await inspectInvite(code, { mintUrl, fetchFn: options.fetchFn });
+              info = await inspectInviteForRedemption(code, { mintUrl, fetchFn: options.fetchFn, storage });
             }
           }
-          if (!info || !info.valid || info.remainingUses <= 0) return;
+          if (!info || (!info.resumable && (!info.valid || info.remainingUses <= 0))) return;
           const dwnGrants = info.grants.filter(g => isDwnAudience(g.aud) && g.count > 0);
           if (dwnGrants.length === 0) return;
           target.postMessage(
@@ -681,12 +855,17 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
     }
 
     if (data.type === 'enbox:claim-starter-storage') {
-      void withBrowserLock('enbox-mint:onboarding', async () => {
+      void withBrowserLock(INVITE_STATE_LOCK_NAME, async () => {
         const storage = resolveStorage(options.storage);
         if (hasForeignPendingStorageHandoff(undefined, storage)) {
-          throw new Error(
-            'A previous wallet’s cloud storage handoff is waiting to be finished. Sign back into that wallet first.',
-          );
+          const reconciled = await reconcilePendingStorageHandoffLocked({
+            storage,
+            fetchFn: options.fetchFn,
+            bindToOwner: false,
+          });
+          if (reconciled.ownerMismatch) {
+            throw new Error(FOREIGN_OWNER_PENDING_STORAGE_ERROR);
+          }
         }
         let pending = readJson(PENDING_STORAGE_HANDOFF_KEY, storage, isPendingStorageHandoff);
         if (!pending) {
@@ -709,18 +888,21 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
         if (!pending || pending.tokens.length === 0) {
           throw new Error('This invite does not include Enbox cloud storage tokens.');
         }
-        const claimedRecord: PendingStorageHandoff = { ...pending, openerClaimed: true };
-        writeJson(PENDING_STORAGE_HANDOFF_KEY, claimedRecord, storage);
-        return claimedRecord;
+        // Keep PENDING_STORAGE_HANDOFF_KEY intact (and openerClaimed unset) until Wallet
+        // posts back `enbox:starter-storage-confirmed` after its durable vault import!
+        return pending;
       })
-        .then(claimed => {
-          options.onStorageClaimed?.();
+        .then(pending => {
+          pendingIssuedRequests.set(requestId, {
+            origin: targetOrigin,
+            fingerprint: storageTokensFingerprint(pending.tokens),
+          });
           target.postMessage(
             {
               type: 'enbox:starter-storage-tokens',
               requestId,
-              mintUrl: claimed.mintUrl,
-              tokens: claimed.tokens,
+              mintUrl: pending.mintUrl,
+              tokens: pending.tokens,
             },
             targetOrigin,
           );
@@ -739,5 +921,8 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
   };
 
   window.addEventListener('message', handler);
-  return () => window.removeEventListener('message', handler);
+  return () => {
+    pendingIssuedRequests.clear();
+    window.removeEventListener('message', handler);
+  };
 }

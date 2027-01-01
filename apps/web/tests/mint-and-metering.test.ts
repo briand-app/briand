@@ -9,13 +9,16 @@ const { createElement } = React;
 (globalThis as Record<string, unknown>).React = React;
 
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
-import type { AccountPlanOverview } from '@briand/shared/account-overview';
+import { PermissionScopeMatcher } from '@enbox/dwn-sdk-js';
+import type { AccountOverviewResponse, AccountPlanOverview } from '@briand/shared/account-overview';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
+import { BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import {
   MEDIA_GENERATION_APPROVAL_WAIT_CODE,
   mediaQuoteImpactKey,
   quoteExternalMedia,
 } from '@briand/shared/external-media';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { ApiError } from '../src/api';
 import {
   buildMediaApprovalSubmitPayload,
@@ -25,19 +28,28 @@ import {
 import { errorText, isEntitlementErrorCode } from '../src/error-text';
 import {
   DEFAULT_PUBLIC_API_ORIGIN,
+  INVITE_STATE_LOCK_NAME,
   PENDING_AI_REDEEM_KEY,
   PENDING_STORAGE_HANDOFF_KEY,
+  PREPARED_BLIND_RECOVERY_TTL_MS,
   PREPARED_BLIND_STATE_KEY,
   clearMintConfigCache,
+  createStarterStorageMessageListener,
+  ensureFreshStorageHandoffLink,
   fromBase64Url,
   getPendingAiRedeem,
   getPendingStorageHandoff,
+  hasMatchingPreparedBatch,
+  inspectInviteForRedemption,
   prepareOnboardingStorageHandoff,
+  readPreparedBlindBatch,
+  reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   redeemTypedInvite,
   summarizeInviteGrants,
   toBase64Url,
   verifyGrantsHaveActiveKeys,
+  writePreparedBlindBatch,
   type BlindIssuerJwk,
   type MintConfigDocument,
   type MintGrantSpec,
@@ -49,15 +61,19 @@ import {
   USAGE_STALE_WINDOW_MS,
   computeNextRecoveryDeadlineMs,
   computeRecoveryTimerDelayMs,
+  estimateClientDwnStorage,
   hasPendingHoldState,
   nextPendingHoldDelayMs,
   shouldRefreshOnFocus,
+  type AccountUsageController,
 } from '../src/shell/useAccountUsage';
 import {
+  UNAVAILABLE_STORAGE_ESTIMATE,
   bucketMeterTone,
   formatBucketSubtitle,
   formatResetCountdown,
   formatStorageEstimate,
+  formatStorageEstimateLabel,
 } from '../src/shell/usage-copy';
 
 if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function') {
@@ -82,6 +98,10 @@ if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function')
 }
 
 const { default: MediaApprovalCard } = await import('../src/chat/MediaApprovalCard');
+const { UsageWidget } = await import('../src/shell/UsageWidget');
+const { UsagePopover } = await import('../src/shell/UsagePopover');
+const { PlanAndUsageSection } = await import('../src/settings/PlanAndUsageSection');
+const { NodeStorageSection } = await import('../src/settings/WorkspaceAndStorageSections');
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -576,7 +596,8 @@ describe('error-text.ts 402 vs 507 / TenantStorageQuotaExceeded precedence and z
     assert.match(bgReserve, /Scheduled routines pause once 90%/i);
 
     const dreamCap = errorText(new ApiError('Dream cap', 402, [], 'DREAM_SAFETY_CAP_REACHED'));
-    assert.match(dreamCap, /Background memory dreaming is paused/i);
+    assert.match(dreamCap, /Background memory dreaming is paused for this run/i);
+    assert.doesNotMatch(dreamCap, /week|allowance|\$\d|credits/i);
 
     const suspended = errorText(new ApiError('Suspended', 403, [], 'ACCOUNT_SUSPENDED'));
     assert.match(suspended, /Support ID/i);
@@ -792,5 +813,629 @@ describe('MediaApprovalCard percentage impact & "may use the rest" copy (zero US
     );
     assert.match(html, /Uses ~4% — may use the rest of this week’s Video allowance/);
     assert.doesNotMatch(html, /\$\d|credits/i);
+  });
+});
+
+describe('Review Findings #2, #3, #4, and #8 hardening', () => {
+  it('Finding #2: protects single storage slot across same & foreign identities, permits AI-only invites, unifies browser lock, and reissues expired links after offline dismiss', async () => {
+    clearMintConfigCache();
+    assert.equal(INVITE_STATE_LOCK_NAME, 'enbox-mint:invite-state');
+
+    const keys = await makeEpochKeys('2027-Q1');
+    const config: MintConfigDocument = {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: [...ALL_SPECS],
+      templates: TEMPLATES,
+      currentEpoch: '2027-Q1',
+      keys: [...keys.values()].map(k => k.jwk),
+    };
+
+    const storage = createMemoryStorage();
+    let mintRedeemCalls = 0;
+    let handoffCreates = 0;
+    let relayClaimed = false;
+    let relayOffline = false;
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        const body = JSON.parse(String(init?.body)) as { inviteCode: string };
+        const tpl = body.inviteCode.includes('AI-ONLY')
+          ? TEMPLATES['briand-ai-13w']!
+          : TEMPLATES['dwn-storage-1gb-1yr']!;
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            template: tpl.id,
+            label: tpl.label,
+            grants: tpl.grants,
+            remainingUses: 1,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        mintRedeemCalls += 1;
+        const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+        return new Response(
+          JSON.stringify({
+            signatures: body.outputs.map(o => ({
+              kid: o.kid,
+              blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg),
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === `${DEFAULT_PUBLIC_API_ORIGIN}/api/onboarding/storage-handoff`) {
+        handoffCreates += 1;
+        return new Response(
+          JSON.stringify({
+            handoffId: `handoff_slot_${handoffCreates}`,
+            reclaimSecret: `sec_${handoffCreates}`,
+            expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.includes('/api/onboarding/storage-handoff/')) {
+        if (relayOffline) throw new TypeError('Offline');
+        return new Response(JSON.stringify({ available: true, claimed: relayClaimed }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const overview: AccountOverviewResponse = {
+      accountId: 'ac_slot_1',
+      mintUrl: 'https://mint.enbox.id',
+      walletUrl: 'https://wallet.enbox.id/settings/storage',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt: '2028-01-01T00:00:00.000Z',
+      plan: makePlan(),
+      workspace: {
+        provisioned: false,
+        status: 'not_provisioned',
+        region: null,
+        activeComputeSeconds: 0,
+        updatedAt: null,
+      },
+    };
+
+    // 1. Alice redeems storage invite #1
+    const first = await redeemInviteForAccount({
+      ownerDid: 'did:dht:alice',
+      inviteCode: 'ENBOX-STORAGE-1',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async () => {
+        throw new Error('No AI redeem expected');
+      },
+    });
+    assert.equal(mintRedeemCalls, 1);
+    assert.equal(first.storageHandoff?.handoffId, 'handoff_slot_1');
+    const firstTokens = getPendingStorageHandoff('did:dht:alice', storage)!.tokens;
+
+    // 2. Alice tries storage invite #2 while #1 is unclaimed -> MUST refuse BEFORE calling Mint /redeem!
+    await assert.rejects(
+      () =>
+        redeemInviteForAccount({
+          ownerDid: 'did:dht:alice',
+          inviteCode: 'ENBOX-STORAGE-2',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+          redeemOnGateway: async () => {
+            throw new Error('No AI redeem expected');
+          },
+        }),
+      /Finish claiming your pending 1 GB cloud storage in Enbox Wallet/i,
+    );
+    assert.equal(mintRedeemCalls, 1, 'Second storage invite must NOT consume Mint invite');
+    assert.deepEqual(getPendingStorageHandoff('did:dht:alice', storage)?.tokens, firstTokens);
+
+    // 3. Switch identity to Bob -> Bob tries storage invite -> MUST refuse BEFORE Mint with distinct foreign-wallet message!
+    await assert.rejects(
+      () =>
+        redeemInviteForAccount({
+          ownerDid: 'did:dht:bob',
+          inviteCode: 'ENBOX-STORAGE-BOB',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+          redeemOnGateway: async () => {
+            throw new Error('No AI redeem expected');
+          },
+        }),
+      /Another wallet’s cloud storage handoff is still pending/i,
+    );
+    assert.equal(mintRedeemCalls, 1, 'Foreign pending storage must block BEFORE Mint /redeem');
+    assert.deepEqual(getPendingStorageHandoff('did:dht:alice', storage)?.tokens, firstTokens);
+
+    // 4. AI-only invite (`briand-ai-13w`) MUST be permitted while storage is pending (both same & foreign identity)!
+    let gatewayRedeemCalls = 0;
+    const aiResult = await redeemInviteForAccount({
+      ownerDid: 'did:dht:bob',
+      inviteCode: 'ENBOX-AI-ONLY-1',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async tokens => {
+        gatewayRedeemCalls += 1;
+        assert.equal(tokens.length, 1);
+        return {
+          redeemed: { addedWeeks: 13, totalWeeks: 26, aiExpiresAt: null, vmSeatExpiresAt: null },
+          overview,
+        };
+      },
+    });
+    assert.equal(aiResult.appliedAi, true);
+    assert.equal(gatewayRedeemCalls, 1);
+    assert.equal(mintRedeemCalls, 2);
+    // Alice's pending storage tokens MUST still be completely intact!
+    assert.deepEqual(getPendingStorageHandoff('did:dht:alice', storage)?.tokens, firstTokens);
+
+    // 5. Offline reconcile + 15m link expiry: tokens stay intact and reissue a brand new relay link!
+    relayOffline = true;
+    const offlineRec = await reconcileOnboardingStorageHandoff({ ownerDid: 'did:dht:alice', storage, fetchFn });
+    assert.equal(offlineRec.claimed, false);
+    assert.equal(offlineRec.pending, true);
+    const retained = getPendingStorageHandoff('did:dht:alice', storage)!;
+    assert.ok(retained);
+    // Expire the 15m link locally
+    storage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({ ...retained, expiresAt: new Date(Date.now() - 60_000).toISOString() }),
+    );
+    relayOffline = false;
+    const reissued = await ensureFreshStorageHandoffLink({
+      ownerDid: 'did:dht:alice',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+    });
+    assert.ok(reissued);
+    assert.equal(reissued.handoff.handoffId, 'handoff_slot_2');
+    assert.match(reissued.walletClaimUrl, /\/settings\/storage\?st=handoff_slot_2$/);
+
+    // 6. Once Wallet confirms claim (relay claimed: true), storage invite #2 reconciles & succeeds cleanly!
+    relayClaimed = true;
+    const second = await redeemInviteForAccount({
+      ownerDid: 'did:dht:alice',
+      inviteCode: 'ENBOX-STORAGE-2',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async () => {
+        throw new Error('No AI redeem expected');
+      },
+    });
+    assert.equal(mintRedeemCalls, 3);
+    assert.equal(second.storageHandoff?.handoffId, 'handoff_slot_3');
+  });
+
+  it('Finding #3: popup retains tokens until enbox:starter-storage-confirmed and relay retains on claimed:false / clears on claimed:true', async () => {
+    const storage = createMemoryStorage();
+    const dwnToken = { kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'tok-msg-1', sig: 'tok-sig-1' };
+    storage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [dwnToken],
+        handoffId: 'handoff_confirm_1',
+        apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+
+    // Relay reconciliation: claimed: false retains tokens; claimed: true clears them
+    const unclaimed = await reconcileOnboardingStorageHandoff({
+      ownerDid: 'did:dht:alice',
+      storage,
+      fetchFn: async () => new Response(JSON.stringify({ available: true, claimed: false }), { status: 200 }),
+    });
+    assert.equal(unclaimed.claimed, false);
+    assert.equal(unclaimed.pending, true);
+    assert.ok(storage.getItem(PENDING_STORAGE_HANDOFF_KEY), 'claimed:false MUST retain pending storage tokens');
+
+    // Reset unbound for popup listener test
+    storage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [dwnToken],
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+
+    const listeners: Array<(event: MessageEvent) => void> = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (_type: string, fn: (event: MessageEvent) => void) => listeners.push(fn),
+      removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+
+    try {
+      let claimedCallbacks = 0;
+      const posted: Array<{ msg: Record<string, unknown>; origin: string }> = [];
+      const fakeSource = {
+        postMessage: (msg: Record<string, unknown>, origin: string) => {
+          posted.push({ msg, origin });
+        },
+      };
+
+      const stop = createStarterStorageMessageListener({
+        getInviteCode: () => null,
+        onStorageClaimed: () => {
+          claimedCallbacks += 1;
+        },
+        storage,
+        allowedOrigins: ['https://wallet.enbox.id'],
+      });
+
+      const dispatch = (event: Partial<MessageEvent>) => {
+        for (const fn of [...listeners]) fn(event as MessageEvent);
+      };
+
+      // 1. Wallet sends enbox:claim-starter-storage -> receives tokens, but tokens MUST stay intact & callback NOT called!
+      dispatch({
+        origin: 'https://wallet.enbox.id',
+        source: fakeSource as unknown as MessageEventSource,
+        data: { type: 'enbox:claim-starter-storage', requestId: 'req-popup-1' },
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      assert.equal(posted.length, 1);
+      assert.equal(posted[0]!.msg.type, 'enbox:starter-storage-tokens');
+      assert.equal(posted[0]!.msg.requestId, 'req-popup-1');
+      assert.equal(claimedCallbacks, 0, 'onStorageClaimed must NOT fire before enbox:starter-storage-confirmed');
+      const storedAfterSend = getPendingStorageHandoff(undefined, storage);
+      assert.ok(storedAfterSend, 'PENDING_STORAGE_HANDOFF_KEY must remain intact before confirmation');
+      assert.notEqual(storedAfterSend.openerClaimed, true, 'openerClaimed must NOT be set on token send');
+
+      // 2. Forged confirmation (wrong requestId or disallowed origin) -> ignored!
+      dispatch({
+        origin: 'https://evil.example',
+        data: { type: 'enbox:starter-storage-confirmed', requestId: 'req-popup-1' },
+      });
+      dispatch({
+        origin: 'https://wallet.enbox.id',
+        data: { type: 'enbox:starter-storage-confirmed', requestId: 'req-unknown' },
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(claimedCallbacks, 0);
+      assert.ok(getPendingStorageHandoff(undefined, storage));
+
+      // 3. Valid enbox:starter-storage-confirmed from allowed Wallet origin matching requestId -> clears tokens & invokes callback!
+      dispatch({
+        origin: 'https://wallet.enbox.id',
+        data: { type: 'enbox:starter-storage-confirmed', requestId: 'req-popup-1' },
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(claimedCallbacks, 1);
+      assert.equal(storage.getItem(PENDING_STORAGE_HANDOFF_KEY), null);
+
+      stop();
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    // Relay reconciliation: claimed: true clears tokens
+    storage.setItem(
+      PENDING_STORAGE_HANDOFF_KEY,
+      JSON.stringify({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: [dwnToken],
+        handoffId: 'handoff_confirm_2',
+        apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+    const confirmed = await reconcileOnboardingStorageHandoff({
+      ownerDid: 'did:dht:alice',
+      storage,
+      fetchFn: async () => new Response(JSON.stringify({ available: true, claimed: true }), { status: 200 }),
+    });
+    assert.equal(confirmed.claimed, true);
+    assert.equal(confirmed.pending, false);
+    assert.equal(storage.getItem(PENDING_STORAGE_HANDOFF_KEY), null);
+  });
+
+  it('Finding #4: inspectInviteForRedemption resumes matching PreparedBlindBatch when /info returns valid:false & 0 uses, while rejecting unrelated or expired batches', async () => {
+    clearMintConfigCache();
+    const keys = await makeEpochKeys('2027-Q1');
+    const config: MintConfigDocument = {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: [...ALL_SPECS],
+      templates: TEMPLATES,
+      currentEpoch: '2027-Q1',
+      keys: [...keys.values()].map(k => k.jwk),
+    };
+    const storage = createMemoryStorage();
+    const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
+    let consumedUses = 0;
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        const body = JSON.parse(String(init?.body)) as { inviteCode: string };
+        const tpl = TEMPLATES['briand-ai-13w']!;
+        const valid = body.inviteCode === 'ENBOX-RECOVER-4' && consumedUses === 0;
+        return new Response(
+          JSON.stringify({
+            valid,
+            template: tpl.id,
+            label: tpl.label,
+            grants: tpl.grants,
+            remainingUses: valid ? 1 : 0,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        const body = JSON.parse(String(init?.body)) as {
+          inviteCode: string;
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        const outJson = JSON.stringify(body.outputs);
+        const key = createHash('sha256').update(`redeem:${body.inviteCode}:${outJson}`).digest('hex');
+        if (!receipts.has(key)) {
+          consumedUses += 1;
+          receipts.set(
+            key,
+            body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg) })),
+          );
+          // Simulate dropped 200 AFTER Mint already committed!
+          throw new TypeError('Connection dropped after commit');
+        }
+        return new Response(JSON.stringify({ signatures: receipts.get(key) }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    // Attempt 1: Mint commits (consumedUses = 1) and response drops -> PreparedBlindBatch saved locally
+    await assert.rejects(() => redeemTypedInvite({ inviteCode: 'ENBOX-RECOVER-4', storage, fetchFn }));
+    assert.equal(consumedUses, 1);
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-RECOVER-4', undefined, storage), true);
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-UNRELATED', undefined, storage), false);
+
+    // After reload, /v1/invites/info returns { valid: false, remainingUses: 0 }, yet inspectInviteForRedemption resumes!
+    const resumable = await inspectInviteForRedemption('ENBOX-RECOVER-4', { storage, fetchFn });
+    assert.equal(resumable.valid, true);
+    assert.equal(resumable.resumable, true);
+    assert.equal(resumable.remainingUses, 0);
+    assert.equal(resumable.grants.length, 1);
+
+    // Unrelated exhausted code MUST still report valid: false, resumable: undefined
+    const unrelated = await inspectInviteForRedemption('ENBOX-UNRELATED', { storage, fetchFn });
+    assert.equal(unrelated.valid, false);
+    assert.equal(unrelated.resumable, undefined);
+
+    // Expired PreparedBlindBatch (> 5m old) MUST NOT resume
+    const saved = readPreparedBlindBatch(storage)!;
+    assert.equal(
+      await hasMatchingPreparedBatch(
+        'ENBOX-RECOVER-4',
+        undefined,
+        storage,
+        saved.createdAtMs + PREPARED_BLIND_RECOVERY_TTL_MS + 1,
+      ),
+      false,
+    );
+    const expiredPreview = await inspectInviteForRedemption('ENBOX-RECOVER-4', {
+      storage,
+      fetchFn,
+      nowMs: saved.createdAtMs + PREPARED_BLIND_RECOVERY_TTL_MS + 1,
+    });
+    assert.equal(expiredPreview.valid, false);
+    assert.equal(expiredPreview.resumable, undefined);
+
+    // Resubmitting within 5m recovers via redeemIdempotency with strictly 1 consumed use & 1 grant!
+    writePreparedBlindBatch(saved, storage);
+    const recovered = await redeemTypedInvite({
+      inviteCode: 'ENBOX-RECOVER-4',
+      inviteInfo: resumable,
+      storage,
+      fetchFn,
+    });
+    assert.equal(consumedUses, 1);
+    assert.equal(recovered.aiTokens.length, 1);
+    assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
+  });
+
+  it('Finding #8: delegated DWN storage estimate queries authorized modules explicitly, sums private attachments/files, and renders Unavailable on failure', async () => {
+    const grantedScopes = [{ module: BRIAND_PRIVATE_PROTOCOL_URI }, { module: FILES_PROTOCOL_URI }];
+    const privateRecords = [
+      { id: 'att-1', module: BRIAND_PRIVATE_PROTOCOL_URI, descriptor: { dataSize: 18 * 1024 * 1024 } },
+      { id: 'msg-1', module: BRIAND_PRIVATE_PROTOCOL_URI, descriptor: { dataSize: 2 * 1024 * 1024 } },
+      { id: 'file-1', module: FILES_PROTOCOL_URI, dataSize: 12 * 1024 * 1024 },
+      { id: 'secret-1', module: WORKSPACE_SECRETS_PROTOCOL_URI, descriptor: { dataSize: 512 } },
+      {
+        id: 'ungranted-note-1',
+        module: 'https://enbox.id/modules/notes/v1',
+        descriptor: { dataSize: 99 * 1024 * 1024 },
+      },
+    ];
+
+    const seenFilters: Array<Record<string, unknown>> = [];
+    const delegatedEnbox = {
+      connectedDid: 'did:dht:alice',
+      delegateDid: 'did:jwk:browser-delegate',
+      agent: {
+        permissions: {
+          getPermissionForRequest: async (req: { module?: string }) => {
+            const ok =
+              req.module === BRIAND_PRIVATE_PROTOCOL_URI ||
+              req.module === WORKSPACE_SECRETS_PROTOCOL_URI ||
+              req.module === FILES_PROTOCOL_URI;
+            if (!ok) {
+              const err = new Error('PermissionGrantNotFoundError');
+              err.name = 'PermissionGrantNotFoundError';
+              throw err;
+            }
+            return { grant: { id: `grant-${req.module}` } };
+          },
+        },
+      },
+      dwn: {
+        records: {
+          query: async (req: { filter?: { module?: string } }) => {
+            const filter = req.filter ?? {};
+            seenFilters.push(filter);
+            // Mirror DwnApi.queryRecords + applyDelegateGrant + PermissionScopeMatcher.matches:
+            // unscoped filter: {} matches NO module-scoped grant -> returns 0 private records!
+            const hasMatchingGrant =
+              Boolean(filter.module) &&
+              (filter.module === WORKSPACE_SECRETS_PROTOCOL_URI ||
+                grantedScopes.some(scope => PermissionScopeMatcher.matches(scope, { module: filter.module })));
+            if (!hasMatchingGrant) {
+              return { status: { code: 200 }, records: [] };
+            }
+            const matched = privateRecords.filter(r => r.module === filter.module);
+            // Inject a duplicate id on the first module to verify deduplication too
+            const withDup = filter.module === BRIAND_PRIVATE_PROTOCOL_URI ? [...matched, matched[0]!] : matched;
+            return { status: { code: 200 }, records: withDup };
+          },
+        },
+      },
+    };
+
+    // Sanity-check: unscoped filter: {} really would return 0 private records on this delegated browser!
+    const unscoped = await delegatedEnbox.dwn.records.query({ filter: {} });
+    assert.equal(unscoped.records.length, 0);
+
+    const estimate = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => delegatedEnbox,
+      getApprovedModules: async () => ['https://enbox.id/modules/notes/v1'],
+    });
+    assert.equal(estimate.unavailable, false);
+    assert.equal(estimate.usedBytes, 32 * 1024 * 1024 + 512);
+    assert.equal(estimate.recordCount, 4);
+    assert.ok(seenFilters.some(f => f.module === BRIAND_PRIVATE_PROTOCOL_URI));
+    assert.ok(seenFilters.some(f => f.module === FILES_PROTOCOL_URI));
+    assert.equal(
+      seenFilters.some(f => f.module === 'https://enbox.id/modules/notes/v1'),
+      false,
+      'Unauthorized optional module must be skipped cleanly',
+    );
+
+    // Missing queryFn -> unavailable: true (NOT 0 bytes!)
+    const missingFnEstimate = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => ({ dwn: {} }),
+    });
+    assert.equal(missingFnEstimate.unavailable, true);
+    assert.equal(formatStorageEstimateLabel(missingFnEstimate), 'Unavailable');
+
+    // Failed query (throws or non-2xx status) -> unavailable: true
+    const thrownEstimate = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => ({
+        dwn: {
+          records: {
+            query: async () => {
+              throw new Error('IndexedDB unavailable');
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(thrownEstimate.unavailable, true);
+
+    const statusErrEstimate = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => ({
+        dwn: {
+          records: {
+            query: async () => ({ status: { code: 500, detail: 'DWN error' }, records: [] }),
+          },
+        },
+      }),
+    });
+    assert.equal(statusErrEstimate.unavailable, true);
+
+    // UI components render "Unavailable" (and NEVER "~0 MB / 1 GB" or "$"/"credits")!
+    const overview: AccountOverviewResponse = {
+      accountId: 'ac_unavail_1',
+      mintUrl: 'https://mint.enbox.id',
+      walletUrl: 'https://wallet.enbox.id/settings/storage',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt: '2028-01-01T00:00:00.000Z',
+      plan: makePlan(),
+      workspace: {
+        provisioned: false,
+        status: 'not_provisioned',
+        region: null,
+        activeComputeSeconds: 0,
+        updatedAt: null,
+      },
+    };
+    const usageController: AccountUsageController = {
+      overview,
+      plan: overview.plan,
+      loading: false,
+      error: '',
+      storageEstimate: UNAVAILABLE_STORAGE_ESTIMATE,
+      walletStorageHref: 'https://wallet.enbox.id/settings/storage',
+      refresh: async () => overview,
+      refreshStorageEstimate: async () => {},
+      applyOverview: () => {},
+      retry: async () => overview,
+    };
+
+    const widgetHtml = renderToStaticMarkup(
+      createElement(UsageWidget, { usage: usageController, compact: false, onOpenSettings: () => {} }),
+    );
+    assert.match(widgetHtml, /Unavailable/);
+    assert.doesNotMatch(widgetHtml, /\$\d|credits/i);
+
+    const popoverHtml = renderToStaticMarkup(
+      createElement(UsagePopover, {
+        usage: usageController,
+        compact: false,
+        onClose: () => {},
+        onOpenSettings: () => {},
+      }),
+    );
+    assert.match(popoverHtml, /Unavailable/);
+    assert.doesNotMatch(popoverHtml, /~0 MB \/ 1 GB/);
+    assert.doesNotMatch(popoverHtml, /\$\d|credits/i);
+
+    const planHtml = renderToStaticMarkup(
+      createElement(PlanAndUsageSection, {
+        ownerDid: 'did:dht:alice',
+        overview,
+        loadingOverview: false,
+        overviewError: '',
+        storageEstimate: UNAVAILABLE_STORAGE_ESTIMATE,
+        onReloadOverview: () => {},
+        onRedeemedOverview: () => {},
+      }),
+    );
+    assert.match(planHtml, /Unavailable/);
+    assert.doesNotMatch(planHtml, /\$\d|credits/i);
+
+    const nodeStorageHtml = renderToStaticMarkup(
+      createElement(NodeStorageSection, {
+        walletStorageHref: 'https://wallet.enbox.id/settings/storage',
+        storageEstimate: UNAVAILABLE_STORAGE_ESTIMATE,
+        loadingOverview: false,
+        onReloadOverview: () => {},
+      }),
+    );
+    assert.match(nodeStorageHtml, /Unavailable/);
+    assert.doesNotMatch(nodeStorageHtml, /~0 MB \/ 1 GB/);
+    assert.doesNotMatch(nodeStorageHtml, /\$\d|credits/i);
   });
 });

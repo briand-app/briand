@@ -84,7 +84,10 @@ export function OnboardingFlow({
   // auto-validation or clobber unresolved storage handoffs.
   const invite = useInviteCodePreview({
     initialDraft: pendingInviteCode ?? '',
-    initialConfirmedCode: pendingInvitePreview?.valid && pendingInviteCode ? pendingInviteCode.trim() : '',
+    initialConfirmedCode:
+      (pendingInvitePreview?.valid || pendingInvitePreview?.resumable) && pendingInviteCode
+        ? pendingInviteCode.trim()
+        : '',
     initialPreview: pendingInvitePreview ?? null,
     onInvalidate: () => {
       lastSyncedIncomingRef.current = '';
@@ -113,7 +116,12 @@ export function OnboardingFlow({
     ? (invite.preview ??
       (pendingInvitePreview && pendingInviteCode?.trim() === invite.confirmedCode ? pendingInvitePreview : null))
     : null;
+  const isResumableInvite = Boolean(invitePreview?.resumable || invite.resumable);
   const preConnectBusy = preparingStorage || walletConnecting;
+
+  useEffect(() => {
+    if (!preparingStorage) invite.refreshResumable();
+  }, [preparingStorage, invite.refreshResumable]);
 
   useEffect(() => {
     if (!applyingInvite && workspacePhase !== 'connecting') {
@@ -161,12 +169,16 @@ export function OnboardingFlow({
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
-    if (invitePreview?.valid && invite.matchesConfirmed && invite.confirmedCode === currentDraft) {
+    if (
+      (invitePreview?.valid || invitePreview?.resumable) &&
+      invite.matchesConfirmed &&
+      invite.confirmedCode === currentDraft
+    ) {
       onConnect({ mode: 'starter', inviteCode: invite.confirmedCode, invitePreview });
       return;
     }
     const checked = await invite.check(currentDraft);
-    if (checked?.preview.valid && invite.draftRef.current.trim() === checked.code) {
+    if ((checked?.preview.valid || checked?.preview.resumable) && invite.draftRef.current.trim() === checked.code) {
       onConnect({ mode: 'starter', inviteCode: checked.code, invitePreview: checked.preview });
     }
   }
@@ -184,7 +196,10 @@ export function OnboardingFlow({
   }
 
   if (!connected) {
-    const grantSummary = invitePreview?.valid ? summarizeInviteGrants(invitePreview.grants) : null;
+    const grantSummary =
+      invitePreview && (invitePreview.valid || invitePreview.resumable)
+        ? summarizeInviteGrants(invitePreview.grants)
+        : null;
     const starterPrepared = storageHandoffReady || aiRedeemReady;
     const showPrepared = starterPrepared && !pendingInviteCode;
     const hasStarterReady = starterPrepared || Boolean(invite.trimmed);
@@ -238,8 +253,8 @@ export function OnboardingFlow({
               {grantSummary && invitePreview && (
                 <div className="onboarding-included" role="status">
                   <div className="onboarding-included-title">
-                    <span>What&apos;s included</span>
-                    <span>{invitePreview.label || 'Early Access'}</span>
+                    <span>{invitePreview.resumable ? 'Interrupted activation' : "What's included"}</span>
+                    <span>{invitePreview.resumable ? 'Resume activation' : invitePreview.label || 'Early Access'}</span>
                   </div>
                   <ul className="onboarding-included-list">
                     {grantSummary.items.map(item => (
@@ -295,6 +310,10 @@ export function OnboardingFlow({
               ) : walletConnecting ? (
                 <>
                   <LoaderCircle size={16} className="spin" /> Opening Enbox Wallet…
+                </>
+              ) : isResumableInvite ? (
+                <>
+                  Resume activation <ArrowRight size={17} />
                 </>
               ) : (
                 <>

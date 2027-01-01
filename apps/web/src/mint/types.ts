@@ -9,6 +9,10 @@ export const RAW_TOKEN_BYTES = 32;
 export const RSA_MODULUS_BYTES = 256;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const CONFIG_CACHE_TTL_MS = 300_000;
+/** Matches Mint's 5-minute `redeemIdempotency` receipt window for interrupted redemptions. */
+export const PREPARED_BLIND_RECOVERY_TTL_MS = 300_000;
+/** Unified browser lock serializing ALL invite, storage handoff, and AI redemption mutations. */
+export const INVITE_STATE_LOCK_NAME = 'enbox-mint:invite-state';
 
 /** Ephemeral storage keys (zero saved change wallets). */
 export const PENDING_INVITE_CODE_KEY = 'briand:pending-invite-code:v1';
@@ -80,6 +84,8 @@ export interface InviteInfo {
   grants: MintGrantSpec[];
   remainingUses: number;
   expiresAt: string | null;
+  /** True when a matching local PreparedBlindBatch within Mint's 5-minute window allows resuming an interrupted attempt. */
+  resumable?: boolean;
 }
 
 export type InvitePreview = InviteInfo;

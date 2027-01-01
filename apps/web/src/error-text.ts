@@ -159,10 +159,7 @@ export function errorText(error: unknown): string {
       : 'Scheduled routines pause once 90% of this week’s Private AI allowance is used. You can still run routines manually or chat normally.';
   }
   if (code === 'DREAM_SAFETY_CAP_REACHED') {
-    const resetLabel = formatShortResetDate(details?.resetsAt);
-    return resetLabel
-      ? `Background memory dreaming is paused until next week’s reset (${resetLabel}).`
-      : 'Background memory dreaming is paused until next week’s reset.';
+    return 'Background memory dreaming is paused for this run; it will continue on the next scheduled run.';
   }
   if (code === 'AI_PLAN_EXPIRED' || code === 'AI_PLAN_REQUIRED' || code === 'LLM_CREDITS_REQUIRED') {
     return 'Your Private AI plan has ended. Your Chats, Library, Files, and Apps stay usable — redeem an invite code in Settings → Plan & Usage to continue.';

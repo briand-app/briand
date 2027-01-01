@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Enbox } from '@enbox/browser';
 import type { AccountOverviewResponse } from '@briand/shared/account-overview';
 import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-jobs';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { ApiError } from '../api';
 import { gatewayApi } from '../approval-service';
+import { hasDelegatedModuleGrants } from '../browser-protocols';
 import { watchChanges } from '../change-stream';
+import { getActiveBriandApplication } from '../confidential/vault';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
-import { CLOUD_STORAGE_LIMIT_BYTES, EMPTY_STORAGE_ESTIMATE, type ClientStorageEstimate } from './usage-copy';
+import {
+  CLOUD_STORAGE_LIMIT_BYTES,
+  EMPTY_STORAGE_ESTIMATE,
+  UNAVAILABLE_STORAGE_ESTIMATE,
+  type ClientStorageEstimate,
+} from './usage-copy';
 
 export const USAGE_STALE_WINDOW_MS = 60_000;
 export const RECOVERY_DEADLINE_BUFFER_MS = 1_500;
@@ -92,44 +101,162 @@ export function nextPendingHoldDelayMs(attemptIndex: number): number | null {
   return PENDING_HOLD_BACKOFF_MS[attemptIndex]!;
 }
 
+export interface EstimateClientDwnStorageOptions {
+  getLocalAccess?: (ownerDid: string) => Promise<unknown>;
+  getApprovedModules?: () => Promise<readonly string[]>;
+  modules?: readonly string[];
+}
+
+type StorageQueryResponse = {
+  status?: { code?: number; detail?: string };
+  records?: unknown[];
+  cursor?: unknown;
+};
+
+type StorageQueryFn = (args: Record<string, unknown>) => Promise<StorageQueryResponse>;
+
+function defaultCoreStorageModules(): string[] {
+  return [...new Set(getActiveBriandApplication().modules.map(entry => entry.module.definition.module))];
+}
+
 /**
- * Lightweight (~30 LOC) client-side DWN storage estimate summing `descriptor.dataSize` across
- * the user's local/synced browser vault records. Fails soft to `0` if DWN query is unavailable.
+ * Lightweight client-side DWN storage estimate summing `descriptor.dataSize` across
+ * Briand's explicitly authorized local/synced browser vault modules (core Briand private
+ * vault + attachments, workspace secrets, Files, and any approved user collections).
+ *
+ * Queries each authorized module explicitly with `filter: { module }` so module-scoped
+ * delegated grants match (`DwnApi.queryRecords` + `PermissionScopeMatcher.matches`) and
+ * private records are never omitted. Returns `unavailable: true` on query failure or
+ * missing `dwn.records.query` instead of misleadingly reporting `0 bytes`.
  */
-export async function estimateClientDwnStorage(ownerDid: string): Promise<ClientStorageEstimate> {
+export async function estimateClientDwnStorage(
+  ownerDid: string,
+  options: EstimateClientDwnStorageOptions = {},
+): Promise<ClientStorageEstimate> {
   try {
-    const enbox = await browserData.localAccess(ownerDid);
+    const enbox = await (options.getLocalAccess ? options.getLocalAccess(ownerDid) : browserData.localAccess(ownerDid));
     const queryFn = (
-      enbox as unknown as {
+      enbox as {
         dwn?: {
-          records?: { query?: (args: Record<string, unknown>) => Promise<{ records?: unknown[]; cursor?: unknown }> };
+          records?: { query?: StorageQueryFn };
         };
-      }
+      } | null
     )?.dwn?.records?.query;
-    if (typeof queryFn !== 'function') return EMPTY_STORAGE_ESTIMATE;
+    if (typeof queryFn !== 'function') return UNAVAILABLE_STORAGE_ESTIMATE;
+
+    const apiLike = enbox as {
+      connectedDid?: string;
+      delegateDid?: string;
+      agent?: { permissions?: { getPermissionForRequest?: unknown } };
+    } | null;
+    const canCheckDelegateGrants = Boolean(
+      apiLike?.delegateDid && typeof apiLike?.agent?.permissions?.getPermissionForRequest === 'function',
+    );
+
+    const moduleTargets: Array<{ moduleUri: string; required: boolean; grantVerified: boolean }> = [];
+    const seenModules = new Set<string>();
+
+    if (options.modules) {
+      for (const uri of options.modules) {
+        if (!uri || seenModules.has(uri)) continue;
+        seenModules.add(uri);
+        moduleTargets.push({ moduleUri: uri, required: true, grantVerified: false });
+      }
+    } else {
+      for (const uri of defaultCoreStorageModules()) {
+        if (!uri || seenModules.has(uri)) continue;
+        seenModules.add(uri);
+        moduleTargets.push({ moduleUri: uri, required: true, grantVerified: false });
+      }
+
+      const optionalCandidates: string[] = [FILES_PROTOCOL_URI];
+      if (options.getApprovedModules) {
+        const extra = await options.getApprovedModules().catch(() => [] as readonly string[]);
+        optionalCandidates.push(...extra);
+      } else if (typeof browserData.approvedBundles === 'function') {
+        const approved = await browserData.approvedBundles().catch(() => []);
+        for (const bundle of approved) {
+          if (bundle?.definition?.module) optionalCandidates.push(bundle.definition.module);
+        }
+      }
+
+      for (const uri of optionalCandidates) {
+        if (!uri || seenModules.has(uri)) continue;
+        seenModules.add(uri);
+        if (canCheckDelegateGrants) {
+          const allowed = await hasDelegatedModuleGrants(enbox as Enbox, uri, ['read'], { revocation: 'none' }).catch(
+            () => false,
+          );
+          if (!allowed) continue;
+          moduleTargets.push({ moduleUri: uri, required: false, grantVerified: true });
+        } else {
+          moduleTargets.push({ moduleUri: uri, required: false, grantVerified: false });
+        }
+      }
+    }
+
+    if (moduleTargets.length === 0) return UNAVAILABLE_STORAGE_ESTIMATE;
+
     let usedBytes = 0;
     let recordCount = 0;
-    let cursor: unknown;
     let truncated = false;
-    for (let pageIndex = 0; pageIndex < STORAGE_ESTIMATE_MAX_PAGES; pageIndex += 1) {
-      const page = await queryFn({
-        filter: {},
-        pagination: { limit: STORAGE_ESTIMATE_PAGE_LIMIT, ...(cursor !== undefined ? { cursor } : {}) },
-      });
-      const records = Array.isArray(page?.records) ? page.records : [];
-      for (const item of records) {
-        const rec = item as { dataSize?: unknown; descriptor?: { dataSize?: unknown } } | null;
-        const size = Number(rec?.descriptor?.dataSize ?? rec?.dataSize ?? 0);
-        if (Number.isFinite(size) && size > 0) usedBytes += size;
-        recordCount += 1;
+    const seenRecordIds = new Set<string>();
+
+    for (const target of moduleTargets) {
+      let cursor: unknown;
+      const seenCursors = new Set<string>();
+      for (let pageIndex = 0; pageIndex < STORAGE_ESTIMATE_MAX_PAGES; pageIndex += 1) {
+        const page = await queryFn({
+          filter: { module: target.moduleUri },
+          pagination: { limit: STORAGE_ESTIMATE_PAGE_LIMIT, ...(cursor !== undefined ? { cursor } : {}) },
+        });
+        const statusCode = page?.status?.code;
+        if (typeof statusCode === 'number' && statusCode >= 300) {
+          // Optional modules without local permission inspection may return 401/403 when ungranted.
+          if (!target.required && !target.grantVerified && (statusCode === 401 || statusCode === 403)) {
+            break;
+          }
+          return UNAVAILABLE_STORAGE_ESTIMATE;
+        }
+
+        const records = Array.isArray(page?.records) ? page.records : [];
+        for (const item of records) {
+          const rec = item as {
+            id?: unknown;
+            recordId?: unknown;
+            dataSize?: unknown;
+            descriptor?: { dataSize?: unknown };
+          } | null;
+          const id =
+            typeof rec?.id === 'string' && rec.id
+              ? rec.id
+              : typeof rec?.recordId === 'string' && rec.recordId
+                ? rec.recordId
+                : null;
+          if (id) {
+            if (seenRecordIds.has(id)) continue;
+            seenRecordIds.add(id);
+          }
+          const size = Number(rec?.descriptor?.dataSize ?? rec?.dataSize ?? 0);
+          if (Number.isFinite(size) && size > 0) usedBytes += size;
+          recordCount += 1;
+        }
+
+        if (!page?.cursor) break;
+        const cursorKey = typeof page.cursor === 'string' ? page.cursor : JSON.stringify(page.cursor);
+        if (seenCursors.has(cursorKey)) {
+          truncated = true;
+          break;
+        }
+        seenCursors.add(cursorKey);
+        cursor = page.cursor;
+        if (pageIndex === STORAGE_ESTIMATE_MAX_PAGES - 1) truncated = true;
       }
-      if (!page?.cursor) break;
-      cursor = page.cursor;
-      if (pageIndex === STORAGE_ESTIMATE_MAX_PAGES - 1) truncated = true;
     }
-    return { usedBytes, limitBytes: CLOUD_STORAGE_LIMIT_BYTES, recordCount, truncated };
+
+    return { usedBytes, limitBytes: CLOUD_STORAGE_LIMIT_BYTES, recordCount, truncated, unavailable: false };
   } catch {
-    return EMPTY_STORAGE_ESTIMATE;
+    return UNAVAILABLE_STORAGE_ESTIMATE;
   }
 }
 
