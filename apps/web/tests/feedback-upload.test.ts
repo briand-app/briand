@@ -598,6 +598,437 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
     assert.equal(local.json.includes('PRIVATE_HOLDER_NAME'), true);
   });
 
+  it('strips record, notebook, file, memory, and run_code tool payloads across rounds, passes, planningAttempts, job.result.run, and job.result.outcomes unless includeMemoriesAndRecords is true', () => {
+    const billsUri = 'https://enbox.id/modules/bills/v1';
+    const sources = makeRichSources({
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'job-nested-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          status: 'completed',
+          model: 'deepseek-v4-1-flash',
+          durationMs: 3200,
+          toolRuns: [
+            {
+              id: 'tr-top-read',
+              name: 'module_records',
+              status: 'completed',
+              durationMs: 110,
+              arguments: { module: billsUri, path: 'bill', limit: 20 },
+              result: {
+                records: [{ id: 'bill-1', data: { payee: 'PRIVATE_TOP_MODULE_RECORD_LANDLORD', amount: '3350' } }],
+              },
+            },
+            {
+              id: 'tr-top-code',
+              name: 'run_code',
+              status: 'completed',
+              durationMs: 85,
+              arguments: { code: 'const secret = "PRIVATE_RUN_CODE_ARG_DATA";', input: { salary: 'PRIVATE_SALARY' } },
+              result: { exitCode: 0, stdout: 'PRIVATE_RUN_CODE_STDOUT_DATA' },
+            },
+          ],
+          rounds: [
+            {
+              round: 1,
+              phase: 'act',
+              model: 'deepseek-v4-1-flash',
+              finishReason: 'tool_calls',
+              durationMs: 900,
+              usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140 },
+              reasoningDetails: [],
+              toolCalls: [
+                {
+                  id: 'tc-save-1',
+                  name: 'records_save',
+                  arguments: JSON.stringify({
+                    module: billsUri,
+                    path: 'bill',
+                    candidates: [
+                      {
+                        id: 'cand-bill-1',
+                        module: billsUri,
+                        path: 'bill',
+                        operation: 'save',
+                        data: { payee: 'PRIVATE_ROUND_TOOLCALL_PAYEE', accountNo: 'sk-proj-roundsecret1234567890' },
+                      },
+                    ],
+                  }),
+                },
+                {
+                  id: 'tc-nb-write',
+                  name: 'notebook_write',
+                  arguments: JSON.stringify({
+                    recordId: 'nb-1',
+                    content: 'PRIVATE_NOTEBOOK_WRITE_TOOLCALL_CONTENT',
+                  }),
+                },
+                {
+                  id: 'tc-web-search',
+                  name: 'web_search',
+                  arguments: JSON.stringify({ query: 'PUBLIC_WEATHER_SEARCH_QUERY' }),
+                },
+              ],
+              toolRuns: [
+                {
+                  id: 'tc-save-1',
+                  name: 'records_save',
+                  status: 'completed',
+                  durationMs: 210,
+                  arguments: {
+                    module: billsUri,
+                    path: 'bill',
+                    candidates: [
+                      {
+                        id: 'cand-bill-1',
+                        module: billsUri,
+                        path: 'bill',
+                        operation: 'save',
+                        data: { payee: 'PRIVATE_ROUND_TOOLRUN_PAYEE' },
+                      },
+                    ],
+                  },
+                  result: {
+                    status: 'saved',
+                    savedCount: 1,
+                    records: [{ recordId: 'rec-b1', data: { payee: 'PRIVATE_ROUND_TOOLRUN_SAVED_RESULT' } }],
+                  },
+                },
+                {
+                  id: 'tc-nb-read',
+                  name: 'notebook_read',
+                  status: 'completed',
+                  durationMs: 55,
+                  arguments: { recordId: 'nb-1' },
+                  result: {
+                    pages: [{ id: 'p-1', title: 'PRIVATE_NOTEBOOK_PAGE_TITLE', content: 'PRIVATE_NOTEBOOK_PAGE_BODY' }],
+                  },
+                },
+                {
+                  id: 'tc-web-search',
+                  name: 'web_search',
+                  status: 'completed',
+                  durationMs: 140,
+                  arguments: { query: 'PUBLIC_WEATHER_SEARCH_QUERY' },
+                  result: { title: 'PUBLIC_WEATHER_RESULT' },
+                },
+              ],
+            },
+          ],
+          passes: [
+            {
+              pass: 1,
+              startedAt: '2027-01-01T00:00:00.000Z',
+              endedAt: '2027-01-01T00:00:01.000Z',
+              durationMs: 1000,
+              status: 'waiting_review',
+              toolRuns: [
+                {
+                  id: 'pass-tr-upd',
+                  name: 'records_update',
+                  status: 'completed',
+                  durationMs: 90,
+                  arguments: {
+                    module: billsUri,
+                    path: 'bill',
+                    recordId: 'bill-1',
+                    data: { payee: 'PRIVATE_PASS_UPDATE_ARG' },
+                  },
+                  result: {
+                    status: 'pending_review',
+                    reviewId: 'rev-pass-1',
+                    records: [{ data: { payee: 'PRIVATE_PASS_UPDATE_RESULT' } }],
+                  },
+                },
+                {
+                  id: 'pass-tr-file',
+                  name: 'files_search',
+                  status: 'completed',
+                  durationMs: 60,
+                  arguments: { query: 'PRIVATE_PASS_FILE_QUERY' },
+                  result: { files: [{ id: 'f-1', filename: 'PRIVATE_TAX_RETURN_PDF' }] },
+                },
+              ],
+              rounds: [
+                {
+                  round: 1,
+                  phase: 'research',
+                  model: 'deepseek-v4-1-flash',
+                  finishReason: 'tool_calls',
+                  durationMs: 400,
+                  usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+                  reasoningDetails: [],
+                  toolCalls: [
+                    {
+                      id: 'pass-rc-mem',
+                      name: 'memory_search',
+                      arguments: JSON.stringify({ query: 'PRIVATE_PASS_ROUND_MEMORY_QUERY' }),
+                    },
+                  ],
+                  toolRuns: [
+                    {
+                      id: 'pass-rc-mem',
+                      name: 'memory_search',
+                      status: 'completed',
+                      durationMs: 30,
+                      arguments: { query: 'PRIVATE_PASS_ROUND_MEMORY_QUERY' },
+                      result: { memories: [{ id: 'm-9', content: 'PRIVATE_PASS_ROUND_MEMORY_RESULT' }] },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          createdAt: '2027-01-01T00:00:00.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: 'job-plan-1',
+          kind: 'apps.build',
+          conversationId: 'conv-1',
+          appId: 'app-1',
+          status: 'completed',
+          planningAttempts: [
+            {
+              attempt: 1,
+              startedAt: '2027-01-01T00:01:00.000Z',
+              durationMs: 1200,
+              model: 'deepseek-v4-1-flash',
+              outcome: 'planned',
+              toolRuns: [
+                {
+                  id: 'plan-tr-rec',
+                  name: 'module_records',
+                  status: 'completed',
+                  durationMs: 75,
+                  arguments: { module: billsUri, path: 'bill' },
+                  result: { records: [{ id: 'bill-2', data: { payee: 'PRIVATE_PLANNING_RECORD_SAMPLE' } }] },
+                },
+                {
+                  id: 'plan-tr-schema',
+                  name: 'app_module_details',
+                  status: 'completed',
+                  durationMs: 25,
+                  arguments: { module: billsUri, path: 'bill' },
+                  result: { label: 'PUBLIC_BILLS_SCHEMA_LABEL' },
+                },
+              ],
+              rounds: [
+                {
+                  round: 1,
+                  phase: 'research',
+                  model: 'deepseek-v4-1-flash',
+                  finishReason: 'tool_calls',
+                  durationMs: 500,
+                  usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 },
+                  reasoningDetails: [],
+                  toolCalls: [
+                    {
+                      id: 'plan-tc-files',
+                      name: 'files_search',
+                      arguments: JSON.stringify({ query: 'PRIVATE_PLANNING_ROUND_FILE_QUERY' }),
+                    },
+                  ],
+                  toolRuns: [
+                    {
+                      id: 'plan-tc-files',
+                      name: 'files_search',
+                      status: 'completed',
+                      durationMs: 45,
+                      arguments: { query: 'PRIVATE_PLANNING_ROUND_FILE_QUERY' },
+                      result: { files: [{ id: 'f-2', filename: 'PRIVATE_PLANNING_ROUND_PASSPORT_SCAN' }] },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:01:00.000Z',
+        },
+      ],
+      linkedJobs: [
+        {
+          id: 'job-nested-1',
+          kind: 'assistant.turn',
+          status: 'succeeded',
+          title: 'Reply in Bills',
+          stage: 'completed',
+          attempts: 1,
+          maxAttempts: 3,
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:05.000Z',
+          nextAttemptAt: '2027-01-01T00:00:05.000Z',
+          result: {
+            outcomes: [{ candidate: { data: { payee: 'PRIVATE_JOB_RESULT_OUTCOME_PAYEE' } } }],
+            run: {
+              id: 'run-compact-1',
+              traceId: 'job-nested-1',
+              kind: 'assistant.turn',
+              rounds: [
+                {
+                  round: 1,
+                  phase: 'act',
+                  model: 'deepseek-v4-1-flash',
+                  finishReason: 'tool_calls',
+                  durationMs: 500,
+                  usage: { promptTokens: 50, completionTokens: 20, totalTokens: 70 },
+                  reasoningDetails: [],
+                  toolCalls: [],
+                  toolRuns: [
+                    {
+                      id: 'compact-tr-save',
+                      name: 'records_save',
+                      status: 'completed',
+                      durationMs: 120,
+                      arguments: {
+                        module: billsUri,
+                        path: 'bill',
+                        data: {
+                          payee: 'PRIVATE_COMPACT_JOB_RUN_ARG_PAYEE',
+                          token: 'Bearer live_compact_bearer_9988776655',
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    const sensitiveCanaries = [
+      'PRIVATE_TOP_MODULE_RECORD_LANDLORD',
+      'PRIVATE_RUN_CODE_ARG_DATA',
+      'PRIVATE_SALARY',
+      'PRIVATE_RUN_CODE_STDOUT_DATA',
+      'PRIVATE_ROUND_TOOLCALL_PAYEE',
+      'PRIVATE_NOTEBOOK_WRITE_TOOLCALL_CONTENT',
+      'PRIVATE_ROUND_TOOLRUN_PAYEE',
+      'PRIVATE_ROUND_TOOLRUN_SAVED_RESULT',
+      'PRIVATE_NOTEBOOK_PAGE_TITLE',
+      'PRIVATE_NOTEBOOK_PAGE_BODY',
+      'PRIVATE_PASS_UPDATE_ARG',
+      'PRIVATE_PASS_UPDATE_RESULT',
+      'PRIVATE_PASS_FILE_QUERY',
+      'PRIVATE_TAX_RETURN_PDF',
+      'PRIVATE_PASS_ROUND_MEMORY_QUERY',
+      'PRIVATE_PASS_ROUND_MEMORY_RESULT',
+      'PRIVATE_PLANNING_RECORD_SAMPLE',
+      'PRIVATE_PLANNING_ROUND_FILE_QUERY',
+      'PRIVATE_PLANNING_ROUND_PASSPORT_SCAN',
+      'PRIVATE_JOB_RESULT_OUTCOME_PAYEE',
+      'PRIVATE_COMPACT_JOB_RUN_ARG_PAYEE',
+      'sk-proj-roundsecret1234567890',
+      'live_compact_bearer_9988776655',
+    ];
+
+    // 1. Default full opt-in (includeMemoriesAndRecords = false) strips ALL nested record/notebook/file/memory/run_code payloads.
+    const defaultFull = buildUploadFeedbackPayload(sources, {
+      rating: 'down',
+      note: 'Check nested tool stripping',
+      source: 'turn_error',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      targetTraceId: 'job-nested-1',
+    });
+    for (const canary of sensitiveCanaries) {
+      assert.equal(
+        defaultFull.json.includes(canary),
+        false,
+        `default full upload must NOT leak nested payload "${canary}"`,
+      );
+    }
+
+    // Safe diagnostic metadata on sensitive tools + non-sensitive tools ARE preserved.
+    const fb = defaultFull.payload.diagnostics?.fullBundle;
+    assert.ok(fb);
+    const turnTrace = fb.traces?.[0] as unknown as Record<string, unknown>;
+    const topToolRuns = turnTrace.toolRuns as Array<Record<string, unknown>>;
+    assert.deepEqual(topToolRuns[0], {
+      id: 'tr-top-read',
+      name: 'module_records',
+      status: 'completed',
+      durationMs: 110,
+      arguments: { module: billsUri, path: 'bill', limit: 20, omittedPayload: true },
+      result: { recordCount: 1, omittedPayload: true },
+    });
+    assert.deepEqual(topToolRuns[1], {
+      id: 'tr-top-code',
+      name: 'run_code',
+      status: 'completed',
+      durationMs: 85,
+      arguments: { omittedPayload: true },
+      result: { exitCode: 0, omittedPayload: true },
+    });
+    const round1 = (turnTrace.rounds as Array<Record<string, unknown>>)[0]!;
+    const round1Calls = round1.toolCalls as Array<Record<string, unknown>>;
+    assert.equal(round1Calls[0]?.name, 'records_save');
+    assert.deepEqual(JSON.parse(String(round1Calls[0]?.arguments)), {
+      module: billsUri,
+      path: 'bill',
+      candidateCount: 1,
+      candidates: [{ id: 'cand-bill-1', module: billsUri, path: 'bill', operation: 'save' }],
+      omittedPayload: true,
+    });
+    // Non-sensitive tools remain intact.
+    assert.equal(defaultFull.json.includes('PUBLIC_WEATHER_SEARCH_QUERY'), true);
+    assert.equal(defaultFull.json.includes('PUBLIC_WEATHER_RESULT'), true);
+    assert.equal(defaultFull.json.includes('PUBLIC_BILLS_SCHEMA_LABEL'), true);
+    // job.result.outcomes is omitted while job.result.run compact round metadata survives.
+    const job0Result = (fb.jobs?.[0] as Record<string, unknown>).result as Record<string, unknown>;
+    assert.equal('outcomes' in job0Result, false);
+    const compactRun = job0Result.run as Record<string, unknown>;
+    const compactRunTool = (
+      (compactRun.rounds as Array<Record<string, unknown>>)[0]!.toolRuns as Array<Record<string, unknown>>
+    )[0]!;
+    assert.deepEqual(compactRunTool, {
+      id: 'compact-tr-save',
+      name: 'records_save',
+      status: 'completed',
+      durationMs: 120,
+      arguments: { module: billsUri, path: 'bill', omittedPayload: true },
+    });
+
+    // 2. Explicit includeMemoriesAndRecords = true preserves those nested tool payloads while still redacting secrets.
+    const withSubOptIn = buildUploadFeedbackPayload(sources, {
+      rating: 'down',
+      note: 'Check nested tools preserved with sub-opt-in',
+      source: 'turn_error',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      includeMemoriesAndRecords: true,
+      targetTraceId: 'job-nested-1',
+    });
+    for (const preserved of [
+      'PRIVATE_TOP_MODULE_RECORD_LANDLORD',
+      'PRIVATE_ROUND_TOOLCALL_PAYEE',
+      'PRIVATE_NOTEBOOK_WRITE_TOOLCALL_CONTENT',
+      'PRIVATE_NOTEBOOK_PAGE_BODY',
+      'PRIVATE_PASS_UPDATE_ARG',
+      'PRIVATE_TAX_RETURN_PDF',
+      'PRIVATE_PASS_ROUND_MEMORY_RESULT',
+      'PRIVATE_PLANNING_RECORD_SAMPLE',
+      'PRIVATE_PLANNING_ROUND_PASSPORT_SCAN',
+      'PRIVATE_JOB_RESULT_OUTCOME_PAYEE',
+      'PRIVATE_COMPACT_JOB_RUN_ARG_PAYEE',
+    ]) {
+      assert.equal(
+        withSubOptIn.json.includes(preserved),
+        true,
+        `sub-opt-in full upload should preserve "${preserved}"`,
+      );
+    }
+    assert.equal(withSubOptIn.json.includes('sk-proj-roundsecret1234567890'), false);
+    assert.equal(withSubOptIn.json.includes('live_compact_bearer_9988776655'), false);
+    assert.equal(withSubOptIn.json.includes(OWNER_DID), false);
+    assert.equal(withSubOptIn.json.includes('"ownerDid"'), false);
+  });
+
   it('explicit includeMemoriesAndRecords sub-opt-in includes memories and review/receipt record payloads redacted and capped', () => {
     const dataUrl = `data:image/png;base64,${'A'.repeat(256)}`;
     const sources = makeRichSources({

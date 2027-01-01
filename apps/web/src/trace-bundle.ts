@@ -164,6 +164,86 @@ const RECEIPT_SAFE_KEYS = new Set([
 
 const REFERENCED_RECORD_SAFE_KEYS = new Set(['module', 'moduleLabel', 'path', 'recordId', 'action', 'operationId']);
 
+const RECORD_OR_MEMORY_TOOL_NAMES = new Set([
+  'module_records',
+  'records_save',
+  'records_update',
+  'records_delete',
+  'notebook_read',
+  'notebook_write',
+  'files_search',
+  'files_save',
+  'files_save_attachment',
+  'attachment_inspect',
+  'run_code',
+]);
+
+const TOOL_RUN_SAFE_KEYS = new Set(['id', 'name', 'status', 'durationMs', 'usage', 'error']);
+const TOOL_CALL_SAFE_KEYS = new Set(['id', 'name']);
+
+const TOOL_ARG_SAFE_KEYS = new Set([
+  'module',
+  'path',
+  'operation',
+  'recordId',
+  'parentContextId',
+  'contextId',
+  'limit',
+  'offset',
+  'cursor',
+  'replaceData',
+  'keepOriginalFiles',
+  'shared',
+  'mode',
+  'format',
+  'attachmentId',
+  'mimeType',
+]);
+
+const TOOL_RESULT_SAFE_KEYS = new Set([
+  'ok',
+  'status',
+  'code',
+  'module',
+  'path',
+  'operation',
+  'recordId',
+  'reviewId',
+  'reviewIds',
+  'receiptId',
+  'receiptIds',
+  'operationId',
+  'count',
+  'total',
+  'totalCount',
+  'truncated',
+  'hasMore',
+  'nextCursor',
+  'exitCode',
+  'timedOut',
+  'durationMs',
+  'savedCount',
+  'updatedCount',
+  'deletedCount',
+  'duplicateCount',
+  'pendingCount',
+  'waitCode',
+]);
+
+function isRecordOrMemoryTool(name: unknown): boolean {
+  if (typeof name !== 'string' || !name) return false;
+  if (RECORD_OR_MEMORY_TOOL_NAMES.has(name)) return true;
+  const lower = name.toLowerCase();
+  return (
+    lower.includes('memory') ||
+    lower.includes('memories') ||
+    lower.startsWith('records_') ||
+    lower.startsWith('record_') ||
+    lower.startsWith('notebook_') ||
+    lower.startsWith('files_')
+  );
+}
+
 interface ConversationTraceGraph {
   traces: AnyTraceRecord[];
   messageIds: Set<string>;
@@ -603,6 +683,93 @@ function stripReceiptRecordPayloads(receipt: Record<string, unknown>): Record<st
   return pickKeys(receipt, RECEIPT_SAFE_KEYS);
 }
 
+function sanitizeSensitiveToolArguments(rawArgs: unknown): Record<string, unknown> {
+  if (!isRecord(rawArgs)) return { omittedPayload: true };
+  const out = pickKeys(rawArgs, TOOL_ARG_SAFE_KEYS);
+  if (Array.isArray(rawArgs.candidates)) {
+    out.candidateCount = rawArgs.candidates.length;
+    out.candidates = rawArgs.candidates.filter(isRecord).map(c => pickKeys(c, REVIEW_CANDIDATE_SAFE_KEYS));
+  }
+  if (Array.isArray(rawArgs.records)) out.recordCount = rawArgs.records.length;
+  if (Array.isArray(rawArgs.items)) out.itemCount = rawArgs.items.length;
+  if (Array.isArray(rawArgs.ids)) out.idCount = rawArgs.ids.length;
+  out.omittedPayload = true;
+  return out;
+}
+
+function sanitizeSensitiveToolResult(rawResult: unknown): Record<string, unknown> {
+  if (Array.isArray(rawResult)) return { count: rawResult.length, omittedPayload: true };
+  if (!isRecord(rawResult)) return { omittedPayload: true };
+  const out = pickKeys(rawResult, TOOL_RESULT_SAFE_KEYS);
+  if (Array.isArray(rawResult.records)) out.recordCount = rawResult.records.length;
+  if (Array.isArray(rawResult.items)) out.itemCount = rawResult.items.length;
+  if (Array.isArray(rawResult.files)) out.fileCount = rawResult.files.length;
+  if (Array.isArray(rawResult.pages)) out.pageCount = rawResult.pages.length;
+  if (Array.isArray(rawResult.memories)) out.memoryCount = rawResult.memories.length;
+  if (Array.isArray(rawResult.matches)) out.matchCount = rawResult.matches.length;
+  if (Array.isArray(rawResult.results)) out.resultCount = rawResult.results.length;
+  if (Array.isArray(rawResult.outcomes)) out.outcomeCount = rawResult.outcomes.length;
+  out.omittedPayload = true;
+  return out;
+}
+
+function stripToolRunMemoriesAndRecords(run: unknown): unknown {
+  if (!isRecord(run) || !isRecordOrMemoryTool(run.name)) return run;
+  const out = pickKeys(run, TOOL_RUN_SAFE_KEYS);
+  out.arguments = sanitizeSensitiveToolArguments(run.arguments);
+  if (run.result !== undefined) {
+    out.result = sanitizeSensitiveToolResult(run.result);
+  }
+  return out;
+}
+
+function stripToolRunsMemoriesAndRecords(toolRuns: unknown): unknown {
+  if (!Array.isArray(toolRuns)) return toolRuns;
+  return toolRuns.map(stripToolRunMemoriesAndRecords);
+}
+
+function stripToolCallMemoriesAndRecords(call: unknown): unknown {
+  if (!isRecord(call) || !isRecordOrMemoryTool(call.name)) return call;
+  const out = pickKeys(call, TOOL_CALL_SAFE_KEYS);
+  if (typeof call.arguments === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(call.arguments);
+      out.arguments = isRecord(parsed)
+        ? JSON.stringify(sanitizeSensitiveToolArguments(parsed))
+        : '[omitted-record-payload]';
+    } catch {
+      out.arguments = '[omitted-record-payload]';
+    }
+  } else {
+    out.arguments = JSON.stringify(sanitizeSensitiveToolArguments(call.arguments));
+  }
+  return out;
+}
+
+function stripRoundsMemoriesAndRecords(rounds: unknown): unknown {
+  if (!Array.isArray(rounds)) return rounds;
+  return rounds.map(round => {
+    if (!isRecord(round)) return round;
+    const copy: Record<string, unknown> = { ...round };
+    if (Array.isArray(copy.toolCalls)) {
+      copy.toolCalls = copy.toolCalls.map(stripToolCallMemoriesAndRecords);
+    }
+    if (Array.isArray(copy.toolRuns)) {
+      copy.toolRuns = stripToolRunsMemoriesAndRecords(copy.toolRuns);
+    }
+    if (Array.isArray(copy.subagents)) {
+      copy.subagents = copy.subagents.map(sub => {
+        if (!isRecord(sub)) return sub;
+        const subCopy: Record<string, unknown> = { ...sub };
+        if (Array.isArray(subCopy.toolRuns)) subCopy.toolRuns = stripToolRunsMemoriesAndRecords(subCopy.toolRuns);
+        if (Array.isArray(subCopy.rounds)) subCopy.rounds = stripRoundsMemoriesAndRecords(subCopy.rounds);
+        return subCopy;
+      });
+    }
+    return copy;
+  });
+}
+
 function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
   const copy: Record<string, unknown> = { ...(trace as unknown as Record<string, unknown>) };
   delete copy.recalledMemories;
@@ -621,6 +788,38 @@ function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
       return rest;
     });
   }
+  if (Array.isArray(copy.toolRuns)) {
+    copy.toolRuns = stripToolRunsMemoriesAndRecords(copy.toolRuns);
+  }
+  if (Array.isArray(copy.rounds)) {
+    copy.rounds = stripRoundsMemoriesAndRecords(copy.rounds);
+  }
+  if (Array.isArray(copy.passes)) {
+    copy.passes = copy.passes.map(pass => {
+      if (!isRecord(pass)) return pass;
+      const passCopy: Record<string, unknown> = { ...pass };
+      delete passCopy.recalledMemories;
+      delete passCopy.saves;
+      delete passCopy.outcomes;
+      delete passCopy.candidateData;
+      if (Array.isArray(passCopy.toolRuns)) passCopy.toolRuns = stripToolRunsMemoriesAndRecords(passCopy.toolRuns);
+      if (Array.isArray(passCopy.rounds)) passCopy.rounds = stripRoundsMemoriesAndRecords(passCopy.rounds);
+      return passCopy;
+    });
+  }
+  if (Array.isArray(copy.planningAttempts)) {
+    copy.planningAttempts = copy.planningAttempts.map(attempt => {
+      if (!isRecord(attempt)) return attempt;
+      const attemptCopy: Record<string, unknown> = { ...attempt };
+      if (Array.isArray(attemptCopy.toolRuns)) {
+        attemptCopy.toolRuns = stripToolRunsMemoriesAndRecords(attemptCopy.toolRuns);
+      }
+      if (Array.isArray(attemptCopy.rounds)) {
+        attemptCopy.rounds = stripRoundsMemoriesAndRecords(attemptCopy.rounds);
+      }
+      return attemptCopy;
+    });
+  }
   return copy as unknown as AnyTraceRecord;
 }
 
@@ -630,15 +829,24 @@ function stripJobMemoriesAndRecords(job: Record<string, unknown>): Record<string
   delete resultCopy.recalledMemories;
   delete resultCopy.memories;
   delete resultCopy.saves;
+  delete resultCopy.outcomes;
   delete resultCopy.candidateData;
+  delete resultCopy.records;
+  delete resultCopy.record;
   if (isRecord(resultCopy.run)) {
     resultCopy.run = stripTraceMemoriesAndRecords(resultCopy.run as unknown as AnyTraceRecord);
   }
   if (Array.isArray(resultCopy.reviews)) {
     resultCopy.reviews = resultCopy.reviews.map(item => (isRecord(item) ? stripReviewCandidatePayloads(item) : item));
   }
+  if (isRecord(resultCopy.review)) {
+    resultCopy.review = stripReviewCandidatePayloads(resultCopy.review);
+  }
   if (Array.isArray(resultCopy.receipts)) {
     resultCopy.receipts = resultCopy.receipts.map(item => (isRecord(item) ? stripReceiptRecordPayloads(item) : item));
+  }
+  if (isRecord(resultCopy.receipt)) {
+    resultCopy.receipt = stripReceiptRecordPayloads(resultCopy.receipt);
   }
   return { ...job, result: resultCopy };
 }
