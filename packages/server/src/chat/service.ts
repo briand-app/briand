@@ -46,6 +46,7 @@ import {
   buildPassAnswerFields,
   createTurnTraceTracker,
   handleTurnError,
+  isRetryableSandboxTurnError,
   recordSavedProvenance,
   type TurnTraceTracker,
   upsertReferencedRecord,
@@ -602,10 +603,12 @@ export class BackgroundChatService {
           if (partial.systemPrompt) state.systemPrompt = partial.systemPrompt;
         }
         const isTimeout = (error as { code?: string })?.code === 'INFERENCE_TIMEOUT';
+        const isSandboxUnavailable = !context.signal.aborted && isRetryableSandboxTurnError(error);
         const hasReviewWait = turnCtx.waits.some(wait => wait.status === 'waiting_review');
         // Never mask a hard turn timeout as a blank wallet permission prompt when no
-        // proposed records or draft findings were staged for the user to inspect.
-        if (turnCtx.waits.length && (!isTimeout || hasReviewWait)) {
+        // proposed records or draft findings were staged for the user to inspect, and
+        // never mask a confirmed sandbox startup unavailability failure as a wait.
+        if (turnCtx.waits.length && !isSandboxUnavailable && (!isTimeout || hasReviewWait)) {
           if (state.pendingMedia && !state.userMessage) {
             await session.ensureUserMessage();
           }

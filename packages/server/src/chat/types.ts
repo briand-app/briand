@@ -127,6 +127,8 @@ export interface BackgroundChatServiceOptions {
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>;
   codeSandbox?: CodeSandboxRunner;
+  /** Optional override for bounded `run_code` startup retry backoff delays (ms). */
+  codeSandboxRetryDelaysMs?: readonly number[];
   webFetchTool?: () => InferenceTool;
   searchTools?: () => readonly InferenceTool[];
   geocodeFetch?: typeof fetch;

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ValidateFunction } from 'ajv';
 import { parseDsmlToolCalls, stripDsmlMarkup, visibleBeforeDsml } from '@briand/shared/dsml';
 import type { InferenceRoundTrace } from '@briand/shared/traces';
+import { isRetryableSandboxStartupError } from '../code-sandbox.js';
 import { EntitlementError } from '../http-error.js';
 import { addUsage, usageOf, zeroUsage } from '../http-utils.js';
 import { buildInitialMessages, validateInputMessages } from './context.js';
@@ -331,11 +332,13 @@ export class TinfoilEhbpProvider implements InferenceProvider {
             ? error
             : error instanceof TinfoilEhbpError
               ? new InferenceError(error.message, error.status, error.code)
-              : new InferenceError(
-                  'Verified confidential inference could not complete this turn.',
-                  503,
-                  'TINFOIL_PROVIDER_ERROR',
-                );
+              : isRetryableSandboxStartupError(error)
+                ? new InferenceError(error.message, error.status, error.code, true)
+                : new InferenceError(
+                    'Verified confidential inference could not complete this turn.',
+                    503,
+                    'TINFOIL_PROVIDER_ERROR',
+                  );
       if (error instanceof InferenceError && error.partialCompletion) {
         state.usage = addUsage(state.usage, error.partialCompletion.usage);
         reasoningDetails.push(...error.partialCompletion.reasoningDetails);

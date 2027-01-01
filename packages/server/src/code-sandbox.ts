@@ -30,6 +30,35 @@ const GVISOR_GLOG_LINE_RE = /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]
 const RUNSC_STARTUP_PREFIX_RE = /^(?:running container: |creating container: |starting container: )/;
 const RUNSC_SANDBOX_EXITED_MSG = 'the sandbox exited before the container started';
 
+export const SANDBOX_UNAVAILABLE_MESSAGE = 'Code execution sandbox is temporarily unavailable. Please try again.';
+
+export const RETRYABLE_SANDBOX_STARTUP_CODES: ReadonlySet<string> = new Set([
+  'SANDBOX_EXEC_ERROR',
+  'SANDBOX_PREPARE_FAILED',
+  'SANDBOX_MOUNT_FAILED',
+  'SANDBOX_BUSY',
+  'SHUTTING_DOWN',
+  'SANDBOX_ISOLATION_UNAVAILABLE',
+]);
+
+/** True only for confirmed sandbox runtime startup/infrastructure 503 unavailability errors. */
+export function isRetryableSandboxStartupError(error: unknown): error is WorkerSandboxSecurityError {
+  return (
+    error instanceof WorkerSandboxSecurityError &&
+    error.status === 503 &&
+    RETRYABLE_SANDBOX_STARTUP_CODES.has(error.code)
+  );
+}
+
+/** True when a sandbox error represents explicit cancellation rather than a startup or script failure. */
+export function isSandboxAbortError(error: unknown): boolean {
+  if (error instanceof WorkerSandboxSecurityError && error.code === 'SANDBOX_ABORTED') return true;
+  if (error instanceof Error && (error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR')) {
+    return true;
+  }
+  return false;
+}
+
 function isRunscStartupStderr(stderr: string): boolean {
   if (!stderr) return false;
   for (const rawLine of stderr.split('\n')) {
@@ -125,6 +154,9 @@ export async function executeCodeLocally(
     throw new Error('Combined input files exceed 4 MiB.');
   }
 
+  if (options.signal?.aborted) {
+    throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+  }
   const rawRootDir = await mkdtemp(join(tmpdir(), 'briand-code-'));
   const rootDir = await realpath(rawRootDir).catch(() => rawRootDir);
   try {
@@ -167,6 +199,9 @@ export async function executeCodeLocally(
             })
           : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
+      if (options.signal?.aborted || isSandboxAbortError(err)) {
+        throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+      }
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {
           ok: false,
@@ -183,23 +218,20 @@ export async function executeCodeLocally(
           err.code === 'SANDBOX_PREPARE_FAILED' ||
           err.code === 'SANDBOX_MOUNT_FAILED' ||
           err.code === 'SANDBOX_BUSY' ||
-          err.code === 'SHUTTING_DOWN')
+          err.code === 'SHUTTING_DOWN' ||
+          (err.code === 'SANDBOX_ISOLATION_UNAVAILABLE' && err.status === 503))
       ) {
-        throw new WorkerSandboxSecurityError(
-          'Code execution sandbox is temporarily unavailable. Please try again.',
-          err.code,
-          503,
-        );
+        throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, err.code, 503);
       }
       throw err;
     }
 
+    if (options.signal?.aborted) {
+      throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+    }
+
     if (execResult.exitCode === 128) {
-      throw new WorkerSandboxSecurityError(
-        'Code execution sandbox is temporarily unavailable. Please try again.',
-        'SANDBOX_EXEC_ERROR',
-        503,
-      );
+      throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, 'SANDBOX_EXEC_ERROR', 503);
     }
 
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
@@ -221,11 +253,7 @@ export async function executeCodeLocally(
         execResult.stdout.length === 0 &&
         isRunscStartupStderr(execResult.stderr)
       ) {
-        throw new WorkerSandboxSecurityError(
-          'Code execution sandbox is temporarily unavailable. Please try again.',
-          'SANDBOX_EXEC_ERROR',
-          503,
-        );
+        throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, 'SANDBOX_EXEC_ERROR', 503);
       }
       parsedResult = {
         ok: false,

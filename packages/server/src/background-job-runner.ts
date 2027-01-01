@@ -13,12 +13,17 @@ export class JobWaitError extends Error {
   }
 }
 export class JobExecutionError extends Error {
+  readonly autoRetry?: boolean;
+  readonly status?: number;
   constructor(
     readonly code: string,
     message: string,
     readonly retryable = true,
+    options?: { autoRetry?: boolean; status?: number },
   ) {
     super(message);
+    this.autoRetry = options?.autoRetry;
+    this.status = options?.status;
   }
 }
 export interface JobExecutionContext {
@@ -301,7 +306,12 @@ export class BackgroundJobRunner {
                     code: 'EXECUTION_FAILED',
                     message: 'The background operation could not finish. It will retry when possible.',
                   };
-          this.ledger.fail(lease, safe, { retryable: !(error instanceof JobExecutionError) || error.retryable });
+          this.ledger.fail(lease, safe, {
+            retryable: !(error instanceof JobExecutionError) || error.retryable,
+            ...(error instanceof JobExecutionError && error.autoRetry !== undefined
+              ? { autoRetry: error.autoRetry }
+              : {}),
+          });
           if (timedOut) {
             for (const listener of this.timeoutListeners) {
               try {

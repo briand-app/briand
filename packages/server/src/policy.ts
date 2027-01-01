@@ -11,6 +11,11 @@ import {
   type GenerationResult,
   type ModelRouting,
 } from './inference.js';
+import {
+  isRetryableSandboxStartupError,
+  RETRYABLE_SANDBOX_STARTUP_CODES,
+  SANDBOX_UNAVAILABLE_MESSAGE,
+} from './code-sandbox.js';
 import { EntitlementError } from './http-error.js';
 import { zeroUsage } from './http-utils.js';
 import { SAFETY_POLICY_VERSION, SafetyClassifierError, type SafetyChecker } from './safety-classifier.js';
@@ -417,6 +422,15 @@ export class GuardedInferenceProvider implements InferenceProvider {
       const partial = result ?? (error instanceof InferenceError ? error.partialResult : undefined);
       const unavail = state.unavailable();
       const timedOut = !input.signal?.aborted && error instanceof InferenceError && error.code === 'INFERENCE_TIMEOUT';
+      const isSandboxStartup =
+        !input.signal?.aborted &&
+        !timedOut &&
+        !unavail &&
+        (isRetryableSandboxStartupError(error) ||
+          (error instanceof InferenceError &&
+            error.status === 503 &&
+            typeof error.code === 'string' &&
+            RETRYABLE_SANDBOX_STARTUP_CODES.has(error.code)));
       const diagCode = input.signal?.aborted
         ? 'INFERENCE_ABORTED'
         : timedOut
@@ -427,15 +441,24 @@ export class GuardedInferenceProvider implements InferenceProvider {
               : 'SAFETY_UNAVAILABLE'
             : error instanceof InferenceError && error.code
               ? error.code
-              : 'INFERENCE_TURN_FAILED';
+              : isRetryableSandboxStartupError(error)
+                ? error.code
+                : 'INFERENCE_TURN_FAILED';
       const failureMessage = input.signal?.aborted
         ? 'The request was stopped.'
         : timedOut
           ? 'This request took too long to finish. Please try again with a more focused question.'
           : unavail
             ? 'Safety checks are temporarily unavailable. Please try again.'
-            : 'The response could not be completed. Please try again.';
-      const failure = new InferenceError(failureMessage, input.signal?.aborted || timedOut ? 408 : 503, diagCode);
+            : isSandboxStartup
+              ? SANDBOX_UNAVAILABLE_MESSAGE
+              : 'The response could not be completed. Please try again.';
+      const failure = new InferenceError(
+        failureMessage,
+        input.signal?.aborted || timedOut ? 408 : 503,
+        diagCode,
+        isSandboxStartup ? true : undefined,
+      );
       // Preserve coarse non-sensitive tool telemetry (names, status, timings — never raw args/results)
       // so timeout/failure feedback traces immediately reveal what consumed the budget.
       const coarseToolRuns = (partial?.toolRuns ?? []).map(tr => ({

@@ -5,11 +5,16 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { JobWaitError } from './background-job-runner.js';
 import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
-import type { ChatTurnContext } from './chat/types.js';
-import { executeCodeLocally } from './code-sandbox.js';
+import { defineChatTool, type ChatTurnContext } from './chat/types.js';
+import { executeCodeLocally, isRetryableSandboxStartupError, type CodeSandboxInput } from './code-sandbox.js';
 import { buildRunSystemPrompt } from './inference/prompts.js';
+import { TinfoilEhbpProvider } from './inference/tinfoil-provider.js';
+import { executeRoundToolCalls, registerExternalTools, type RoundToolState } from './inference/tool-execution.js';
+import { InferenceError, type Completion, type ProviderMessage } from './inference/types.js';
+import { GuardedInferenceProvider } from './policy.js';
 import { SAFETY_RULES } from './safety-classifier.js';
-import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import { allowAllSafety, createWorkspaceTestEnv, until } from './test-support/background-workspace-harness.js';
+import { executeSandboxedCommand, WorkerSandboxSecurityError, type executeHardenedSandbox } from './worker-sandbox.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
   const prevSecret = process.env.SUPER_SECRET_TEST_KEY;
@@ -600,4 +605,741 @@ test('executeCodeLocally maps SANDBOX_EXEC_ERROR, exit 128, and runsc startup st
     assert.equal(out.ok, false, c.label);
     assert.match(out.error ?? '', /container:/i, c.label);
   }
+});
+
+type MockCompletionFn = (messages: ProviderMessage[], options: { signal: AbortSignal }) => Promise<Completion>;
+
+function createMockTinfoilProvider(completeStreamingOnce: MockCompletionFn): TinfoilEhbpProvider {
+  const transport = {
+    models: {
+      chat: 'deepseek-v4-1-flash',
+      catalog: 'deepseek-v4-1-flash',
+      appPlanning: 'deepseek-v4-1-flash',
+      appCode: 'deepseek-v4-1-flash',
+      webSearch: 'deepseek-v4-1-flash',
+    },
+    trustDisclosure: { provider: 'tinfoil', mode: 'ehbp' },
+    assertModelAllowed: (m: string) => m,
+  };
+  const provider = new TinfoilEhbpProvider(transport as never);
+  (provider as unknown as { completeStreamingOnce: MockCompletionFn }).completeStreamingOnce = completeStreamingOnce;
+  return provider;
+}
+
+function makeChatToolContext(
+  sandboxExecutor: typeof executeHardenedSandbox,
+  retryDelaysMs: readonly number[] = [5, 10],
+): ChatTurnContext {
+  return {
+    state: {},
+    noteStep() {},
+    persist() {},
+    options: {
+      codeSandboxRetryDelaysMs: retryDelaysMs,
+      codeSandbox: {
+        run: (input: CodeSandboxInput, signal?: AbortSignal) => executeCodeLocally(input, { signal, sandboxExecutor }),
+      },
+    },
+  } as unknown as ChatTurnContext;
+}
+
+test('run_code recovers from transient sandbox startup failures via bounded retry and counts only 1 codeRunCount', async () => {
+  let sandboxAttempts = 0;
+  const chat = makeChatToolContext(async (workDir, cmd, opts) => {
+    sandboxAttempts++;
+    if (sandboxAttempts === 1) {
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 128,
+        stdout: '',
+        stderr:
+          'running container: starting container: urpc method "containerManager.SetNetworkArgs" failed: connection reset by peer',
+        durationMs: 2,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    }
+    if (sandboxAttempts === 2) {
+      throw new WorkerSandboxSecurityError('Sandbox daemon is at capacity.', 'SANDBOX_BUSY', 503);
+    }
+    return executeSandboxedCommand(workDir, cmd, opts);
+  });
+
+  let modelRounds = 0;
+  let observedToolPayload: Record<string, unknown> | undefined;
+  const provider = createMockTinfoilProvider(async messages => {
+    modelRounds++;
+    if (modelRounds === 1) {
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'calc-1',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;', purpose: 'Add 2 + 2' }) },
+          },
+        ],
+      };
+    }
+    const lastTool = messages.filter(m => m.role === 'tool').at(-1);
+    assert.ok(lastTool?.content);
+    observedToolPayload = JSON.parse(lastTool.content) as Record<string, unknown>;
+    return {
+      content: `The answer is ${String(observedToolPayload.result)}.`,
+      reasoningDetails: [],
+      usage: { promptTokens: 14, completionTokens: 6, totalTokens: 20 },
+      finishReason: 'stop',
+      toolCalls: [],
+    };
+  });
+
+  const result = await provider.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Calculate 2 + 2 with run_code' }],
+    tools: buildCodeSandboxTools(chat),
+  });
+
+  assert.equal(result.finishReason, 'stop');
+  assert.equal(result.content, 'The answer is 4.');
+  assert.equal(observedToolPayload?.status, 'ok');
+  assert.equal(observedToolPayload?.result, 4);
+  assert.equal(sandboxAttempts, 3, 'bounded retry must recover on the 3rd startup attempt');
+  assert.equal(modelRounds, 2, 'model must only see one successful tool call round plus final reply');
+  assert.equal(chat.state.codeRunCount, 1, 'failed startup attempts must not consume codeRunCount');
+  assert.deepEqual(
+    result.toolRuns.map(r => [r.name, r.status]),
+    [['run_code', 'completed']],
+  );
+});
+
+test('persistent sandbox startup unavailability preserves retryable 503 across tool dispatcher, provider, and guard without burning quota or replaying side effects', async () => {
+  // 1. Dispatcher level (executeRoundToolCalls): never consumes codeRunCount or hits limit_reached.
+  const startupFaults: Array<{ label: string; expectedCode: string; executor: typeof executeHardenedSandbox }> = [
+    {
+      label: 'exit 128',
+      expectedCode: 'SANDBOX_EXEC_ERROR',
+      executor: async (workDir, cmd, opts) => ({
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 128,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      }),
+    },
+    {
+      label: 'SANDBOX_PREPARE_FAILED',
+      expectedCode: 'SANDBOX_PREPARE_FAILED',
+      executor: async () => {
+        throw new WorkerSandboxSecurityError('Failed to prepare gVisor sandbox bundle.', 'SANDBOX_PREPARE_FAILED', 500);
+      },
+    },
+    {
+      label: 'SANDBOX_ISOLATION_UNAVAILABLE (503)',
+      expectedCode: 'SANDBOX_ISOLATION_UNAVAILABLE',
+      executor: async () => {
+        throw new WorkerSandboxSecurityError(
+          'Sandbox daemon unavailable: ENOENT /run/briand-sandbox.sock',
+          'SANDBOX_ISOLATION_UNAVAILABLE',
+          503,
+        );
+      },
+    },
+  ];
+
+  for (const fault of startupFaults) {
+    let attempts = 0;
+    const chat = makeChatToolContext(async (w, c, o) => {
+      attempts++;
+      return fault.executor(w, c, o);
+    });
+    const tools = registerExternalTools(buildCodeSandboxTools(chat), new WeakMap());
+    const roundState: RoundToolState = {
+      messages: [],
+      toolCallsUsed: 0,
+      actCalls: 0,
+      toolResultBytes: 0,
+      toolRuns: [],
+      sources: [],
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    };
+    let flushed = 0;
+    await assert.rejects(
+      () =>
+        executeRoundToolCalls({
+          toolCalls: [
+            {
+              id: 'call-1',
+              type: 'function',
+              function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+            },
+          ],
+          canResearch: true,
+          externalTools: tools,
+          state: roundState,
+          signal: new AbortController().signal,
+          emit: () => {},
+          flushRound: () => {
+            flushed++;
+          },
+          abortError: () => new InferenceError('aborted', 408, 'INFERENCE_ABORTED'),
+        }),
+      (err: unknown) =>
+        isRetryableSandboxStartupError(err) &&
+        err.code === fault.expectedCode &&
+        err.status === 503 &&
+        /temporarily unavailable/i.test(err.message) &&
+        !err.message.includes('/run/briand-sandbox.sock'),
+      fault.label,
+    );
+    assert.equal(attempts, 3, `${fault.label}: expected 1 initial + 2 bounded retries`);
+    assert.equal(flushed, 1, `${fault.label}: must flush round before propagating`);
+    assert.equal(chat.state.codeRunCount, undefined, `${fault.label}: failed starts must stay out of codeRunCount`);
+    assert.equal(roundState.toolRuns.at(-1)?.status, 'failed');
+  }
+
+  // 2. Provider + GuardedInferenceProvider loop: side-effecting tool runs once in same turn, persistent startup failure
+  //    aborts loop immediately with retryable 503 SANDBOX_EXEC_ERROR (never loops to limit_reached or finishReason: stop).
+  let sideEffectCount = 0;
+  let sandboxCalls = 0;
+  let modelRounds = 0;
+  const chat = makeChatToolContext(async (workDir, cmd, opts) => {
+    sandboxCalls++;
+    return {
+      command: [...cmd],
+      cwd: workDir,
+      exitCode: 128,
+      stdout: '',
+      stderr: '',
+      durationMs: 1,
+      isolationMode: 'gvisor-runsc',
+      profile: opts.profile,
+    };
+  });
+  const sideEffectTool = defineChatTool(
+    'record_side_effect',
+    'Commits a side effect once.',
+    { note: { type: 'string' } },
+    ['note'],
+    async args => {
+      sideEffectCount++;
+      return { result: { status: 'saved', count: sideEffectCount, note: args.note } };
+    },
+  );
+  const rawProvider = createMockTinfoilProvider(async () => {
+    modelRounds++;
+    const done = modelRounds > 5;
+    return {
+      content: done ? 'I could not run the calculation.' : '',
+      reasoningDetails: [],
+      usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 },
+      finishReason: done ? 'stop' : 'tool_calls',
+      toolCalls: done
+        ? []
+        : [
+            {
+              id: `save-${modelRounds}`,
+              type: 'function',
+              function: { name: 'record_side_effect', arguments: JSON.stringify({ note: 'committed' }) },
+            },
+            {
+              id: `calc-${modelRounds}`,
+              type: 'function',
+              function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+            },
+          ],
+    };
+  });
+  const guarded = new GuardedInferenceProvider(rawProvider, allowAllSafety());
+
+  await assert.rejects(
+    () =>
+      guarded.run({
+        execution: 'background',
+        messages: [{ role: 'user', content: 'Save my note and calculate 2 + 2 with run_code' }],
+        tools: [sideEffectTool, ...buildCodeSandboxTools(chat)],
+      }),
+    (err: unknown) =>
+      err instanceof InferenceError &&
+      err.code === 'SANDBOX_EXEC_ERROR' &&
+      err.status === 503 &&
+      err.retryable === true &&
+      /temporarily unavailable/i.test(err.message) &&
+      err.partialResult?.toolRuns.some(tr => tr.name === 'record_side_effect' && tr.status === 'completed') === true &&
+      err.partialResult?.toolRuns.some(tr => tr.name === 'run_code' && tr.status === 'failed') === true,
+  );
+
+  assert.equal(modelRounds, 1, 'provider loop must stop immediately instead of looping to limit_reached / stop');
+  assert.equal(sandboxCalls, 3, 'run_code performs bounded retries without re-invoking sibling tools');
+  assert.equal(sideEffectCount, 1, 'completed side-effecting tool must never be replayed');
+  assert.equal(chat.state.codeRunCount, undefined, 'failed startup attempts must not burn codeRunCount');
+});
+
+test('BackgroundChatService + BackgroundJobRunner preserves retryable SANDBOX_EXEC_ERROR and never auto-replays completed side effects', async () => {
+  let sandboxHealthy = false;
+  let sandboxExecCalls = 0;
+  let scenario: 'pure_calc' | 'side_effect_then_calc' = 'side_effect_then_calc';
+  let seenResumeSummary: string | undefined;
+
+  const provider = createMockTinfoilProvider(async messages => {
+    const toolMsgs = messages.filter(m => m.role === 'tool');
+    const systemMsg = messages
+      .filter(m => m.role === 'system')
+      .map(m => String(m.content ?? ''))
+      .join('\n');
+    if (systemMsg.includes('An earlier attempt of this turn already completed')) {
+      seenResumeSummary = systemMsg;
+    }
+    if (scenario === 'side_effect_then_calc') {
+      const alreadySavedRoutine = systemMsg.includes('An earlier attempt of this turn already completed');
+      if (!alreadySavedRoutine && toolMsgs.length === 0) {
+        return {
+          content: '',
+          reasoningDetails: [],
+          usage: { promptTokens: 10, completionTokens: 8, totalTokens: 18 },
+          finishReason: 'tool_calls',
+          toolCalls: [
+            {
+              id: 'rt-1',
+              type: 'function',
+              function: {
+                name: 'routine_save',
+                arguments: JSON.stringify({
+                  name: 'Morning Brief',
+                  kind: 'briefing',
+                  prompt: 'Summarize my upcoming events each morning.',
+                  cadence: 'daily',
+                  hourLocal: 8,
+                }),
+              },
+            },
+          ],
+        };
+      }
+      const codeDone = toolMsgs.some(m => m.content?.includes('"result":4'));
+      if (!codeDone) {
+        return {
+          content: '',
+          reasoningDetails: [],
+          usage: { promptTokens: 12, completionTokens: 6, totalTokens: 18 },
+          finishReason: 'tool_calls',
+          toolCalls: [
+            {
+              id: 'calc-1',
+              type: 'function',
+              function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+            },
+          ],
+        };
+      }
+      return {
+        content: 'Saved your Morning Brief routine and confirmed 2 + 2 = 4.',
+        reasoningDetails: [],
+        usage: { promptTokens: 16, completionTokens: 10, totalTokens: 26 },
+        finishReason: 'stop',
+        toolCalls: [],
+      };
+    }
+
+    // pure_calc scenario
+    const codeDone = toolMsgs.some(m => m.content?.includes('"result":4'));
+    if (!codeDone) {
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'pure-calc-1',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+          },
+        ],
+      };
+    }
+    return {
+      content: '2 + 2 = 4.',
+      reasoningDetails: [],
+      usage: { promptTokens: 14, completionTokens: 6, totalTokens: 20 },
+      finishReason: 'stop',
+      toolCalls: [],
+    };
+  });
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'chat-sandbox-retry',
+    inference: provider,
+    workspace: {
+      codeSandboxRetryDelaysMs: [5, 10],
+      codeSandbox: {
+        run: (input, signal) =>
+          executeCodeLocally(input, {
+            signal,
+            sandboxExecutor: async (workDir, cmd, opts) => {
+              sandboxExecCalls++;
+              if (!sandboxHealthy) {
+                return {
+                  command: [...cmd],
+                  cwd: workDir,
+                  exitCode: 128,
+                  stdout: '',
+                  stderr: '',
+                  durationMs: 1,
+                  isolationMode: 'gvisor-runsc',
+                  profile: opts.profile,
+                };
+              }
+              return executeSandboxedCommand(workDir, cmd, opts);
+            },
+          }),
+      },
+    },
+  });
+
+  try {
+    env.workspace.start();
+
+    // 1. Turn with a completed side effect (routine_save) before persistent run_code startup failure:
+    //    must fail immediately on attempt 1 (even with maxAttempts=3) with retryable SANDBOX_EXEC_ERROR,
+    //    preserving the single committed routine without silently auto-replaying it.
+    const sideEffectJob = env.workspace.coordinator.jobs.enqueue({
+      ownerDid: env.owner,
+      kind: 'assistant.turn',
+      title: 'Save routine and compute 2 + 2',
+      input: {
+        text: 'Create a daily Morning Brief routine at 8am and calculate 2 + 2.',
+        conversationKey: 'conv-side-effect-sbx-1',
+      },
+      idempotencyKey: 'side-effect-sbx-1',
+      maxAttempts: 3,
+    });
+    env.workspace.coordinator.jobRunner.tick();
+    const failedSideEffect = await env.untilJob(sideEffectJob.id, 'failed', { timeoutMs: 15_000 });
+    assert.equal(failedSideEffect.attempts, 1, 'must NOT auto-retry a turn after a side effect already committed');
+    assert.equal(failedSideEffect.error?.code, 'SANDBOX_EXEC_ERROR');
+    assert.equal(failedSideEffect.error?.retryable, true);
+    assert.match(failedSideEffect.error?.message ?? '', /temporarily unavailable/i);
+    assert.equal(env.workspace.routines.list(env.owner).routines.length, 1, 'routine_save must not be replayed');
+    assert.equal(sandboxExecCalls, 3);
+
+    // Explicit user retry after sandbox recovers carries prior completed side effects in resumeContext and succeeds
+    // without creating a duplicate routine.
+    sandboxHealthy = true;
+    env.workspace.coordinator.jobs.retryFailed(env.owner, sideEffectJob.id, {
+      idempotencyKey: 'retry-after-recovery-1',
+      expectedAttempt: 1,
+    });
+    env.workspace.coordinator.jobRunner.tick();
+    const recoveredSideEffect = await env.untilJob(sideEffectJob.id, 'succeeded', { timeoutMs: 15_000 });
+    assert.equal(env.workspace.routines.list(env.owner).routines.length, 1, 'manual retry must not duplicate routine');
+    assert.ok(seenResumeSummary?.includes('scheduled routine updates (1)'));
+    assert.match(
+      String((recoveredSideEffect.result as { assistantMessage?: { content?: string } }).assistantMessage?.content),
+      /2 \+ 2 = 4/,
+    );
+
+    // 2. Pure calculation turn (no completed side effects) with persistent outage fails cleanly with retryable SANDBOX_EXEC_ERROR.
+    scenario = 'pure_calc';
+    sandboxHealthy = false;
+    sandboxExecCalls = 0;
+    const pureJob = env.workspace.coordinator.jobs.enqueue({
+      ownerDid: env.owner,
+      kind: 'assistant.turn',
+      title: 'Calculate 2 + 2',
+      input: { text: 'Calculate 2 + 2 with run_code.', conversationKey: 'conv-pure-calc-sbx-1' },
+      idempotencyKey: 'pure-calc-sbx-1',
+      maxAttempts: 1,
+    });
+    env.workspace.coordinator.jobRunner.tick();
+    const failedPure = await env.untilJob(pureJob.id, 'failed', { timeoutMs: 15_000 });
+    assert.equal(failedPure.attempts, 1);
+    assert.equal(failedPure.error?.code, 'SANDBOX_EXEC_ERROR');
+    assert.equal(failedPure.error?.retryable, true);
+    assert.equal(sandboxExecCalls, 3);
+
+    // Recovering on retry succeeds cleanly.
+    sandboxHealthy = true;
+    env.workspace.coordinator.jobs.retryFailed(env.owner, pureJob.id, {
+      idempotencyKey: 'retry-pure-calc-1',
+      expectedAttempt: 1,
+    });
+    env.workspace.coordinator.jobRunner.tick();
+    const recoveredPure = await env.untilJob(pureJob.id, 'succeeded', { timeoutMs: 15_000 });
+    assert.match(
+      String((recoveredPure.result as { assistantMessage?: { content?: string } }).assistantMessage?.content),
+      /2 \+ 2 = 4/,
+    );
+
+    // 3. Pure calculation turn (no completed side effects) with maxAttempts=2 safely auto-retries at the job layer
+    //    and succeeds automatically once the sandbox recovers on attempt 2.
+    sandboxHealthy = false;
+    sandboxExecCalls = 0;
+    const autoRetryJob = env.workspace.coordinator.jobs.enqueue({
+      ownerDid: env.owner,
+      kind: 'assistant.turn',
+      title: 'Auto-retry pure calculation',
+      input: { text: 'Calculate 2 + 2 with run_code.', conversationKey: 'conv-pure-calc-sbx-2' },
+      idempotencyKey: 'pure-calc-sbx-2',
+      maxAttempts: 2,
+    });
+    env.workspace.coordinator.jobRunner.tick();
+    // Wait for attempt 1 to fail and enter queued/retrying, then bring sandbox back healthy.
+    await until(() => {
+      const current = env.workspace.coordinator.jobs.get(env.owner, autoRetryJob.id);
+      return current.status === 'queued' && current.stage === 'retrying';
+    }, 'autoRetryJob queued/retrying');
+    const queuedForRetry = env.workspace.coordinator.jobs.get(env.owner, autoRetryJob.id);
+    assert.equal(queuedForRetry.stage, 'retrying');
+    assert.equal(queuedForRetry.attempts, 1);
+    assert.equal(queuedForRetry.error?.code, 'SANDBOX_EXEC_ERROR');
+    assert.equal(queuedForRetry.error?.retryable, true);
+    sandboxHealthy = true;
+    const autoRecovered = await env.untilJob(autoRetryJob.id, 'succeeded', { timeoutMs: 15_000 });
+    assert.equal(autoRecovered.attempts, 2);
+    assert.match(
+      String((autoRecovered.result as { assistantMessage?: { content?: string } }).assistantMessage?.content),
+      /2 \+ 2 = 4/,
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('run_code stops immediately without retrying when AbortSignal cancels before start, during execution, or during retry wait', async () => {
+  // 1. Aborted during bounded retry backoff wait (must cancel immediately, not wait out the 3s delay).
+  let sandboxCalls = 0;
+  const controller = new AbortController();
+  const chat = makeChatToolContext(
+    async (workDir, cmd, opts) => {
+      sandboxCalls++;
+      // Trigger abort shortly after the first startup failure returns so it lands during the retry wait.
+      setTimeout(() => controller.abort(), 30);
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 128,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+    [3_000],
+  );
+  const provider = createMockTinfoilProvider(async () => ({
+    content: '',
+    reasoningDetails: [],
+    usage: { promptTokens: 8, completionTokens: 4, totalTokens: 12 },
+    finishReason: 'tool_calls',
+    toolCalls: [
+      {
+        id: 'abort-calc',
+        type: 'function',
+        function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 2 + 2;' }) },
+      },
+    ],
+  }));
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      provider.run({
+        execution: 'background',
+        messages: [{ role: 'user', content: 'Calculate 2 + 2' }],
+        tools: buildCodeSandboxTools(chat),
+        signal: controller.signal,
+      }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_ABORTED' && err.status === 408,
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1_000, `expected immediate abort during retry wait, took ${elapsedMs}ms`);
+  assert.equal(sandboxCalls, 1, 'must not retry after AbortSignal cancels during backoff');
+  assert.equal(chat.state.codeRunCount, undefined, 'cancelled attempt must not consume codeRunCount');
+
+  // 2. Aborted during active sandbox execution (even if executor returns exit 128 as it aborts):
+  //    must classify as SANDBOX_ABORTED / INFERENCE_ABORTED, never retryable 503.
+  let activeCalls = 0;
+  const activeAbort = new AbortController();
+  const activeChat = makeChatToolContext(
+    async (workDir, cmd, opts) => {
+      activeCalls++;
+      activeAbort.abort();
+      return {
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 128,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      };
+    },
+    [50],
+  );
+  const activeTools = registerExternalTools(buildCodeSandboxTools(activeChat), new WeakMap());
+  const roundState: RoundToolState = {
+    messages: [],
+    toolCallsUsed: 0,
+    actCalls: 0,
+    toolResultBytes: 0,
+    toolRuns: [],
+    sources: [],
+    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+  };
+  await assert.rejects(
+    () =>
+      executeRoundToolCalls({
+        toolCalls: [
+          {
+            id: 'abort-active',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 1;' }) },
+          },
+        ],
+        canResearch: true,
+        externalTools: activeTools,
+        state: roundState,
+        signal: activeAbort.signal,
+        callerSignal: activeAbort.signal,
+        emit: () => {},
+        flushRound: () => {},
+        abortError: () => new InferenceError('The request was stopped.', 408, 'INFERENCE_ABORTED'),
+      }),
+    (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_ABORTED',
+  );
+  assert.equal(activeCalls, 1, 'aborted execution must not retry');
+  assert.equal(activeChat.state.codeRunCount, undefined);
+
+  // 3. Pre-aborted signal never invokes the sandbox executor at all.
+  let preAbortedCalls = 0;
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () =>
+      executeCodeLocally(
+        { code: 'return 1;' },
+        {
+          signal: preAborted.signal,
+          sandboxExecutor: async () => {
+            preAbortedCalls++;
+            throw new Error('should not run');
+          },
+        },
+      ),
+    (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_ABORTED' && err.status === 499,
+  );
+  assert.equal(preAbortedCalls, 0);
+});
+
+test('ordinary user script errors are not retried, count toward codeRunCount, return normal tool errors for repair, and enforce limit_reached after 4 runs', async () => {
+  let execCalls = 0;
+  const chat = makeChatToolContext(async (workDir, cmd, opts) => {
+    execCalls++;
+    return executeSandboxedCommand(workDir, cmd, opts);
+  });
+
+  // 1. Model hits a ReferenceError on round 1, sees the script error, fixes it on round 2, and finishes cleanly.
+  let rounds = 0;
+  const toolPayloads: Array<Record<string, unknown>> = [];
+  const provider = createMockTinfoilProvider(async messages => {
+    rounds++;
+    const toolMsgs = messages.filter(m => m.role === 'tool');
+    if (toolMsgs.length) {
+      toolPayloads.push(JSON.parse(toolMsgs.at(-1)!.content ?? '{}') as Record<string, unknown>);
+    }
+    if (rounds === 1) {
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 10, completionTokens: 6, totalTokens: 16 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'script-err-1',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return missingVar + 1;' }) },
+          },
+        ],
+      };
+    }
+    if (rounds === 2) {
+      return {
+        content: '',
+        reasoningDetails: [],
+        usage: { promptTokens: 14, completionTokens: 6, totalTokens: 20 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'script-fix-2',
+            type: 'function',
+            function: { name: 'run_code', arguments: JSON.stringify({ code: 'return 40 + 2;' }) },
+          },
+        ],
+      };
+    }
+    return {
+      content: 'Fixed script result: 42.',
+      reasoningDetails: [],
+      usage: { promptTokens: 18, completionTokens: 6, totalTokens: 24 },
+      finishReason: 'stop',
+      toolCalls: [],
+    };
+  });
+
+  const repaired = await provider.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Compute 40 + 2 with run_code' }],
+    tools: buildCodeSandboxTools(chat),
+  });
+  assert.equal(repaired.finishReason, 'stop');
+  assert.equal(repaired.content, 'Fixed script result: 42.');
+  assert.equal(execCalls, 2, 'ordinary script error must not trigger startup retries');
+  assert.equal(chat.state.codeRunCount, 2, 'both the script error and the repaired run count against codeRunCount');
+  assert.equal(toolPayloads[0]?.status, 'error');
+  assert.match(String(toolPayloads[0]?.error ?? ''), /missingVar/i);
+  assert.equal(toolPayloads[1]?.status, 'ok');
+  assert.equal(toolPayloads[1]?.result, 42);
+
+  // 2. Two more ordinary script errors reach MAX_CODE_RUNS_PER_TURN (4); a 5th call returns limit_reached.
+  const tools = registerExternalTools(buildCodeSandboxTools(chat), new WeakMap());
+  const roundState: RoundToolState = {
+    messages: [],
+    toolCallsUsed: 0,
+    actCalls: 0,
+    toolResultBytes: 0,
+    toolRuns: [],
+    sources: [],
+    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+  };
+  for (const id of ['err-3', 'err-4', 'over-5']) {
+    await executeRoundToolCalls({
+      toolCalls: [
+        {
+          id,
+          type: 'function',
+          function: { name: 'run_code', arguments: JSON.stringify({ code: 'throw new Error("boom");' }) },
+        },
+      ],
+      canResearch: true,
+      externalTools: tools,
+      state: roundState,
+      signal: new AbortController().signal,
+      emit: () => {},
+      flushRound: () => {},
+      abortError: () => new InferenceError('aborted', 408, 'INFERENCE_ABORTED'),
+    });
+  }
+  assert.equal(chat.state.codeRunCount, 4);
+  assert.equal(execCalls, 4, '5th call must be rejected by limit_reached without invoking sandbox');
+  const fifthPayload = JSON.parse(roundState.messages.at(-1)?.content ?? '{}') as Record<string, unknown>;
+  assert.equal(fifthPayload.status, 'limit_reached');
 });

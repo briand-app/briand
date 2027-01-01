@@ -95,5 +95,37 @@ export function buildResumeContext(params: {
       },
     };
   }
+  if ((state.passes?.length ?? 0) > 0) {
+    const completedPriorActions: string[] = [];
+    if (hasSettledSaves) {
+      completedPriorActions.push('previously saved/updated/deleted records (already in recordResults)');
+    }
+    const nbWrites = Object.values(state.notebookWrites ?? {});
+    if (nbWrites.length) {
+      completedPriorActions.push(
+        `Notebook updates (${nbWrites.map(w => (w.title ? `"${w.title}"` : w.pageContextId)).join(', ')})`,
+      );
+    }
+    const rtWrites = Object.values(state.routineWrites ?? {});
+    if (rtWrites.length) {
+      completedPriorActions.push(`scheduled routine updates (${rtWrites.length})`);
+    }
+    if (queuedBuilds.length) {
+      completedPriorActions.push(`queued app builds (${queuedBuilds.map(b => b.jobId).join(', ')})`);
+    }
+    if (state.generatedAttachments?.length) {
+      completedPriorActions.push(
+        `saved generated files (${state.generatedAttachments.map(a => a.filename).join(', ')})`,
+      );
+    }
+    if (completedPriorActions.length) {
+      return {
+        finishing: false,
+        resumeContext: {
+          settlementSummary: `An earlier attempt of this turn already completed: ${completedPriorActions.join('; ')}. Do not repeat or recreate those already-completed writes; continue only with the remaining work and write your final reply.`,
+        },
+      };
+    }
+  }
   return { finishing: false };
 }
