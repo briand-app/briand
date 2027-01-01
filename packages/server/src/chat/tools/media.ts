@@ -695,8 +695,12 @@ function buildExternalMediaDraftVideoTool(ctx: ChatTurnContext): InferenceTool {
  * - `attachment_inspect` + `files_save_attachment` (when conversation attachments exist)
  * - `geocode_places`
  */
-export function buildMediaTools(ctx: ChatTurnContext, options?: { omitMediaGen?: boolean }): InferenceTool[] {
+export function buildMediaTools(
+  ctx: ChatTurnContext,
+  options?: { omitMediaGen?: boolean; omitAttachmentInspect?: boolean },
+): InferenceTool[] {
   const omitMediaGen = options?.omitMediaGen === true;
+  const omitAttachmentInspect = options?.omitAttachmentInspect === true;
   const externalMediaEnabled = ctx.workspace?.isExternalMediaEnabled?.() === true;
   const isSiteOrigin = ctx.context?.lease?.job?.origin?.channel === 'site';
   const generationTools: InferenceTool[] = [];
@@ -711,7 +715,9 @@ export function buildMediaTools(ctx: ChatTurnContext, options?: { omitMediaGen?:
   }
   return [
     ...generationTools,
-    ...(ctx.knownAttachments.size > 0 ? [buildAttachmentInspectTool(ctx), buildFilesSaveAttachmentTool(ctx)] : []),
+    ...(ctx.knownAttachments.size > 0
+      ? [...(omitAttachmentInspect ? [] : [buildAttachmentInspectTool(ctx)]), buildFilesSaveAttachmentTool(ctx)]
+      : []),
     buildGeocodePlacesTool(ctx),
   ];
 }

@@ -953,3 +953,94 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   expect(secondExport.failure?.jobId).toBe(standaloneJobId);
   expect(secondExport.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
 });
+
+test('nested identity-document update review shows full wrapping before → after address diff and approves without recordId when unambiguous', async ({
+  page,
+}) => {
+  const IDENTITY_DOCS = 'https://enbox.id/modules/identity-documents/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), IDENTITY_DOCS],
+  });
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'id-doc-address-update',
+      jobId: 'id-doc-update-job',
+      module: IDENTITY_DOCS,
+      path: 'document',
+      operation: 'update',
+      recordId: 'doc-dl-existing-1',
+      before: {
+        label: 'Driver License',
+        documentType: 'drivers-licence',
+        fields: {
+          holder: {
+            fullName: 'Jordan Rivera',
+            dateOfBirth: '1991-06-15',
+            address: {
+              formatted: '123 Main St, Apt 4B, Austin, TX 78701',
+            },
+          },
+          documentNumber: 'DL-99887766',
+          drivingPrivileges: [{ category: 'C', restrictions: 'None' }],
+        },
+      },
+      data: {
+        documentType: 'drivers-licence',
+        label: 'Driver License',
+        fields: {
+          drivingPrivileges: [{ restrictions: 'None', category: 'C' }],
+          documentNumber: 'DL-99887766',
+          holder: {
+            address: {
+              formatted: '456 N Oak Ave, Suite 1200, Austin, TX 78702',
+            },
+            dateOfBirth: '1991-06-15',
+            fullName: 'Jordan Rivera',
+          },
+        },
+      },
+      reason: 'This change contains sensitive data.',
+      evidence: { source: 'site', sourceId: 'm-id-1', excerpt: 'Update my driver license address.' },
+    }),
+  );
+
+  await page.goto('/?view=activity');
+  const card = page.getByRole('article', { name: 'Update this document in Identity Documents' });
+  await expect(card).toBeVisible();
+
+  const diffList = card.getByRole('list', { name: 'Proposed changes' });
+  const diffItems = diffList.locator('.review-diff');
+  await expect(diffItems).toHaveCount(1);
+  await expect(diffItems.first().locator('.review-diff-label')).toHaveText('Holder › Address › Formatted');
+  await expect(diffItems.first().locator('del')).toHaveText('123 Main St, Apt 4B, Austin, TX 78701');
+  await expect(diffItems.first().locator('ins')).toHaveText('456 N Oak Ave, Suite 1200, Austin, TX 78702');
+
+  // Verify the diff wraps cleanly without single-line ellipsis truncation.
+  const styles = await diffItems.first().evaluate(el => {
+    const rowStyle = getComputedStyle(el);
+    const delStyle = getComputedStyle(el.querySelector('del')!);
+    const insStyle = getComputedStyle(el.querySelector('ins')!);
+    return {
+      rowTextOverflow: rowStyle.textOverflow,
+      delWhiteSpace: delStyle.whiteSpace,
+      insWhiteSpace: insStyle.whiteSpace,
+    };
+  });
+  expect(styles.rowTextOverflow).not.toBe('ellipsis');
+  expect(styles.delWhiteSpace).toBe('normal');
+  expect(styles.insWhiteSpace).toBe('normal');
+
+  await card.getByRole('button', { name: 'Update', exact: true }).click();
+  await expect(card).toHaveCount(0);
+
+  const reviewPost = mock.requests.find(
+    request => request.path === '/api/background/reviews' && request.method === 'POST',
+  );
+  expect(reviewPost).toBeTruthy();
+  expect(reviewPost!.body.decisions).toHaveLength(1);
+  expect(reviewPost!.body.decisions[0]).toMatchObject({
+    reviewId: 'id-doc-address-update',
+    verdict: 'approved',
+  });
+  expect(reviewPost!.body.decisions[0].recordId).toBeUndefined();
+});

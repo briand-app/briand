@@ -132,20 +132,26 @@ export function ReviewFactSummary({
   return (
     <>
       {diffs.length > 0 ? (
-        <span className="review-diffs">
+        <ul className="review-diffs" aria-label="Proposed changes">
           {diffs.map(diff => (
-            <span key={diff.key} className={`review-diff is-${diff.kind}`} title={diff.label}>
-              <em>{diff.label}:</em>{' '}
-              {diff.kind === 'changed' && (
-                <>
-                  <del>{diff.before}</del> → <ins>{diff.after}</ins>
-                </>
-              )}
-              {diff.kind === 'added' && <ins>+ {diff.after}</ins>}
-              {diff.kind === 'removed' && <del>− {diff.before}</del>}
-            </span>
+            <li key={diff.key} className={`review-diff is-${diff.kind}`}>
+              <span className="review-diff-label">{diff.label}</span>
+              <span className="review-diff-values">
+                {diff.kind === 'changed' && (
+                  <>
+                    <del className="review-diff-before">{diff.before}</del>
+                    <span className="review-diff-arrow" aria-hidden="true">
+                      →
+                    </span>
+                    <ins className="review-diff-after">{diff.after}</ins>
+                  </>
+                )}
+                {diff.kind === 'added' && <ins className="review-diff-after">+ {diff.after}</ins>}
+                {diff.kind === 'removed' && <del className="review-diff-before">− {diff.before}</del>}
+              </span>
+            </li>
           ))}
-        </span>
+        </ul>
       ) : (
         shownFacts.length > 0 && (
           <span className="review-facts">

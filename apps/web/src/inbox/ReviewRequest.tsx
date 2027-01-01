@@ -121,7 +121,7 @@ export function ReviewRequest({
           previous[review.reviewId] ?? {
             selected: true,
             data: structuredClone(review.candidate.data),
-            recordId: review.candidate.recordId,
+            recordId: review.recordChoices?.length ? review.candidate.recordId : undefined,
             parentContextId: review.parentChoices?.length ? review.candidate.parentContextId : undefined,
             ...(review.candidate.sourceAttachments?.length && !review.candidate.fileLinks?.length
               ? { keepOriginalFiles: review.candidate.keepOriginalFiles ?? true }

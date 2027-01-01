@@ -230,8 +230,23 @@ export async function decideReview(
   const record = (await host.records(owner, WORKSPACE_PROTOCOL_URI, 'review', undefined, { key: hash(reviewId) }))[0];
   if (!record) throw new JobExecutionError('REVIEW_NOT_FOUND', 'Review item not found.', false);
   const current = record.data as unknown as CaptureReview;
-  if (selectedRecordId && !current.recordChoices?.some(choice => choice.recordId === selectedRecordId))
-    throw new JobExecutionError('INVALID_REVIEW_TARGET', 'Choose one of the records offered for this review.', false);
+  if (selectedRecordId) {
+    if (current.recordChoices?.length) {
+      if (!current.recordChoices.some(choice => choice.recordId === selectedRecordId)) {
+        throw new JobExecutionError(
+          'INVALID_REVIEW_TARGET',
+          'Choose one of the records offered for this review.',
+          false,
+        );
+      }
+    } else if (selectedRecordId !== current.candidate.recordId) {
+      throw new JobExecutionError(
+        'INVALID_REVIEW_TARGET',
+        'This review already targets a fixed record and cannot be retargeted.',
+        false,
+      );
+    }
+  }
   if (selectedParentContextId) {
     if (current.parentChoices?.length) {
       if (!current.parentChoices.some(choice => choice.contextId === selectedParentContextId)) {

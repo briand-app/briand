@@ -23,7 +23,7 @@ export function buildChatTools(
     ...buildRoutineTools(ctx),
     ...buildAppTools(ctx, { omitAppBuild: options?.omitAppBuild }),
     ...buildCodeSandboxTools(ctx),
-    ...buildMediaTools(ctx, { omitMediaGen }),
+    ...buildMediaTools(ctx, { omitMediaGen, omitAttachmentInspect: finishing }),
     ...(ctx.options.webFetchTool ? [ctx.options.webFetchTool()] : []),
     ...(ctx.options.searchTools?.() ?? []),
   ];

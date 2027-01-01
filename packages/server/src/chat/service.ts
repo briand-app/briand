@@ -304,7 +304,16 @@ export class BackgroundChatService {
           idempotencyKey: `${job.idempotencyKey}:${key.slice(0, 40)}`,
         }));
       }
-      noteStep(`save-${key}`, 'Saved records', 'completed', 'requested_records_saved');
+      const outcomes =
+        isRecord(task.outcome.result) && Array.isArray(task.outcome.result.records) ? task.outcome.result.records : [];
+      const allDismissed =
+        outcomes.length > 0 && outcomes.every(record => isRecord(record) && record.status === 'disabled');
+      noteStep(
+        `save-${key}`,
+        allDismissed ? 'Review dismissed' : 'Saved records',
+        'completed',
+        'requested_records_saved',
+      );
       return task.outcome;
     };
   }

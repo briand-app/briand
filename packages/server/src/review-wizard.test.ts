@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
-import { moduleDirectory, SENSITIVE_CATALOG_MODULE_IDS } from '@briand/shared/module-directory';
+import { findModule, moduleDirectory, SENSITIVE_CATALOG_MODULE_IDS } from '@briand/shared/module-directory';
 import {
   canOneClickSaveAll,
   formatValidationIssue,
@@ -151,6 +151,147 @@ test('reviewFieldDiffs computes added, changed, and removed fields for update re
   );
   assert.equal(diffs[0].before, 'todo');
   assert.equal(diffs[0].after, 'done');
+});
+
+test('reviewFieldDiffs recurses into nested objects, ignores reordered sibling keys, preserves atomic values, and bounds depth', () => {
+  const idDocBundle = findModule('identity-documents')!.bundle;
+  const docSchema = idDocBundle.schemas['https://enbox.id/modules/identity-documents/v1/schemas/document'];
+
+  const beforeDoc = {
+    label: 'Texas Driver License',
+    documentType: 'drivers-licence',
+    reviewState: 'reviewed',
+    fields: {
+      holder: {
+        fullName: 'Jordan Rivera',
+        dateOfBirth: '1991-06-15',
+        address: {
+          formatted: '123 Main St, Austin, TX 78701',
+          street: '123 Main St',
+          locality: 'Austin',
+          region: 'TX',
+          postalCode: '78701',
+        },
+      },
+      documentNumber: 'DL-99887766',
+      issueDate: '2022-01-10',
+      expiryDate: '2030-01-10',
+      drivingPrivileges: [{ category: 'C', restrictions: 'None' }],
+    },
+  };
+
+  // Identical nested record with heavily reordered sibling keys at every depth (including inside arrays) -> [].
+  const reorderedSameDoc = {
+    reviewState: 'reviewed',
+    documentType: 'drivers-licence',
+    label: 'Texas Driver License',
+    fields: {
+      drivingPrivileges: [{ restrictions: 'None', category: 'C' }],
+      expiryDate: '2030-01-10',
+      documentNumber: 'DL-99887766',
+      issueDate: '2022-01-10',
+      holder: {
+        address: {
+          postalCode: '78701',
+          region: 'TX',
+          locality: 'Austin',
+          street: '123 Main St',
+          formatted: '123 Main St, Austin, TX 78701',
+        },
+        dateOfBirth: '1991-06-15',
+        fullName: 'Jordan Rivera',
+      },
+    },
+  };
+  assert.deepEqual(reviewFieldDiffs(beforeDoc, reorderedSameDoc, docSchema), []);
+
+  // Single nested address change with reordered sibling keys emits ONLY the exact leaf address diff.
+  const updatedAddressDoc = {
+    ...reorderedSameDoc,
+    fields: {
+      ...reorderedSameDoc.fields,
+      holder: {
+        ...reorderedSameDoc.fields.holder,
+        address: {
+          ...reorderedSameDoc.fields.holder.address,
+          formatted: '456 N Oak Ave, Austin, TX 78702',
+        },
+      },
+    },
+  };
+  const addressDiffs = reviewFieldDiffs(beforeDoc, updatedAddressDoc, docSchema);
+  assert.deepEqual(addressDiffs, [
+    {
+      key: 'fields.holder.address.formatted',
+      label: 'Holder › Address › Formatted',
+      kind: 'changed',
+      before: '123 Main St, Austin, TX 78701',
+      after: '456 N Oak Ave, Austin, TX 78702',
+    },
+  ]);
+
+  // Multi-field update combining nested changes, removals, additions, and atomic objects (money, recurrence, recordId).
+  const multiDiffs = reviewFieldDiffs(
+    {
+      amount: { amount: '125.00', currency: 'USD' },
+      recurrence: { frequency: 'monthly', interval: 1 },
+      linkedDoc: { recordId: 'rec-1', modulePath: 'file' },
+      fields: {
+        documentNumber: 'OLD-123',
+        holder: {
+          fullName: 'Jordan Rivera',
+          address: { street: '123 Main St', postalCode: '78701' },
+        },
+      },
+    },
+    {
+      amount: { currency: 'USD', amount: '150.00' },
+      recurrence: { interval: 2, frequency: 'weekly' },
+      linkedDoc: { modulePath: 'file', recordId: 'rec-1' },
+      fields: {
+        documentNumber: 'NEW-456',
+        holder: {
+          fullName: 'Jordan Rivera',
+          address: { street: '456 N Oak Ave', region: 'TX' },
+        },
+      },
+    },
+    undefined,
+    10,
+  );
+  assert.deepEqual(multiDiffs, [
+    { key: 'amount', label: 'Amount', kind: 'changed', before: '$125.00', after: '$150.00' },
+    { key: 'recurrence', label: 'Recurrence', kind: 'changed', before: 'Monthly', after: 'Every 2 weeks' },
+    { key: 'fields.documentNumber', label: 'Document number', kind: 'changed', before: 'OLD-123', after: 'NEW-456' },
+    {
+      key: 'fields.holder.address.street',
+      label: 'Holder › Address › Street',
+      kind: 'changed',
+      before: '123 Main St',
+      after: '456 N Oak Ave',
+    },
+    {
+      key: 'fields.holder.address.postalCode',
+      label: 'Holder › Address › Postal code',
+      kind: 'removed',
+      before: '78701',
+    },
+    {
+      key: 'fields.holder.address.region',
+      label: 'Holder › Address › Region',
+      kind: 'added',
+      after: 'TX',
+    },
+  ]);
+
+  // Bounded depth stops recursing cleanly beyond max depth (6) without crashing or losing the diff.
+  const deepBefore = { l1: { l2: { l3: { l4: { l5: { l6: { l7: { val: 'old' } } } } } } } };
+  const deepAfter = { l1: { l2: { l3: { l4: { l5: { l6: { l7: { val: 'new' } } } } } } } };
+  const deepDiffs = reviewFieldDiffs(deepBefore, deepAfter);
+  assert.equal(deepDiffs.length, 1);
+  assert.equal(deepDiffs[0].key, 'l1.l2.l3.l4.l5.l6.l7');
+  assert.equal(deepDiffs[0].before, 'Val: old');
+  assert.equal(deepDiffs[0].after, 'Val: new');
 });
 
 test('sensitive catalog policy narrows review enforcement to genuinely sensitive collections', () => {

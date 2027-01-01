@@ -194,7 +194,83 @@ export function reviewSubtitle(reviews: readonly CaptureReview[], singleLabel?: 
   return 'Check the items below, then save what you want to keep.';
 }
 
-/** Computes a compact before → after field diff for update reviews. */
+const MAX_DIFF_DEPTH = 6;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+const isAtomicObject = (value: Record<string, unknown>): boolean =>
+  ((typeof value.amount === 'string' || typeof value.amount === 'number') && typeof value.currency === 'string') ||
+  typeof value.frequency === 'string' ||
+  typeof value.recordId === 'string';
+
+const isEmptyDiffValue = (value: unknown): boolean => value === undefined || value === null || value === '';
+
+const resolveDiffSchema = (
+  schema: JsonSchema | undefined,
+  root: JsonSchema | undefined,
+): Exclude<JsonSchema, boolean> | undefined => {
+  if (!schema) return undefined;
+  const resolved = root ? resolveSchema(schema, root) : schema;
+  return typeof resolved === 'object' ? resolved : undefined;
+};
+
+const childDiffSchema = (resolved: Exclude<JsonSchema, boolean> | undefined, key: string): JsonSchema | undefined => {
+  if (!resolved) return undefined;
+  if (resolved.properties && Object.hasOwn(resolved.properties, key)) {
+    return resolved.properties[key];
+  }
+  if (resolved.additionalProperties && typeof resolved.additionalProperties === 'object') {
+    return resolved.additionalProperties;
+  }
+  return undefined;
+};
+
+const formatDiffLabel = (path: readonly string[]): string => {
+  const parts = path.length > 1 && path[0] === 'fields' ? path.slice(1) : path;
+  return parts.map(humanize).join(' › ');
+};
+
+function formatDiffValue(
+  value: unknown,
+  fieldSchema: JsonSchema | undefined,
+  rootSchema: JsonSchema | undefined,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): string | undefined {
+  if (value === undefined || value === null || value === '' || depth > MAX_DIFF_DEPTH + 2) return undefined;
+  if (typeof value !== 'object') return displayValue(value, fieldSchema, rootSchema);
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  try {
+    const resolved = resolveDiffSchema(fieldSchema, rootSchema);
+    if (Array.isArray(value)) {
+      const parts = value
+        .map(item => formatDiffValue(item, resolved?.items, rootSchema, depth + 1, seen))
+        .filter((part): part is string => Boolean(part));
+      return parts.length ? parts.join(', ') : undefined;
+    }
+    if (!isPlainObject(value)) return undefined;
+    if (isAtomicObject(value)) return displayValue(value, fieldSchema, rootSchema);
+    const props = resolved?.properties;
+    const schemaKeys = props ? Object.keys(props).filter(key => Object.hasOwn(value, key)) : [];
+    const extraKeys = Object.keys(value)
+      .filter(key => !props || !Object.hasOwn(props, key))
+      .sort();
+    const parts = [...schemaKeys, ...extraKeys]
+      .filter(key => !isTechnicalField(key))
+      .map(key => {
+        const text = formatDiffValue(value[key], childDiffSchema(resolved, key), rootSchema, depth + 1, seen);
+        return text ? `${humanize(key)}: ${text}` : undefined;
+      })
+      .filter((part): part is string => Boolean(part));
+    return parts.length ? parts.join(' · ') : undefined;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/** Computes a before → after leaf-level field diff for update reviews, recursing into nested objects. */
 export function reviewFieldDiffs(
   before: Record<string, unknown> | undefined,
   after: Record<string, unknown>,
@@ -202,24 +278,64 @@ export function reviewFieldDiffs(
   limit = 6,
 ): ReviewFieldDiff[] {
   if (!before) return [];
-  const props = typeof schema === 'object' && schema?.properties ? schema.properties : undefined;
-  const keys = new Set([...Object.keys(props ?? {}), ...Object.keys(before), ...Object.keys(after)]);
   const diffs: ReviewFieldDiff[] = [];
-  for (const key of keys) {
-    if (isTechnicalField(key)) continue;
-    const fieldSchema = props?.[key];
-    const prev = displayValue(before[key], fieldSchema, schema);
-    const next = displayValue(after[key], fieldSchema, schema);
-    if (prev === next) continue;
-    if (!prev && next) {
-      diffs.push({ key, label: humanize(key), kind: 'added', after: next });
-    } else if (prev && !next) {
-      diffs.push({ key, label: humanize(key), kind: 'removed', before: prev });
-    } else if (prev && next) {
-      diffs.push({ key, label: humanize(key), kind: 'changed', before: prev, after: next });
+  const beforeSeen = new WeakSet<object>([before]);
+  const afterSeen = new WeakSet<object>([after]);
+
+  const walk = (
+    prevObj: Record<string, unknown>,
+    nextObj: Record<string, unknown>,
+    currentSchema: JsonSchema | undefined,
+    path: readonly string[],
+    depth: number,
+  ): void => {
+    if (diffs.length >= limit) return;
+    const resolved = resolveDiffSchema(currentSchema, schema);
+    const props = resolved?.properties;
+    const keys = new Set([...Object.keys(props ?? {}), ...Object.keys(prevObj), ...Object.keys(nextObj)]);
+    for (const key of keys) {
+      if (diffs.length >= limit) return;
+      if (isTechnicalField(key)) continue;
+      const prevVal = prevObj[key];
+      const nextVal = nextObj[key];
+      if (Object.is(prevVal, nextVal)) continue;
+      const fieldSchema = childDiffSchema(resolved, key);
+      const nextPath = [...path, key];
+      const prevGroup = isPlainObject(prevVal) && !isAtomicObject(prevVal);
+      const nextGroup = isPlainObject(nextVal) && !isAtomicObject(nextVal);
+      const canRecurse =
+        depth < MAX_DIFF_DEPTH &&
+        ((prevGroup && (nextGroup || isEmptyDiffValue(nextVal))) || (nextGroup && isEmptyDiffValue(prevVal)));
+      if (canRecurse) {
+        const prevRec = prevGroup ? prevVal : {};
+        const nextRec = nextGroup ? nextVal : {};
+        if ((prevGroup && beforeSeen.has(prevRec)) || (nextGroup && afterSeen.has(nextRec))) continue;
+        if (prevGroup) beforeSeen.add(prevRec);
+        if (nextGroup) afterSeen.add(nextRec);
+        try {
+          walk(prevRec, nextRec, fieldSchema, nextPath, depth + 1);
+        } finally {
+          if (prevGroup) beforeSeen.delete(prevRec);
+          if (nextGroup) afterSeen.delete(nextRec);
+        }
+        continue;
+      }
+      const prev = formatDiffValue(prevVal, fieldSchema, schema);
+      const next = formatDiffValue(nextVal, fieldSchema, schema);
+      if (prev === next) continue;
+      const diffKey = nextPath.join('.');
+      const label = formatDiffLabel(nextPath);
+      if (!prev && next) {
+        diffs.push({ key: diffKey, label, kind: 'added', after: next });
+      } else if (prev && !next) {
+        diffs.push({ key: diffKey, label, kind: 'removed', before: prev });
+      } else if (prev && next) {
+        diffs.push({ key: diffKey, label, kind: 'changed', before: prev, after: next });
+      }
     }
-    if (diffs.length >= limit) break;
-  }
+  };
+
+  walk(before, after, schema, [], 0);
   return diffs;
 }
 
