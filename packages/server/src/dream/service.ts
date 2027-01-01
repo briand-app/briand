@@ -471,7 +471,7 @@ export class MemoryDreamService {
           'deferred',
           error.code === 'AI_PLAN_EXPIRED'
             ? 'Memory consolidation paused because your Private AI plan has expired.'
-            : 'Memory consolidation deferred until your weekly allowance resets.',
+            : 'Memory consolidation paused for this run; it will continue on the next scheduled run.',
         );
       }
       throw error;

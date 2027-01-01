@@ -401,6 +401,13 @@ test('parses all structured 402/403 denial payloads with zero dollar/credit stri
             assert.equal(err.status, c.status);
             assert.equal(err.code, c.expectCode);
             assert.doesNotMatch(err.message, /\$\d|credits/i);
+            if (c.expectCode === 'DREAM_SAFETY_CAP_REACHED') {
+              assert.equal(
+                err.message,
+                'Memory consolidation paused for this run; it will continue on the next scheduled run.',
+              );
+              assert.doesNotMatch(err.message, /weekly|allowance/i);
+            }
             if (c.payload.bucket) assert.equal(err.bucket, c.payload.bucket);
             if (c.payload.resetsAt) assert.equal(err.resetsAt, c.payload.resetsAt);
             if (c.payload.isFinalWeek !== undefined) assert.equal(err.isFinalWeek, c.payload.isFinalWeek);
@@ -545,12 +552,14 @@ test('MemoryDreamService runs as category dream (inheriting into safety.check) a
       { source: 'safety', category: 'dream' },
     ]);
 
-    // 2. DREAM_SAFETY_CAP_REACHED -> calm skipOutcome('deferred', ...), zero dollars/credits.
+    // 2. DREAM_SAFETY_CAP_REACHED -> calm skipOutcome('deferred', ...), zero dollars/credits/weekly-allowance copy.
     mode = 'dream_cap';
     const capOutcome = await dreamService.run({ trigger: 'manual', force: true }, makeCtx('dream-job-2'));
     assert.equal((capOutcome.result as { status: string }).status, 'skipped');
     assert.equal((capOutcome.result as { skipReason: string }).skipReason, 'deferred');
-    assert.doesNotMatch((capOutcome.result as { summary: string }).summary, /\$\d|credits/i);
+    const capSummary = (capOutcome.result as { summary: string }).summary;
+    assert.equal(capSummary, 'Memory consolidation paused for this run; it will continue on the next scheduled run.');
+    assert.doesNotMatch(capSummary, /weekly|allowance|\$\d|credits/i);
 
     // 3. AI_PLAN_EXPIRED -> calm skipOutcome('deferred', ...), zero dollars/credits.
     mode = 'expired';

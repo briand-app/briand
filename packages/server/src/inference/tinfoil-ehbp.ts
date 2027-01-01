@@ -373,7 +373,7 @@ function safeEntitlementMessage(code: string, meta: EntitlementErrorMeta): strin
     case 'COMPLETION_BUFFER_EXHAUSTED':
       return 'This task reached the weekly completion limit and paused until your allowance resets.';
     case 'DREAM_SAFETY_CAP_REACHED':
-      return 'Memory consolidation is paused until your weekly allowance resets.';
+      return 'Memory consolidation paused for this run; it will continue on the next scheduled run.';
     case 'AI_PLAN_EXPIRED':
       return 'Your Private AI plan has expired. Redeem an invite code to continue using Private AI.';
     case 'VM_SEAT_REQUIRED':
