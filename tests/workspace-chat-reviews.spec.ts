@@ -877,7 +877,7 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await expect(memoriesCheckbox).not.toBeChecked();
   await expect(dialog.getByTestId('feedback-memories-counts')).toContainText('1 memory · 2 candidate records');
   await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText(
-    'excluding recalled memories and saved record candidate data',
+    'excluding recalled memories, saved record candidate data, routines/briefings, and private tool payloads',
   );
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
@@ -896,7 +896,7 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   // 4. Explicitly checking memories & candidate records sub-opt-in updates disclosure and includes them redacted.
   await memoriesCheckbox.check();
   await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText(
-    'recalled memories, and saved/candidate record payloads',
+    'recalled memories, saved/candidate record data, routines/briefings, and tool payloads',
   );
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
@@ -1218,6 +1218,208 @@ test('standalone job report opened via sidebar navigation from an active chat ne
   const fullSerialized = JSON.stringify(fullReq?.body);
   for (const canary of forbiddenCanaries) {
     expect(fullSerialized).not.toContain(canary);
+  }
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+});
+
+test('conversation feedback omits another chat’s build job, trace, and request text when two chats share an app, and gates routine/briefing tool payloads behind extra-data opt-in', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const convId = 'conv-shared-app-1';
+  const buildJobId = 'job-app-shared-1';
+  const otherConvId = 'different-chat';
+  const otherBuildJobId = 'other-build-job';
+
+  seedConversation(mock.records, { id: convId, title: 'Calendar App Chat A' }, [
+    { id: 'msg-shared-u1', role: 'user', content: 'Build a calendar app for chat A' },
+    {
+      id: 'msg-shared-a1',
+      role: 'assistant',
+      content: 'I built your calendar app.',
+      runId: 'turn-shared-1',
+      appBuildJobIds: [buildJobId],
+    },
+  ]);
+  seedConversation(mock.records, { id: otherConvId, title: 'Different chat' }, [
+    { id: 'other-message', role: 'user', content: 'Private other request' },
+  ]);
+
+  mock.jobs.push(
+    makeJob({
+      id: buildJobId,
+      kind: 'apps.build',
+      status: 'succeeded',
+      title: 'Calendar App Chat A build',
+      stage: 'completed',
+      appContext: { conversationId: convId, messageId: 'msg-shared-u1' },
+      result: { app: { appId: mock.app.appId, currentVersion: mock.versionId }, versionId: mock.versionId },
+    }),
+    makeJob({
+      id: otherBuildJobId,
+      kind: 'apps.build',
+      status: 'succeeded',
+      title: 'Different chat app revision',
+      stage: 'completed',
+      appContext: { conversationId: otherConvId, messageId: 'other-message' },
+      result: { app: { appId: mock.app.appId, currentVersion: 'ver-other-chat' }, versionId: 'ver-other-chat' },
+    }),
+  );
+
+  mock.records.trace.push(
+    {
+      id: 'trace-turn-shared-1',
+      schemaVersion: 1,
+      traceId: 'turn-shared-1',
+      kind: 'assistant.turn',
+      conversationId: convId,
+      userMessageId: 'msg-shared-u1',
+      assistantMessageId: 'msg-shared-a1',
+      status: 'completed',
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+      durationMs: 1100,
+      rounds: [
+        {
+          round: 0,
+          phase: 'act',
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+          finishReason: 'tool_calls',
+          durationMs: 600,
+          usage: { promptTokens: 80, completionTokens: 30, totalTokens: 110 },
+          reasoningDetails: [],
+          toolCalls: [{ id: 'tc-routines-1', name: 'routines_list', arguments: '{}' }],
+          toolRuns: [
+            {
+              id: 'tc-routines-1',
+              name: 'routines_list',
+              status: 'completed',
+              durationMs: 25,
+              arguments: {},
+              result: {
+                routines: [{ id: 'rt-1', name: 'Morning schedule', prompt: 'Synthetic routine instruction' }],
+                unreadCount: 1,
+                recentBriefings: [{ id: 'br-1', headline: 'Daily brief', summary: 'Synthetic briefing contents' }],
+              },
+            },
+          ],
+          subagents: [],
+        },
+      ],
+      createdAt: date,
+    },
+    {
+      id: 'trace-build-shared-1',
+      schemaVersion: 1,
+      traceId: buildJobId,
+      kind: 'apps.build',
+      conversationId: convId,
+      messageId: 'msg-shared-u1',
+      appId: mock.app.appId,
+      versionId: mock.versionId,
+      status: 'completed',
+      request: 'Build a calendar app for chat A',
+      planningAttempts: [],
+      codeAttempts: [],
+      createdAt: date,
+    },
+    {
+      id: 'different-trace',
+      schemaVersion: 1,
+      traceId: otherBuildJobId,
+      kind: 'apps.build',
+      conversationId: otherConvId,
+      appId: mock.app.appId,
+      versionId: 'ver-other-chat',
+      messageId: 'other-message',
+      status: 'completed',
+      request: 'Private other request',
+      planningAttempts: [],
+      codeAttempts: [],
+      createdAt: date,
+    },
+  );
+  // Even when the shared app record's latest buildJobId came from the other chat, chat A must not leak it.
+  mock.records.app.push({ id: 'app-rec-shared', ...mock.app, buildJobId: otherBuildJobId });
+  mock.records.appVersion.push(
+    {
+      id: 'ver-rec-shared-a',
+      appId: mock.app.appId,
+      versionId: mock.versionId,
+      source: { tsx: 'export default function App(){return "chatA"}', css: 'main{}' },
+    },
+    {
+      id: 'ver-rec-shared-b',
+      appId: mock.app.appId,
+      versionId: 'ver-other-chat',
+      source: { tsx: 'export default function App(){return "Private other request"}', css: 'main{}' },
+    },
+  );
+
+  await page.goto('/?conversation=' + encodeURIComponent(convId));
+  await expect(page.getByText('I built your calendar app.')).toBeVisible();
+  await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Send feedback' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toContainText('Measuring…');
+
+  const otherChatForbidden = [
+    otherBuildJobId,
+    'different-trace',
+    otherConvId,
+    'Private other request',
+    'ver-other-chat',
+  ];
+
+  // 1. Default sanitized POST must omit the other conversation's job ID, trace ID, request text, and routine payloads.
+  await dialog.getByLabel('Optional note').fill('Sanitized shared-app check');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const sanitizedReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(sanitizedReq?.body?.diagnostics?.mode).toBe('sanitized');
+  expect(sanitizedReq?.body?.diagnostics?.summary?.jobs?.map((j: { id: string }) => j.id)).toEqual([buildJobId]);
+  expect(sanitizedReq?.body?.diagnostics?.summary?.traces?.map((t: { id: string }) => t.id).sort()).toEqual(
+    [buildJobId, 'turn-shared-1'].sort(),
+  );
+  const sanitizedJson = JSON.stringify(sanitizedReq?.body);
+  for (const forbidden of [...otherChatForbidden, 'Synthetic routine instruction', 'Synthetic briefing contents']) {
+    expect(sanitizedJson).not.toContain(forbidden);
+  }
+
+  // 2. Full details WITHOUT extra-data opt-in must STILL omit the other chat's build AND strip routines_list payloads.
+  await dialog.getByTestId('feedback-full-opt-in').check();
+  const extraDataCheckbox = dialog.getByTestId('feedback-memories-opt-in');
+  await expect(extraDataCheckbox).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-memories-counts')).toContainText('1 routine · 1 briefing');
+  await dialog.getByLabel('Optional note').fill('Full shared-app check');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullReq?.body?.diagnostics?.fullBundle?.conversation?.id).toBe(convId);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.jobs?.map((j: { id: string }) => j.id)).toEqual([buildJobId]);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.traces?.map((t: { traceId: string }) => t.traceId).sort()).toEqual(
+    [buildJobId, 'turn-shared-1'].sort(),
+  );
+  expect(fullReq?.body?.diagnostics?.fullBundle?.apps).toHaveLength(1);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.appVersions?.map((v: { versionId: string }) => v.versionId)).toEqual([
+    mock.versionId,
+  ]);
+  const fullJson = JSON.stringify(fullReq?.body);
+  expect(fullJson).toContain('Build a calendar app for chat A');
+  for (const forbidden of [...otherChatForbidden, 'Synthetic routine instruction', 'Synthetic briefing contents']) {
+    expect(fullJson).not.toContain(forbidden);
+  }
+
+  // 3. Checking extra-data opt-in includes routines/briefings while STILL omitting the other conversation's build.
+  await extraDataCheckbox.check();
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullExtraReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  const fullExtraJson = JSON.stringify(fullExtraReq?.body);
+  expect(fullExtraJson).toContain('Synthetic routine instruction');
+  expect(fullExtraJson).toContain('Synthetic briefing contents');
+  for (const forbidden of otherChatForbidden) {
+    expect(fullExtraJson).not.toContain(forbidden);
   }
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });

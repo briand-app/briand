@@ -357,11 +357,22 @@ export default function FeedbackDialog({
     return parts.join(' · ');
   }, [effectiveScope.kind, effectiveSources]);
 
-  const memoriesAndRecordsMeta = useMemo(
-    () =>
-      `${plural(memoryAndRecordCounts.memoryCount, 'memory', 'memories')} · ${plural(memoryAndRecordCounts.candidateRecordCount, 'candidate record')}`,
-    [memoryAndRecordCounts],
-  );
+  const memoriesAndRecordsMeta = useMemo(() => {
+    const parts = [
+      plural(memoryAndRecordCounts.memoryCount, 'memory', 'memories'),
+      plural(memoryAndRecordCounts.candidateRecordCount, 'candidate record'),
+    ];
+    if (memoryAndRecordCounts.routineCount > 0) {
+      parts.push(plural(memoryAndRecordCounts.routineCount, 'routine'));
+    }
+    if (memoryAndRecordCounts.briefingCount > 0) {
+      parts.push(plural(memoryAndRecordCounts.briefingCount, 'briefing'));
+    }
+    if (memoryAndRecordCounts.toolPayloadCount > 0) {
+      parts.push(plural(memoryAndRecordCounts.toolPayloadCount, 'tool payload'));
+    }
+    return parts.join(' · ');
+  }, [memoryAndRecordCounts]);
 
   const isJobScope = effectiveScope.kind === 'job';
   const fullCheckboxLabel = isJobScope
@@ -379,12 +390,12 @@ export default function FeedbackDialog({
     }
     if (!includeMemoriesAndRecords) {
       return isJobScope
-        ? 'Sending uploads your note plus redacted traces, job details, linked apps, and review/receipt metadata for this job only (excluding unrelated chats, recalled memories, and saved record data) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
-        : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, and review/receipt metadata (excluding recalled memories and saved record candidate data) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
+        ? 'Sending uploads your note plus redacted traces, job details, linked apps, and review/receipt metadata for this job only (excluding unrelated chats, recalled memories, saved record data, routines/briefings, and private tool payloads) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
+        : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, and review/receipt metadata (excluding recalled memories, saved record candidate data, routines/briefings, and private tool payloads) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
     }
     return isJobScope
-      ? 'Sending uploads your note plus redacted traces, job details, linked apps, and linked memories or saved/candidate record payloads for this job only in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
-      : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, recalled memories, and saved/candidate record payloads in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
+      ? 'Sending uploads your note plus redacted traces, job details, linked apps, and linked memories, saved/candidate record data, routines/briefings, and tool payloads for this job only in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
+      : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, recalled memories, saved/candidate record data, routines/briefings, and tool payloads in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
   }, [attachDiagnostics, includeFullDiagnostics, includeMemoriesAndRecords, isJobScope]);
 
   const clearSubmissionFeedback = () => {
@@ -559,8 +570,8 @@ export default function FeedbackDialog({
                 </span>
                 <small>
                   {isJobScope
-                    ? 'Includes this job’s traces, job details, linked apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes unrelated chats, recalled memories, and saved record candidate data.'
-                    : 'Includes messages, traces, jobs, apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes recalled memories and saved record candidate data unless opted in below.'}
+                    ? 'Includes this job’s traces, job details, linked apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes unrelated chats, recalled memories, saved record candidate data, routines/briefings, and private tool payloads.'
+                    : 'Includes messages, traces, jobs, apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes recalled memories, saved record candidate data, routines/briefings, and private tool payloads unless opted in below.'}
                 </small>
               </span>
             </label>
@@ -579,7 +590,7 @@ export default function FeedbackDialog({
               />
               <span className="feedback-check-copy">
                 <span className="feedback-check-title">
-                  <span>Also include recalled memories &amp; saved record candidate data</span>
+                  <span>Also include recalled memories, saved/candidate record data &amp; routines/briefings</span>
                   {!loadingBundle && (
                     <span className="feedback-check-meta" data-testid="feedback-memories-counts">
                       {includeMemoriesAndRecords
@@ -589,8 +600,8 @@ export default function FeedbackDialog({
                   )}
                 </span>
                 <small>
-                  Adds recalled memories, review candidate/before payloads, and saved receipt record data (still
-                  secret-redacted; capped at 900 KB).
+                  Adds recalled memories, review candidate/before payloads, saved receipt record data, saved
+                  routines/briefings, and full tool payloads (still secret-redacted; capped at 900 KB).
                 </small>
               </span>
             </label>

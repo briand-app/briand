@@ -48,6 +48,7 @@ const {
   fetchConversationBundleData,
   MAX_FEEDBACK_FULL_BUNDLE_BYTES,
   MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES,
+  SAFE_DIAGNOSTIC_TOOL_NAMES,
   utf8ByteLength,
 } = await import('../src/trace-bundle');
 const {
@@ -511,7 +512,13 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
     });
 
     const counts = countUploadMemoriesAndCandidateRecords(sources);
-    assert.deepEqual(counts, { memoryCount: 1, candidateRecordCount: 2 });
+    assert.deepEqual(counts, {
+      memoryCount: 1,
+      candidateRecordCount: 2,
+      routineCount: 0,
+      briefingCount: 0,
+      toolPayloadCount: 0,
+    });
 
     const { payload, json } = buildUploadFeedbackPayload(sources, {
       rating: 'down',
@@ -1027,6 +1034,545 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
     assert.equal(withSubOptIn.json.includes('live_compact_bearer_9988776655'), false);
     assert.equal(withSubOptIn.json.includes(OWNER_DID), false);
     assert.equal(withSubOptIn.json.includes('"ownerDid"'), false);
+  });
+
+  it('uses an explicit allowlist: strips routines_list, routine_save, routine.run, and unrecognized future tools unless includeMemoriesAndRecords is true while preserving safe diagnostic tools', () => {
+    assert.deepEqual([...SAFE_DIAGNOSTIC_TOOL_NAMES].sort(), ['app_module_details', 'module_directory', 'web_search']);
+    const billsUri = 'https://enbox.id/modules/bills/v1';
+    const sources = makeRichSources({
+      linkedMemories: [],
+      linkedReviews: [],
+      linkedReceipts: [],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'job-allowlist-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          status: 'completed',
+          model: 'deepseek-v4-1-flash',
+          durationMs: 2100,
+          rounds: [
+            {
+              round: 1,
+              phase: 'act',
+              model: 'deepseek-v4-1-flash',
+              finishReason: 'tool_calls',
+              durationMs: 900,
+              usage: { promptTokens: 120, completionTokens: 45, totalTokens: 165 },
+              reasoningDetails: [],
+              toolCalls: [
+                { id: 'tc-routines-list', name: 'routines_list', arguments: '{}' },
+                {
+                  id: 'tc-routine-save',
+                  name: 'routine_save',
+                  arguments: JSON.stringify({
+                    name: 'PRIVATE_ROUTINE_SAVE_NAME',
+                    kind: 'briefing',
+                    prompt: 'PRIVATE_ROUTINE_SAVE_PROMPT_WITH_SECRET sk-proj-routinesecret1234567890',
+                    cadence: 'daily',
+                  }),
+                },
+                {
+                  id: 'tc-future',
+                  name: 'custom_future_tool',
+                  arguments: JSON.stringify({
+                    module: billsUri,
+                    path: 'bill',
+                    operation: 'sync',
+                    query: 'PRIVATE_FUTURE_CALL_QUERY',
+                    mode: { leakedObject: 'PRIVATE_FUTURE_NESTED_MODE_OBJECT' },
+                  }),
+                },
+                {
+                  id: 'tc-dir',
+                  name: 'module_directory',
+                  arguments: JSON.stringify({ query: 'PUBLIC_DIRECTORY_QUERY_BILLS' }),
+                },
+                {
+                  id: 'tc-search',
+                  name: 'web_search',
+                  arguments: JSON.stringify({ query: 'PUBLIC_WEB_SEARCH_QUERY' }),
+                },
+              ],
+              toolRuns: [
+                {
+                  id: 'tc-routines-list',
+                  name: 'routines_list',
+                  status: 'completed',
+                  durationMs: 32,
+                  usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+                  arguments: {},
+                  result: {
+                    routines: [
+                      {
+                        id: 'rt-1',
+                        name: 'Morning Health Check',
+                        prompt: 'PRIVATE_ROUTINE_INSTRUCTION_CHECK_BLOOD_PRESSURE',
+                      },
+                    ],
+                    unreadCount: 2,
+                    recentBriefings: [
+                      {
+                        id: 'br-1',
+                        routineId: 'rt-1',
+                        headline: 'PRIVATE_BRIEFING_HEADLINE_APPOINTMENT',
+                        summary: 'PRIVATE_BRIEFING_SUMMARY_DR_SMITH',
+                      },
+                    ],
+                  },
+                },
+                {
+                  id: 'tc-routine-save',
+                  name: 'routine_save',
+                  status: 'completed',
+                  durationMs: 41,
+                  arguments: {
+                    name: 'PRIVATE_ROUTINE_SAVE_NAME',
+                    kind: 'briefing',
+                    prompt: 'PRIVATE_ROUTINE_SAVE_PROMPT_WITH_SECRET sk-proj-routinesecret1234567890',
+                    cadence: 'daily',
+                  },
+                  result: {
+                    status: 'created',
+                    routine: {
+                      id: 'rt-2',
+                      name: 'PRIVATE_ROUTINE_SAVE_NAME',
+                      prompt: 'PRIVATE_ROUTINE_SAVE_PROMPT_WITH_SECRET sk-proj-routinesecret1234567890',
+                    },
+                  },
+                },
+                {
+                  id: 'tc-future',
+                  name: 'custom_future_tool',
+                  status: 'failed',
+                  durationMs: 77,
+                  error: 'Upstream timeout',
+                  arguments: {
+                    module: billsUri,
+                    path: 'bill',
+                    operation: 'sync',
+                    query: 'PRIVATE_FUTURE_ARG_TEXT',
+                    mode: { leakedObject: 'PRIVATE_FUTURE_NESTED_MODE_OBJECT' },
+                  },
+                  result: {
+                    status: 'partial',
+                    items: [{ label: 'PRIVATE_FUTURE_RESULT_ITEM' }],
+                    details: 'PRIVATE_FUTURE_RESULT_SUMMARY',
+                  },
+                },
+                {
+                  id: 'tc-dir',
+                  name: 'module_directory',
+                  status: 'completed',
+                  durationMs: 12,
+                  arguments: { query: 'PUBLIC_DIRECTORY_QUERY_BILLS' },
+                  result: { modules: [{ module: billsUri, label: 'PUBLIC_DIRECTORY_RESULT_BILLS' }] },
+                },
+                {
+                  id: 'tc-details',
+                  name: 'app_module_details',
+                  status: 'completed',
+                  durationMs: 15,
+                  arguments: { module: billsUri, path: 'bill' },
+                  result: { label: 'PUBLIC_MODULE_DETAILS_SCHEMA' },
+                },
+                {
+                  id: 'tc-search',
+                  name: 'web_search',
+                  status: 'completed',
+                  durationMs: 95,
+                  arguments: { query: 'PUBLIC_WEB_SEARCH_QUERY' },
+                  result: { title: 'PUBLIC_WEB_SEARCH_RESULT' },
+                },
+              ],
+            },
+          ],
+          createdAt: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+      linkedJobs: [
+        {
+          id: 'job-routine-run-1',
+          kind: 'routine.run',
+          status: 'succeeded',
+          title: 'Run Morning Health Check',
+          stage: 'completed',
+          attempts: 1,
+          maxAttempts: 2,
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:05.000Z',
+          nextAttemptAt: '2027-01-01T00:00:05.000Z',
+          result: {
+            routineId: 'rt-1',
+            briefingId: 'br-job-2',
+            triggered: true,
+            stagedReviewCount: 0,
+            summary: 'PRIVATE_JOB_RESULT_BRIEFING_SUMMARY',
+          },
+        },
+      ],
+    });
+
+    assert.deepEqual(countUploadMemoriesAndCandidateRecords(sources), {
+      memoryCount: 0,
+      candidateRecordCount: 0,
+      routineCount: 2,
+      briefingCount: 2,
+      toolPayloadCount: 1,
+    });
+
+    const privateCanaries = [
+      'Morning Health Check',
+      'PRIVATE_ROUTINE_INSTRUCTION_CHECK_BLOOD_PRESSURE',
+      'PRIVATE_BRIEFING_HEADLINE_APPOINTMENT',
+      'PRIVATE_BRIEFING_SUMMARY_DR_SMITH',
+      'PRIVATE_ROUTINE_SAVE_NAME',
+      'PRIVATE_ROUTINE_SAVE_PROMPT_WITH_SECRET',
+      'PRIVATE_FUTURE_CALL_QUERY',
+      'PRIVATE_FUTURE_ARG_TEXT',
+      'PRIVATE_FUTURE_NESTED_MODE_OBJECT',
+      'PRIVATE_FUTURE_RESULT_ITEM',
+      'PRIVATE_FUTURE_RESULT_SUMMARY',
+      'PRIVATE_JOB_RESULT_BRIEFING_SUMMARY',
+      'sk-proj-routinesecret1234567890',
+    ];
+
+    // 1. Sanitized mode omits all tool payloads while preserving tool names.
+    const sanitized = buildUploadFeedbackPayload(sources, {
+      rating: 'note',
+      note: 'Sanitized check',
+      source: 'topbar',
+      attachDiagnostics: true,
+      includeFullDiagnostics: false,
+      includeMemoriesAndRecords: false,
+    });
+    for (const canary of privateCanaries) {
+      assert.equal(sanitized.json.includes(canary), false, `sanitized mode must omit "${canary}"`);
+    }
+    assert.ok(sanitized.payload.diagnostics?.summary.traces?.[0]?.toolNames?.includes('routines_list'));
+    assert.ok(sanitized.payload.diagnostics?.summary.traces?.[0]?.toolNames?.includes('custom_future_tool'));
+
+    // 2. Full mode with includeMemoriesAndRecords=false strips routines_list, routine_save, routine.run, and custom_future_tool.
+    const fullDefault = buildUploadFeedbackPayload(sources, {
+      rating: 'note',
+      note: 'Full without extra data opt-in',
+      source: 'topbar',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      includeMemoriesAndRecords: false,
+    });
+    for (const canary of privateCanaries) {
+      assert.equal(
+        fullDefault.json.includes(canary),
+        false,
+        `full upload without extra-data opt-in must strip "${canary}"`,
+      );
+    }
+
+    const fb = fullDefault.payload.diagnostics?.fullBundle;
+    assert.ok(fb);
+    const round1 = (
+      (fb.traces?.[0] as unknown as Record<string, unknown>).rounds as Array<Record<string, unknown>>
+    )[0]!;
+    const toolRuns = round1.toolRuns as Array<Record<string, unknown>>;
+    assert.deepEqual(toolRuns[0], {
+      id: 'tc-routines-list',
+      name: 'routines_list',
+      status: 'completed',
+      durationMs: 32,
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      arguments: { omittedPayload: true },
+      result: { unreadCount: 2, routineCount: 1, briefingCount: 1, omittedPayload: true },
+    });
+    assert.deepEqual(toolRuns[1], {
+      id: 'tc-routine-save',
+      name: 'routine_save',
+      status: 'completed',
+      durationMs: 41,
+      arguments: { omittedPayload: true },
+      result: { status: 'created', omittedPayload: true },
+    });
+    assert.deepEqual(toolRuns[2], {
+      id: 'tc-future',
+      name: 'custom_future_tool',
+      status: 'failed',
+      durationMs: 77,
+      error: 'Upstream timeout',
+      arguments: { module: billsUri, path: 'bill', operation: 'sync', omittedPayload: true },
+      result: { status: 'partial', itemCount: 1, omittedPayload: true },
+    });
+    // Explicitly allowlisted safe diagnostic tools remain intact!
+    assert.equal(fullDefault.json.includes('PUBLIC_DIRECTORY_QUERY_BILLS'), true);
+    assert.equal(fullDefault.json.includes('PUBLIC_DIRECTORY_RESULT_BILLS'), true);
+    assert.equal(fullDefault.json.includes('PUBLIC_MODULE_DETAILS_SCHEMA'), true);
+    assert.equal(fullDefault.json.includes('PUBLIC_WEB_SEARCH_QUERY'), true);
+    assert.equal(fullDefault.json.includes('PUBLIC_WEB_SEARCH_RESULT'), true);
+
+    // 3. Full mode with includeMemoriesAndRecords=true preserves routine, briefing, and future tool payloads while redacting secrets.
+    const fullOptedIn = buildUploadFeedbackPayload(sources, {
+      rating: 'note',
+      note: 'Full with extra data opt-in',
+      source: 'topbar',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      includeMemoriesAndRecords: true,
+    });
+    for (const preserved of [
+      'PRIVATE_ROUTINE_INSTRUCTION_CHECK_BLOOD_PRESSURE',
+      'PRIVATE_BRIEFING_HEADLINE_APPOINTMENT',
+      'PRIVATE_BRIEFING_SUMMARY_DR_SMITH',
+      'PRIVATE_ROUTINE_SAVE_NAME',
+      'PRIVATE_FUTURE_ARG_TEXT',
+      'PRIVATE_FUTURE_RESULT_ITEM',
+      'PRIVATE_JOB_RESULT_BRIEFING_SUMMARY',
+    ]) {
+      assert.equal(fullOptedIn.json.includes(preserved), true, `opted-in upload should preserve "${preserved}"`);
+    }
+    assert.equal(fullOptedIn.json.includes('sk-proj-routinesecret1234567890'), false);
+    assert.equal(fullOptedIn.json.includes(OWNER_DID), false);
+  });
+
+  it('rejects foreign-conversation jobs and traces when two chats edit the same app in both sanitized and full modes', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const sharedAppId = 'app-shared-calendar';
+    const chatA = 'conv-shared-a';
+    const chatB = 'conv-shared-b';
+    const jobA = 'job-build-chatA';
+    const jobB = 'job-build-chatB';
+    const standaloneSameAppJob = 'job-build-standalone-same-app';
+
+    (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+      {
+        schemaVersion: 1,
+        traceId: 'turn-chatA',
+        kind: 'assistant.turn',
+        conversationId: chatA,
+        userMessageId: 'msg-a-1',
+        assistantMessageId: 'msg-a-2',
+        status: 'completed',
+        model: 'deepseek-v4-1-flash',
+        queuedApps: [{ jobId: jobA, kind: 'apps.build' }],
+        createdAt: '2027-01-01T00:00:00.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: jobA,
+        kind: 'apps.build',
+        conversationId: chatA,
+        messageId: 'msg-a-1',
+        appId: sharedAppId,
+        versionId: 'ver-chatA',
+        status: 'completed',
+        request: 'Build my team calendar in chatA',
+        planningAttempts: [],
+        codeAttempts: [],
+        createdAt: '2027-01-01T00:00:05.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: jobB,
+        kind: 'apps.build',
+        conversationId: chatB,
+        messageId: 'msg-b-1',
+        appId: sharedAppId,
+        versionId: 'ver-chatB',
+        status: 'completed',
+        request: 'Private other request from chatB',
+        planningAttempts: [],
+        codeAttempts: [],
+        createdAt: '2027-01-01T00:01:00.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: standaloneSameAppJob,
+        kind: 'apps.build',
+        appId: sharedAppId,
+        versionId: 'ver-standalone',
+        status: 'completed',
+        request: 'Standalone revision request',
+        planningAttempts: [],
+        codeAttempts: [],
+        createdAt: '2027-01-01T00:02:00.000Z',
+      },
+    ];
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [];
+    (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+      async path => {
+        if (path === 'app') {
+          return [
+            {
+              id: 'app-row-shared',
+              data: {
+                appId: sharedAppId,
+                name: 'Shared Calendar',
+                status: 'preview',
+                currentVersion: 'ver-chatB',
+                // Latest build was from chatB; chatA's report must NOT leak jobB through app metadata.
+                buildJobId: jobB,
+              },
+            },
+          ];
+        }
+        if (path === 'appVersion') {
+          return [
+            {
+              id: 'ver-row-a',
+              data: { appId: sharedAppId, versionId: 'ver-chatA', source: { tsx: 'export default () => "A"' } },
+            },
+            {
+              id: 'ver-row-b',
+              data: {
+                appId: sharedAppId,
+                versionId: 'ver-chatB',
+                source: { tsx: 'export default () => "Private B code"' },
+              },
+            },
+          ];
+        }
+        return [];
+      };
+
+    const allJobs: BackgroundJob[] = [
+      {
+        id: jobA,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Build Shared Calendar',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:00:05.000Z',
+        updatedAt: '2027-01-01T00:00:10.000Z',
+        nextAttemptAt: '2027-01-01T00:00:10.000Z',
+        appContext: { conversationId: chatA, messageId: 'msg-a-1' },
+        result: { app: { appId: sharedAppId, currentVersion: 'ver-chatA' }, versionId: 'ver-chatA' },
+      },
+      {
+        id: jobB,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Revise Shared Calendar in chatB',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:01:00.000Z',
+        updatedAt: '2027-01-01T00:01:05.000Z',
+        nextAttemptAt: '2027-01-01T00:01:05.000Z',
+        appContext: { conversationId: chatB, messageId: 'msg-b-1' },
+        result: { app: { appId: sharedAppId, currentVersion: 'ver-chatB' }, versionId: 'ver-chatB' },
+      },
+      {
+        id: standaloneSameAppJob,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Standalone Shared Calendar tweak',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:02:00.000Z',
+        updatedAt: '2027-01-01T00:02:05.000Z',
+        nextAttemptAt: '2027-01-01T00:02:05.000Z',
+        result: { app: { appId: sharedAppId, currentVersion: 'ver-standalone' }, versionId: 'ver-standalone' },
+      },
+    ];
+
+    try {
+      const chatASources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: chatA },
+        conversation: {
+          id: chatA,
+          title: 'Chat A Calendar',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:10.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-a-1',
+            conversationId: chatA,
+            role: 'user',
+            content: 'Build my team calendar in chatA',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+          {
+            id: 'msg-a-2',
+            conversationId: chatA,
+            role: 'assistant',
+            content: 'Built your calendar app.',
+            runId: 'turn-chatA',
+            appBuildJobIds: [jobA],
+            createdAt: '2027-01-01T00:00:04.000Z',
+          },
+        ],
+        jobs: allJobs,
+      });
+
+      assert.deepEqual(
+        chatASources.linkedJobs.map(j => j.id),
+        [jobA],
+      );
+      assert.deepEqual(
+        chatASources.traces.map(t => t.traceId),
+        ['turn-chatA', jobA],
+      );
+      assert.equal(chatASources.linkedApps.length, 1);
+      assert.equal(chatASources.linkedApps[0]?.appId, sharedAppId);
+      assert.equal('buildJobId' in (chatASources.linkedApps[0] ?? {}), false);
+      assert.deepEqual(
+        chatASources.linkedAppVersions.map(v => v.versionId),
+        ['ver-chatA'],
+      );
+
+      const forbiddenFromOtherChats = [
+        chatB,
+        jobB,
+        'Private other request from chatB',
+        'Revise Shared Calendar in chatB',
+        'Private B code',
+        standaloneSameAppJob,
+        'Standalone revision request',
+        'Standalone Shared Calendar tweak',
+      ];
+
+      for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
+        const uploaded = buildUploadFeedbackPayload(chatASources, {
+          rating: 'down',
+          note: `Shared app check (${mode})`,
+          source: 'topbar',
+          attachDiagnostics: true,
+          includeFullDiagnostics: mode !== 'sanitized',
+          includeMemoriesAndRecords: mode === 'full_with_extra',
+        });
+        assert.deepEqual(
+          uploaded.payload.diagnostics?.summary.jobs?.map(j => j.id),
+          [jobA],
+        );
+        assert.deepEqual(
+          uploaded.payload.diagnostics?.summary.traces?.map(t => t.id),
+          ['turn-chatA', jobA],
+        );
+        for (const forbidden of forbiddenFromOtherChats) {
+          assert.equal(
+            uploaded.json.includes(forbidden),
+            false,
+            `${mode} upload for chatA must NEVER leak "${forbidden}"`,
+          );
+        }
+        if (mode !== 'sanitized') {
+          assert.equal(uploaded.json.includes('Build my team calendar in chatA'), true);
+          assert.equal(uploaded.payload.diagnostics?.fullBundle?.apps?.length, 1);
+          assert.equal(uploaded.payload.diagnostics?.fullBundle?.appVersions?.length, 1);
+        }
+      }
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
   });
 
   it('explicit includeMemoriesAndRecords sub-opt-in includes memories and review/receipt record payloads redacted and capped', () => {
@@ -1560,7 +2106,10 @@ describe('FeedbackDialog UI, confidential allowlist, and /v1/feedback upload wir
     assert.match(html, /Also include redacted conversation, traces, jobs, apps &amp; review metadata/);
     // All non-zero included categories are disclosed with live counts before consent!
     assert.match(html, /2 messages · 2 traces · 1 job · 1 review · 1 receipt · 1 app · 1 app version/);
-    assert.match(html, /Excludes recalled memories and saved record candidate data unless opted in below/);
+    assert.match(
+      html,
+      /Excludes recalled memories, saved record candidate data, routines\/briefings, and private tool payloads unless opted in below/,
+    );
     assert.match(html, /outside your encrypted enclave/);
     assert.match(html, /Download JSON stays 100% local on your device/);
 

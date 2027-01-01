@@ -68,9 +68,15 @@ export function jobConversationId(job: BackgroundJob): string | undefined {
   return (
     str(job.appContext?.conversationId) ??
     (isRecord(job.progress?.conversation) ? str(job.progress.conversation.id) : undefined) ??
+    str(job.progress?.mediaProgress?.conversationId) ??
     (isRecord(res?.conversation) ? str(res.conversation.id) : undefined) ??
     str(res?.conversationId)
   );
+}
+
+function jobParentJobId(job: BackgroundJob): string | undefined {
+  const raw = job as unknown as Record<string, unknown>;
+  return str(raw.parentJobId) ?? str(job.appContext?.buildJobId);
 }
 
 function jobUserMessageId(job: BackgroundJob): string | undefined {
@@ -84,6 +90,11 @@ function jobUserMessageId(job: BackgroundJob): string | undefined {
 function jobAppId(job: BackgroundJob): string | undefined {
   if (!isRecord(job.result)) return undefined;
   return isRecord(job.result.app) ? str(job.result.app.appId) : undefined;
+}
+
+function jobAppVersionId(job: BackgroundJob): string | undefined {
+  if (!isRecord(job.result)) return undefined;
+  return str(job.result.versionId) ?? (isRecord(job.result.app) ? str(job.result.app.currentVersion) : undefined);
 }
 
 function sanitizeMessageForBundle(message: Message): Record<string, unknown> {
@@ -110,6 +121,9 @@ export type FeedbackScope =
 export interface FeedbackMemoryAndRecordCounts {
   memoryCount: number;
   candidateRecordCount: number;
+  routineCount: number;
+  briefingCount: number;
+  toolPayloadCount: number;
 }
 
 const REVIEW_SAFE_KEYS = new Set([
@@ -164,19 +178,21 @@ const RECEIPT_SAFE_KEYS = new Set([
 
 const REFERENCED_RECORD_SAFE_KEYS = new Set(['module', 'moduleLabel', 'path', 'recordId', 'action', 'operationId']);
 
-const RECORD_OR_MEMORY_TOOL_NAMES = new Set([
-  'module_records',
-  'records_save',
-  'records_update',
-  'records_delete',
-  'notebook_read',
-  'notebook_write',
-  'files_search',
-  'files_save',
-  'files_save_attachment',
-  'attachment_inspect',
-  'run_code',
+/**
+ * Explicit fail-closed allowlist of built-in tools whose full arguments and results contain
+ * zero user-private records, memories, routines, briefings, files, or notes, and may remain
+ * intact in full diagnostic uploads when `includeMemoriesAndRecords` is false.
+ * Every other tool (including routines, records, notebooks, files, memory, sandbox, media,
+ * and any newly added or unrecognized future tool) is stripped down to safe diagnostic metadata
+ * unless the user explicitly checks the extra-data sub-opt-in.
+ */
+export const SAFE_DIAGNOSTIC_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'module_directory',
+  'app_module_details',
+  'web_search',
 ]);
+
+const ROUTINE_TOOL_NAMES = new Set(['routines_list', 'routine_save', 'routine_delete']);
 
 const TOOL_RUN_SAFE_KEYS = new Set(['id', 'name', 'status', 'durationMs', 'usage', 'error']);
 const TOOL_CALL_SAFE_KEYS = new Set(['id', 'name']);
@@ -216,6 +232,7 @@ const TOOL_RESULT_SAFE_KEYS = new Set([
   'count',
   'total',
   'totalCount',
+  'unreadCount',
   'truncated',
   'hasMore',
   'nextCursor',
@@ -230,18 +247,10 @@ const TOOL_RESULT_SAFE_KEYS = new Set([
   'waitCode',
 ]);
 
-function isRecordOrMemoryTool(name: unknown): boolean {
-  if (typeof name !== 'string' || !name) return false;
-  if (RECORD_OR_MEMORY_TOOL_NAMES.has(name)) return true;
-  const lower = name.toLowerCase();
-  return (
-    lower.includes('memory') ||
-    lower.includes('memories') ||
-    lower.startsWith('records_') ||
-    lower.startsWith('record_') ||
-    lower.startsWith('notebook_') ||
-    lower.startsWith('files_')
-  );
+const TOOL_RESULT_STRING_ARRAY_KEYS = new Set(['reviewIds', 'receiptIds']);
+
+function isSafeDiagnosticTool(name: unknown): boolean {
+  return typeof name === 'string' && SAFE_DIAGNOSTIC_TOOL_NAMES.has(name);
 }
 
 interface ConversationTraceGraph {
@@ -249,6 +258,7 @@ interface ConversationTraceGraph {
   messageIds: Set<string>;
   traceIds: Set<string>;
   linkedAppIds: Set<string>;
+  linkedVersionsByApp: Map<string, Set<string>>;
   linkedJobs: BackgroundJob[];
 }
 
@@ -337,6 +347,7 @@ async function collectConversationTraceGraph(
   const messageIds = new Set(jobOnly ? [] : messages.map(m => m.id));
   const traceIds = new Set<string>(extraTraceIds.filter(Boolean));
   const linkedAppIds = new Set<string>();
+  const linkedVersionsByApp = new Map<string, Set<string>>();
 
   if (!jobOnly) {
     for (const m of messages) {
@@ -345,60 +356,85 @@ async function collectConversationTraceGraph(
     }
   }
 
+  const recordAppLink = (appId: string | undefined, versionId: string | undefined): void => {
+    if (!appId) return;
+    linkedAppIds.add(appId);
+    if (versionId) {
+      let versions = linkedVersionsByApp.get(appId);
+      if (!versions) {
+        versions = new Set<string>();
+        linkedVersionsByApp.set(appId, versions);
+      }
+      versions.add(versionId);
+    }
+  };
+
   const jobMatches = (job: BackgroundJob): boolean => {
-    if (jobOnly) return traceIds.has(job.id);
+    const parentId = jobParentJobId(job);
+    if (jobOnly) {
+      return traceIds.has(job.id) || Boolean(parentId && traceIds.has(parentId));
+    }
+    const jobConvId = jobConversationId(job);
+    // Reject jobs explicitly owned by another conversation first; never admit via shared appId.
+    if (conversationId && jobConvId && jobConvId !== conversationId) return false;
     const jobMsgId = jobUserMessageId(job);
-    const appId = jobAppId(job);
     return (
-      Boolean(conversationId && jobConversationId(job) === conversationId) ||
+      Boolean(conversationId && jobConvId === conversationId) ||
       Boolean(jobMsgId && messageIds.has(jobMsgId)) ||
       traceIds.has(job.id) ||
-      Boolean(appId && linkedAppIds.has(appId))
+      Boolean(parentId && traceIds.has(parentId))
     );
   };
-  const recordJobLinks = (job: BackgroundJob): void => {
-    traceIds.add(job.id);
-    const appId = jobAppId(job);
-    if (appId) linkedAppIds.add(appId);
-  };
 
-  for (const job of jobs) {
-    if (jobMatches(job)) recordJobLinks(job);
-  }
-
-  const matches = (trace: AnyTraceRecord): boolean => {
+  const traceMatches = (trace: AnyTraceRecord): boolean => {
     const traceId = trace.traceId || trace.id || '';
     const parentJobId = 'parentJobId' in trace ? str(trace.parentJobId) : undefined;
     if (jobOnly) {
       return (traceId !== '' && traceIds.has(traceId)) || Boolean(parentJobId && traceIds.has(parentJobId));
     }
-    const appId = 'appId' in trace ? str(trace.appId) : undefined;
+    const traceConvId = str(trace.conversationId);
+    // Reject traces explicitly owned by another conversation first; never admit via shared appId.
+    if (conversationId && traceConvId && traceConvId !== conversationId) return false;
     const msgId =
       ('messageId' in trace ? str(trace.messageId) : undefined) ??
       ('userMessageId' in trace ? str(trace.userMessageId) : undefined);
+    const assistantMsgId = 'assistantMessageId' in trace ? str(trace.assistantMessageId) : undefined;
     return (
-      Boolean(conversationId && trace.conversationId === conversationId) ||
+      Boolean(conversationId && traceConvId === conversationId) ||
       (traceId !== '' && traceIds.has(traceId)) ||
       Boolean(parentJobId && traceIds.has(parentJobId)) ||
       Boolean(msgId && messageIds.has(msgId)) ||
-      Boolean(appId && linkedAppIds.has(appId))
+      Boolean(assistantMsgId && messageIds.has(assistantMsgId))
     );
   };
 
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 4; pass++) {
     let changed = false;
+    for (const job of jobs) {
+      if (!jobMatches(job)) continue;
+      if (!traceIds.has(job.id)) {
+        traceIds.add(job.id);
+        changed = true;
+      }
+      if (job.publicationJob?.id) {
+        const pubConvId = jobConversationId(job.publicationJob);
+        if ((!conversationId || !pubConvId || pubConvId === conversationId) && !traceIds.has(job.publicationJob.id)) {
+          traceIds.add(job.publicationJob.id);
+          changed = true;
+        }
+      }
+      recordAppLink(jobAppId(job), jobAppVersionId(job));
+    }
     for (const trace of all) {
-      if (!matches(trace)) continue;
+      if (!traceMatches(trace)) continue;
       const traceId = trace.traceId || trace.id || '';
       if (traceId && !traceIds.has(traceId)) {
         traceIds.add(traceId);
         changed = true;
       }
       const appId = 'appId' in trace ? str(trace.appId) : undefined;
-      if (appId && !linkedAppIds.has(appId)) {
-        linkedAppIds.add(appId);
-        changed = true;
-      }
+      const versionId = 'versionId' in trace ? str(trace.versionId) : undefined;
+      recordAppLink(appId, versionId);
       if (trace.kind === 'assistant.turn' && Array.isArray(trace.queuedApps)) {
         for (const q of trace.queuedApps) {
           if (q.jobId && !traceIds.has(q.jobId)) {
@@ -417,7 +453,7 @@ async function collectConversationTraceGraph(
 
   const seen = new Map<string, AnyTraceRecord>();
   for (const trace of all) {
-    if (!matches(trace)) continue;
+    if (!traceMatches(trace)) continue;
     const key = trace.traceId || trace.id || `${trace.kind}:${trace.createdAt}:${seen.size}`;
     seen.set(key, trace);
   }
@@ -427,9 +463,12 @@ async function collectConversationTraceGraph(
       String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? '')),
   );
   const linkedJobs = jobs.filter(jobMatches);
-  for (const job of linkedJobs) recordJobLinks(job);
+  for (const job of linkedJobs) {
+    traceIds.add(job.id);
+    recordAppLink(jobAppId(job), jobAppVersionId(job));
+  }
 
-  return { traces, messageIds, traceIds, linkedAppIds, linkedJobs };
+  return { traces, messageIds, traceIds, linkedAppIds, linkedVersionsByApp, linkedJobs };
 }
 
 /** Collects traces belonging to a conversation: assistant turns, captures, and linked app jobs. */
@@ -487,7 +526,7 @@ export async function fetchConversationBundleData(params: {
     safeList('review'),
     jobOnly ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>) : safeList('receipt'),
   ]);
-  const { traces, messageIds, traceIds, linkedAppIds, linkedJobs } = graph;
+  const { traces, messageIds, traceIds, linkedAppIds, linkedVersionsByApp, linkedJobs } = graph;
 
   const linkedApps = appRows
     .map(row => ({ id: row.id, ...row.data }) as Record<string, unknown>)
@@ -495,6 +534,15 @@ export async function fetchConversationBundleData(params: {
       const appId = str(row.appId);
       const buildJobId = str(row.buildJobId);
       return Boolean((appId && linkedAppIds.has(appId)) || (buildJobId && traceIds.has(buildJobId)));
+    })
+    .map(row => {
+      // Never leak another conversation's latest buildJobId through shared app metadata.
+      const buildJobId = str(row.buildJobId);
+      if (buildJobId && !traceIds.has(buildJobId)) {
+        const { buildJobId: _foreignBuildJobId, ...rest } = row;
+        return rest;
+      }
+      return row;
     });
   for (const app of linkedApps) {
     const appId = str(app.appId);
@@ -503,7 +551,16 @@ export async function fetchConversationBundleData(params: {
 
   const linkedAppVersions = appVersionRows
     .map(row => ({ id: row.id, ...row.data }) as Record<string, unknown>)
-    .filter(row => Boolean(str(row.appId) && linkedAppIds.has(str(row.appId)!)));
+    .filter(row => {
+      const appId = str(row.appId);
+      if (!appId || !linkedAppIds.has(appId)) return false;
+      const pinnedVersions = linkedVersionsByApp.get(appId);
+      if (pinnedVersions && pinnedVersions.size > 0) {
+        const versionId = str(row.versionId);
+        return Boolean(versionId && pinnedVersions.has(versionId));
+      }
+      return true;
+    });
 
   const recalledMemIds = new Set<string>();
   for (const trace of traces) {
@@ -525,6 +582,7 @@ export async function fetchConversationBundleData(params: {
 
   const matchesEvidence = (ev: unknown) =>
     isRecord(ev) &&
+    !(conversationId && str(ev.conversationId) && str(ev.conversationId) !== conversationId) &&
     Boolean(
       (conversationId && ev.conversationId === conversationId) ||
         (typeof ev.messageId === 'string' && messageIds.has(ev.messageId)),
@@ -641,12 +699,16 @@ export function createFallbackBundleSources(params: {
   const targetIds = new Set(resolved.extraTraceIds);
   const messageIds = new Set(resolved.messages.map(m => m.id));
   const linkedJobs = (params.jobs ?? []).filter(job => {
-    if (resolved.jobOnly) return targetIds.has(job.id);
+    const parentId = jobParentJobId(job);
+    if (resolved.jobOnly) return targetIds.has(job.id) || Boolean(parentId && targetIds.has(parentId));
+    const jobConvId = jobConversationId(job);
+    if (resolved.conversationId && jobConvId && jobConvId !== resolved.conversationId) return false;
     const jobMsgId = jobUserMessageId(job);
     return (
-      Boolean(resolved.conversationId && jobConversationId(job) === resolved.conversationId) ||
+      Boolean(resolved.conversationId && jobConvId === resolved.conversationId) ||
       Boolean(jobMsgId && messageIds.has(jobMsgId)) ||
-      targetIds.has(job.id)
+      targetIds.has(job.id) ||
+      Boolean(parentId && targetIds.has(parentId))
     );
   });
   return {
@@ -683,12 +745,33 @@ function stripReceiptRecordPayloads(receipt: Record<string, unknown>): Record<st
   return pickKeys(receipt, RECEIPT_SAFE_KEYS);
 }
 
-function sanitizeSensitiveToolArguments(rawArgs: unknown): Record<string, unknown> {
+function isSafeToolScalar(value: unknown): boolean {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
+function pickSafeToolKeys(
+  source: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  stringArrayKeys?: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!allowed.has(key) || value === undefined) continue;
+    if (isSafeToolScalar(value)) {
+      out[key] = value;
+    } else if (stringArrayKeys?.has(key) && Array.isArray(value)) {
+      out[key] = value.filter((item): item is string => typeof item === 'string');
+    }
+  }
+  return out;
+}
+
+function sanitizeToolArguments(rawArgs: unknown): Record<string, unknown> {
   if (!isRecord(rawArgs)) return { omittedPayload: true };
-  const out = pickKeys(rawArgs, TOOL_ARG_SAFE_KEYS);
+  const out = pickSafeToolKeys(rawArgs, TOOL_ARG_SAFE_KEYS);
   if (Array.isArray(rawArgs.candidates)) {
     out.candidateCount = rawArgs.candidates.length;
-    out.candidates = rawArgs.candidates.filter(isRecord).map(c => pickKeys(c, REVIEW_CANDIDATE_SAFE_KEYS));
+    out.candidates = rawArgs.candidates.filter(isRecord).map(c => pickSafeToolKeys(c, REVIEW_CANDIDATE_SAFE_KEYS));
   }
   if (Array.isArray(rawArgs.records)) out.recordCount = rawArgs.records.length;
   if (Array.isArray(rawArgs.items)) out.itemCount = rawArgs.items.length;
@@ -697,10 +780,10 @@ function sanitizeSensitiveToolArguments(rawArgs: unknown): Record<string, unknow
   return out;
 }
 
-function sanitizeSensitiveToolResult(rawResult: unknown): Record<string, unknown> {
+function sanitizeToolResult(rawResult: unknown): Record<string, unknown> {
   if (Array.isArray(rawResult)) return { count: rawResult.length, omittedPayload: true };
   if (!isRecord(rawResult)) return { omittedPayload: true };
-  const out = pickKeys(rawResult, TOOL_RESULT_SAFE_KEYS);
+  const out = pickSafeToolKeys(rawResult, TOOL_RESULT_SAFE_KEYS, TOOL_RESULT_STRING_ARRAY_KEYS);
   if (Array.isArray(rawResult.records)) out.recordCount = rawResult.records.length;
   if (Array.isArray(rawResult.items)) out.itemCount = rawResult.items.length;
   if (Array.isArray(rawResult.files)) out.fileCount = rawResult.files.length;
@@ -709,16 +792,20 @@ function sanitizeSensitiveToolResult(rawResult: unknown): Record<string, unknown
   if (Array.isArray(rawResult.matches)) out.matchCount = rawResult.matches.length;
   if (Array.isArray(rawResult.results)) out.resultCount = rawResult.results.length;
   if (Array.isArray(rawResult.outcomes)) out.outcomeCount = rawResult.outcomes.length;
+  if (Array.isArray(rawResult.routines)) out.routineCount = rawResult.routines.length;
+  if (Array.isArray(rawResult.recentBriefings)) out.briefingCount = rawResult.recentBriefings.length;
+  else if (Array.isArray(rawResult.briefings)) out.briefingCount = rawResult.briefings.length;
+  if (Array.isArray(rawResult.apps)) out.appCount = rawResult.apps.length;
   out.omittedPayload = true;
   return out;
 }
 
 function stripToolRunMemoriesAndRecords(run: unknown): unknown {
-  if (!isRecord(run) || !isRecordOrMemoryTool(run.name)) return run;
+  if (!isRecord(run) || isSafeDiagnosticTool(run.name)) return run;
   const out = pickKeys(run, TOOL_RUN_SAFE_KEYS);
-  out.arguments = sanitizeSensitiveToolArguments(run.arguments);
+  out.arguments = sanitizeToolArguments(run.arguments);
   if (run.result !== undefined) {
-    out.result = sanitizeSensitiveToolResult(run.result);
+    out.result = sanitizeToolResult(run.result);
   }
   return out;
 }
@@ -729,19 +816,17 @@ function stripToolRunsMemoriesAndRecords(toolRuns: unknown): unknown {
 }
 
 function stripToolCallMemoriesAndRecords(call: unknown): unknown {
-  if (!isRecord(call) || !isRecordOrMemoryTool(call.name)) return call;
+  if (!isRecord(call) || isSafeDiagnosticTool(call.name)) return call;
   const out = pickKeys(call, TOOL_CALL_SAFE_KEYS);
   if (typeof call.arguments === 'string') {
     try {
       const parsed: unknown = JSON.parse(call.arguments);
-      out.arguments = isRecord(parsed)
-        ? JSON.stringify(sanitizeSensitiveToolArguments(parsed))
-        : '[omitted-record-payload]';
+      out.arguments = isRecord(parsed) ? JSON.stringify(sanitizeToolArguments(parsed)) : '[omitted-tool-payload]';
     } catch {
-      out.arguments = '[omitted-record-payload]';
+      out.arguments = '[omitted-tool-payload]';
     }
   } else {
-    out.arguments = JSON.stringify(sanitizeSensitiveToolArguments(call.arguments));
+    out.arguments = JSON.stringify(sanitizeToolArguments(call.arguments));
   }
   return out;
 }
@@ -761,6 +846,9 @@ function stripRoundsMemoriesAndRecords(rounds: unknown): unknown {
       copy.subagents = copy.subagents.map(sub => {
         if (!isRecord(sub)) return sub;
         const subCopy: Record<string, unknown> = { ...sub };
+        if (Array.isArray(subCopy.toolCalls)) {
+          subCopy.toolCalls = subCopy.toolCalls.map(stripToolCallMemoriesAndRecords);
+        }
         if (Array.isArray(subCopy.toolRuns)) subCopy.toolRuns = stripToolRunsMemoriesAndRecords(subCopy.toolRuns);
         if (Array.isArray(subCopy.rounds)) subCopy.rounds = stripRoundsMemoriesAndRecords(subCopy.rounds);
         return subCopy;
@@ -788,6 +876,9 @@ function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
       return rest;
     });
   }
+  if (Array.isArray(copy.toolCalls)) {
+    copy.toolCalls = copy.toolCalls.map(stripToolCallMemoriesAndRecords);
+  }
   if (Array.isArray(copy.toolRuns)) {
     copy.toolRuns = stripToolRunsMemoriesAndRecords(copy.toolRuns);
   }
@@ -802,6 +893,9 @@ function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
       delete passCopy.saves;
       delete passCopy.outcomes;
       delete passCopy.candidateData;
+      if (Array.isArray(passCopy.toolCalls)) {
+        passCopy.toolCalls = passCopy.toolCalls.map(stripToolCallMemoriesAndRecords);
+      }
       if (Array.isArray(passCopy.toolRuns)) passCopy.toolRuns = stripToolRunsMemoriesAndRecords(passCopy.toolRuns);
       if (Array.isArray(passCopy.rounds)) passCopy.rounds = stripRoundsMemoriesAndRecords(passCopy.rounds);
       return passCopy;
@@ -811,6 +905,9 @@ function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
     copy.planningAttempts = copy.planningAttempts.map(attempt => {
       if (!isRecord(attempt)) return attempt;
       const attemptCopy: Record<string, unknown> = { ...attempt };
+      if (Array.isArray(attemptCopy.toolCalls)) {
+        attemptCopy.toolCalls = attemptCopy.toolCalls.map(stripToolCallMemoriesAndRecords);
+      }
       if (Array.isArray(attemptCopy.toolRuns)) {
         attemptCopy.toolRuns = stripToolRunsMemoriesAndRecords(attemptCopy.toolRuns);
       }
@@ -824,8 +921,12 @@ function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
 }
 
 function stripJobMemoriesAndRecords(job: Record<string, unknown>): Record<string, unknown> {
-  if (!isRecord(job.result)) return job;
-  const resultCopy: Record<string, unknown> = { ...job.result };
+  const jobCopy: Record<string, unknown> = { ...job };
+  if (jobCopy.kind === 'routine.run') {
+    delete jobCopy.title;
+  }
+  if (!isRecord(jobCopy.result)) return jobCopy;
+  const resultCopy: Record<string, unknown> = { ...jobCopy.result };
   delete resultCopy.recalledMemories;
   delete resultCopy.memories;
   delete resultCopy.saves;
@@ -833,6 +934,16 @@ function stripJobMemoriesAndRecords(job: Record<string, unknown>): Record<string
   delete resultCopy.candidateData;
   delete resultCopy.records;
   delete resultCopy.record;
+  delete resultCopy.routines;
+  delete resultCopy.routine;
+  delete resultCopy.briefings;
+  delete resultCopy.recentBriefings;
+  delete resultCopy.briefing;
+  if (jobCopy.kind === 'routine.run') {
+    delete resultCopy.summary;
+    delete resultCopy.headline;
+    delete resultCopy.markdown;
+  }
   if (isRecord(resultCopy.run)) {
     resultCopy.run = stripTraceMemoriesAndRecords(resultCopy.run as unknown as AnyTraceRecord);
   }
@@ -848,7 +959,7 @@ function stripJobMemoriesAndRecords(job: Record<string, unknown>): Record<string
   if (isRecord(resultCopy.receipt)) {
     resultCopy.receipt = stripReceiptRecordPayloads(resultCopy.receipt);
   }
-  return { ...job, result: resultCopy };
+  return { ...jobCopy, result: resultCopy };
 }
 
 function stripMemoriesAndRecordPayloads(bundle: FeedbackUploadFullBundle): void {
@@ -871,10 +982,220 @@ function stripMemoriesAndRecordPayloads(bundle: FeedbackUploadFullBundle): void 
   }
 }
 
+function hasStrippedToolArgs(rawArgs: unknown): boolean {
+  if (rawArgs === undefined || rawArgs === null) return false;
+  if (!isRecord(rawArgs)) return true;
+  for (const [key, value] of Object.entries(rawArgs)) {
+    if (value === undefined) continue;
+    if (key === 'candidates' && Array.isArray(value)) {
+      for (const item of value) {
+        if (!isRecord(item)) return true;
+        for (const [ck, cv] of Object.entries(item)) {
+          if (cv === undefined) continue;
+          if (!REVIEW_CANDIDATE_SAFE_KEYS.has(ck) || !isSafeToolScalar(cv)) return true;
+        }
+      }
+      continue;
+    }
+    if (!TOOL_ARG_SAFE_KEYS.has(key) || !isSafeToolScalar(value)) {
+      if (Array.isArray(value) && value.length === 0) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasStrippedToolResult(rawResult: unknown): boolean {
+  if (rawResult === undefined || rawResult === null) return false;
+  if (Array.isArray(rawResult)) return rawResult.length > 0;
+  if (!isRecord(rawResult)) return true;
+  for (const [key, value] of Object.entries(rawResult)) {
+    if (value === undefined) continue;
+    if (TOOL_RESULT_SAFE_KEYS.has(key)) {
+      if (isSafeToolScalar(value)) continue;
+      if (TOOL_RESULT_STRING_ARRAY_KEYS.has(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) {
+        continue;
+      }
+      return true;
+    }
+    if (Array.isArray(value) && value.length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+function parseToolCallArgs(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+function collectExtraToolPayloadCounts(
+  traceObj: Record<string, unknown>,
+  prefix: string,
+  routineKeys: Set<string>,
+  briefingKeys: Set<string>,
+  toolPayloadKeys: Set<string>,
+): void {
+  const seenToolRunIds = new Set<string>();
+
+  const inspectToolRun = (item: unknown, pathKey: string): void => {
+    if (!isRecord(item)) return;
+    const name = str(item.name) ?? '';
+    const runId = str(item.id);
+    if (runId) seenToolRunIds.add(runId);
+    if (isSafeDiagnosticTool(name)) return;
+    const dedupeKey = runId ? `id:${runId}` : pathKey;
+
+    if (ROUTINE_TOOL_NAMES.has(name)) {
+      let countedRoutineFromResult = false;
+      if (isRecord(item.result)) {
+        if (Array.isArray(item.result.routines)) {
+          for (let i = 0; i < item.result.routines.length; i++) {
+            const r = item.result.routines[i];
+            const key = isRecord(r) ? (str(r.id) ?? str(r.name) ?? `${dedupeKey}:r:${i}`) : `${dedupeKey}:r:${i}`;
+            routineKeys.add(key);
+          }
+          if (item.result.routines.length > 0) countedRoutineFromResult = true;
+        }
+        if (isRecord(item.result.routine)) {
+          const r = item.result.routine;
+          routineKeys.add(str(r.id) ?? str(r.name) ?? `${dedupeKey}:r`);
+          countedRoutineFromResult = true;
+        }
+        const briefings = Array.isArray(item.result.recentBriefings)
+          ? item.result.recentBriefings
+          : Array.isArray(item.result.briefings)
+            ? item.result.briefings
+            : undefined;
+        if (briefings) {
+          for (let i = 0; i < briefings.length; i++) {
+            const b = briefings[i];
+            const key = isRecord(b) ? (str(b.id) ?? `${dedupeKey}:b:${i}`) : `${dedupeKey}:b:${i}`;
+            briefingKeys.add(key);
+          }
+        }
+      }
+      if (
+        !countedRoutineFromResult &&
+        isRecord(item.arguments) &&
+        (typeof item.arguments.prompt === 'string' || typeof item.arguments.name === 'string')
+      ) {
+        routineKeys.add(str(item.arguments.routineId) ?? str(item.arguments.name) ?? `${dedupeKey}:r-arg`);
+      }
+      return;
+    }
+
+    if (hasStrippedToolArgs(item.arguments) || hasStrippedToolResult(item.result)) {
+      toolPayloadKeys.add(dedupeKey);
+    }
+  };
+
+  const inspectToolCall = (item: unknown, pathKey: string): void => {
+    if (!isRecord(item)) return;
+    const runId = str(item.id);
+    if (runId && seenToolRunIds.has(runId)) return;
+    const name = str(item.name) ?? '';
+    if (isSafeDiagnosticTool(name)) return;
+    const dedupeKey = runId ? `id:${runId}` : pathKey;
+    const parsedArgs = parseToolCallArgs(item.arguments);
+    if (ROUTINE_TOOL_NAMES.has(name)) {
+      if (isRecord(parsedArgs) && (typeof parsedArgs.prompt === 'string' || typeof parsedArgs.name === 'string')) {
+        routineKeys.add(str(parsedArgs.routineId) ?? str(parsedArgs.name) ?? `${dedupeKey}:r-call`);
+      }
+      return;
+    }
+    if (hasStrippedToolArgs(parsedArgs)) {
+      toolPayloadKeys.add(dedupeKey);
+    }
+  };
+
+  const inspectRounds = (rounds: unknown, roundsPrefix: string): void => {
+    if (!Array.isArray(rounds)) return;
+    for (let r = 0; r < rounds.length; r++) {
+      const round = rounds[r];
+      if (!isRecord(round)) continue;
+      if (Array.isArray(round.toolRuns)) {
+        for (let i = 0; i < round.toolRuns.length; i++) {
+          inspectToolRun(round.toolRuns[i], `${roundsPrefix}:r${r}:tr${i}`);
+        }
+      }
+      if (Array.isArray(round.toolCalls)) {
+        for (let i = 0; i < round.toolCalls.length; i++) {
+          inspectToolCall(round.toolCalls[i], `${roundsPrefix}:r${r}:tc${i}`);
+        }
+      }
+      if (Array.isArray(round.subagents)) {
+        for (let s = 0; s < round.subagents.length; s++) {
+          const sub = round.subagents[s];
+          if (!isRecord(sub)) continue;
+          if (Array.isArray(sub.toolRuns)) {
+            for (let i = 0; i < sub.toolRuns.length; i++) {
+              inspectToolRun(sub.toolRuns[i], `${roundsPrefix}:r${r}:sub${s}:tr${i}`);
+            }
+          }
+          if (Array.isArray(sub.toolCalls)) {
+            for (let i = 0; i < sub.toolCalls.length; i++) {
+              inspectToolCall(sub.toolCalls[i], `${roundsPrefix}:r${r}:sub${s}:tc${i}`);
+            }
+          }
+          inspectRounds(sub.rounds, `${roundsPrefix}:r${r}:sub${s}`);
+        }
+      }
+    }
+  };
+
+  if (Array.isArray(traceObj.toolRuns)) {
+    for (let i = 0; i < traceObj.toolRuns.length; i++) inspectToolRun(traceObj.toolRuns[i], `${prefix}:tr${i}`);
+  }
+  if (Array.isArray(traceObj.toolCalls)) {
+    for (let i = 0; i < traceObj.toolCalls.length; i++) inspectToolCall(traceObj.toolCalls[i], `${prefix}:tc${i}`);
+  }
+  inspectRounds(traceObj.rounds, `${prefix}:rounds`);
+  if (Array.isArray(traceObj.passes)) {
+    for (let p = 0; p < traceObj.passes.length; p++) {
+      const pass = traceObj.passes[p];
+      if (!isRecord(pass)) continue;
+      if (Array.isArray(pass.toolRuns)) {
+        for (let i = 0; i < pass.toolRuns.length; i++) inspectToolRun(pass.toolRuns[i], `${prefix}:p${p}:tr${i}`);
+      }
+      if (Array.isArray(pass.toolCalls)) {
+        for (let i = 0; i < pass.toolCalls.length; i++) inspectToolCall(pass.toolCalls[i], `${prefix}:p${p}:tc${i}`);
+      }
+      inspectRounds(pass.rounds, `${prefix}:p${p}:rounds`);
+    }
+  }
+  if (Array.isArray(traceObj.planningAttempts)) {
+    for (let a = 0; a < traceObj.planningAttempts.length; a++) {
+      const attempt = traceObj.planningAttempts[a];
+      if (!isRecord(attempt)) continue;
+      if (Array.isArray(attempt.toolRuns)) {
+        for (let i = 0; i < attempt.toolRuns.length; i++) {
+          inspectToolRun(attempt.toolRuns[i], `${prefix}:pa${a}:tr${i}`);
+        }
+      }
+      if (Array.isArray(attempt.toolCalls)) {
+        for (let i = 0; i < attempt.toolCalls.length; i++) {
+          inspectToolCall(attempt.toolCalls[i], `${prefix}:pa${a}:tc${i}`);
+        }
+      }
+      inspectRounds(attempt.rounds, `${prefix}:pa${a}:rounds`);
+    }
+  }
+}
+
 export function countUploadMemoriesAndCandidateRecords(
   sources: ConversationBundleSources,
 ): FeedbackMemoryAndRecordCounts {
   const memoryKeys = new Set<string>();
+  const routineKeys = new Set<string>();
+  const briefingKeys = new Set<string>();
+  const toolPayloadKeys = new Set<string>();
   for (let i = 0; i < sources.linkedMemories.length; i++) {
     const mem = sources.linkedMemories[i] as unknown as Record<string, unknown>;
     memoryKeys.add(str(mem.id) ?? `linked:${i}`);
@@ -895,6 +1216,22 @@ export function countUploadMemoriesAndCandidateRecords(
           memoryKeys.add(str(action.memoryId) ?? `trace:${t}:dream:${i}`);
         }
       }
+    }
+    collectExtraToolPayloadCounts(trace, `trace:${t}`, routineKeys, briefingKeys, toolPayloadKeys);
+  }
+  for (let j = 0; j < sources.linkedJobs.length; j++) {
+    const job = sources.linkedJobs[j]!;
+    if (!isRecord(job.result)) continue;
+    if (
+      job.kind === 'routine.run' &&
+      (typeof job.result.summary === 'string' ||
+        typeof job.result.headline === 'string' ||
+        typeof job.result.markdown === 'string')
+    ) {
+      briefingKeys.add(str(job.result.briefingId) ?? `job:${job.id}`);
+    }
+    if (isRecord(job.result.run)) {
+      collectExtraToolPayloadCounts(job.result.run, `job:${j}`, routineKeys, briefingKeys, toolPayloadKeys);
     }
   }
 
@@ -933,6 +1270,9 @@ export function countUploadMemoriesAndCandidateRecords(
   return {
     memoryCount: memoryKeys.size,
     candidateRecordCount,
+    routineCount: routineKeys.size,
+    briefingCount: briefingKeys.size,
+    toolPayloadCount: toolPayloadKeys.size,
   };
 }
 
