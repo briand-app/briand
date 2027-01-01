@@ -10,7 +10,7 @@ const VIEW_LOCATORS: Record<WorkspaceView, readonly string[]> = {
   chat: ['conversation', 'message'],
   activity: ['job', 'receipt', 'tab'],
   memory: ['memory', 'review'],
-  data: ['module', 'record', 'path', 'parent'],
+  data: ['module', 'record', 'path', 'parent', 'tab'],
   apps: ['app', 'version', 'job'],
   connections: [],
   search: [],

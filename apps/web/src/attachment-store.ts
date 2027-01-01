@@ -280,10 +280,13 @@ export class BrowserAttachmentStore {
       throw new BrowserDataError('File content is unavailable.', 404);
     const rawBlob = await readContent.record.data.blob();
     await this.fence(owner, signal);
-    const filename = typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'file';
-    const declared =
-      typeof meta.mediaType === 'string' && meta.mediaType.trim() ? meta.mediaType.trim() : 'application/octet-stream';
-    return { filename, mimeType: declared, blob: rawBlob.slice(0, rawBlob.size, declared) };
+    const filename = attachmentFilename(typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'file');
+    const declared = attachmentMimeType(
+      typeof meta.mediaType === 'string' && meta.mediaType.trim() ? meta.mediaType.trim() : 'application/octet-stream',
+    );
+    const mimeType = await inspectAttachmentMimeType(rawBlob.slice(0, rawBlob.size, declared), filename);
+    await this.fence(owner, signal);
+    return { filename, mimeType, blob: rawBlob.slice(0, rawBlob.size, mimeType) };
   }
   /** Explicit Remove for an unsent draft, including an upload whose local
    * create completed just before cancellation hid the returned reference. */
