@@ -1873,7 +1873,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
     const makePointer = (idx: number) => ({
       purchaseId: `mp_${idx.toString(16).padStart(32, '0')}`,
       kind: 'video' as const,
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: `clip-${idx}.mp4`,
       conversationId: `conv-${idx}`,
       assistantMessageRecordId: `msg-${idx}`,

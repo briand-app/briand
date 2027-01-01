@@ -146,7 +146,7 @@ export const EXTERNAL_MEDIA_OPERATION_PREFIX = 'generated-media:';
  * EVERY valid option tuple's deterministic quote (`computeCatalogCanonicalSha256()`).
  * Asserted identically in both `briand` and `briand-internal`.
  */
-export const CATALOG_CANONICAL_SHA256 = 'b8dd224ee2cecf618cd831a248cba2c51fc1c449a96976793ea3de338128bd5b';
+export const CATALOG_CANONICAL_SHA256 = '204c01d2114e4739d797dc99cb5e9cca08975f185189ca83d9d3dbc0277d141f';
 
 const IMAGE_MODELS_BY_ID = new Map<string, ExternalImageModelSpec>(
   EXTERNAL_MEDIA_CATALOG.images.map(spec => [spec.id, spec]),

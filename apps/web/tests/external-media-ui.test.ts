@@ -200,14 +200,15 @@ describe('external media approval helpers', () => {
   it('clamps video options and recomputes live quote on model switches', () => {
     const initial = initMediaApprovalCardState(
       makePendingProjection('video', {
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         durationSeconds: 4,
         aspectRatio: '16:9',
         resolution: '720p',
       }),
     );
     assert.equal(initial.durationSeconds, 4);
-    assert.deepEqual(initial.quote.providerOnly, ['google-ai-studio']);
+    assert.deepEqual(initial.quote.providerOnly, ['google-vertex']);
+    assert.equal(getExternalVideoModel(initial.model)?.audioToggleSupported, true);
 
     // Switch to FLUX 3.1 Video: 4s clamps -> 5s, quality pinned to 'low', recipient updates, audio stays true (non-toggleable).
     const flux = updateMediaApprovalSelection(initial, { model: 'black-forest-labs/flux-3-1-video' });
@@ -247,12 +248,16 @@ describe('external media approval helpers', () => {
     assert.deepEqual(seedance.quote.providerOnly, ['seed']);
     assert.equal(getExternalVideoModel(seedance.model)?.audioToggleSupported, true);
 
-    // Switching back to Gemini Omni 1.2 Flash forces generateAudio back to true since audio toggle is unsupported.
-    const backToGemini = updateMediaApprovalSelection(seedance, { model: 'google/gemini-omni-1.2-flash' });
-    assert.equal(backToGemini.generateAudio, true);
-    assert.equal(backToGemini.durationSeconds, 8);
-    assert.equal(backToGemini.resolution, '1080p');
-    assert.deepEqual(backToGemini.quote.providerOnly, ['google-ai-studio']);
+    // Switching back to Veo 3.1 Lite preserves generateAudio: false (audio toggle supported) and uses Google Vertex.
+    const backToVeo = updateMediaApprovalSelection(seedance, { model: 'google/veo-3.1-lite' });
+    assert.equal(backToVeo.generateAudio, false);
+    assert.equal(backToVeo.durationSeconds, 8);
+    assert.equal(backToVeo.resolution, '1080p');
+    assert.deepEqual(backToVeo.quote.providerOnly, ['google-vertex']);
+
+    // Switching from muted Veo 3.1 Lite to FLUX 3.1 Video forces generateAudio back to true (always-on audio).
+    const backToFlux = updateMediaApprovalSelection(backToVeo, { model: 'black-forest-labs/flux-3-1-video' });
+    assert.equal(backToFlux.generateAudio, true);
   });
 
   it('builds exact approval payloads with user-seen quote/recipient binding and rejects invalid prompts', () => {
@@ -432,19 +437,18 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
   });
 
   it('renders video approval card with curated 3-model picker and hides audio switch when unsupported', () => {
-    const geminiJob = makeTurnJob(
-      makePendingProjection('video', { model: 'google/gemini-omni-1.2-flash', durationSeconds: 4 }),
-    );
-    const geminiHtml = renderToStaticMarkup(createElement(MediaApprovalCard, { job: geminiJob, onChanged: () => {} }));
+    const veoJob = makeTurnJob(makePendingProjection('video', { model: 'google/veo-3.1-lite', durationSeconds: 6 }));
+    const veoHtml = renderToStaticMarkup(createElement(MediaApprovalCard, { job: veoJob, onChanged: () => {} }));
 
-    assert.match(geminiHtml, /Ready to create video/);
-    assert.match(geminiHtml, /aria-label="Video model"/);
-    assert.match(geminiHtml, /Gemini Omni 1\.2 Flash \(Fast\)/);
-    assert.match(geminiHtml, /FLUX 3\.1 Video \(High fidelity\)/);
-    assert.match(geminiHtml, /Seedance 2\.6 Flash \(Cinematic · Fast\)/);
-    assert.match(geminiHtml, /Includes audio/);
-    assert.doesNotMatch(geminiHtml, /role="switch"/);
-    assert.match(geminiHtml, /Approve &amp; create video/);
+    assert.match(veoHtml, /Ready to create video/);
+    assert.match(veoHtml, /aria-label="Video model"/);
+    assert.match(veoHtml, /Veo 3\.1 Lite \(Fast · Default\)/);
+    assert.match(veoHtml, /FLUX 3\.1 Video \(High fidelity\)/);
+    assert.match(veoHtml, /Seedance 2\.6 Flash \(Cinematic · Fast\)/);
+    assert.match(veoHtml, /Google \(Google Vertex\)/);
+    assert.match(veoHtml, /role="switch"/);
+    assert.match(veoHtml, /aria-checked="true"/);
+    assert.match(veoHtml, /Approve &amp; create video/);
 
     // Seedance 2.6 Flash DOES support audio toggle -> renders switch + token-billed estimate + PII banner if email present.
     const seedanceJob = makeTurnJob(
@@ -483,7 +487,7 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
     const order: MessageMediaOrder = {
       purchaseId: 'mp_0123456789abcdef0123456789abcdef',
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: 'forest-stream.mp4',
       submitDeadlineAtMs: Date.now() + 600_000,
       status: 'pending',
@@ -523,7 +527,7 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
     );
     assert.match(html, /data-purchase-id="mp_0123456789abcdef0123456789abcdef"/);
     assert.match(html, /Rendering video…/);
-    assert.match(html, /Gemini Omni 1\.2 Flash · forest-stream\.mp4/);
+    assert.match(html, /Veo 3\.1 Lite · forest-stream\.mp4/);
     assert.match(html, /Stop waiting/);
     assert.match(html, /billing may still apply/);
 
@@ -663,7 +667,7 @@ describe('PR B3 review regression coverage', () => {
         mediaProgress: {
           purchaseId: 'mp_0123456789abcdef0123456789abcdef',
           kind: 'video',
-          model: 'google/gemini-omni-1.2-flash',
+          model: 'google/veo-3.1-lite',
           filename: 'clip.mp4',
           conversationId: 'conv-42',
           assistantMessageRecordId: 'msg-99',
@@ -754,7 +758,7 @@ describe('PR B3 review regression coverage', () => {
     const pendingOrder: MessageMediaOrder = {
       purchaseId: 'mp_11112222333344445555666677778888',
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: 'chart-animation.mp4',
       submitDeadlineAtMs: 1798749999000,
       status: 'pending',
@@ -875,7 +879,7 @@ describe('PR B3 review regression coverage', () => {
     const mkOrder = (idx: number, status: MessageMediaOrder['status'] = 'pending'): MessageMediaOrder => ({
       purchaseId: `mp_${idx.toString(16).padStart(32, '0')}`,
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: `clip-${idx}.mp4`,
       submitDeadlineAtMs: 1798749999000,
       status,

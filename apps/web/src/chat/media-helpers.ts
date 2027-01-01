@@ -237,7 +237,7 @@ export function formatMediaRecipientDisclosure(quote: ExternalMediaQuote): strin
 }
 
 export function videoModelPickerLabel(spec: ExternalVideoModelSpec): string {
-  if (spec.id === 'google/gemini-omni-1.2-flash') return `${spec.label} (Fast)`;
+  if (spec.id === 'google/veo-3.1-lite') return `${spec.label} (Fast · Default)`;
   if (spec.id === 'black-forest-labs/flux-3-1-video') return `${spec.label} (High fidelity)`;
   if (spec.id === 'bytedance/seedance-2.6-flash') return `${spec.label} (Cinematic · Fast)`;
   return spec.badge ? `${spec.label} (${spec.badge})` : spec.label;

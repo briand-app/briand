@@ -27,6 +27,7 @@ import {
   InMemoryActiveMediaPointerStore,
   externalMediaOperationId,
   externalMediaUploadId,
+  normalizeFilenameWithMime,
   patchMediaResultOntoMessage,
   type AckImageDeliveryResult,
   type CancelPurchaseProxyRequest,
@@ -186,7 +187,7 @@ class FakeMediaProxy implements ExternalMediaProxy {
       approvalDigest: req.approvalDigest,
       submitDeadlineAtMs: req.submitDeadlineAtMs,
       ceilingMicroUsd: req.expectedCeilingMicroUsd,
-      estimatedMicroUsd: 350_000,
+      estimatedMicroUsd: 300_000,
       billing: 'reserved',
       provider: 'accepted',
       providerJobId: `vid_${req.purchaseId.slice(3, 15)}`,
@@ -224,11 +225,11 @@ class FakeMediaProxy implements ExternalMediaProxy {
         kind: body.kind ?? 'video',
         model: body.model ?? EXTERNAL_MEDIA_CATALOG.defaultVideoModel,
         catalogVersion: body.catalogVersion ?? EXTERNAL_MEDIA_CATALOG.catalogVersion,
-        providerOnly: ['google-ai-studio'],
+        providerOnly: ['google-vertex'],
         dataCollection: 'deny',
         submitDeadlineAtMs: Date.now(),
-        ceilingMicroUsd: 450_000,
-        estimatedMicroUsd: 350_000,
+        ceilingMicroUsd: 400_000,
+        estimatedMicroUsd: 300_000,
         billing: 'released',
         billingReason: 'closed_unsubmitted',
         userDebitMicroUsd: 0,
@@ -1144,7 +1145,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
           mediaOrder: {
             purchaseId,
             kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
+            model: 'google/veo-3.1-lite',
             filename: 'recovered.mp4',
             submitDeadlineAtMs: now + 300_000,
             status: 'pending',
@@ -1182,7 +1183,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
           {
             purchaseId,
             kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
+            model: 'google/veo-3.1-lite',
             filename: 'recovered.mp4',
             conversationId: conv.recordId!,
             assistantMessageRecordId: msg.recordId!,
@@ -1325,7 +1326,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
     const initialPointers: ActiveMediaPointer[] = Array.from({ length: 16 }, (_, i) => ({
       purchaseId: `mp_${(i + 1).toString(16).padStart(32, '0')}`,
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: `busy-${i + 1}.mp4`,
       conversationId: `busy-conv-${i + 1}`,
       assistantMessageRecordId: `busy-msg-${i + 1}`,
@@ -1403,7 +1404,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
           mediaOrder: {
             purchaseId: purchaseBig,
             kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
+            model: 'google/veo-3.1-lite',
             filename: 'new.mp4',
             submitDeadlineAtMs: now + 300_000,
             status: 'pending',
@@ -1418,7 +1419,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         assistantMessageRecordId: msgCap.recordId!,
         purchaseId: purchaseBig,
         kind: 'video',
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         filename: 'new.mp4',
         submitDeadlineAtMs: now + 300_000,
         update: {
@@ -1518,7 +1519,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         {
           purchaseId: purchaseDel,
           kind: 'video',
-          model: 'google/gemini-omni-1.2-flash',
+          model: 'google/veo-3.1-lite',
           filename: 'deleted.mp4',
           conversationId: 'missing-conv-id',
           assistantMessageRecordId: 'missing-msg-id',
@@ -1545,7 +1546,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
           mediaOrder: {
             purchaseId: purchaseOrphan,
             kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
+            model: 'google/veo-3.1-lite',
             filename: 'orphan.mp4',
             submitDeadlineAtMs: now + 60_000,
             status: 'pending',
@@ -1556,7 +1557,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       const orphanCandidate = {
         purchaseId: purchaseOrphan,
         kind: 'video' as const,
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         filename: 'orphan.mp4',
         conversationId: convCap.recordId!,
         assistantMessageRecordId: msgOrphan.recordId!,
@@ -2034,7 +2035,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
           mediaOrder: {
             purchaseId: orphanPurchaseId,
             kind: 'video',
-            model: 'google/gemini-omni-1.2-flash',
+            model: 'google/veo-3.1-lite',
             filename: 'http-orphan.mp4',
             submitDeadlineAtMs: now + 60_000,
             status: 'pending',
@@ -3657,6 +3658,136 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.doesNotMatch(unreachable.content, /charged \$0\.05/i);
       assert.doesNotMatch(unreachable.content, /weren’t charged/i);
       assert.match(unreachable.content, /attachment size limit/i);
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
+  });
+
+  it('normalizes generated image/video filename extensions to match sniffed MIME type (.jpg for JPEG, .webp for WebP, .png for PNG)', async () => {
+    // 1. Direct helper checks across image & video MIME types and length cap.
+    assert.equal(
+      normalizeFilenameWithMime('red-origami-crane-desk.png', 'image', 'image/jpeg'),
+      'red-origami-crane-desk.jpg',
+    );
+    assert.equal(
+      normalizeFilenameWithMime('red-origami-crane-desk.jpeg', 'image', 'image/jpeg'),
+      'red-origami-crane-desk.jpg',
+    );
+    assert.equal(
+      normalizeFilenameWithMime('red-origami-crane-desk.png', 'image', 'image/webp'),
+      'red-origami-crane-desk.webp',
+    );
+    assert.equal(
+      normalizeFilenameWithMime('red-origami-crane-desk.jpg', 'image', 'image/png'),
+      'red-origami-crane-desk.png',
+    );
+    assert.equal(normalizeFilenameWithMime('animated-clip.mp4', 'video', 'video/webm'), 'animated-clip.webm');
+    assert.equal(normalizeFilenameWithMime('animated-clip.webm', 'video', 'video/mp4'), 'animated-clip.mp4');
+    const overlong = normalizeFilenameWithMime(`${'a'.repeat(100)}.png`, 'image', 'image/jpeg');
+    assert.ok(overlong.endsWith('.jpg'));
+    assert.ok(overlong.length <= 80);
+
+    // 2. Full inline image delivery with JPEG and WebP bytes when draft filename ends in .png:
+    // BOTH saved AttachmentRef.filename AND patched mediaOrder.filename MUST reflect the sniffed extension!
+    const TINY_JPEG_B64 = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+    ]).toString('base64');
+    const TINY_WEBP_B64 = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    ]).toString('base64');
+
+    const proxy = new FakeMediaProxy();
+    let currentImageB64 = TINY_JPEG_B64;
+    let currentDraftFilename = 'red-origami-crane-desk.png';
+    proxy.onGenerateImage = async req => ({
+      outcome: 'completed',
+      purchaseId: req.purchaseId,
+      model: req.model,
+      b64Json: currentImageB64,
+      ceilingMicroUsd: req.expectedCeilingMicroUsd,
+      userDebitMicroUsd: 37_274,
+      settlement: 'pending_ack',
+    });
+
+    const env = await createWorkspaceTestEnv({
+      prefix: 'media-jpeg-filename-norm',
+      inference: createStubInference({
+        run: async input => {
+          await execTool(input, 'generate_image', {
+            prompt: 'A red origami crane on a warm wooden desk',
+            filename: currentDraftFilename,
+          });
+          return inferenceResult('Drafted image.');
+        },
+      }),
+      workspace: {
+        externalMediaEnabled: true,
+        externalMedia: {
+          getProxyClient: () => proxy,
+          safety: allowAllSafety(),
+        },
+      },
+    });
+
+    try {
+      env.workspace.start();
+
+      for (const tc of [
+        {
+          b64: TINY_JPEG_B64,
+          draftFilename: 'red-origami-crane-desk.png',
+          expectedFilename: 'red-origami-crane-desk.jpg',
+          expectedMime: 'image/jpeg',
+          convKey: 'conv-jpeg-norm-1',
+          reqId: 'req-jpeg-norm-1',
+        },
+        {
+          b64: TINY_WEBP_B64,
+          draftFilename: 'red-origami-crane-desk.png',
+          expectedFilename: 'red-origami-crane-desk.webp',
+          expectedMime: 'image/webp',
+          convKey: 'conv-webp-norm-2',
+          reqId: 'req-webp-norm-2',
+        },
+        {
+          b64: TINY_PNG_BASE64,
+          draftFilename: 'red-origami-crane-desk.jpg',
+          expectedFilename: 'red-origami-crane-desk.png',
+          expectedMime: 'image/png',
+          convKey: 'conv-png-norm-03',
+          reqId: 'req-png-norm-3',
+        },
+      ]) {
+        currentImageB64 = tc.b64;
+        currentDraftFilename = tc.draftFilename;
+        const job = env.workspace.submit(
+          env.owner,
+          'assistant.turn',
+          { text: `Generate ${tc.expectedMime}`, conversationKey: tc.convKey },
+          tc.reqId,
+          { channel: 'site', actorId: env.owner },
+        );
+        const wait = await env.untilJob(job.id, 'waiting_review');
+        env.workspace.decideMediaApproval(env.owner, job.id, buildApproveBody(wait.progress!.pendingMedia!));
+        const done = await env.untilJob(job.id, 'succeeded', { failOnUnexpectedWaiting: true });
+        const assistant = (done.result as { assistantMessage: Record<string, unknown> }).assistantMessage;
+        const order = assistant.mediaOrder as MessageMediaOrder;
+        const attachments = assistant.attachments as AttachmentRef[];
+
+        assert.equal(order.status, 'delivered');
+        assert.equal(order.filename, tc.expectedFilename);
+        assert.equal(attachments.length, 1);
+        assert.equal(attachments[0]!.filename, tc.expectedFilename);
+        assert.equal(attachments[0]!.mimeType, tc.expectedMime);
+
+        const saved = await env.dwn.execute({
+          operation: 'find-attachment-by-upload-id',
+          uploadId: externalMediaUploadId(order.purchaseId),
+        });
+        assert.equal(saved.attachmentRef?.filename, tc.expectedFilename);
+        assert.equal(saved.attachmentRef?.mimeType, tc.expectedMime);
+      }
     } finally {
       env.workspace.dispose();
       await env.cleanup();

@@ -24,8 +24,8 @@ import {
   verifyExternalMediaQuoteBinding,
 } from './external-media.js';
 
-test('external media catalog v1 metadata, allowlisted models, and provider routing match Rev 8', () => {
-  assert.equal(EXTERNAL_MEDIA_CATALOG_VERSION, '2026-12-31.v1');
+test('external media catalog v1 metadata, allowlisted models, and provider routing match Option A (2027-01-01.v1)', () => {
+  assert.equal(EXTERNAL_MEDIA_CATALOG_VERSION, '2027-01-01.v1');
   assert.equal(EXTERNAL_MEDIA_DATA_COLLECTION, 'deny');
   assert.equal(MAX_MEDIA_REQUEST_SPEND_MICRO_USD, 2_500_000);
 
@@ -47,16 +47,22 @@ test('external media catalog v1 metadata, allowlisted models, and provider routi
   const videos = listExternalVideoModels();
   assert.deepEqual(
     videos.map(m => m.id),
-    ['google/gemini-omni-1.2-flash', 'black-forest-labs/flux-3-1-video', 'bytedance/seedance-2.6-flash'],
+    ['google/veo-3.1-lite', 'black-forest-labs/flux-3-1-video', 'bytedance/seedance-2.6-flash'],
   );
+  assert.equal(EXTERNAL_MEDIA_CATALOG.defaultVideoModel, 'google/veo-3.1-lite');
 
-  const gemini = getExternalVideoModel('google/gemini-omni-1.2-flash')!;
-  assert.deepEqual(gemini.providerOnly, ['google-ai-studio']);
-  assert.equal(gemini.recipientLabel, 'Google (Google AI Studio)');
-  assert.equal(gemini.audioToggleSupported, false);
-  assert.equal(gemini.pinnedQuality, undefined);
-  assert.deepEqual(gemini.aspectRatios, ['16:9', '9:16']);
-  assert.deepEqual(gemini.durationsSeconds, [4, 5, 6, 8]);
+  const veo = getExternalVideoModel('google/veo-3.1-lite')!;
+  assert.deepEqual(veo.providerOnly, ['google-vertex']);
+  assert.equal(veo.recipientLabel, 'Google (Google Vertex)');
+  assert.equal(veo.label, 'Veo 3.1 Lite');
+  assert.equal(veo.badge, 'Fast · Default');
+  assert.equal(veo.audioToggleSupported, true);
+  assert.equal(veo.defaultGenerateAudio, true);
+  assert.equal(veo.pricingIsEstimate, false);
+  assert.equal(veo.pinnedQuality, undefined);
+  assert.deepEqual(veo.aspectRatios, ['16:9', '9:16']);
+  assert.deepEqual(veo.durationsSeconds, [4, 6, 8]);
+  assert.equal(veo.defaultDurationSeconds, 6);
 
   const flux = getExternalVideoModel('black-forest-labs/flux-3-1-video')!;
   assert.deepEqual(flux.providerOnly, ['black-forest-labs']);
@@ -76,13 +82,13 @@ test('external media catalog v1 metadata, allowlisted models, and provider routi
   assert.deepEqual(seedance.durationsSeconds, [4, 5, 6, 8]);
 });
 
-test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', () => {
+test('quoteExternalMedia matches live-verified benchmark estimates and hard ceilings', () => {
   const imgQuote = quoteExternalMedia({
     kind: 'image',
     model: 'google/gemini-nano-banana-3',
     aspectRatio: '16:9',
   });
-  assert.equal(imgQuote.catalogVersion, '2026-12-31.v1');
+  assert.equal(imgQuote.catalogVersion, '2027-01-01.v1');
   assert.equal(imgQuote.estimatedMicroUsd, 50_000);
   assert.equal(imgQuote.ceilingMicroUsd, 150_000);
   assert.equal(imgQuote.allowFallbacks, false);
@@ -91,26 +97,52 @@ test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', (
   assert.equal(imgQuote.dataCollection, 'deny');
   assert.deepEqual(imgQuote.providerOnly, ['google-vertex', 'google-ai-studio']);
 
-  const gemini5s = quoteExternalMedia({
+  const veo6s = quoteExternalMedia({
     kind: 'video',
-    model: 'google/gemini-omni-1.2-flash',
+    model: 'google/veo-3.1-lite',
     aspectRatio: '16:9',
-    durationSeconds: 5,
+    durationSeconds: 6,
     resolution: '720p',
   });
-  assert.equal(gemini5s.estimatedMicroUsd, 350_000);
-  assert.equal(gemini5s.ceilingMicroUsd, 450_000);
-  assert.equal(gemini5s.generateAudio, true);
+  assert.equal(veo6s.estimatedMicroUsd, 300_000);
+  assert.equal(veo6s.ceilingMicroUsd, 400_000);
+  assert.equal(veo6s.generateAudio, true);
+  assert.deepEqual(veo6s.providerOnly, ['google-vertex']);
 
-  const gemini8s1080 = quoteExternalMedia({
+  const veo6sMute = quoteExternalMedia({
     kind: 'video',
-    model: 'google/gemini-omni-1.2-flash',
+    model: 'google/veo-3.1-lite',
+    aspectRatio: '16:9',
+    durationSeconds: 6,
+    resolution: '720p',
+    generateAudio: false,
+  });
+  assert.equal(veo6sMute.estimatedMicroUsd, 180_000);
+  assert.equal(veo6sMute.ceilingMicroUsd, 250_000);
+  assert.equal(veo6sMute.generateAudio, false);
+  assert.ok(veo6sMute.ceilingMicroUsd < veo6s.ceilingMicroUsd);
+
+  const veo8s1080 = quoteExternalMedia({
+    kind: 'video',
+    model: 'google/veo-3.1-lite',
     aspectRatio: '9:16',
     durationSeconds: 8,
     resolution: '1080p',
     generateAudio: true,
   });
-  assert.equal(gemini8s1080.ceilingMicroUsd, 1_000_000);
+  assert.equal(veo8s1080.estimatedMicroUsd, 640_000);
+  assert.equal(veo8s1080.ceilingMicroUsd, 800_000);
+
+  const veo8s1080Mute = quoteExternalMedia({
+    kind: 'video',
+    model: 'google/veo-3.1-lite',
+    aspectRatio: '9:16',
+    durationSeconds: 8,
+    resolution: '1080p',
+    generateAudio: false,
+  });
+  assert.equal(veo8s1080Mute.estimatedMicroUsd, 400_000);
+  assert.equal(veo8s1080Mute.ceilingMicroUsd, 500_000);
 
   const flux5s = quoteExternalMedia({
     kind: 'video',
@@ -132,6 +164,17 @@ test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', (
   });
   assert.equal(flux8s1080.ceilingMicroUsd, 1_850_000);
 
+  const seedance4s = quoteExternalMedia({
+    kind: 'video',
+    model: 'bytedance/seedance-2.6-flash',
+    aspectRatio: '16:9',
+    durationSeconds: 4,
+    resolution: '720p',
+    generateAudio: true,
+  });
+  assert.equal(seedance4s.estimatedMicroUsd, 410_000);
+  assert.equal(seedance4s.ceilingMicroUsd, 700_000);
+
   const seedance5s = quoteExternalMedia({
     kind: 'video',
     model: 'bytedance/seedance-2.6-flash',
@@ -140,7 +183,7 @@ test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', (
     resolution: '720p',
     generateAudio: true,
   });
-  assert.equal(seedance5s.estimatedMicroUsd, 350_000);
+  assert.equal(seedance5s.estimatedMicroUsd, 510_000);
   assert.equal(seedance5s.ceilingMicroUsd, 850_000);
   assert.equal(seedance5s.pricingIsEstimate, true);
 
@@ -153,7 +196,8 @@ test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', (
     generateAudio: false,
   });
   assert.equal(seedance5sMute.generateAudio, false);
-  assert.ok(seedance5sMute.ceilingMicroUsd < seedance5s.ceilingMicroUsd);
+  assert.equal(seedance5sMute.estimatedMicroUsd, 510_000);
+  assert.equal(seedance5sMute.ceilingMicroUsd, 850_000);
 
   const seedance8s1080 = quoteExternalMedia({
     kind: 'video',
@@ -163,12 +207,24 @@ test('quoteExternalMedia matches Rev 8 benchmark estimates and hard ceilings', (
     resolution: '1080p',
     generateAudio: true,
   });
-  assert.equal(seedance8s1080.ceilingMicroUsd, 1_800_000);
+  assert.equal(seedance8s1080.estimatedMicroUsd, 1_640_000);
+  assert.equal(seedance8s1080.ceilingMicroUsd, 2_300_000);
 });
 
 test('quoteExternalMedia fails closed on unallowlisted models, invalid options, or disabled audio on always-on models', () => {
   assert.throws(
     () => quoteExternalMedia({ kind: 'image', model: 'openai/gpt-image-1', aspectRatio: '1:1' }),
+    (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'UNSUPPORTED_MEDIA_MODEL',
+  );
+  assert.throws(
+    () =>
+      quoteExternalMedia({
+        kind: 'video',
+        model: 'google/gemini-omni-1.2-flash',
+        aspectRatio: '16:9',
+        durationSeconds: 5,
+        resolution: '720p',
+      }),
     (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'UNSUPPORTED_MEDIA_MODEL',
   );
   assert.throws(
@@ -199,9 +255,20 @@ test('quoteExternalMedia fails closed on unallowlisted models, invalid options, 
     () =>
       quoteExternalMedia({
         kind: 'video',
-        model: 'google/gemini-omni-1.2-flash',
-        aspectRatio: '1:1', // not supported by Gemini Omni
-        durationSeconds: 5,
+        model: 'google/veo-3.1-lite',
+        aspectRatio: '1:1', // not supported by Veo 3.1 Lite
+        durationSeconds: 6,
+        resolution: '720p',
+      }),
+    (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'INVALID_MEDIA_OPTION',
+  );
+  assert.throws(
+    () =>
+      quoteExternalMedia({
+        kind: 'video',
+        model: 'google/veo-3.1-lite',
+        aspectRatio: '16:9',
+        durationSeconds: 5, // Veo 3.1 Lite supports [4, 6, 8] only
         resolution: '720p',
       }),
     (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'INVALID_MEDIA_OPTION',
@@ -214,18 +281,6 @@ test('quoteExternalMedia fails closed on unallowlisted models, invalid options, 
         aspectRatio: '16:9',
         durationSeconds: 4, // FLUX starts at 5s
         resolution: '720p',
-      }),
-    (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'INVALID_MEDIA_OPTION',
-  );
-  assert.throws(
-    () =>
-      quoteExternalMedia({
-        kind: 'video',
-        model: 'google/gemini-omni-1.2-flash',
-        aspectRatio: '16:9',
-        durationSeconds: 5,
-        resolution: '720p',
-        generateAudio: false, // always-on audio cannot be disabled
       }),
     (err: unknown) => err instanceof ExternalMediaCatalogError && err.code === 'INVALID_MEDIA_OPTION',
   );
@@ -252,27 +307,27 @@ test('clampExternalMediaSelection clamps unsupported models/options cleanly acro
     resolution: '1K',
   });
 
-  // Switching from Seedance (1:1, 4s, audio: false) to Gemini Omni clamps aspectRatio -> 16:9 and audio -> true.
+  // Switching from Seedance (1:1, 5s, audio: false) to Veo 3.1 Lite clamps aspectRatio -> 16:9 and 5s -> 4s while preserving generateAudio: false.
   assert.deepEqual(
     clampExternalMediaSelection({
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       aspectRatio: '1:1',
-      durationSeconds: 4,
+      durationSeconds: 5,
       resolution: '1080p',
       generateAudio: false,
     }),
     {
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       aspectRatio: '16:9',
       durationSeconds: 4,
       resolution: '1080p',
-      generateAudio: true,
+      generateAudio: false,
     },
   );
 
-  // Switching 4s to FLUX clamps durationSeconds -> 5s (nearest valid) and keeps 1:1.
+  // Switching 4s and muted to FLUX clamps durationSeconds -> 5s (nearest valid), forces audio -> true, and keeps 1:1.
   assert.deepEqual(
     clampExternalMediaSelection({
       kind: 'video',
@@ -315,8 +370,8 @@ test('clampExternalMediaSelection clamps unsupported models/options cleanly acro
 
 test('CATALOG_CANONICAL_SHA256 covers every valid option tuple deterministically and matches Node SHA-256', async () => {
   const quotes = enumerateValidExternalMediaQuotes();
-  // 7 image + 16 Gemini Omni + 30 FLUX + 80 Seedance = 133 valid tuples.
-  assert.equal(quotes.length, 133);
+  // 7 image + 24 Veo 3.1 Lite + 30 FLUX + 80 Seedance = 141 valid tuples.
+  assert.equal(quotes.length, 141);
 
   const seenDigests = new Set<string>();
   for (const quote of quotes) {

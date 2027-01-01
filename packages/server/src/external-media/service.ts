@@ -98,7 +98,7 @@ export function externalMediaUploadId(purchaseId: string): string {
   return `bg-${createHash('sha256').update(externalMediaOperationId(purchaseId), 'utf8').digest('hex').slice(0, 32)}`;
 }
 
-function normalizeFilenameWithMime(filename: string, kind: ExternalMediaKind, mimeType: string): string {
+export function normalizeFilenameWithMime(filename: string, kind: ExternalMediaKind, mimeType: string): string {
   const extByMime: Record<string, string> = {
     'image/png': 'png',
     'image/jpeg': 'jpg',
@@ -108,10 +108,8 @@ function normalizeFilenameWithMime(filename: string, kind: ExternalMediaKind, mi
     'video/webm': 'webm',
   };
   const ext = extByMime[mimeType];
-  const base = sanitizeMediaFilename(filename, kind);
-  if (!ext) return base;
-  const stem = base.replace(/\.[a-z0-9]{1,8}$/i, '') || (kind === 'image' ? 'generated-image' : 'generated-video');
-  return sanitizeMediaFilename(`${stem}.${ext}`, kind);
+  if (!ext) return sanitizeMediaFilename(filename, kind);
+  return sanitizeMediaFilename(filename, kind, ext);
 }
 
 export interface ActiveMediaPointerStore {
