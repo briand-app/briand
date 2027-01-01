@@ -30,6 +30,7 @@ import { errorText, isEntitlementErrorCode } from '../src/error-text';
 import {
   DEFAULT_PUBLIC_API_ORIGIN,
   INVITE_STATE_LOCK_NAME,
+  MAX_PREPARED_BLIND_BATCHES,
   PENDING_AI_REDEEM_KEY,
   PENDING_STORAGE_HANDOFF_KEY,
   PREPARED_BLIND_RECOVERY_TTL_MS,
@@ -46,10 +47,13 @@ import {
   inspectInviteForRedemption,
   MintProtocolError,
   prepareOnboardingStorageHandoff,
+  preparedBlindBatchKey,
   readPreparedBlindBatch,
+  readPreparedBlindBatches,
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   redeemTypedInvite,
+  removePreparedBlindBatch,
   samePendingStorageHandoff,
   summarizeInviteGrants,
   toBase64Url,
@@ -616,6 +620,35 @@ describe('error-text.ts 402 vs 507 / TenantStorageQuotaExceeded precedence and z
 
     const bgReserve = errorText(new ApiError('90% reserve', 402, [], 'BACKGROUND_RESERVE_REACHED'));
     assert.match(bgReserve, /Scheduled routines pause once 90%/i);
+
+    const bgHoldBusy = errorText(new ApiError('Hold busy', 429, [], 'BACKGROUND_HOLD_BUSY', { bucket: 'private_ai' }));
+    assert.match(bgHoldBusy, /temporarily held by active work/i);
+    assert.doesNotMatch(bgHoldBusy, /moving fast|credits|\$\d/i);
+
+    const sessionCap = errorText(new ApiError('Session cap', 429, [], 'SESSION_SPEND_CAP_EXCEEDED'));
+    assert.match(sessionCap, /Start a new session to continue/i);
+    assert.doesNotMatch(sessionCap, /moving fast|credits|\$\d/i);
+
+    const dailyCap = errorText(new ApiError('Daily cap', 429, [], 'DAILY_SPEND_CAP_EXCEEDED'));
+    assert.match(dailyCap, /Daily usage limit reached/i);
+    assert.doesNotMatch(dailyCap, /moving fast|credits|\$\d/i);
+
+    const tooManyTasks = errorText(new ApiError('Concurrent tasks', 429, [], 'TOO_MANY_CONCURRENT_TASKS'));
+    assert.match(tooManyTasks, /Too many concurrent tasks/i);
+    assert.doesNotMatch(tooManyTasks, /moving fast|credits|\$\d/i);
+
+    const operatorCap = errorText(new ApiError('Capacity', 503, [], 'OPERATOR_CAPACITY_LIMIT'));
+    assert.match(operatorCap, /temporarily at capacity/i);
+    assert.doesNotMatch(operatorCap, /credits|\$\d/i);
+
+    const safetyLimit = errorText(
+      new ApiError('Safety limit', 402, [], 'WEEKLY_LIMIT_REACHED', {
+        bucket: 'safety',
+        resetsAt: '2027-01-08T12:00:00.000Z',
+      }),
+    );
+    assert.equal(safetyLimit, 'Background safety check limit reached for this week.');
+    assert.doesNotMatch(safetyLimit, /Private AI|credits|\$\d/i);
 
     const dreamCap = errorText(new ApiError('Dream cap', 402, [], 'DREAM_SAFETY_CAP_REACHED'));
     assert.match(dreamCap, /Background memory dreaming is paused for this run/i);
@@ -1245,7 +1278,8 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
     assert.equal(unrelated.resumable, undefined);
 
     // Expired PreparedBlindBatch (> 5m old) MUST NOT resume
-    const saved = readPreparedBlindBatch(storage)!;
+    const recoverHash = createHash('sha256').update('ENBOX-RECOVER-4').digest('hex');
+    const saved = readPreparedBlindBatch('https://mint.enbox.id', recoverHash, storage)!;
     assert.equal(
       await hasMatchingPreparedBatch(
         'ENBOX-RECOVER-4',
@@ -2043,7 +2077,9 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
       err => err instanceof MintProtocolError && err.status === 400 && err.code === 'EmptyInviteGrants',
     );
 
-    // 2. P2 #3b: >5m PreparedBlindBatch with empty info.grants still resolves grants & blocks overwriting pending AI!
+    // 2. P2 #3b: TTL parity for PreparedBlindBatch + empty info.grants guard:
+    //    - An expired (>5m) batch is pruned on read/write and fails closed (400 EmptyInviteGrants, 0 Mint calls).
+    //    - An unexpired (<5m) batch with empty info.grants resolves its grants and blocks overwriting pending AI!
     const skewStorage = createMemoryStorage();
     const staleCode = 'ENBOX-SKEW-301S';
     const staleCodeHash = createHash('sha256').update(staleCode).digest('hex');
@@ -2074,6 +2110,7 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
       },
       skewStorage,
     );
+    assert.equal(readPreparedBlindBatch('https://mint.enbox.id', staleCodeHash, skewStorage), null);
     let mintRedeemCalls = 0;
     const baseFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -2121,6 +2158,48 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
       throw new Error(`Unexpected URL: ${url}`);
     };
 
+    await assert.rejects(
+      () =>
+        prepareOnboardingStorageHandoff({
+          inviteCode: staleCode,
+          inviteInfo: {
+            valid: true,
+            template: '',
+            label: 'Resume',
+            grants: [],
+            remainingUses: 0,
+            expiresAt: null,
+            resumable: true,
+          },
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage: skewStorage,
+          fetchFn: baseFetch,
+        }),
+      err => err instanceof MintProtocolError && err.status === 400 && err.code === 'EmptyInviteGrants',
+    );
+    assert.equal(mintRedeemCalls, 0);
+    assert.equal(getPendingAiRedeem(undefined, skewStorage)?.intentId, 'existing-ai-intent');
+
+    // Unexpired resumable batch with empty info.grants resolves its grants & blocks overwriting pending AI!
+    writePreparedBlindBatch(
+      {
+        inviteCodeHash: staleCodeHash,
+        mintUrl: 'https://mint.enbox.id',
+        createdAtMs: Date.now() - 30_000,
+        states: [
+          {
+            inviteCodeHash: staleCodeHash,
+            kid: 'briand:plan-13w:2027-Q1',
+            aud: 'briand',
+            unit: 'plan-13w',
+            preparedMsg: 'pm',
+            blindedMsg: 'bm',
+            inv: 'inv',
+          },
+        ],
+      },
+      skewStorage,
+    );
     await assert.rejects(
       () =>
         prepareOnboardingStorageHandoff({
@@ -2254,5 +2333,248 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
     } finally {
       restoreGlobalProp('window', prevWindow);
     }
+  });
+});
+
+describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)', () => {
+  it('preserves Invite A recovery batch across starting/succeeding Invite B, permanent 4xx on Invite C, and reload — replaying identical blinded outputs while allowing AI-only with pending storage', async () => {
+    clearMintConfigCache();
+    const keys = await makeEpochKeys('2027-Q1');
+    const config: MintConfigDocument = {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: [...ALL_SPECS],
+      templates: TEMPLATES,
+      currentEpoch: '2027-Q1',
+      keys: [...keys.values()].map(k => k.jwk),
+    };
+
+    const storage = createMemoryStorage();
+    const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
+    const seenOutputsByCode = new Map<string, string[]>();
+    const consumedUsesByCode = new Map<string, number>();
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        const body = JSON.parse(String(init?.body)) as { inviteCode: string };
+        const tpl =
+          body.inviteCode === 'ENBOX-INVITE-B-DWN' ? TEMPLATES['dwn-storage-1gb-1yr']! : TEMPLATES['briand-ai-13w']!;
+        const used = consumedUsesByCode.get(body.inviteCode) ?? 0;
+        const valid = body.inviteCode !== 'ENBOX-INVITE-C-404' && used === 0;
+        return new Response(
+          JSON.stringify({
+            valid: body.inviteCode === 'ENBOX-INVITE-C-404' ? true : valid,
+            template: tpl.id,
+            label: tpl.label,
+            grants: tpl.grants,
+            remainingUses: body.inviteCode === 'ENBOX-INVITE-C-404' ? 1 : valid ? 1 : 0,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        const body = JSON.parse(String(init?.body)) as {
+          inviteCode: string;
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        if (body.inviteCode === 'ENBOX-INVITE-C-404') {
+          return new Response(JSON.stringify({ code: 'InviteNotFound', message: 'Not found' }), { status: 404 });
+        }
+        const outJson = JSON.stringify(body.outputs);
+        const list = seenOutputsByCode.get(body.inviteCode) ?? [];
+        list.push(outJson);
+        seenOutputsByCode.set(body.inviteCode, list);
+        const receiptKey = createHash('sha256').update(`redeem:${body.inviteCode}:${outJson}`).digest('hex');
+        if (!receipts.has(receiptKey)) {
+          consumedUsesByCode.set(body.inviteCode, (consumedUsesByCode.get(body.inviteCode) ?? 0) + 1);
+          receipts.set(
+            receiptKey,
+            body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg) })),
+          );
+          if (body.inviteCode === 'ENBOX-INVITE-A-AI') {
+            // Simulate lost 200 AFTER Mint committed Invite A!
+            throw new TypeError('Simulated dropped response on Invite A');
+          }
+        }
+        return new Response(JSON.stringify({ signatures: receipts.get(receiptKey) }), { status: 200 });
+      }
+      if (url === `${DEFAULT_PUBLIC_API_ORIGIN}/api/onboarding/storage-handoff`) {
+        return new Response(
+          JSON.stringify({
+            handoffId: 'handoff_invite_b_1',
+            reclaimSecret: 'sec_b',
+            expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          }),
+          { status: 201 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const overview: AccountOverviewResponse = {
+      accountId: 'ac_keyed_batches',
+      mintUrl: 'https://mint.enbox.id',
+      walletUrl: 'https://wallet.enbox.id/settings/storage',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt: '2028-01-01T00:00:00.000Z',
+      plan: makePlan({ totalWeeks: 26, currentWeek: 1 }),
+      workspace: {
+        provisioned: false,
+        status: 'not_provisioned',
+        region: null,
+        activeComputeSeconds: 0,
+        updatedAt: null,
+      },
+    };
+
+    // 1. Invite A (AI-only) commits on Mint, then response is lost -> batch A saved under keyed map
+    await assert.rejects(
+      () =>
+        redeemInviteForAccount({
+          ownerDid: 'did:dht:alice',
+          inviteCode: 'ENBOX-INVITE-A-AI',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+          redeemOnGateway: async () => {
+            throw new Error('Should not reach gateway when Mint response dropped');
+          },
+        }),
+      /Simulated dropped response on Invite A/,
+    );
+    assert.equal(consumedUsesByCode.get('ENBOX-INVITE-A-AI'), 1);
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-INVITE-A-AI', undefined, storage), true);
+
+    // 2. Start AND succeed on Invite B (storage-only) -> removes ONLY Invite B's entry, NEVER touching Invite A!
+    const bResult = await redeemInviteForAccount({
+      ownerDid: 'did:dht:alice',
+      inviteCode: 'ENBOX-INVITE-B-DWN',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async () => {
+        throw new Error('No AI redeem expected for storage-only Invite B');
+      },
+    });
+    assert.equal(bResult.appliedAi, false);
+    assert.equal(bResult.storageHandoff?.handoffId, 'handoff_invite_b_1');
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-INVITE-B-DWN', undefined, storage), false);
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-INVITE-A-AI', undefined, storage), true);
+
+    // 3. Definitive 404 on Invite C removes ONLY Invite C's entry, NEVER touching Invite A!
+    await assert.rejects(
+      () =>
+        redeemInviteForAccount({
+          ownerDid: 'did:dht:alice',
+          inviteCode: 'ENBOX-INVITE-C-404',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+          redeemOnGateway: async () => {
+            throw new Error('Should not reach gateway on 404');
+          },
+        }),
+      /invalid, already used, or expired/i,
+    );
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-INVITE-C-404', undefined, storage), false);
+    assert.equal(await hasMatchingPreparedBatch('ENBOX-INVITE-A-AI', undefined, storage), true);
+
+    // 4. Simulate reload (fresh Mint config cache, same browser storage):
+    //    Invite A is STILL resumable even while Invite B's storage tokens are pending,
+    //    and replays byte-identical blinded outputs to Mint!
+    clearMintConfigCache();
+    const previewA = await inspectInviteForRedemption('ENBOX-INVITE-A-AI', { storage, fetchFn });
+    assert.equal(previewA.valid, true);
+    assert.equal(previewA.resumable, true);
+    assert.equal(previewA.remainingUses, 0);
+
+    let gatewayCalls = 0;
+    const recoveredA = await redeemInviteForAccount({
+      ownerDid: 'did:dht:alice',
+      inviteCode: 'ENBOX-INVITE-A-AI',
+      inviteInfo: previewA,
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async tokens => {
+        gatewayCalls += 1;
+        assert.equal(tokens.length, 1);
+        return {
+          redeemed: { addedWeeks: 13, totalWeeks: 26, aiExpiresAt: null, vmSeatExpiresAt: null },
+          overview,
+        };
+      },
+    });
+    assert.equal(recoveredA.appliedAi, true);
+    assert.equal(gatewayCalls, 1);
+    assert.equal(consumedUsesByCode.get('ENBOX-INVITE-A-AI'), 1);
+    const outputsA = seenOutputsByCode.get('ENBOX-INVITE-A-AI')!;
+    assert.equal(outputsA.length, 2);
+    assert.equal(outputsA[0], outputsA[1], 'Invite A MUST replay byte-identical blinded outputs');
+    // Unrelated pending storage from Invite B remains intact!
+    assert.equal(getPendingStorageHandoff('did:dht:alice', storage)?.handoffId, 'handoff_invite_b_1');
+    // Storage key is removed once the last prepared batch finishes!
+    assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
+  });
+
+  it('prunes expired entries past TTL, caps to 16 newest entries, and handles legacy single-entry or corrupt shapes safely', () => {
+    const storage = createMemoryStorage();
+    const baseNow = 1_800_000_000_000;
+    const makeBatch = (id: string, createdAtMs: number, mintUrl = 'https://mint.enbox.id') => ({
+      inviteCodeHash: `hash-${id}`,
+      mintUrl,
+      createdAtMs,
+      states: [
+        {
+          inviteCodeHash: `hash-${id}`,
+          kid: 'briand:plan-13w:2027-Q1',
+          aud: 'briand',
+          unit: 'plan-13w',
+          preparedMsg: `pm-${id}`,
+          blindedMsg: `bm-${id}`,
+          inv: `inv-${id}`,
+        },
+      ],
+    });
+
+    // 1. Legacy single-entry shape is read without throwing and upgraded safely
+    storage.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify(makeBatch('legacy', baseNow - 10_000)));
+    const legacyRead = readPreparedBlindBatch('https://mint.enbox.id/', 'hash-legacy', storage, baseNow);
+    assert.ok(legacyRead);
+    assert.equal(legacyRead.inviteCodeHash, 'hash-legacy');
+
+    // 2. Corrupt JSON is safely ignored (no throw)
+    storage.setItem(PREPARED_BLIND_STATE_KEY, '{not-valid-json');
+    assert.deepEqual(readPreparedBlindBatches(storage, baseNow), {});
+    storage.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify({ entries: 'bad-shape' }));
+    assert.deepEqual(readPreparedBlindBatches(storage, baseNow), {});
+
+    // 3. Cap at MAX_PREPARED_BLIND_BATCHES (16) newest entries and prune expired entries
+    storage.removeItem(PREPARED_BLIND_STATE_KEY);
+    // Expired entry (>5m old) is pruned on write
+    writePreparedBlindBatch(makeBatch('expired', baseNow - PREPARED_BLIND_RECOVERY_TTL_MS - 1), storage, baseNow);
+    assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
+
+    for (let i = 0; i < MAX_PREPARED_BLIND_BATCHES + 4; i += 1) {
+      writePreparedBlindBatch(makeBatch(`item-${i}`, baseNow - 50_000 + i * 1_000), storage, baseNow);
+    }
+    const all = readPreparedBlindBatches(storage, baseNow);
+    assert.equal(Object.keys(all).length, MAX_PREPARED_BLIND_BATCHES);
+    assert.equal(all[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-0')], undefined);
+    assert.equal(all[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-3')], undefined);
+    assert.ok(all[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-4')]);
+    assert.ok(all[preparedBlindBatchKey('https://mint.enbox.id', `hash-item-${MAX_PREPARED_BLIND_BATCHES + 3}`)]);
+
+    // Removing one entry leaves all other entries intact
+    removePreparedBlindBatch('https://mint.enbox.id', 'hash-item-10', storage, baseNow);
+    const afterRemove = readPreparedBlindBatches(storage, baseNow);
+    assert.equal(Object.keys(afterRemove).length, MAX_PREPARED_BLIND_BATCHES - 1);
+    assert.equal(afterRemove[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-10')], undefined);
+    assert.ok(afterRemove[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-11')]);
   });
 });

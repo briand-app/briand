@@ -3,6 +3,7 @@ import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability
 import {
   CONFIG_CACHE_TTL_MS,
   DEFAULT_MINT_URL,
+  MAX_PREPARED_BLIND_BATCHES,
   PREPARED_BLIND_RECOVERY_TTL_MS,
   PREPARED_BLIND_STATE_KEY,
   RAW_TOKEN_BYTES,
@@ -18,6 +19,7 @@ import {
   type PreparedBlindState,
   type StorageLike,
   type StoredPreparedBlindBatch,
+  type StoredPreparedBlindBatchMap,
 } from './types';
 
 export class MintProtocolError extends Error {
@@ -260,34 +262,202 @@ function isValidPreparedState(item: unknown): item is PreparedBlindState {
   );
 }
 
-export function readPreparedBlindBatch(storage?: StorageLike): StoredPreparedBlindBatch | null {
-  const resolved = resolveStorage(storage);
-  try {
-    const raw = resolved.getItem(PREPARED_BLIND_STATE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredPreparedBlindBatch>;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof parsed.inviteCodeHash !== 'string' ||
-      typeof parsed.mintUrl !== 'string' ||
-      typeof parsed.createdAtMs !== 'number' ||
-      !Array.isArray(parsed.states) ||
-      parsed.states.length === 0 ||
-      !parsed.states.every(isValidPreparedState)
-    ) {
-      return null;
-    }
-    return parsed as StoredPreparedBlindBatch;
-  } catch {
-    return null;
-  }
+function isValidStoredPreparedBlindBatch(item: unknown): item is StoredPreparedBlindBatch {
+  const parsed = item as Partial<StoredPreparedBlindBatch> | null;
+  return Boolean(
+    parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.inviteCodeHash === 'string' &&
+      parsed.inviteCodeHash.length > 0 &&
+      typeof parsed.mintUrl === 'string' &&
+      parsed.mintUrl.trim().length > 0 &&
+      typeof parsed.createdAtMs === 'number' &&
+      Number.isFinite(parsed.createdAtMs) &&
+      Array.isArray(parsed.states) &&
+      parsed.states.length > 0 &&
+      parsed.states.every(isValidPreparedState),
+  );
 }
 
-export function writePreparedBlindBatch(batch: StoredPreparedBlindBatch | null, storage?: StorageLike): void {
+export function preparedBlindBatchKey(mintUrl: string, inviteCodeHash: string): string {
+  return `${normalizeBaseUrl(mintUrl)}::${inviteCodeHash}`;
+}
+
+function prunePreparedBlindBatchEntries(
+  rawEntries: readonly StoredPreparedBlindBatch[],
+  nowMs: number,
+): Record<string, StoredPreparedBlindBatch> {
+  const deduped = new Map<string, { batch: StoredPreparedBlindBatch; order: number }>();
+  let order = 0;
+  for (const item of rawEntries) {
+    if (!isValidStoredPreparedBlindBatch(item)) continue;
+    if (nowMs - item.createdAtMs > PREPARED_BLIND_RECOVERY_TTL_MS) continue;
+    const normalizedMintUrl = normalizeBaseUrl(item.mintUrl);
+    const key = preparedBlindBatchKey(normalizedMintUrl, item.inviteCodeHash);
+    const normalized: StoredPreparedBlindBatch =
+      normalizedMintUrl === item.mintUrl ? item : { ...item, mintUrl: normalizedMintUrl };
+    const existing = deduped.get(key);
+    if (!existing || normalized.createdAtMs >= existing.batch.createdAtMs) {
+      deduped.set(key, { batch: normalized, order: order++ });
+    }
+  }
+  const sorted = [...deduped.entries()]
+    .sort(([, a], [, b]) => b.batch.createdAtMs - a.batch.createdAtMs || b.order - a.order)
+    .slice(0, MAX_PREPARED_BLIND_BATCHES);
+  const result: Record<string, StoredPreparedBlindBatch> = {};
+  for (const [key, { batch }] of sorted) {
+    result[key] = batch;
+  }
+  return result;
+}
+
+function persistPreparedBlindBatchMap(
+  entries: Record<string, StoredPreparedBlindBatch>,
+  storage: StorageLike,
+  nowMs: number,
+): Record<string, StoredPreparedBlindBatch> {
+  const pruned = prunePreparedBlindBatchEntries(Object.values(entries), nowMs);
+  if (Object.keys(pruned).length === 0) {
+    storage.removeItem(PREPARED_BLIND_STATE_KEY);
+  } else {
+    storage.setItem(
+      PREPARED_BLIND_STATE_KEY,
+      JSON.stringify({ entries: pruned } satisfies StoredPreparedBlindBatchMap),
+    );
+  }
+  return pruned;
+}
+
+export function readPreparedBlindBatches(
+  storage?: StorageLike,
+  nowMs?: number,
+): Record<string, StoredPreparedBlindBatch> {
   const resolved = resolveStorage(storage);
-  if (!batch) resolved.removeItem(PREPARED_BLIND_STATE_KEY);
-  else resolved.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify(batch));
+  const effectiveNow = nowMs ?? Date.now();
+  const shouldPruneStorage = nowMs === undefined;
+  let raw: string | null;
+  try {
+    raw = resolved.getItem(PREPARED_BLIND_STATE_KEY);
+  } catch {
+    return {};
+  }
+  if (!raw) return {};
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    if (shouldPruneStorage) {
+      try {
+        resolved.removeItem(PREPARED_BLIND_STATE_KEY);
+      } catch {
+        /* Ignore storage cleanup failures on read */
+      }
+    }
+    return {};
+  }
+
+  let candidates: StoredPreparedBlindBatch[] = [];
+  let needsRewrite = false;
+
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    'entries' in parsed &&
+    (parsed as { entries?: unknown }).entries &&
+    typeof (parsed as { entries?: unknown }).entries === 'object' &&
+    !Array.isArray((parsed as { entries?: unknown }).entries)
+  ) {
+    const rawMap = (parsed as { entries: Record<string, unknown> }).entries;
+    const rawKeys = Object.keys(rawMap);
+    for (const [entryKey, value] of Object.entries(rawMap)) {
+      if (!isValidStoredPreparedBlindBatch(value)) {
+        needsRewrite = true;
+        continue;
+      }
+      const canonicalKey = preparedBlindBatchKey(value.mintUrl, value.inviteCodeHash);
+      if (entryKey !== canonicalKey || value.mintUrl !== normalizeBaseUrl(value.mintUrl)) {
+        needsRewrite = true;
+      }
+      candidates.push(value);
+    }
+    if (candidates.length !== rawKeys.length) {
+      needsRewrite = true;
+    }
+  } else if (isValidStoredPreparedBlindBatch(parsed)) {
+    // Gracefully upgrade any valid unexpired legacy single-entry shape into the keyed map.
+    candidates = [parsed];
+    needsRewrite = true;
+  } else {
+    if (shouldPruneStorage) {
+      try {
+        resolved.removeItem(PREPARED_BLIND_STATE_KEY);
+      } catch {
+        /* Ignore storage cleanup failures on read */
+      }
+    }
+    return {};
+  }
+
+  const pruned = prunePreparedBlindBatchEntries(candidates, effectiveNow);
+  if (Object.keys(pruned).length !== candidates.length) {
+    needsRewrite = true;
+  }
+  if (shouldPruneStorage && needsRewrite) {
+    try {
+      if (Object.keys(pruned).length === 0) {
+        resolved.removeItem(PREPARED_BLIND_STATE_KEY);
+      } else {
+        resolved.setItem(
+          PREPARED_BLIND_STATE_KEY,
+          JSON.stringify({ entries: pruned } satisfies StoredPreparedBlindBatchMap),
+        );
+      }
+    } catch {
+      /* Ignore storage cleanup failures on read */
+    }
+  }
+  return pruned;
+}
+
+export function readPreparedBlindBatch(
+  mintUrl: string,
+  inviteCodeHash: string,
+  storage?: StorageLike,
+  nowMs?: number,
+): StoredPreparedBlindBatch | null {
+  const entries = readPreparedBlindBatches(storage, nowMs);
+  return entries[preparedBlindBatchKey(mintUrl, inviteCodeHash)] ?? null;
+}
+
+export function writePreparedBlindBatch(batch: StoredPreparedBlindBatch, storage?: StorageLike, nowMs?: number): void {
+  const resolved = resolveStorage(storage);
+  const effectiveNow = nowMs ?? Date.now();
+  const entries = readPreparedBlindBatches(resolved, effectiveNow);
+  const normalized: StoredPreparedBlindBatch = { ...batch, mintUrl: normalizeBaseUrl(batch.mintUrl) };
+  const key = preparedBlindBatchKey(normalized.mintUrl, normalized.inviteCodeHash);
+  // Delete before re-inserting so the newly written entry is newest on timestamp ties.
+  delete entries[key];
+  entries[key] = normalized;
+  persistPreparedBlindBatchMap(entries, resolved, effectiveNow);
+}
+
+export function removePreparedBlindBatch(
+  mintUrl: string,
+  inviteCodeHash: string,
+  storage?: StorageLike,
+  nowMs?: number,
+): void {
+  const resolved = resolveStorage(storage);
+  const effectiveNow = nowMs ?? Date.now();
+  const entries = readPreparedBlindBatches(resolved, nowMs);
+  const key = preparedBlindBatchKey(mintUrl, inviteCodeHash);
+  if (!(key in entries)) {
+    if (Object.keys(entries).length === 0) resolved.removeItem(PREPARED_BLIND_STATE_KEY);
+    return;
+  }
+  delete entries[key];
+  persistPreparedBlindBatchMap(entries, resolved, effectiveNow);
 }
 
 export function grantsFromPreparedStates(states: readonly PreparedBlindState[]): MintGrantSpec[] {
@@ -311,16 +481,9 @@ export async function findMatchingPreparedBatch(
 ): Promise<StoredPreparedBlindBatch | null> {
   const code = inviteCode.trim();
   if (!code) return null;
-  const batch = readPreparedBlindBatch(options.storage);
-  if (!batch) return null;
   const mintUrl = normalizeBaseUrl(options.mintUrl || DEFAULT_MINT_URL);
-  if (batch.mintUrl !== mintUrl) return null;
-  const nowMs = options.nowMs ?? Date.now();
-  if (!Number.isFinite(batch.createdAtMs) || nowMs - batch.createdAtMs > PREPARED_BLIND_RECOVERY_TTL_MS) {
-    return null;
-  }
   const codeHash = await sha256Hex(code);
-  return batch.inviteCodeHash === codeHash ? batch : null;
+  return readPreparedBlindBatch(mintUrl, codeHash, options.storage, options.nowMs);
 }
 
 export async function hasMatchingPreparedBatch(
@@ -543,10 +706,8 @@ export async function redeemTypedInvite(params: {
   const inviteCodeHash = await sha256Hex(code);
 
   let config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
-  const savedBatch = readPreparedBlindBatch(storage);
-  const hasMatchingSavedBatch = Boolean(
-    savedBatch && savedBatch.inviteCodeHash === inviteCodeHash && savedBatch.mintUrl === mintUrl,
-  );
+  const savedBatch = readPreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+  const hasMatchingSavedBatch = Boolean(savedBatch);
 
   let info = params.inviteInfo;
   if (!info) {
@@ -597,7 +758,7 @@ export async function redeemTypedInvite(params: {
   if (res.status === 400) {
     const err = await parseErrorBody(res);
     if (err.code === 'InvalidOutputKey') {
-      writePreparedBlindBatch(null, storage);
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
       config = await fetchMintConfig(mintUrl, fetchFn, { forceRefresh: true, cache: 'no-store' });
       const grantsForRetry: MintGrantSpec[] =
         info && info.grants.length > 0 ? info.grants : grantsFromPreparedStates(states);
@@ -607,7 +768,7 @@ export async function redeemTypedInvite(params: {
       res = await sendRedeem(states);
     } else {
       if (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code)) {
-        writePreparedBlindBatch(null, storage);
+        removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
       }
       throw new MintProtocolError(`Could not redeem invite (${res.status}): ${err.detail}`, res.status, err.code);
     }
@@ -616,7 +777,7 @@ export async function redeemTypedInvite(params: {
   if (!res.ok) {
     const err = await parseErrorBody(res);
     if (res.status === 409 && (err.code === 'InviteExhausted' || !err.code) && reusedState) {
-      writePreparedBlindBatch(null, storage);
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
       throw new MintProtocolError(
         'This invite code was already redeemed and its 5-minute recovery window has expired. Contact support with your Support ID to have a replacement invite issued.',
         409,
@@ -630,7 +791,7 @@ export async function redeemTypedInvite(params: {
       res.status === 410 ||
       (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code))
     ) {
-      writePreparedBlindBatch(null, storage);
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
     }
     if (res.status === 404 || res.status === 409 || res.status === 410) {
       throw new MintProtocolError('That invite code is invalid, already used, or expired.', res.status, err.code);
@@ -656,8 +817,8 @@ export async function redeemTypedInvite(params: {
     aiTokens: tokens.filter(isBriandPlanToken),
   };
 
-  // Persist unblinded tokens via callback BEFORE wiping `inv`!
+  // Persist unblinded tokens via callback BEFORE wiping `inv` for this invite!
   params.onTokensUnblinded?.(result);
-  writePreparedBlindBatch(null, storage);
+  removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
   return result;
 }

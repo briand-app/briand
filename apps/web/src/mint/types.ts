@@ -11,6 +11,8 @@ export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const CONFIG_CACHE_TTL_MS = 300_000;
 /** Matches Mint's 5-minute `redeemIdempotency` receipt window for interrupted redemptions. */
 export const PREPARED_BLIND_RECOVERY_TTL_MS = 300_000;
+/** Maximum number of concurrent prepared blind batches retained across invites in browser storage. */
+export const MAX_PREPARED_BLIND_BATCHES = 16;
 /** Unified browser lock serializing ALL invite, storage handoff, and AI redemption mutations. */
 export const INVITE_STATE_LOCK_NAME = 'enbox-mint:invite-state';
 
@@ -111,6 +113,10 @@ export interface StoredPreparedBlindBatch {
   mintUrl: string;
   createdAtMs: number;
   states: PreparedBlindState[];
+}
+
+export interface StoredPreparedBlindBatchMap {
+  entries: Record<string, StoredPreparedBlindBatch>;
 }
 
 export interface PendingStorageHandoff {

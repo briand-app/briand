@@ -133,6 +133,9 @@ export function errorText(error: unknown): string {
 
   // Structured usage metering & entitlement codes MUST map BEFORE generic HTTP status checks.
   if (code === 'WEEKLY_LIMIT_REACHED') {
+    if (details?.bucket === 'safety') {
+      return 'Background safety check limit reached for this week.';
+    }
     const bucketLabel = formatBucketLabel(details?.bucket);
     if (details?.isFinalWeek) {
       return `You’ve reached this week’s ${bucketLabel} allowance during your final week. Redeem an invite code in Settings → Plan & Usage to extend.`;
@@ -157,6 +160,21 @@ export function errorText(error: unknown): string {
     return resetLabel
       ? `Scheduled routines pause once 90% of this week’s Private AI allowance is used (resets ${resetLabel}). You can still run routines manually or chat normally.`
       : 'Scheduled routines pause once 90% of this week’s Private AI allowance is used. You can still run routines manually or chat normally.';
+  }
+  if (code === 'BACKGROUND_HOLD_BUSY') {
+    return 'Your weekly Private AI allowance is temporarily held by active work. Try again shortly.';
+  }
+  if (code === 'SESSION_SPEND_CAP_EXCEEDED') {
+    return 'Session usage limit reached. Start a new session to continue.';
+  }
+  if (code === 'DAILY_SPEND_CAP_EXCEEDED') {
+    return 'Daily usage limit reached. Please try again later.';
+  }
+  if (code === 'TOO_MANY_CONCURRENT_TASKS') {
+    return 'Too many concurrent tasks in progress. Please wait for a task to finish.';
+  }
+  if (code === 'OPERATOR_CAPACITY_LIMIT') {
+    return 'Private AI is temporarily at capacity. Please try again shortly.';
   }
   if (code === 'DREAM_SAFETY_CAP_REACHED') {
     return 'Background memory dreaming is paused for this run; it will continue on the next scheduled run.';

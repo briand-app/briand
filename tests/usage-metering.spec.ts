@@ -1237,3 +1237,278 @@ test('Round 2 P2 #2: InviteRedeemCard syncs same-tab AI auto-recovery and dedupe
   await page.waitForTimeout(150);
   expect(reconcileGets).toBe(1);
 });
+
+test('Round 3 Rev 1 P2 #2 + Rev 2 #11: delayed overview GET never reverts applied renewal (or injects stale error) and mid-flight forced refresh queues one follow-up GET', async ({
+  page,
+}) => {
+  const { privateKey, config } = await makeMintKeyFixture();
+  const initialOverview = makeAccountOverview({
+    accountId: 'ac_stale_race',
+    plan: { currentWeek: 1, totalWeeks: 13, weeksRemaining: 13 },
+  });
+  const renewedOverview = makeAccountOverview({
+    accountId: 'ac_stale_race',
+    plan: { currentWeek: 1, totalWeeks: 26, weeksRemaining: 26 },
+  });
+  const postQueuedRefreshOverview = makeAccountOverview({
+    accountId: 'ac_stale_race',
+    plan: { currentWeek: 2, totalWeeks: 26, weeksRemaining: 25 },
+  });
+
+  let overviewCalls = 0;
+  let holdNextOverview = false;
+  const gateControl: { release: (() => void) | null; arrived: (() => void) | null } = {
+    release: null,
+    arrived: null,
+  };
+  let delayedPayload: { status: number; body: unknown } = { status: 200, body: initialOverview };
+  let liveOverview = initialOverview;
+
+  await setupUsageFixture(page, {
+    overview: () => liveOverview,
+  });
+
+  await page.route('**/api/account/overview', async route => {
+    overviewCalls += 1;
+    if (holdNextOverview) {
+      holdNextOverview = false;
+      const gate = new Promise<void>(resolve => {
+        gateControl.release = resolve;
+      });
+      gateControl.arrived?.();
+      gateControl.arrived = null;
+      await gate;
+      return route.fulfill({ status: delayedPayload.status, json: delayedPayload.body });
+    }
+    return route.fulfill({ json: liveOverview });
+  });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: 1,
+        expiresAt: null,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: { signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(privateKey, o.blindedMsg) })) },
+    });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    liveOverview = renewedOverview;
+    return route.fulfill({
+      json: {
+        redeemed: {
+          addedWeeks: 13,
+          totalWeeks: 26,
+          aiExpiresAt: renewedOverview.plan?.aiExpiresAt ?? null,
+          vmSeatExpiresAt: renewedOverview.vmSeatExpiresAt,
+        },
+        overview: renewedOverview,
+      },
+    });
+  });
+
+  const releaseDelayedOverview = () => {
+    const fn = gateControl.release;
+    gateControl.release = null;
+    fn?.();
+  };
+
+  // Part 1 (Rev 1 P2 #2): Start a delayed Settings GET ("Week 1 of 13"), apply 13-week extension
+  // ("Week 1 of 26"), then release the older delayed GET -> heading MUST stay "Week 1 of 26"!
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+  await expect(planSection).toContainText('Week 1 of 13');
+
+  holdNextOverview = true;
+  delayedPayload = { status: 200, body: initialOverview };
+  const getStarted = new Promise<void>(resolve => {
+    gateControl.arrived = resolve;
+  });
+  await planSection.getByRole('button', { name: 'Refresh usage' }).click();
+  await getStarted;
+
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-EXT-13W');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection).toContainText('Week 1 of 26');
+  await expect(planSection).toContainText('Added 13 weeks of Private AI (26 weeks total)');
+
+  // Release the older delayed GET returning "Week 1 of 13"
+  releaseDelayedOverview();
+  await page.waitForTimeout(200);
+  await expect(planSection).toContainText('Week 1 of 26');
+  await expect(planSection).not.toContainText('Week 1 of 13');
+
+  // Part 1b: A delayed GET that settles with an error after applyOverview MUST also be ignored!
+  holdNextOverview = true;
+  delayedPayload = { status: 500, body: { error: 'Stale overview 500 should be ignored' } };
+  const errGetStarted = new Promise<void>(resolve => {
+    gateControl.arrived = resolve;
+  });
+  await planSection.getByRole('button', { name: 'Refresh usage' }).click();
+  await errGetStarted;
+
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-EXT-13W-2');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection).toContainText('Week 1 of 26');
+
+  releaseDelayedOverview();
+  await page.waitForTimeout(200);
+  await expect(planSection).toContainText('Week 1 of 26');
+  await expect(planSection).not.toContainText('Stale overview 500 should be ignored');
+
+  // Part 2 (Rev 2 #11): While an earlier GET is in flight, a forced refresh (e.g. from terminal media change)
+  // queues ONE follow-up GET instead of returning the stale in-flight response!
+  holdNextOverview = true;
+  delayedPayload = { status: 200, body: renewedOverview };
+  liveOverview = postQueuedRefreshOverview;
+  const callsBeforeQueue = overviewCalls;
+  const inFlightStarted = new Promise<void>(resolve => {
+    gateControl.arrived = resolve;
+  });
+  await planSection.getByRole('button', { name: 'Refresh usage' }).click();
+  await inFlightStarted;
+  expect(overviewCalls).toBe(callsBeforeQueue + 1);
+
+  // Trigger two forced refreshes mid-flight (via WorkspaceSection onStopped -> reloadOverview)
+  // while GET #1 is still held open -> must queue strictly ONE follow-up GET!
+  const stopBgBtn = page.getByRole('button', { name: 'Stop background work' });
+  await stopBgBtn.click();
+  await expect(page.getByText('Background work is stopped.')).toBeVisible();
+  await stopBgBtn.click();
+  await page.waitForTimeout(100);
+  // Follow-up GET waits for the first in-flight GET to settle (and dedupes multiple forced calls into 1)
+  expect(overviewCalls).toBe(callsBeforeQueue + 1);
+
+  // Release the first GET -> exactly ONE queued follow-up GET runs and updates the UI to "Week 2 of 26"!
+  releaseDelayedOverview();
+  await expect(planSection).toContainText('Week 2 of 26');
+  await page.waitForTimeout(150);
+  expect(overviewCalls).toBe(callsBeforeQueue + 2);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('Round 3 Rev 1 P1 #1: Settings preserves Invite A recovery batch after Invite B succeeds and replays identical outputs across reload', async ({
+  page,
+}) => {
+  const { privateKey, specs, config } = await makeMintKeyFixture();
+  const dwnGrants = specs.filter(s => s.aud.startsWith('dwn-')).map(s => ({ ...s, count: 1 }));
+  const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
+  const outputsA: string[] = [];
+  let consumedA = 0;
+  let gatewayGrants = 0;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_keyed_e2e', plan: null }),
+  });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route => {
+    const body = route.request().postDataJSON() as { inviteCode: string };
+    if (body.inviteCode === 'ENBOX-B-STORAGE') {
+      return route.fulfill({
+        json: {
+          valid: true,
+          template: 'dwn-storage-1gb-1yr',
+          label: '1 GB Cloud Storage',
+          grants: dwnGrants,
+          remainingUses: 1,
+          expiresAt: null,
+        },
+      });
+    }
+    const valid = body.inviteCode === 'ENBOX-A-LOST' && consumedA === 0;
+    return route.fulfill({
+      json: {
+        valid,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: valid ? 1 : 0,
+        expiresAt: null,
+      },
+    });
+  });
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    const body = route.request().postDataJSON() as {
+      inviteCode: string;
+      outputs: Array<{ kid: string; blindedMsg: string }>;
+    };
+    const serialized = JSON.stringify(body.outputs);
+    if (body.inviteCode === 'ENBOX-A-LOST') {
+      outputsA.push(serialized);
+    }
+    const key = createHash('sha256').update(`redeem:${body.inviteCode}:${serialized}`).digest('hex');
+    if (!receipts.has(key)) {
+      receipts.set(
+        key,
+        body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(privateKey, o.blindedMsg) })),
+      );
+      if (body.inviteCode === 'ENBOX-A-LOST') {
+        consumedA += 1;
+        return route.abort('failed');
+      }
+    }
+    return route.fulfill({ json: { signatures: receipts.get(key) } });
+  });
+  await page.route('**/api/onboarding/storage-handoff', route =>
+    route.fulfill({
+      status: 201,
+      json: {
+        handoffId: 'handoff_b_ok',
+        reclaimSecret: 'sec_b',
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      },
+    }),
+  );
+  await page.route('**/api/onboarding/storage-handoff/*', route =>
+    route.fulfill({ json: { available: true, claimed: false } }),
+  );
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayGrants += 1;
+    return route.fulfill({
+      json: {
+        redeemed: { addedWeeks: 13, totalWeeks: 13, aiExpiresAt: null, vmSeatExpiresAt: null },
+        overview: makeAccountOverview({ accountId: 'ac_keyed_e2e', plan: { currentWeek: 1, totalWeeks: 13 } }),
+      },
+    });
+  });
+
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+
+  // 1. Invite A commits on Mint, then response drops
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-A-LOST');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect.poll(() => consumedA).toBe(1);
+  expect(gatewayGrants).toBe(0);
+
+  // 2. Invite B (storage-only) starts AND succeeds -> MUST NOT overwrite or delete Invite A's recovery batch!
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-B-STORAGE');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+
+  // 3. Reload -> Invite A MUST still show "Resume activation" and replay byte-identical blinded outputs
+  //    even while Invite B's storage tokens remain pending!
+  await page.reload();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-A-LOST');
+  const resumeBtn = planSection.getByRole('button', { name: 'Resume activation' });
+  await expect(resumeBtn).toBeVisible();
+  await resumeBtn.click();
+  await expect(planSection).toContainText(/13-week Private AI plan/i);
+  expect(consumedA).toBe(1);
+  expect(gatewayGrants).toBe(1);
+  expect(outputsA).toHaveLength(2);
+  expect(outputsA[0]).toBe(outputsA[1]);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});

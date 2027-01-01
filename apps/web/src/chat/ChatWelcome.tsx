@@ -218,11 +218,10 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
             retrySignInNow();
             const owner = browserData.getSnapshot().did;
             void (owner ? invite.applyOnboardingInvite(owner) : Promise.resolve(true))
-              .then(ok => {
-                if (ok) {
-                  retrySignInNow();
-                  return forceNew ? browserBackground.retry(true) : browserBackground.ensureReady();
-                }
+              .then(() => {
+                if (owner && browserData.getSnapshot().did !== owner) return;
+                retrySignInNow();
+                return forceNew ? browserBackground.retry(true) : browserBackground.ensureReady();
               })
               .catch(err => session.setAppError(err));
           }}

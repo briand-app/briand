@@ -298,7 +298,13 @@ export function useAccountUsage({
   const lastFetchedAtRef = useRef(0);
   const lastRefreshedDeadlineRef = useRef<number | null>(null);
   const pendingHoldAttemptRef = useRef(0);
+  const revisionRef = useRef(0);
   const inFlightRef = useRef<Promise<AccountOverviewResponse | null> | null>(null);
+  const queuedForceRefreshRef = useRef<{
+    includeStorage: boolean;
+    promise: Promise<AccountOverviewResponse | null>;
+    resolve: (value: AccountOverviewResponse | null) => void;
+  } | null>(null);
   const seenTerminalJobsRef = useRef<Set<string>>(new Set());
 
   const refreshStorageEstimate = useCallback(async (targetOwner?: string) => {
@@ -314,13 +320,30 @@ export function useAccountUsage({
     async (options?: { force?: boolean; includeStorage?: boolean }): Promise<AccountOverviewResponse | null> => {
       const did = ownerRef.current;
       if (!did || !activeRef.current) return null;
-      if (inFlightRef.current) return inFlightRef.current;
+      if (inFlightRef.current) {
+        if (!options?.force) return inFlightRef.current;
+        if (queuedForceRefreshRef.current) {
+          if (options.includeStorage) queuedForceRefreshRef.current.includeStorage = true;
+          return queuedForceRefreshRef.current.promise;
+        }
+        let resolveQueued!: (value: AccountOverviewResponse | null) => void;
+        const promise = new Promise<AccountOverviewResponse | null>(resolve => {
+          resolveQueued = resolve;
+        });
+        queuedForceRefreshRef.current = {
+          includeStorage: Boolean(options.includeStorage),
+          promise,
+          resolve: resolveQueued,
+        };
+        return promise;
+      }
 
       const deadlineMs = computeNextRecoveryDeadlineMs(overviewRef.current);
       if (!options?.force && !shouldRefreshOnFocus(lastFetchedAtRef.current, deadlineMs, Date.now())) {
         return overviewRef.current;
       }
 
+      const startedRevision = revisionRef.current;
       setLoading(true);
       let task!: Promise<AccountOverviewResponse | null>;
       task = (async () => {
@@ -331,8 +354,15 @@ export function useAccountUsage({
             { expectedOwner: did, requireConnectedPhase: false },
           );
           if (!res?.accountId) throw new ApiError('Account overview unavailable.', 404);
-          if (ownerRef.current !== did || browserData.getSnapshot().did !== did) return null;
+          if (
+            revisionRef.current !== startedRevision ||
+            ownerRef.current !== did ||
+            browserData.getSnapshot().did !== did
+          ) {
+            return null;
+          }
           lastFetchedAtRef.current = Date.now();
+          overviewRef.current = res;
           setOverview(res);
           setError('');
           if (!hasPendingHoldState(res)) {
@@ -343,13 +373,32 @@ export function useAccountUsage({
           }
           return res;
         } catch (err) {
-          if (ownerRef.current === did && browserData.getSnapshot().did === did) {
+          if (
+            revisionRef.current === startedRevision &&
+            ownerRef.current === did &&
+            browserData.getSnapshot().did === did
+          ) {
             setError(errorText(err));
           }
           return null;
         } finally {
-          if (inFlightRef.current === task) inFlightRef.current = null;
-          if (ownerRef.current === did) setLoading(false);
+          if (inFlightRef.current === task) {
+            inFlightRef.current = null;
+            const queued = queuedForceRefreshRef.current;
+            if (queued) {
+              queuedForceRefreshRef.current = null;
+              if (activeRef.current && ownerRef.current === did && browserData.getSnapshot().did === did) {
+                void refresh({ force: true, includeStorage: queued.includeStorage }).then(queued.resolve, () =>
+                  queued.resolve(null),
+                );
+              } else {
+                queued.resolve(null);
+                if (ownerRef.current === did) setLoading(false);
+              }
+            } else if (ownerRef.current === did) {
+              setLoading(false);
+            }
+          }
         }
       })();
       inFlightRef.current = task;
@@ -359,13 +408,22 @@ export function useAccountUsage({
   );
 
   const applyOverview = useCallback((next: AccountOverviewResponse) => {
+    revisionRef.current += 1;
+    inFlightRef.current = null;
+    if (queuedForceRefreshRef.current) {
+      const queued = queuedForceRefreshRef.current;
+      queuedForceRefreshRef.current = null;
+      queued.resolve(next);
+    }
     lastFetchedAtRef.current = Date.now();
     lastRefreshedDeadlineRef.current = null;
     if (!hasPendingHoldState(next)) {
       pendingHoldAttemptRef.current = 0;
     }
+    overviewRef.current = next;
     setOverview(next);
     setError('');
+    setLoading(false);
   }, []);
 
   const retry = useCallback(() => {
@@ -376,12 +434,19 @@ export function useAccountUsage({
 
   // Initial fetch & reset on owner/connection change.
   useEffect(() => {
+    revisionRef.current += 1;
     inFlightRef.current = null;
+    if (queuedForceRefreshRef.current) {
+      const queued = queuedForceRefreshRef.current;
+      queuedForceRefreshRef.current = null;
+      queued.resolve(null);
+    }
     lastFetchedAtRef.current = 0;
     lastRefreshedDeadlineRef.current = null;
     pendingHoldAttemptRef.current = 0;
     seenTerminalJobsRef.current = new Set();
     if (!active || !ownerDid) {
+      overviewRef.current = null;
       setOverview(null);
       setError('');
       setLoading(false);

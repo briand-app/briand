@@ -396,18 +396,16 @@ async function resolveInviteGrantProfile(params: {
       hasAiPlan: grantsIncludeAiPlan(info.grants),
     };
   }
-  const savedBatch = readPreparedBlindBatch(params.storage);
-  if (savedBatch && savedBatch.mintUrl === params.mintUrl) {
-    const codeHash = await sha256Hex(params.code.trim());
-    if (savedBatch.inviteCodeHash === codeHash) {
-      const grants = grantsFromPreparedStates(savedBatch.states);
-      return {
-        info,
-        grants,
-        hasDwnStorage: grantsIncludeDwnStorage(grants),
-        hasAiPlan: grantsIncludeAiPlan(grants),
-      };
-    }
+  const codeHash = await sha256Hex(params.code.trim());
+  const savedBatch = readPreparedBlindBatch(params.mintUrl, codeHash, params.storage);
+  if (savedBatch) {
+    const grants = grantsFromPreparedStates(savedBatch.states);
+    return {
+      info,
+      grants,
+      hasDwnStorage: grantsIncludeDwnStorage(grants),
+      hasAiPlan: grantsIncludeAiPlan(grants),
+    };
   }
   return { info, grants: [], hasDwnStorage: false, hasAiPlan: false };
 }

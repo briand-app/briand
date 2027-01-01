@@ -1190,23 +1190,28 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   await page.goto('/');
   await page.evaluate(
     ({ hash }) => {
+      const key = `https://mint.enbox.id::${hash}`;
       localStorage.setItem(
         'briand:prepared-blind-state:v1',
         JSON.stringify({
-          inviteCodeHash: hash,
-          mintUrl: 'https://mint.enbox.id',
-          createdAtMs: Date.now() - 60_000,
-          states: [
-            {
+          entries: {
+            [key]: {
               inviteCodeHash: hash,
-              kid: 'briand:plan-13w:2027-Q1',
-              aud: 'briand',
-              unit: 'plan-13w',
-              preparedMsg: 'pm',
-              blindedMsg: 'bm',
-              inv: 'inv',
+              mintUrl: 'https://mint.enbox.id',
+              createdAtMs: Date.now() - 60_000,
+              states: [
+                {
+                  inviteCodeHash: hash,
+                  kid: 'briand:plan-13w:2027-Q1',
+                  aud: 'briand',
+                  unit: 'plan-13w',
+                  preparedMsg: 'pm',
+                  blindedMsg: 'bm',
+                  inv: 'inv',
+                },
+              ],
             },
-          ],
+          },
         }),
       );
     },
@@ -1218,13 +1223,22 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toBeVisible();
 
   // Simulate tab remaining open past the 5-minute window
-  await page.evaluate(() => {
-    const raw = JSON.parse(localStorage.getItem('briand:prepared-blind-state:v1') || 'null');
-    localStorage.setItem(
-      'briand:prepared-blind-state:v1',
-      JSON.stringify({ ...raw, createdAtMs: Date.now() - 10 * 60_000 }),
-    );
-  });
+  await page.evaluate(
+    ({ hash }) => {
+      const key = `https://mint.enbox.id::${hash}`;
+      const raw = JSON.parse(localStorage.getItem('briand:prepared-blind-state:v1') || 'null');
+      const entry = raw?.entries?.[key];
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          entries: {
+            [key]: { ...entry, createdAtMs: Date.now() - 10 * 60_000 },
+          },
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
 
   await onboarding.getByRole('button', { name: /Resume activation/ }).click();
   await expect(onboarding.getByRole('alert')).toContainText('invalid, already used, or expired');
@@ -1320,4 +1334,44 @@ test('Round 2 P2 #5: editing a prefilled ?invite= code while starterPrepared is 
   // Clearing the input completely returns cleanly to "Finish setting up your wallet"
   await input.fill('');
   await expect(onboarding).toContainText('Finish setting up your wallet');
+});
+
+test('Round 3 Rev 2 #8: transient failure retrying saved pending AI plan does not block background workspace startup on load', async ({
+  page,
+}) => {
+  let redeemCalls = 0;
+  let sessionCalls = 0;
+
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-nonblocking-load-1',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'm-nonblock', sig: 's-nonblock' },
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+  });
+
+  await setupOnboardingFixture(page, { connected: true });
+  await page.route('**/api/entitlements/redeem', route => {
+    redeemCalls += 1;
+    return route.fulfill({ status: 503, json: { error: 'Workspace waking up', code: 'SERVICE_WAKING' } });
+  });
+  await page.route(
+    url => url.pathname === '/api/background/session',
+    route => {
+      sessionCalls += 1;
+      return route.fulfill({ json: { ready: true, modules: [] } });
+    },
+  );
+
+  await page.goto('/');
+  // Even though saved plan redemption failed transiently with 503, workspace startup MUST proceed!
+  await expect.poll(() => redeemCalls).toBe(1);
+  await expect.poll(() => sessionCalls).toBeGreaterThanOrEqual(1);
+  await expect(page.getByRole('button', { name: 'Retry applying invite' })).toBeVisible();
+  // Sidebar & composer remain accessible because background workspace started instead of staying idle.
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
 });

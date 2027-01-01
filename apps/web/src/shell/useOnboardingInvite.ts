@@ -448,8 +448,17 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
       let task!: Promise<void>;
       task = (async () => {
         try {
-          const ok = await applyOnboardingInvite(ownerDid);
-          if (!ok || sessionFenceRef.current !== fence || browserData.getSnapshot().did !== ownerDid) return;
+          await applyOnboardingInvite(ownerDid);
+          const snap = browserData.getSnapshot();
+          if (
+            sessionFenceRef.current !== fence ||
+            snap.did !== ownerDid ||
+            snap.connection === 'tenant-inactive' ||
+            snap.connection === 'expired' ||
+            snap.connection === 'revoked'
+          ) {
+            return;
+          }
           retrySignInNow();
           await browserBackground.ensureReady();
         } catch {

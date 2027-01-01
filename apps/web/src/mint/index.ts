@@ -8,6 +8,7 @@ export {
   DWN_STORAGE_UNIT_50MB,
   INVITE_STATE_LOCK_NAME,
   KID_REGEX,
+  MAX_PREPARED_BLIND_BATCHES,
   PENDING_AI_REDEEM_KEY,
   PENDING_INVITE_CODE_KEY,
   PENDING_STORAGE_HANDOFF_KEY,
@@ -35,6 +36,7 @@ export {
   type PreparedBlindState,
   type StorageLike,
   type StoredPreparedBlindBatch,
+  type StoredPreparedBlindBatchMap,
 } from './types';
 export {
   MintProtocolError,
@@ -47,9 +49,12 @@ export {
   inspectInvite,
   inspectInviteForRedemption,
   normalizeBaseUrl,
+  preparedBlindBatchKey,
   previewMintInvite,
   readPreparedBlindBatch,
+  readPreparedBlindBatches,
   redeemTypedInvite,
+  removePreparedBlindBatch,
   resolveStorage,
   verifyGrantsHaveActiveKeys,
   writePreparedBlindBatch,
