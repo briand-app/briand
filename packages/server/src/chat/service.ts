@@ -46,6 +46,7 @@ import {
   buildPassAnswerFields,
   createTurnTraceTracker,
   handleTurnError,
+  isRetryableSandboxTurnError,
   recordSavedProvenance,
   type TurnTraceTracker,
   upsertReferencedRecord,
@@ -611,14 +612,24 @@ export class BackgroundChatService {
           if (partial.systemPrompt) state.systemPrompt = partial.systemPrompt;
         }
         const isTimeout = (error as { code?: string })?.code === 'INFERENCE_TIMEOUT';
+        const isSandboxUnavailable = !context.signal.aborted && isRetryableSandboxTurnError(error);
         const hasReviewWait = turnCtx.waits.some(wait => wait.status === 'waiting_review');
-        // Never mask a hard turn timeout as a blank wallet permission prompt when no
-        // proposed records or draft findings were staged for the user to inspect.
-        if (turnCtx.waits.length && (!isTimeout || hasReviewWait)) {
+        const saveReviewWaits = turnCtx.waits.filter(
+          wait => wait.status === 'waiting_review' && turnCtx.saveWaits.has(wait),
+        );
+        const hasSaveReview = saveReviewWaits.length > 0;
+        // Keep staged record decisions actionable even on a sandbox startup outage:
+        // only waiting_review jobs resume on review approval/dismissal. Never mask a
+        // hard turn timeout as a blank wallet permission prompt when no review is staged,
+        // and never mask a confirmed sandbox startup unavailability failure as a non-review wait.
+        if (turnCtx.waits.length && (!isSandboxUnavailable || hasSaveReview) && (!isTimeout || hasReviewWait)) {
           if (state.pendingMedia && !state.userMessage) {
             await session.ensureUserMessage();
           }
-          const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
+          const wait = combinedWait(
+            isSandboxUnavailable ? saveReviewWaits : turnCtx.waits,
+            await turnCtx.getDirectory(),
+          );
           state.resumedFromWait = true;
           state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
           persist('answering');

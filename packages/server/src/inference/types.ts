@@ -263,6 +263,7 @@ export class InferenceError extends Error {
     message: string,
     public status = 502,
     readonly code?: string,
+    readonly retryable?: boolean,
   ) {
     super(message);
     this.name = 'InferenceError';

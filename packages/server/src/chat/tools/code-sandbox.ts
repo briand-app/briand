@@ -8,11 +8,34 @@ import { scrubSecretFields } from '@briand/shared/memory';
 import { captureReadablePaths } from '@briand/shared/module-directory';
 import { isRecord, validRecordParent } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../../background-job-runner.js';
+import { isRetryableSandboxStartupError, isSandboxAbortError } from '../../code-sandbox.js';
 import type { InferenceTool } from '../../inference.js';
 import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 
 const MAX_CODE_RUNS_PER_TURN = 4;
+const DEFAULT_SANDBOX_STARTUP_RETRY_DELAYS_MS: readonly number[] = [100, 250];
 const BLOCKED_COLLECTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function abortReasonOf(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReasonOf(signal));
+  const delayMs = Math.max(0, Math.floor(ms));
+  if (delayMs === 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReasonOf(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 interface SandboxCollectionRecord {
   id: string;
@@ -301,30 +324,55 @@ export function buildCodeSandboxTools(ctx: ChatTurnContext): InferenceTool[] {
         if (!attachmentsRes.ok) return { result: attachmentsRes.result };
 
         const runIdx = runCount + 1;
-        ctx.state.codeRunCount = runIdx;
         const stepLabel =
           typeof args.purpose === 'string' && args.purpose.trim()
             ? args.purpose.trim().slice(0, 80)
             : 'Running calculation';
+        const signal = toolContext?.signal;
+        if (signal?.aborted) {
+          throw abortReasonOf(signal);
+        }
         ctx.noteStep(`code-${runIdx}`, stepLabel, 'running', 'answering');
 
+        const sandboxInput = {
+          code,
+          data: {
+            collections: collectionsRes.collections,
+            params: isRecord(args.params) ? args.params : {},
+          },
+          files: attachmentsRes.files.map(file => ({ name: file.name, content: file.content })),
+        };
+        const retryDelaysMs = ctx.options.codeSandboxRetryDelaysMs ?? DEFAULT_SANDBOX_STARTUP_RETRY_DELAYS_MS;
+        const maxAttempts = retryDelaysMs.length + 1;
         let sandboxOutput;
-        try {
-          sandboxOutput = await sandbox.run(
-            {
-              code,
-              data: {
-                collections: collectionsRes.collections,
-                params: isRecord(args.params) ? args.params : {},
-              },
-              files: attachmentsRes.files.map(file => ({ name: file.name, content: file.content })),
-            },
-            toolContext.signal,
-          );
-        } catch (error) {
-          ctx.noteStep(`code-${runIdx}`, 'Calculation failed', 'failed', 'answering');
-          throw error;
+        for (let attempt = 1; ; attempt++) {
+          if (signal?.aborted) {
+            throw abortReasonOf(signal);
+          }
+          try {
+            sandboxOutput = await sandbox.run(sandboxInput, signal);
+            break;
+          } catch (error) {
+            if (signal?.aborted || isSandboxAbortError(error)) {
+              if (!signal?.aborted) {
+                ctx.noteStep(`code-${runIdx}`, 'Calculation cancelled', 'failed', 'answering');
+              }
+              throw signal?.aborted ? abortReasonOf(signal) : error;
+            }
+            if (isRetryableSandboxStartupError(error)) {
+              if (attempt < maxAttempts) {
+                await waitWithAbort(retryDelaysMs[attempt - 1] ?? 0, signal);
+                continue;
+              }
+              ctx.noteStep(`code-${runIdx}`, 'Calculation temporarily unavailable', 'failed', 'answering');
+              throw error;
+            }
+            ctx.state.codeRunCount = runIdx;
+            ctx.noteStep(`code-${runIdx}`, 'Calculation failed', 'failed', 'answering');
+            throw error;
+          }
         }
+        ctx.state.codeRunCount = runIdx;
 
         let savedFiles: Array<{ recordId: string; filename: string; mimeType: string; size: number }> = [];
         if (sandboxOutput.ok && sandboxOutput.files.length) {

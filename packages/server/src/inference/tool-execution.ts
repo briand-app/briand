@@ -2,8 +2,10 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import { detectCredentialLeak, hasSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import { MAX_WEB_SOURCES, sanitizeWebSources, webSourceIdentity, type WebSource } from '@briand/shared/web-sources';
+import { isRetryableSandboxStartupError } from '../code-sandbox.js';
 import { EntitlementError } from '../http-error.js';
 import { addUsage } from '../http-utils.js';
+import type { WorkerSandboxSecurityError } from '../worker-sandbox.js';
 import {
   ACT_CALL_RESERVE,
   InferenceError,
@@ -292,19 +294,27 @@ export async function executeRoundToolCalls(options: {
   const settleToolCall = (
     item: Extract<PreparedToolCall, { kind: 'tool' }>,
     outcome: ExecutedToolCall,
-  ): { content: string; entitlementError?: EntitlementError; aborted?: boolean } => {
+  ): {
+    content: string;
+    entitlementError?: EntitlementError;
+    retryableStartupError?: WorkerSandboxSecurityError;
+    aborted?: boolean;
+  } => {
     const failTool = (error: unknown) => {
       const errCode = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : '';
+      const retryableStartupError = !signal.aborted && isRetryableSandboxStartupError(error) ? error : undefined;
       const message =
         error instanceof InferenceToolError
           ? error.message
-          : errCode === 'CREDENTIAL_BLOCKED'
-            ? 'Authentication secrets cannot be saved or sent via tools.'
-            : signal.aborted
-              ? callerSignal?.aborted
-                ? 'The request was stopped.'
-                : 'The model took too long. Please try again.'
-              : 'The tool could not complete this request. Please try again.';
+          : retryableStartupError
+            ? retryableStartupError.message
+            : errCode === 'CREDENTIAL_BLOCKED'
+              ? 'Authentication secrets cannot be saved or sent via tools.'
+              : signal.aborted
+                ? callerSignal?.aborted
+                  ? 'The request was stopped.'
+                  : 'The model took too long. Please try again.'
+                : 'The tool could not complete this request. Please try again.';
       const redactedArgs = isSafetyOrCredentialRejection(error, item.rawToolArgs) ? { redacted: true } : undefined;
       Object.assign(item.toolRun, {
         status: 'failed',
@@ -316,6 +326,7 @@ export async function executeRoundToolCalls(options: {
       return {
         content: JSON.stringify({ error: message }),
         ...(error instanceof EntitlementError ? { entitlementError: error } : {}),
+        ...(retryableStartupError ? { retryableStartupError } : {}),
         ...(signal.aborted ? { aborted: true } : {}),
       };
     };
@@ -345,6 +356,7 @@ export async function executeRoundToolCalls(options: {
         prepared.map(item => (item.kind === 'tool' ? executeToolCall(item) : undefined)),
       );
       let entitlementFailure: EntitlementError | undefined;
+      let retryableStartupFailure: WorkerSandboxSecurityError | undefined;
       let aborted = false;
       for (let i = 0; i < prepared.length; i++) {
         const item = prepared[i]!;
@@ -354,6 +366,7 @@ export async function executeRoundToolCalls(options: {
         }
         const settled = settleToolCall(item, executed[i]!);
         if (settled.entitlementError) entitlementFailure ??= settled.entitlementError;
+        if (settled.retryableStartupError) retryableStartupFailure ??= settled.retryableStartupError;
         if (settled.aborted) aborted = true;
         state.messages.push({ role: 'tool', tool_call_id: item.call.id, content: settled.content });
       }
@@ -364,6 +377,10 @@ export async function executeRoundToolCalls(options: {
       if (aborted || signal.aborted) {
         flushRound();
         throw abortError();
+      }
+      if (retryableStartupFailure) {
+        flushRound();
+        throw retryableStartupFailure;
       }
       continue;
     }
@@ -380,6 +397,10 @@ export async function executeRoundToolCalls(options: {
     if (settled.aborted) {
       flushRound();
       throw abortError();
+    }
+    if (settled.retryableStartupError) {
+      flushRound();
+      throw settled.retryableStartupError;
     }
     state.messages.push({ role: 'tool', tool_call_id: prepared.call.id, content: settled.content });
   }

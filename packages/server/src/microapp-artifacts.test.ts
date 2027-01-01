@@ -39,6 +39,7 @@ import {
   withTempDir,
 } from './test-support/microapp-test-harness.js';
 import { buildStoredZip } from './zip-archive.js';
+import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const SYNTHETIC_CID_RE = /^bafyrei[a-z2-7]{52}$/;
 const WATCHLISTS_BUNDLE = findModule('stock-watchlists')!.bundle;
@@ -1540,5 +1541,117 @@ test('PR #41 regressions: in-bundle validator, snapshot cap, lazy watch, singlet
       return (k: string, s: AbortSignal) =>
         ds.read({ id: k, label: k, url: `https://api.example.com/${k}`, format: 'json' }, {}, s);
     }, /cancelled/);
+  });
+});
+
+test('MicroAppArtifactStore classifies build_mjs sandbox infra failures and exit 128 as retryable 503/504 instead of APP_BUILD_INVALID', async () => {
+  await withTempDir('briand-build-infra-errors-', async dir => {
+    const pkg = sampleAppPackage();
+
+    // 1. WorkerSandboxSecurityError('SANDBOX_EXEC_ERROR') -> APP_BUILDER_UNAVAILABLE (503).
+    const execErrStore = makeStore(join(dir, 'exec-err'), {
+      capturePreviews: false,
+      sandboxExecutor: async () => {
+        throw new WorkerSandboxSecurityError('gVisor sandbox failed to start.', 'SANDBOX_EXEC_ERROR', 500);
+      },
+    });
+    await assert.rejects(
+      () => execErrStore.build(pkg),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError && err.code === 'APP_BUILDER_UNAVAILABLE' && err.status === 503,
+    );
+
+    // 2. WorkerSandboxSecurityError('SANDBOX_TIMEOUT') -> APP_VERIFICATION_TIMEOUT (504).
+    const timeoutStore = makeStore(join(dir, 'timeout-err'), {
+      capturePreviews: false,
+      sandboxExecutor: async () => {
+        throw new WorkerSandboxSecurityError('Sandbox command timed out after 60000ms.', 'SANDBOX_TIMEOUT', 408);
+      },
+    });
+    await assert.rejects(
+      () => timeoutStore.build(pkg),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError && err.code === 'APP_VERIFICATION_TIMEOUT' && err.status === 504,
+    );
+
+    // 3. Defense-in-depth exitCode === 128 -> APP_BUILDER_UNAVAILABLE (503) without leaking runsc stderr.
+    const exit128Store = makeStore(join(dir, 'exit-128'), {
+      capturePreviews: false,
+      sandboxExecutor: async (workDir, cmd, opts) => ({
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 128,
+        stdout: '',
+        stderr:
+          'running container: starting container: urpc method "containerManager.SetNetworkArgs" failed: connection reset by peer',
+        durationMs: 42,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      }),
+    });
+    await assert.rejects(
+      () => exit128Store.build(pkg),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_BUILDER_UNAVAILABLE' &&
+        err.status === 503 &&
+        !err.message.includes('SetNetworkArgs'),
+    );
+
+    // 4. Genuine app compile failure (exitCode === 1) still maps to APP_BUILD_INVALID (422).
+    const compileErrStore = makeStore(join(dir, 'compile-err'), {
+      capturePreviews: false,
+      sandboxExecutor: async (workDir, cmd, opts) => ({
+        command: [...cmd],
+        cwd: workDir,
+        exitCode: 1,
+        stdout: '',
+        stderr: "App.tsx line 1: Cannot find name 'brokenSymbol'",
+        durationMs: 25,
+        isolationMode: 'gvisor-runsc',
+        profile: opts.profile,
+      }),
+    });
+    await assert.rejects(
+      () => compileErrStore.build(pkg),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_BUILD_INVALID' &&
+        err.status === 422 &&
+        /brokenSymbol/.test(err.message),
+    );
+
+    // 5. Caller AbortSignal aborts cleanly instead of being rewritten to APP_BUILDER_UNAVAILABLE.
+    const ac = new AbortController();
+    const abortStore = makeStore(join(dir, 'abort-err'), {
+      capturePreviews: false,
+      sandboxExecutor: async () => {
+        ac.abort(new Error('caller cancelled'));
+        throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+      },
+    });
+    await assert.rejects(
+      () => abortStore.build(pkg, { signal: ac.signal }),
+      (err: unknown) => !(err instanceof MicroAppBuildError) && /caller cancelled/i.test(String(err)),
+    );
+
+    // 6. Real BRIAND_REQUIRE_STRONG_SANDBOX=1 without a strong isolator maps cleanly to APP_BUILDER_UNAVAILABLE (503).
+    const prevStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX;
+    const prevSock = process.env.BRIAND_SANDBOX_SOCKET;
+    process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
+    process.env.BRIAND_SANDBOX_SOCKET = join(dir, 'nonexistent.sock');
+    try {
+      const strongStore = makeStore(join(dir, 'strong-missing'), { capturePreviews: false });
+      await assert.rejects(
+        () => strongStore.build(pkg),
+        (err: unknown) =>
+          err instanceof MicroAppBuildError && err.code === 'APP_BUILDER_UNAVAILABLE' && err.status === 503,
+      );
+    } finally {
+      if (prevStrong === undefined) delete process.env.BRIAND_REQUIRE_STRONG_SANDBOX;
+      else process.env.BRIAND_REQUIRE_STRONG_SANDBOX = prevStrong;
+      if (prevSock === undefined) delete process.env.BRIAND_SANDBOX_SOCKET;
+      else process.env.BRIAND_SANDBOX_SOCKET = prevSock;
+    }
   });
 });

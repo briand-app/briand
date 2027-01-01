@@ -86,6 +86,7 @@ export interface BackgroundWorkspaceOptions {
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   imageGenerator?: Pick<ImageGenerator, 'model' | 'generate'>;
   codeSandbox?: CodeSandboxRunner;
+  codeSandboxRetryDelaysMs?: readonly number[];
   webFetchTool?: () => InferenceTool;
   searchTools?: () => readonly InferenceTool[];
   geocodeFetch?: typeof fetch;

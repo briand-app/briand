@@ -19,6 +19,17 @@ const path = require('node:path');
 const SOCKET_PATH = process.env.BRIAND_SANDBOX_SOCKET || '/run/briand-sandbox.sock';
 const SOCKET_GROUP = process.env.BRIAND_SOCKET_GROUP || 'briand';
 const RUNSC_PATH = process.env.BRIAND_RUNSC_PATH || '/usr/bin/runsc';
+const DEFAULT_STAGING_DIR = '/run/briand-sandbox-staging';
+
+function resolveStagingDir(env = process.env) {
+  const raw =
+    env && typeof env.BRIAND_SANDBOX_STAGING_DIR === 'string'
+      ? env.BRIAND_SANDBOX_STAGING_DIR.trim()
+      : '';
+  return raw || DEFAULT_STAGING_DIR;
+}
+
+const STAGING_DIR = resolveStagingDir();
 const ALLOWED_WORKDIR_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_ROOTS || '/tmp,/var/lib/briand')
   .split(',')
   .map(s => s.trim())
@@ -64,7 +75,7 @@ const BASE_SAFE_SYSCALLS = [
   'clock_getres', 'gettimeofday', 'nanosleep', 'clock_nanosleep', 'epoll_create',
   'epoll_create1', 'epoll_ctl', 'epoll_wait', 'epoll_pwait', 'eventfd', 'eventfd2',
   'poll', 'ppoll', 'select', 'pselect6', 'getrandom', 'prlimit64', 'getrlimit',
-  'arch_prctl', 'sched_yield', 'sched_getaffinity', 'madvise', 'membarrier', 'preadv',
+  'arch_prctl', 'sched_yield', 'sched_getaffinity', 'sched_getparam', 'sched_getscheduler', 'madvise', 'membarrier', 'preadv',
   'pwritev', 'statfs', 'fstatfs', 'sysinfo', 'uname', 'prctl', 'clone', 'execve',
   'sigaction', 'fadvise64', 'getsockopt', 'getsockname', 'socketpair',
 ];
@@ -97,11 +108,150 @@ const PROFILE_ALLOWED_BINARIES = {
   screenshot: ['node', 'bun'],
 };
 
-function logEvent(event, code, profile) {
+function logEvent(event, code, profile, extra) {
   const rec = { event, ts: new Date().toISOString() };
   if (code) rec.code = code;
   if (profile) rec.profile = profile;
+  if (extra) Object.assign(rec, extra);
   process.stdout.write(`${JSON.stringify(rec)}\n`);
+}
+
+function unescapeMountinfoPath(raw) {
+  return raw.replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(Number.parseInt(oct, 8)));
+}
+
+function normalizeMountPath(target) {
+  if (!target) return '';
+  const normalized = path.posix.normalize(target);
+  return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+}
+
+function parseMountInfo(content) {
+  const entries = [];
+  for (const line of String(content || '').split('\n')) {
+    if (!line.trim()) continue;
+    const fields = line.split(' ');
+    if (fields.length < 10) continue;
+    const sepIdx = fields.indexOf('-', 6);
+    if (sepIdx === -1 || sepIdx + 3 >= fields.length) continue;
+    const mountPoint = normalizeMountPath(unescapeMountinfoPath(fields[4]));
+    if (!mountPoint.startsWith('/')) continue;
+    const mountOptions = fields[5].split(',').filter(Boolean);
+    const fsType = fields[sepIdx + 1];
+    const superOptions = fields[sepIdx + 3].split(',').filter(Boolean);
+    entries.push({
+      mountPoint,
+      fsType,
+      mountOptions,
+      superOptions,
+      noexec: mountOptions.includes('noexec') || superOptions.includes('noexec'),
+      readOnly: mountOptions.includes('ro') || superOptions.includes('ro'),
+    });
+  }
+  return entries;
+}
+
+function findMountInfoForPath(targetPath, options = {}) {
+  const realpathFn = options.realpath || (p => fs.realpathSync(p));
+  const readMountInfo = options.readMountInfo || (() => fs.readFileSync('/proc/self/mountinfo', 'utf8'));
+  let resolvedPath;
+  try {
+    resolvedPath = normalizeMountPath(realpathFn(targetPath));
+  } catch {
+    return null;
+  }
+  if (!resolvedPath || !resolvedPath.startsWith('/')) return null;
+  let mountinfoText;
+  try {
+    mountinfoText = readMountInfo();
+  } catch {
+    return null;
+  }
+  const entries = parseMountInfo(mountinfoText);
+  let best = null;
+  for (const entry of entries) {
+    const mp = entry.mountPoint;
+    const matches = mp === '/' || resolvedPath === mp || resolvedPath.startsWith(`${mp}/`);
+    if (!matches) continue;
+    // Later entries with the same mountpoint overmount earlier ones.
+    if (!best || mp.length >= best.mountPoint.length) {
+      best = entry;
+    }
+  }
+  if (!best) return null;
+  return { resolvedPath, ...best };
+}
+
+function assertStagingDirExecutable(stagingPath, options = {}) {
+  const info = findMountInfoForPath(stagingPath, options);
+  if (!info) {
+    throw new Error('STAGING_MOUNT_UNKNOWN');
+  }
+  if (info.noexec) {
+    throw new Error('STAGING_MOUNT_NOEXEC');
+  }
+  if (info.readOnly) {
+    throw new Error('STAGING_MOUNT_READONLY');
+  }
+  return info;
+}
+
+function validateStagingDir(stagingPath, options = {}) {
+  if (typeof stagingPath !== 'string' || !path.isAbsolute(stagingPath) || stagingPath.includes('\u0000')) {
+    throw new Error('STAGING_DIR_INVALID');
+  }
+  // Strip trailing slashes (preserving '/') so Linux lstat never follows a leaf symlink.
+  const normalizedPath = normalizeMountPath(stagingPath);
+  const lstatFn = options.lstat || (p => fs.lstatSync(p));
+  const statFn = options.stat || (p => fs.statSync(p));
+  let st;
+  try {
+    st = lstatFn(normalizedPath);
+  } catch {
+    throw new Error('STAGING_DIR_NOT_FOUND');
+  }
+  if (options.rejectLeafSymlink !== false && st.isSymbolicLink()) {
+    throw new Error('STAGING_DIR_SYMLINK');
+  }
+  let targetStat = st;
+  if (st.isSymbolicLink()) {
+    try {
+      targetStat = statFn(normalizedPath);
+    } catch {
+      throw new Error('STAGING_DIR_NOT_FOUND');
+    }
+  }
+  if (!targetStat.isDirectory()) {
+    throw new Error('STAGING_DIR_INVALID');
+  }
+  if (options.requireRootOwnership) {
+    if (st.uid !== 0 || st.gid !== 0) {
+      throw new Error('STAGING_DIR_OWNER_INVALID');
+    }
+    if ((st.mode & 0o7777) !== 0o700) {
+      throw new Error('STAGING_DIR_PERM_INVALID');
+    }
+  }
+  return assertStagingDirExecutable(normalizedPath, options);
+}
+
+const GVISOR_GLOG_LINE_RE = /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]\s/;
+const RUNSC_STARTUP_PREFIX_RE = /^(?:running container: |creating container: |starting container: )/;
+const RUNSC_SANDBOX_EXITED_MSG = 'the sandbox exited before the container started';
+
+function isRunscStartupFailure(exitCode, stderr, stdout = '') {
+  if (exitCode === 128) return true;
+  if (exitCode === 0) return false;
+  if (exitCode !== 1) return false;
+  if (typeof stdout === 'string' && stdout.length > 0) return false;
+  if (typeof stderr !== 'string' || stderr.length === 0) return false;
+  for (const rawLine of stderr.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) continue;
+    if (GVISOR_GLOG_LINE_RE.test(line)) continue;
+    return RUNSC_STARTUP_PREFIX_RE.test(line) || line.includes(RUNSC_SANDBOX_EXITED_MSG);
+  }
+  return false;
 }
 
 function resolveGroupId(groupName) {
@@ -497,6 +647,7 @@ function buildOciConfig(req, rootfsDir, workSource = req.workDir) {
         '/dev/tdx_guest',
         '/run/briand-tdx-quote.sock',
         '/run/briand-sandbox.sock',
+        '/run/briand-sandbox-staging',
         '/run/briand-worker',
         '/proc/kcore',
         '/proc/kallsyms',
@@ -532,7 +683,7 @@ function buildRunscArgs(bundleDir, containerId) {
   ];
 }
 
-function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run', hooks = {}) {
+function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = resolveStagingDir(), hooks = {}) {
   const started = Date.now();
   const containerId = `briand-${req.profile}-${crypto.randomBytes(6).toString('hex')}`;
   let stagingDir = null;
@@ -750,12 +901,12 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
       terminateContainer();
     }, req.timeoutMs);
 
-    const finish = result => {
+    const finish = (result, abnormalExit = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
-      cleanup(aborted, aborted || timedOut || overflow);
+      cleanup(aborted, abnormalExit || aborted || timedOut || overflow);
       resolve(result);
     };
 
@@ -781,7 +932,7 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
     child.on('error', () => {
       finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Failed to invoke runsc.' });
     });
-    child.on('close', code => {
+    child.on('close', (code, sig) => {
       if (aborted) {
         finish({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
         return;
@@ -794,11 +945,30 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = '/run
         finish({ ok: false, code: 'SANDBOX_OUTPUT_OVERFLOW', error: 'Sandbox stdout exceeded cap.' });
         return;
       }
+      if (code === null) {
+        logEvent('sandbox_startup_failed', 'SANDBOX_EXEC_ERROR', req.profile, {
+          reason: 'runsc_signal',
+          ...(sig ? { signal: sig } : {}),
+        });
+        finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'gVisor sandbox failed to start.' }, true);
+        return;
+      }
+      const exitCode = code;
+      const stdoutText = clampOutput(Buffer.concat(outChunks), req.maxOutputBytes);
+      const stderrText = clampOutput(Buffer.concat(errChunks), req.maxOutputBytes);
+      if (isRunscStartupFailure(exitCode, stderrText, stdoutText)) {
+        logEvent('sandbox_startup_failed', 'SANDBOX_EXEC_ERROR', req.profile, {
+          exitCode,
+          reason: exitCode === 128 ? 'runsc_exit_128' : 'runsc_startup_prefix',
+        });
+        finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'gVisor sandbox failed to start.' }, true);
+        return;
+      }
       finish({
         ok: true,
-        exitCode: code ?? 1,
-        stdout: clampOutput(Buffer.concat(outChunks), req.maxOutputBytes),
-        stderr: clampOutput(Buffer.concat(errChunks), req.maxOutputBytes),
+        exitCode,
+        stdout: stdoutText,
+        stderr: stderrText,
         durationMs: Math.max(1, Date.now() - started),
         isolationMode: 'gvisor-runsc',
         profile: req.profile,
@@ -813,7 +983,7 @@ function createDaemonServer(options = {}) {
   const maxConnections = options.maxConnections || MAX_CONNECTIONS;
   const postResponseTimeoutMs = options.postResponseTimeoutMs || POST_RESPONSE_TIMEOUT_MS;
   const validateOptions = options.validateOptions || {};
-  const stagingParent = options.stagingParent || '/run';
+  const stagingParent = options.stagingParent || resolveStagingDir();
   const runHooks = {
     bindMountWorkDir: options.bindMountWorkDir,
     umountWorkDir: options.umountWorkDir,
@@ -969,6 +1139,17 @@ function main() {
     logEvent('daemon_fatal', 'RUNSC_NOT_FOUND');
     process.exit(1);
   }
+  const stagingDir = resolveStagingDir();
+  try {
+    validateStagingDir(stagingDir, {
+      requireRootOwnership: typeof process.getuid === 'function' && process.getuid() === 0,
+    });
+  } catch (err) {
+    const raw = err && typeof err.message === 'string' ? err.message : '';
+    const code = /^[A-Z0-9_]{1,48}$/.test(raw) ? raw : 'STAGING_DIR_INVALID';
+    logEvent('daemon_fatal', code);
+    process.exit(1);
+  }
   const socketGid = resolveGroupId(SOCKET_GROUP);
   fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
   try {
@@ -979,7 +1160,7 @@ function main() {
 
   let shuttingDown = false;
   const prevUmask = process.umask(0o117);
-  const { server, sockets, beginShutdown } = createDaemonServer();
+  const { server, sockets, beginShutdown } = createDaemonServer({ stagingParent: stagingDir });
 
   server.on('error', () => {
     process.umask(prevUmask);
@@ -1023,6 +1204,13 @@ if (require.main === module) {
 }
 
 module.exports = {
+  STAGING_DIR,
+  resolveStagingDir,
+  parseMountInfo,
+  findMountInfoForPath,
+  assertStagingDirExecutable,
+  validateStagingDir,
+  isRunscStartupFailure,
   validateRequest,
   buildOciConfig,
   buildRunscArgs,

@@ -632,13 +632,14 @@ export class BackgroundJobQueue {
   fail(
     lease: JobLease,
     error: { code: string; message: string },
-    options: { retryable?: boolean; delayMs?: number } = {},
+    options: { retryable?: boolean; autoRetry?: boolean; delayMs?: number } = {},
   ): void {
     this.tx(() => {
       this.assertLease(lease);
       const row = this.row(lease.ownerDid, lease.job.id);
       const isRetryable = options.retryable !== false;
-      const retry = isRetryable && row.attempts < row.max_attempts;
+      const shouldAutoRetry = options.autoRetry ?? isRetryable;
+      const retry = isRetryable && shouldAutoRetry && row.attempts < row.max_attempts;
       const status = retry ? 'queued' : 'failed';
       const stage = retry ? 'retrying' : 'failed';
       const now = this.now();

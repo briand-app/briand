@@ -5,8 +5,9 @@ import { findModule } from '@briand/shared/module-directory';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from './background-job-runner.js';
 import type { InferenceProvider } from './inference.js';
-import { MicroAppBuildError } from './microapp-artifacts.js';
+import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { buildAppRepairInstructions, MicroAppService } from './microapps/index.js';
+import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 import {
   createMicroAppTestEnv,
   makeVerifiedSummary,
@@ -663,6 +664,99 @@ test('applyPostVerifySteerings passes steering diagnostics to rebuild without dr
       /Apply these live user steering instructions[\s\S]*Add a high-contrast summary banner at the top\./,
     );
     assert.doesNotMatch(observedDiagnostics[2] ?? '', /missingSymbol/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('MicroAppService does not burn source_repair loops when build_mjs hits gVisor SANDBOX_EXEC_ERROR, SANDBOX_TIMEOUT, or exit 128', async () => {
+  type SandboxFaultMode = 'exec_error' | 'exit_128' | 'timeout' | 'healthy';
+  let faultMode: SandboxFaultMode = 'exec_error';
+  let generateCount = 0;
+
+  const env = await createMicroAppTestEnv({
+    prefix: 'build-mjs-sandbox-infra',
+    approveModules: ['events'],
+    capturePreviews: false,
+    secret: 'build-mjs-sandbox-infra-secret-32b!!',
+    appArtifact: async (_owner, req, signal, fallback) => {
+      if (req.operation === 'build' && faultMode !== 'healthy') {
+        const mode = faultMode;
+        const faultStore = new MicroAppArtifactStore({
+          rootDir: `${env.f.dir}/fault-artifacts-${mode}`,
+          capturePreviews: false,
+          sandboxExecutor: async (workDir, cmd, opts) => {
+            if (mode === 'exec_error') {
+              throw new WorkerSandboxSecurityError('gVisor sandbox failed to start.', 'SANDBOX_EXEC_ERROR', 500);
+            }
+            if (mode === 'timeout') {
+              throw new WorkerSandboxSecurityError('Sandbox command timed out after 60000ms.', 'SANDBOX_TIMEOUT', 408);
+            }
+            return {
+              command: [...cmd],
+              cwd: workDir,
+              exitCode: 128,
+              stdout: '',
+              stderr:
+                'running container: starting container: urpc method "containerManager.SetNetworkArgs" failed: connection reset by peer',
+              durationMs: 30,
+              isolationMode: 'gvisor-runsc',
+              profile: opts.profile,
+            };
+          },
+        });
+        return faultStore.build(req.package, { signal });
+      }
+      return fallback(req);
+    },
+  });
+
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-build-mjs-infra',
+      models: testInferenceModels(),
+      run: async () =>
+        reply(simplePlanJson({ name: 'Neon Reel', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] })),
+      generate: async () => {
+        generateCount += 1;
+        return reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: `Neon Reel v${generateCount}` })));
+      },
+    },
+  });
+
+  try {
+    workspace.start();
+    const cases: Array<[SandboxFaultMode, string]> = [
+      ['exec_error', 'APP_BUILDER_UNAVAILABLE'],
+      ['exit_128', 'APP_BUILDER_UNAVAILABLE'],
+      ['timeout', 'APP_VERIFICATION_TIMEOUT'],
+    ];
+    for (const [mode, expectedCode] of cases) {
+      faultMode = mode;
+      generateCount = 0;
+      const job = env.ledger.enqueue({
+        ownerDid: env.owner,
+        kind: 'apps.build',
+        title: `Build (${mode})`,
+        input: { modules: [EVENTS], writeModules: [] },
+        idempotencyKey: `sbx-infra-${mode}`,
+        maxAttempts: 1,
+      });
+      env.runner.tick();
+      const failed = await until(env.ledger, env.owner, job.id, 'failed');
+      assert.equal(failed.error?.code, expectedCode, `mode=${mode}`);
+      assert.equal(failed.error?.retryable, true, `mode=${mode} must mark infra failure retryable`);
+      assert.equal(generateCount, 1, `mode=${mode} must burn 0 LLM source_repair loops`);
+      assert.equal(failed.progress?.repairs, undefined, `mode=${mode} must not increment sourceRepairs`);
+      assert.equal(failed.progress?.verification?.status, 'unavailable', `mode=${mode}`);
+
+      // Resuming after sandbox recovery verifies checkpointed source with zero extra codegen calls.
+      faultMode = 'healthy';
+      env.ledger.resume(env.owner, job.id);
+      env.runner.tick();
+      await until(env.ledger, env.owner, job.id, 'succeeded');
+      assert.equal(generateCount, 1, `mode=${mode} recovery must reuse checkpointed source`);
+    }
   } finally {
     await env.cleanup();
   }

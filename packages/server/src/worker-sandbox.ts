@@ -224,6 +224,8 @@ const BASE_SAFE_SYSCALLS: readonly string[] = [
   'mremap',
   'sched_yield',
   'sched_getaffinity',
+  'sched_getparam',
+  'sched_getscheduler',
   'exit',
   'exit_group',
   'wait4',

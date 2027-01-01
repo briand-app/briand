@@ -26,6 +26,49 @@ const DEFAULT_CODE_TIMEOUT_MS = 8_000;
 const MAX_CODE_TIMEOUT_MS = 15_000;
 const MAX_RESULT_JSON_BYTES = 32_000;
 const SAFE_SANDBOX_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
+const GVISOR_GLOG_LINE_RE = /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]\s/;
+const RUNSC_STARTUP_PREFIX_RE = /^(?:running container: |creating container: |starting container: )/;
+const RUNSC_SANDBOX_EXITED_MSG = 'the sandbox exited before the container started';
+
+export const SANDBOX_UNAVAILABLE_MESSAGE = 'Code execution sandbox is temporarily unavailable. Please try again.';
+
+export const RETRYABLE_SANDBOX_STARTUP_CODES: ReadonlySet<string> = new Set([
+  'SANDBOX_EXEC_ERROR',
+  'SANDBOX_PREPARE_FAILED',
+  'SANDBOX_MOUNT_FAILED',
+  'SANDBOX_BUSY',
+  'SHUTTING_DOWN',
+  'SANDBOX_ISOLATION_UNAVAILABLE',
+]);
+
+/** True only for confirmed sandbox runtime startup/infrastructure 503 unavailability errors. */
+export function isRetryableSandboxStartupError(error: unknown): error is WorkerSandboxSecurityError {
+  return (
+    error instanceof WorkerSandboxSecurityError &&
+    error.status === 503 &&
+    RETRYABLE_SANDBOX_STARTUP_CODES.has(error.code)
+  );
+}
+
+/** True when a sandbox error represents explicit cancellation rather than a startup or script failure. */
+export function isSandboxAbortError(error: unknown): boolean {
+  if (error instanceof WorkerSandboxSecurityError && error.code === 'SANDBOX_ABORTED') return true;
+  if (error instanceof Error && (error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR')) {
+    return true;
+  }
+  return false;
+}
+
+function isRunscStartupStderr(stderr: string): boolean {
+  if (!stderr) return false;
+  for (const rawLine of stderr.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) continue;
+    if (GVISOR_GLOG_LINE_RE.test(line)) continue;
+    return RUNSC_STARTUP_PREFIX_RE.test(line) || line.includes(RUNSC_SANDBOX_EXITED_MSG);
+  }
+  return false;
+}
 
 export interface CodeSandboxInput {
   code: string;
@@ -72,7 +115,7 @@ function validateSandboxFilename(name: unknown): string {
 
 export async function executeCodeLocally(
   input: CodeSandboxInput,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; sandboxExecutor?: typeof executeHardenedSandbox } = {},
 ): Promise<CodeSandboxOutput> {
   const started = Date.now();
   if (!input || typeof input.code !== 'string' || !input.code.trim() || input.code.length > MAX_CODE_CHARS) {
@@ -111,6 +154,9 @@ export async function executeCodeLocally(
     throw new Error('Combined input files exceed 4 MiB.');
   }
 
+  if (options.signal?.aborted) {
+    throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+  }
   const rawRootDir = await mkdtemp(join(tmpdir(), 'briand-code-'));
   const rootDir = await realpath(rawRootDir).catch(() => rawRootDir);
   try {
@@ -142,15 +188,20 @@ export async function executeCodeLocally(
       maxOutputBytes: 65_536,
       signal: options.signal,
     };
+    const sandboxExecutor = options.sandboxExecutor ?? executeHardenedSandbox;
     try {
-      execResult = requireStrong
-        ? await executeHardenedSandbox(workDir, sandboxCmd, {
-            ...sandboxOpts,
-            profile: 'run_code',
-            requireStrongIsolation: true,
-          })
-        : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
+      execResult =
+        requireStrong || options.sandboxExecutor
+          ? await sandboxExecutor(workDir, sandboxCmd, {
+              ...sandboxOpts,
+              profile: 'run_code',
+              requireStrongIsolation: true,
+            })
+          : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
+      if (options.signal?.aborted || isSandboxAbortError(err)) {
+        throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+      }
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {
           ok: false,
@@ -161,7 +212,26 @@ export async function executeCodeLocally(
           error: `Script timed out after ${timeoutMs}ms.`,
         };
       }
+      if (
+        err instanceof WorkerSandboxSecurityError &&
+        (err.code === 'SANDBOX_EXEC_ERROR' ||
+          err.code === 'SANDBOX_PREPARE_FAILED' ||
+          err.code === 'SANDBOX_MOUNT_FAILED' ||
+          err.code === 'SANDBOX_BUSY' ||
+          err.code === 'SHUTTING_DOWN' ||
+          (err.code === 'SANDBOX_ISOLATION_UNAVAILABLE' && err.status === 503))
+      ) {
+        throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, err.code, 503);
+      }
       throw err;
+    }
+
+    if (options.signal?.aborted) {
+      throw new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499);
+    }
+
+    if (execResult.exitCode === 128) {
+      throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, 'SANDBOX_EXEC_ERROR', 503);
     }
 
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
@@ -177,6 +247,14 @@ export async function executeCodeLocally(
         error?: string;
       };
     } catch {
+      if (
+        execResult.isolationMode === 'gvisor-runsc' &&
+        execResult.exitCode === 1 &&
+        execResult.stdout.length === 0 &&
+        isRunscStartupStderr(execResult.stderr)
+      ) {
+        throw new WorkerSandboxSecurityError(SANDBOX_UNAVAILABLE_MESSAGE, 'SANDBOX_EXEC_ERROR', 503);
+      }
       parsedResult = {
         ok: false,
         error: execResult.stderr.trim() || `Sandbox process exited with code ${execResult.exitCode}.`,

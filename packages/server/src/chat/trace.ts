@@ -9,11 +9,77 @@ import type {
 } from '@briand/shared/traces';
 import { JobExecutionError, type JobExecutionContext, JobWaitError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
+import {
+  isRetryableSandboxStartupError,
+  RETRYABLE_SANDBOX_STARTUP_CODES,
+  SANDBOX_UNAVAILABLE_MESSAGE,
+} from '../code-sandbox.js';
 import { errorOrigin } from '../error-origin.js';
-import type { InferenceResult } from '../inference.js';
+import { InferenceError, type InferenceResult } from '../inference.js';
 import { sumUsage } from '../http-utils.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
+
+/** Read-only chat tools whose completion alone does not commit side effects (`run_code` file outputs are tracked via `state.generatedAttachments`). */
+const READ_ONLY_CHAT_TOOLS: ReadonlySet<string> = new Set([
+  'module_directory',
+  'module_records',
+  'files_search',
+  'notebook_read',
+  'routines_list',
+  'apps_list',
+  'attachment_inspect',
+  'geocode_places',
+  'web_search',
+  'web_fetch',
+  'run_code',
+]);
+
+/** True when an error represents a confirmed retryable sandbox startup/infrastructure failure. */
+export function isRetryableSandboxTurnError(error: unknown): boolean {
+  if (isRetryableSandboxStartupError(error)) return true;
+  if (
+    error instanceof InferenceError &&
+    error.status === 503 &&
+    typeof error.code === 'string' &&
+    RETRYABLE_SANDBOX_STARTUP_CODES.has(error.code)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** True when the turn has already committed or completed any side-effecting write that must not be silently replayed. */
+export function hasCompletedTurnSideEffects(state: ChatCheckpoint, lastPassAnswer?: InferenceResult): boolean {
+  if (
+    Object.values(state.saves ?? {}).some(
+      save =>
+        Boolean(save.outcome) &&
+        (save.outcome?.result as { status?: string } | undefined)?.status !== 'parent_setup_required',
+    )
+  ) {
+    return true;
+  }
+  if (Object.keys(state.notebookWrites ?? {}).length > 0) return true;
+  if (Object.keys(state.routineWrites ?? {}).length > 0) return true;
+  if ((state.queuedApps?.length ?? 0) > 0) return true;
+  if ((state.generatedAttachments?.length ?? 0) > 0) return true;
+  if ((state.generatedImageCount ?? 0) > 0) return true;
+  if (state.pendingMedia || state.assistantMessage) return true;
+  if (lastPassAnswer?.toolRuns?.some(tr => tr.status === 'completed' && !READ_ONLY_CHAT_TOOLS.has(tr.name))) {
+    return true;
+  }
+  if (
+    (state.passes ?? []).some(pass =>
+      (pass.rounds ?? []).some(round =>
+        (round.toolRuns ?? []).some(tr => tr.status === 'completed' && !READ_ONLY_CHAT_TOOLS.has(tr.name)),
+      ),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const present = (obj: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(
@@ -255,6 +321,7 @@ export async function handleTurnError(
 ): Promise<never> {
   const errCode = typeof (error as { code?: string }).code === 'string' ? (error as { code: string }).code : undefined;
   const isTimeout = errCode === 'INFERENCE_TIMEOUT';
+  const isSandboxUnavailable = !context.signal.aborted && isRetryableSandboxTurnError(error);
   const deadlineExpired = Boolean(context.deadlineExceeded?.());
   const saveCleanup = (stage: string) => {
     try {
@@ -309,6 +376,13 @@ export async function handleTurnError(
       'This request took too long to finish. Try asking for a smaller set of items or retry.',
       (state.timeoutRetries ?? 1) <= 1,
     );
+  }
+  if (isSandboxUnavailable) {
+    const completedSideEffects = hasCompletedTurnSideEffects(state, trace.lastPassAnswer());
+    throw new JobExecutionError(errCode || 'SANDBOX_EXEC_ERROR', SANDBOX_UNAVAILABLE_MESSAGE, true, {
+      autoRetry: !completedSideEffects,
+      status: 503,
+    });
   }
   throw error;
 }

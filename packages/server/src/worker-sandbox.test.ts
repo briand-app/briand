@@ -144,7 +144,7 @@ describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systr
       assert.equal(policy.defaultAction, 'SCMP_ACT_ERRNO');
       assert.equal(policy.blockNetworkSockets, true);
       assert.equal(policy.noNewPrivs, true);
-      for (const allowed of ['getsockopt', 'getsockname', 'socketpair']) {
+      for (const allowed of ['getsockopt', 'getsockname', 'socketpair', 'sched_getparam', 'sched_getscheduler']) {
         assert.equal(policy.allowedSyscalls.includes(allowed), true, `${profile} must allow ${allowed}`);
       }
       for (const denied of [

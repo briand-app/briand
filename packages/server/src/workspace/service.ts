@@ -122,6 +122,7 @@ export class BackgroundWorkspace {
       attachmentAnalyzer: options.attachmentAnalyzer,
       imageGenerator: options.imageGenerator,
       codeSandbox: options.codeSandbox,
+      codeSandboxRetryDelaysMs: options.codeSandboxRetryDelaysMs,
       webFetchTool: options.webFetchTool,
       searchTools,
       geocodeFetch: options.geocodeFetch,
