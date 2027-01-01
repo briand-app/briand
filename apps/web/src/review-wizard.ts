@@ -1,6 +1,13 @@
 import type { CaptureReview, CaptureUncertainField, CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
-import { displayValue, fieldShape, humanize, isTechnicalField } from '@briand/shared/record-display';
+import {
+  displayValue,
+  fieldShape,
+  humanize,
+  isTechnicalField,
+  plural,
+  recordLinkLabel,
+} from '@briand/shared/record-display';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 
 export interface ReviewDraftState {
@@ -13,6 +20,7 @@ export interface ReviewDraftState {
   verifiedFields?: string[];
   allFields: boolean;
   showAllSummary?: boolean;
+  showAllDiffs?: boolean;
 }
 
 interface ReviewCollectionGroup<T extends CaptureReview = CaptureReview> {
@@ -38,6 +46,12 @@ interface ReviewBadge {
 }
 
 export const WIZARD_PAGE_SIZE = 5;
+export const COMPACT_DIFF_LIMIT = 6;
+
+export interface ReviewFieldDiffOptions {
+  limit?: number;
+  linkLabels?: ReadonlyMap<string, string>;
+}
 
 export function reviewValidationIssues(review: CaptureReview): CaptureValidationIssue[] {
   if (review.validationIssues?.length) return review.validationIssues;
@@ -199,12 +213,230 @@ const MAX_DIFF_DEPTH = 6;
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
-const isAtomicObject = (value: Record<string, unknown>): boolean =>
-  ((typeof value.amount === 'string' || typeof value.amount === 'number') && typeof value.currency === 'string') ||
-  typeof value.frequency === 'string' ||
-  typeof value.recordId === 'string';
+const isMoneyObject = (value: Record<string, unknown>): boolean =>
+  (typeof value.amount === 'string' || typeof value.amount === 'number') && typeof value.currency === 'string';
 
-const isEmptyDiffValue = (value: unknown): boolean => value === undefined || value === null || value === '';
+const isRecurrenceObject = (value: Record<string, unknown>): boolean =>
+  typeof value.frequency === 'string' && value.frequency.trim().length > 0;
+
+const isRecordLinkObject = (value: Record<string, unknown>): boolean => typeof value.recordId === 'string';
+
+const isAtomicObject = (value: Record<string, unknown>): boolean =>
+  isMoneyObject(value) || isRecurrenceObject(value) || isRecordLinkObject(value);
+
+const isEmptyDiffValue = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0);
+
+function normalizeRecurrenceForEquality(value: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (isTechnicalField(key) || isEmptyDiffValue(entry)) continue;
+    if (key === 'interval') {
+      const interval = Number(entry);
+      if (Number.isFinite(interval) && interval === 1) continue;
+    }
+    normalized[key] = entry;
+  }
+  return normalized;
+}
+
+function normalizeMoneyForEquality(value: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (isTechnicalField(key) || isEmptyDiffValue(entry)) continue;
+    if (key === 'amount') {
+      const numeric = Number(entry);
+      normalized[key] = Number.isFinite(numeric) ? numeric : String(entry).trim();
+    } else if (key === 'currency' && typeof entry === 'string') {
+      normalized[key] = entry.trim().toUpperCase();
+    } else {
+      normalized[key] = entry;
+    }
+  }
+  return normalized;
+}
+
+function deepEqualDiffValues(a: unknown, b: unknown, seen = new WeakMap<object, WeakSet<object>>()): boolean {
+  if (Object.is(a, b)) return true;
+  if (isEmptyDiffValue(a) && isEmptyDiffValue(b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aArr = Array.isArray(a);
+  const bArr = Array.isArray(b);
+  if (aArr !== bArr) return false;
+
+  let aSeen = seen.get(a);
+  if (aSeen?.has(b)) return true;
+  if (!aSeen) {
+    aSeen = new WeakSet<object>();
+    seen.set(a, aSeen);
+  }
+  aSeen.add(b);
+
+  if (aArr && bArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualDiffValues(a[i], b[i], seen)) return false;
+    }
+    return true;
+  }
+
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aLink = isRecordLinkObject(aObj);
+  const bLink = isRecordLinkObject(bObj);
+  if (aLink !== bLink) return false;
+  if (aLink && bLink) {
+    const keys = new Set([...Object.keys(aObj), ...Object.keys(bObj)]);
+    for (const key of keys) {
+      const av = aObj[key];
+      const bv = bObj[key];
+      if (isEmptyDiffValue(av) && isEmptyDiffValue(bv)) continue;
+      if (!deepEqualDiffValues(av, bv, seen)) return false;
+    }
+    return true;
+  }
+
+  if (isRecurrenceObject(aObj) && isRecurrenceObject(bObj)) {
+    const na = normalizeRecurrenceForEquality(aObj);
+    const nb = normalizeRecurrenceForEquality(bObj);
+    const keys = new Set([...Object.keys(na), ...Object.keys(nb)]);
+    for (const key of keys) {
+      if (!deepEqualDiffValues(na[key], nb[key], seen)) return false;
+    }
+    return true;
+  }
+
+  if (isMoneyObject(aObj) && isMoneyObject(bObj)) {
+    const na = normalizeMoneyForEquality(aObj);
+    const nb = normalizeMoneyForEquality(bObj);
+    const keys = new Set([...Object.keys(na), ...Object.keys(nb)]);
+    for (const key of keys) {
+      if (!deepEqualDiffValues(na[key], nb[key], seen)) return false;
+    }
+    return true;
+  }
+
+  const keys = new Set([...Object.keys(aObj), ...Object.keys(bObj)]);
+  for (const key of keys) {
+    if (isTechnicalField(key)) continue;
+    const av = aObj[key];
+    const bv = bObj[key];
+    if (isEmptyDiffValue(av) && isEmptyDiffValue(bv)) continue;
+    if (!deepEqualDiffValues(av, bv, seen)) return false;
+  }
+  return true;
+}
+
+function formatRecordLinkValue(value: Record<string, unknown>, linkLabels?: ReadonlyMap<string, string>): string {
+  const inline = recordLinkLabel(value);
+  if (inline) return inline;
+  const recordId = typeof value.recordId === 'string' ? value.recordId : '';
+  const mapped = recordId ? linkLabels?.get(recordId)?.trim() : undefined;
+  if (mapped && mapped !== recordId) return mapped;
+  return displayValue(value) ?? 'Linked record';
+}
+
+function disambiguateRecordLinkCollision(label: string): { before: string; after: string } {
+  if (label.startsWith('Linked ')) {
+    const noun = label.slice('Linked '.length);
+    return {
+      before: `Previous linked ${noun}`,
+      after: `Different linked ${noun}`,
+    };
+  }
+  return {
+    before: `${label} (previous target)`,
+    after: `${label} (different target)`,
+  };
+}
+
+function disambiguateRecordLinkArrayCollision(
+  prevArr: readonly unknown[],
+  nextArr: readonly unknown[],
+  formattedLabel: string,
+  linkLabels?: ReadonlyMap<string, string>,
+): { before: string; after: string } {
+  if (prevArr.length === 1 && nextArr.length === 1 && isPlainObject(prevArr[0]) && isRecordLinkObject(prevArr[0])) {
+    return disambiguateRecordLinkCollision(formattedLabel);
+  }
+  const allLinks =
+    prevArr.every(item => isPlainObject(item) && isRecordLinkObject(item)) &&
+    nextArr.every(item => isPlainObject(item) && isRecordLinkObject(item));
+  if (allLinks && prevArr.length === nextArr.length && prevArr.length > 1) {
+    const itemLabels = new Set(
+      [...prevArr, ...nextArr].map(item => formatRecordLinkValue(item as Record<string, unknown>, linkLabels)),
+    );
+    if (itemLabels.size === 1) {
+      const only = [...itemLabels][0]!;
+      if (only.startsWith('Linked ')) {
+        const noun = plural(only.slice('Linked '.length));
+        return {
+          before: `${prevArr.length} linked ${noun} (previous)`,
+          after: `${nextArr.length} linked ${noun} (different target)`,
+        };
+      }
+    }
+  }
+  return {
+    before: `${formattedLabel} (previous target)`,
+    after: `${formattedLabel} (different target)`,
+  };
+}
+
+function hasVisibleDiffContent(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (isEmptyDiffValue(value)) return false;
+  if (typeof value !== 'object' || value === null) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.some(item => hasVisibleDiffContent(item, seen));
+    if (!isPlainObject(value)) return false;
+    if (isRecordLinkObject(value)) return true;
+    return Object.entries(value).some(([key, entry]) => !isTechnicalField(key) && hasVisibleDiffContent(entry, seen));
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function resolveCollidingDiff(
+  prevVal: unknown,
+  nextVal: unknown,
+  prev: string | undefined,
+  next: string | undefined,
+  linkLabels?: ReadonlyMap<string, string>,
+): { kind: 'added' | 'changed' | 'removed'; before?: string; after?: string } | undefined {
+  if (isPlainObject(prevVal) && isRecordLinkObject(prevVal) && isPlainObject(nextVal) && isRecordLinkObject(nextVal)) {
+    return { kind: 'changed', ...disambiguateRecordLinkCollision(prev ?? 'Linked record') };
+  }
+  if (Array.isArray(prevVal) && Array.isArray(nextVal)) {
+    const hasLink =
+      prevVal.some(item => isPlainObject(item) && isRecordLinkObject(item)) ||
+      nextVal.some(item => isPlainObject(item) && isRecordLinkObject(item));
+    if (hasLink) {
+      return {
+        kind: 'changed',
+        ...disambiguateRecordLinkArrayCollision(prevVal, nextVal, prev ?? 'Linked record', linkLabels),
+      };
+    }
+  }
+  if (isPlainObject(prevVal) && isMoneyObject(prevVal) && isPlainObject(nextVal) && isMoneyObject(nextVal)) {
+    const rawPrev = `${prevVal.amount} ${String(prevVal.currency).trim().toUpperCase()}`;
+    const rawNext = `${nextVal.amount} ${String(nextVal.currency).trim().toUpperCase()}`;
+    if (rawPrev !== rawNext) return { kind: 'changed', before: rawPrev, after: rawNext };
+  }
+  if (typeof prevVal === 'string' && typeof nextVal === 'string' && prevVal !== nextVal) {
+    return { kind: 'changed', before: prevVal, after: nextVal };
+  }
+  if (prev && next) {
+    return { kind: 'changed', before: `${prev} (previous)`, after: `${next} (updated)` };
+  }
+  const prevVisible = hasVisibleDiffContent(prevVal);
+  const nextVisible = hasVisibleDiffContent(nextVal);
+  if (!prevVisible && !nextVisible) return undefined;
+  if (!prevVisible && nextVisible) return { kind: 'added', after: 'Updated value' };
+  if (prevVisible && !nextVisible) return { kind: 'removed', before: 'Previous value' };
+  return { kind: 'changed', before: 'Previous value', after: 'Updated value' };
+}
 
 const resolveDiffSchema = (
   schema: JsonSchema | undefined,
@@ -237,6 +469,7 @@ function formatDiffValue(
   rootSchema: JsonSchema | undefined,
   depth = 0,
   seen = new WeakSet<object>(),
+  linkLabels?: ReadonlyMap<string, string>,
 ): string | undefined {
   if (value === undefined || value === null || value === '' || depth > MAX_DIFF_DEPTH + 2) return undefined;
   if (typeof value !== 'object') return displayValue(value, fieldSchema, rootSchema);
@@ -246,11 +479,12 @@ function formatDiffValue(
     const resolved = resolveDiffSchema(fieldSchema, rootSchema);
     if (Array.isArray(value)) {
       const parts = value
-        .map(item => formatDiffValue(item, resolved?.items, rootSchema, depth + 1, seen))
+        .map(item => formatDiffValue(item, resolved?.items, rootSchema, depth + 1, seen, linkLabels))
         .filter((part): part is string => Boolean(part));
       return parts.length ? parts.join(', ') : undefined;
     }
     if (!isPlainObject(value)) return undefined;
+    if (isRecordLinkObject(value)) return formatRecordLinkValue(value, linkLabels);
     if (isAtomicObject(value)) return displayValue(value, fieldSchema, rootSchema);
     const props = resolved?.properties;
     const schemaKeys = props ? Object.keys(props).filter(key => Object.hasOwn(value, key)) : [];
@@ -260,7 +494,14 @@ function formatDiffValue(
     const parts = [...schemaKeys, ...extraKeys]
       .filter(key => !isTechnicalField(key))
       .map(key => {
-        const text = formatDiffValue(value[key], childDiffSchema(resolved, key), rootSchema, depth + 1, seen);
+        const text = formatDiffValue(
+          value[key],
+          childDiffSchema(resolved, key),
+          rootSchema,
+          depth + 1,
+          seen,
+          linkLabels,
+        );
         return text ? `${humanize(key)}: ${text}` : undefined;
       })
       .filter((part): part is string => Boolean(part));
@@ -275,9 +516,16 @@ export function reviewFieldDiffs(
   before: Record<string, unknown> | undefined,
   after: Record<string, unknown>,
   schema?: JsonSchema,
-  limit = 6,
+  limitOrOptions?: number | ReviewFieldDiffOptions,
 ): ReviewFieldDiff[] {
   if (!before) return [];
+  const options: ReviewFieldDiffOptions =
+    typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : (limitOrOptions ?? {});
+  const limit =
+    typeof options.limit === 'number' && Number.isFinite(options.limit)
+      ? Math.max(0, options.limit)
+      : Number.POSITIVE_INFINITY;
+  const linkLabels = options.linkLabels;
   const diffs: ReviewFieldDiff[] = [];
   const beforeSeen = new WeakSet<object>([before]);
   const afterSeen = new WeakSet<object>([after]);
@@ -298,7 +546,7 @@ export function reviewFieldDiffs(
       if (isTechnicalField(key)) continue;
       const prevVal = prevObj[key];
       const nextVal = nextObj[key];
-      if (Object.is(prevVal, nextVal)) continue;
+      if (deepEqualDiffValues(prevVal, nextVal)) continue;
       const fieldSchema = childDiffSchema(resolved, key);
       const nextPath = [...path, key];
       const prevGroup = isPlainObject(prevVal) && !isAtomicObject(prevVal);
@@ -320,11 +568,43 @@ export function reviewFieldDiffs(
         }
         continue;
       }
-      const prev = formatDiffValue(prevVal, fieldSchema, schema);
-      const next = formatDiffValue(nextVal, fieldSchema, schema);
-      if (prev === next) continue;
+      const prev = formatDiffValue(prevVal, fieldSchema, schema, 0, undefined, linkLabels);
+      const next = formatDiffValue(nextVal, fieldSchema, schema, 0, undefined, linkLabels);
       const diffKey = nextPath.join('.');
       const label = formatDiffLabel(nextPath);
+      if (prev === next) {
+        // Raw values already proved unequal above: never drop a real change due to a formatted-string collision.
+        if (
+          depth < MAX_DIFF_DEPTH &&
+          isPlainObject(prevVal) &&
+          isRecurrenceObject(prevVal) &&
+          isPlainObject(nextVal) &&
+          isRecurrenceObject(nextVal) &&
+          !beforeSeen.has(prevVal) &&
+          !afterSeen.has(nextVal)
+        ) {
+          beforeSeen.add(prevVal);
+          afterSeen.add(nextVal);
+          try {
+            walk(prevVal, nextVal, fieldSchema, nextPath, depth + 1);
+          } finally {
+            beforeSeen.delete(prevVal);
+            afterSeen.delete(nextVal);
+          }
+          continue;
+        }
+        const resolvedCollision = resolveCollidingDiff(prevVal, nextVal, prev, next, linkLabels);
+        if (resolvedCollision) {
+          diffs.push({
+            key: diffKey,
+            label,
+            kind: resolvedCollision.kind,
+            ...(resolvedCollision.before !== undefined ? { before: resolvedCollision.before } : {}),
+            ...(resolvedCollision.after !== undefined ? { after: resolvedCollision.after } : {}),
+          });
+        }
+        continue;
+      }
       if (!prev && next) {
         diffs.push({ key: diffKey, label, kind: 'added', after: next });
       } else if (prev && !next) {

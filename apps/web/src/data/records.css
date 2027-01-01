@@ -53,16 +53,55 @@
 .review-expand-row .text-button { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; }
 .review-expand-row svg.is-rotated { transform: rotate(180deg); }
 .review-more-fields { font-size: 12px; padding: 0 4px; color: var(--accent-ink); }
-.review-diffs {
-  list-style: none;
-  margin: 4px 0 0;
-  padding: 0;
+.review-diffs-block {
   flex: 1 0 100%;
   width: 100%;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
+  margin-top: 4px;
+}
+.review-diffs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.review-more-diffs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 550;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--accent-ink);
+  transition: background .15s, border-color .15s, color .15s;
+}
+.review-more-diffs:hover:not(:disabled) {
+  background: var(--accent-softer);
+  border-color: var(--accent-line);
+  color: var(--accent);
+  text-decoration: none;
+}
+.review-more-diffs:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.review-more-diffs svg {
+  flex-shrink: 0;
+  transition: transform .15s ease;
+}
+.review-more-diffs svg.is-rotated {
+  transform: rotate(180deg);
 }
 .review-diff {
   display: flex;

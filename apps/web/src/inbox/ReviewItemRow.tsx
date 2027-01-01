@@ -4,6 +4,7 @@ import { recordFacts, recordTitle, recordTitleField, typeLabel } from '@briand/s
 import { RecordEditor } from '../data/RecordEditor';
 import { clearReviewFileLink } from '../review-file-utils';
 import {
+  COMPACT_DIFF_LIMIT,
   draftClientIssues,
   formatValidationIssue,
   reviewFieldDiffs,
@@ -64,7 +65,34 @@ export function ReviewItemRow({
   const fullFacts = recordFacts(draft.data, schema, { summary: false, limit: 24 });
   const hasMoreFields = fullFacts.length > summaryFacts.length;
   const shownFacts = draft.showAllSummary ? fullFacts : summaryFacts;
-  const diffs = review.before ? reviewFieldDiffs(review.before, draft.data, schema, 6) : [];
+  const linkLabels = new Map<string, string>();
+  for (const file of walletFiles) {
+    if (file.id && file.name && file.name !== file.id) linkLabels.set(file.id, file.name);
+  }
+  for (const file of review.retainedFiles ?? []) {
+    if (file.recordId && file.name && file.name !== file.recordId) linkLabels.set(file.recordId, file.name);
+  }
+  for (const link of review.candidate.fileLinks ?? []) {
+    if (link.targetRecordId && link.name && link.name !== link.targetRecordId) {
+      linkLabels.set(link.targetRecordId, link.name);
+    }
+  }
+  for (const link of Object.values(draft.fileLinks ?? {})) {
+    if (link.recordId && link.name && link.name !== link.recordId) linkLabels.set(link.recordId, link.name);
+  }
+  for (const choice of review.recordChoices ?? []) {
+    const label = choice.label.split(' · ')[0]?.trim();
+    if (choice.recordId && label && label !== choice.recordId) linkLabels.set(choice.recordId, label);
+  }
+  const allDiffs = review.before
+    ? reviewFieldDiffs(review.before, draft.data, schema, linkLabels.size ? { linkLabels } : undefined)
+    : [];
+  const showAllDiffs = Boolean(draft.showAllDiffs);
+  const shownDiffs = showAllDiffs ? allDiffs : allDiffs.slice(0, COMPACT_DIFF_LIMIT);
+  const hiddenDiffs = showAllDiffs ? [] : allDiffs.slice(COMPACT_DIFF_LIMIT);
+  const hasMoreDiffs = allDiffs.length > COMPACT_DIFF_LIMIT;
+  const hiddenDiffCount = hiddenDiffs.length;
+  const hiddenRemovalCount = hiddenDiffs.filter(diff => diff.kind === 'removed').length;
   const verifiedSet = new Set(draft.verifiedFields ?? []);
   const serverIssues = reviewValidationIssues(review).filter(issue => {
     const leaf = issue.path.split('.').at(-1) ?? issue.path;
@@ -161,7 +189,11 @@ export function ReviewItemRow({
             data={draft.data}
             schema={schema}
             schemaProps={schemaProps}
-            diffs={diffs}
+            diffs={shownDiffs}
+            hasMoreDiffs={hasMoreDiffs}
+            hiddenDiffCount={hiddenDiffCount}
+            hiddenRemovalCount={hiddenRemovalCount}
+            showAllDiffs={showAllDiffs}
             shownFacts={shownFacts}
             hasMoreFields={hasMoreFields}
             hiddenCount={fullFacts.length - summaryFacts.length}
@@ -174,6 +206,7 @@ export function ReviewItemRow({
             uncertainSet={uncertainSet}
             uncertainReasons={uncertainReasons}
             onToggleShowAll={() => onUpdateDraft({ showAllSummary: !draft.showAllSummary })}
+            onToggleShowAllDiffs={() => onUpdateDraft({ showAllDiffs: !draft.showAllDiffs })}
             onStartFieldEdit={onSetInlineEdit}
             onCommitField={commitInlineField}
           />

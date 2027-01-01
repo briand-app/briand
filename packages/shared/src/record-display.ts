@@ -113,13 +113,122 @@ function formatMoney(value: { amount: string | number; currency: string }): stri
   }
 }
 
-function recurrenceText(value: Fields): string | undefined {
-  if (typeof value.frequency !== 'string') return undefined;
-  const every = Number(value.interval) > 1 ? Number(value.interval) : 1;
-  const unit = ({ daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' } as Record<string, string>)[
-    value.frequency
-  ];
-  return !unit || every === 1 ? humanize(value.frequency) : `Every ${every} ${unit}s`;
+const WEEKDAY_LABELS: Record<string, string> = {
+  MO: 'Mon',
+  TU: 'Tue',
+  WE: 'Wed',
+  TH: 'Thu',
+  FR: 'Fri',
+  SA: 'Sat',
+  SU: 'Sun',
+};
+
+const LINK_LABEL_FIELDS = ['label', 'title', 'name', 'displayName', 'filename'] as const;
+
+function formatWeekdayToken(token: unknown): string | undefined {
+  if (typeof token !== 'string') return undefined;
+  const trimmed = token.trim();
+  if (!trimmed) return undefined;
+  const upper = trimmed.toUpperCase();
+  if (WEEKDAY_LABELS[upper]) return WEEKDAY_LABELS[upper];
+  // Preserve ordinal RFC 5545 weekday tokens like "2MO" or "-1FR" as written.
+  if (/^[+-]?\d+[A-Z]{2}$/.test(upper)) return upper;
+  return humanize(trimmed);
+}
+
+function formatWeekdays(raw: unknown): string | undefined {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  const formatted = list.map(formatWeekdayToken).filter((day): day is string => Boolean(day));
+  return formatted.length ? formatted.join(', ') : undefined;
+}
+
+function recurrenceText(
+  value: Fields,
+  schema?: SchemaObject,
+  root?: JsonSchema,
+  depth = 0,
+  seen?: WeakSet<object>,
+): string | undefined {
+  if (typeof value.frequency !== 'string' || !value.frequency.trim()) return undefined;
+  const freq = value.frequency.trim().toLowerCase();
+  const rawInterval =
+    typeof value.interval === 'number' || typeof value.interval === 'string' ? Number(value.interval) : 1;
+  const every = Number.isFinite(rawInterval) && rawInterval > 1 ? rawInterval : 1;
+  const unit = ({ daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' } as Record<string, string>)[freq];
+  const base = !unit
+    ? every === 1
+      ? humanize(value.frequency)
+      : `${humanize(value.frequency)} (every ${every})`
+    : every === 1
+      ? humanize(value.frequency)
+      : `Every ${every} ${unit}s`;
+
+  const handled = new Set<string>(['frequency', 'interval']);
+
+  let weekdays: string | undefined;
+  if ('weekdays' in value) {
+    weekdays = formatWeekdays(value.weekdays);
+    handled.add('weekdays');
+  } else if ('byDay' in value) {
+    weekdays = formatWeekdays(value.byDay);
+    handled.add('byDay');
+  }
+
+  const headline = weekdays ? `${base} on ${weekdays}` : base;
+  const parts: string[] = [headline];
+
+  const untilKey = ['until', 'endDate', 'endsOn'].find(
+    key => typeof value[key] === 'string' && value[key].trim().length > 0,
+  );
+  if (untilKey) {
+    const rawUntil = String(value[untilKey]).trim();
+    parts.push(`until ${formatDate(rawUntil, /T\d/.test(rawUntil))}`);
+    handled.add(untilKey);
+  }
+
+  const rawCount =
+    typeof value.count === 'number' || typeof value.count === 'string' ? Number(value.count) : Number.NaN;
+  if (Number.isFinite(rawCount) && rawCount > 0) {
+    parts.push(`${rawCount.toLocaleString()} ${rawCount === 1 ? 'time' : 'times'}`);
+    handled.add('count');
+  }
+
+  const extraKeys = Object.keys(value)
+    .filter(key => !handled.has(key) && !HIDDEN_FIELDS.has(key))
+    .sort();
+  if (extraKeys.length) {
+    withVisit(value, seen, visited => {
+      for (const key of extraKeys) {
+        const text = displayValue(value[key], childSchema(schema, key), root, depth + 1, visited);
+        if (text) parts.push(`${humanize(key)}: ${text}`);
+      }
+    });
+  }
+
+  return parts.join(' · ');
+}
+
+/** Human-readable label embedded on a record link object, never exposing its raw recordId. */
+export function recordLinkLabel(value: Fields): string | undefined {
+  if (typeof value.recordId !== 'string') return undefined;
+  for (const field of LINK_LABEL_FIELDS) {
+    const label = value[field];
+    if (typeof label === 'string') {
+      const trimmed = label.trim().split('\n')[0]?.slice(0, 90);
+      if (trimmed && trimmed !== value.recordId) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function recordLinkText(value: Fields): string | undefined {
+  if (typeof value.recordId !== 'string') return undefined;
+  const explicit = recordLinkLabel(value);
+  if (explicit) return explicit;
+  const path = typeof value.modulePath === 'string' ? value.modulePath.trim() : '';
+  const segment = path ? path.split('/').filter(Boolean).at(-1) : undefined;
+  if (segment) return `Linked ${humanize(segment).toLowerCase()}`;
+  return 'Linked record';
 }
 
 /** Calendar dates are shown as written, never shifted by the viewer's timezone. */
@@ -174,9 +283,10 @@ export function displayValue(
   }
   if (!isFields(value)) return undefined;
   if (isMoney(value)) return formatMoney(value);
-  const recurrence = recurrenceText(value);
+  const recurrence = recurrenceText(value, s, root, depth, seen);
   if (recurrence) return recurrence;
-  if (typeof value.recordId === 'string') return 'Linked record';
+  const link = recordLinkText(value);
+  if (link) return link;
   if (depth > 1) return undefined;
   return withVisit(value, seen, visited => {
     const parts = Object.entries(value)
@@ -240,7 +350,12 @@ export function recordFacts(data: unknown, schema?: JsonSchema, { summary = fals
     const raw = data[key],
       fieldSchema = childSchema(s, key);
     // A group such as an instrument reads as its values ("Alphabet · NASDAQ"), minus the title.
-    const group = summary && isFields(raw) && !isMoney(raw) && !recurrenceText(raw) && typeof raw.recordId !== 'string';
+    const group =
+      summary &&
+      isFields(raw) &&
+      !isMoney(raw) &&
+      !(typeof raw.frequency === 'string' && raw.frequency.trim()) &&
+      typeof raw.recordId !== 'string';
     const value = group
       ? Object.entries(raw)
           .filter(([field]) => !HIDDEN_FIELDS.has(field))

@@ -128,6 +128,7 @@ export function ReviewRequest({
               : {}),
             allFields: false,
             showAllSummary: false,
+            showAllDiffs: false,
           },
         ]),
       ),

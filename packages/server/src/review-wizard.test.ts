@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { findModule, moduleDirectory, SENSITIVE_CATALOG_MODULE_IDS } from '@briand/shared/module-directory';
 import {
+  COMPACT_DIFF_LIMIT,
   canOneClickSaveAll,
   formatValidationIssue,
   groupReviewsByCollection,
@@ -292,6 +293,268 @@ test('reviewFieldDiffs recurses into nested objects, ignores reordered sibling k
   assert.equal(deepDiffs[0].key, 'l1.l2.l3.l4.l5.l6.l7');
   assert.equal(deepDiffs[0].before, 'Val: old');
   assert.equal(deepDiffs[0].after, 'Val: new');
+});
+
+test('reviewFieldDiffs surfaces recurrence weekday, until, and count edits with and without simultaneous title edits', () => {
+  const sample = (day: string, end: string) => ({
+    recurrence: { frequency: 'weekly', weekdays: [day], until: end },
+  });
+
+  // Recurrence-only edit (weekday MO -> FR and extended until) must never collapse to [].
+  const recurrenceOnly = reviewFieldDiffs(sample('MO', '2027-01-31'), sample('FR', '2027-02-28'));
+  assert.equal(recurrenceOnly.length, 1);
+  assert.equal(recurrenceOnly[0].key, 'recurrence');
+  assert.equal(recurrenceOnly[0].kind, 'changed');
+  assert.match(recurrenceOnly[0].before ?? '', /Weekly on Mon/i);
+  assert.match(recurrenceOnly[0].before ?? '', /2027/);
+  assert.match(recurrenceOnly[0].after ?? '', /Weekly on Fri/i);
+  assert.match(recurrenceOnly[0].after ?? '', /2027/);
+  assert.notEqual(recurrenceOnly[0].before, recurrenceOnly[0].after);
+
+  // Simultaneous title + recurrence edit must display BOTH diffs, not just the title.
+  const withTitle = reviewFieldDiffs(
+    { ...sample('MO', '2027-01-31'), title: 'Club' },
+    { ...sample('FR', '2027-02-28'), title: 'Reading Club' },
+  );
+  assert.deepEqual(
+    withTitle.map(d => d.key),
+    ['recurrence', 'title'],
+  );
+  assert.match(withTitle[0].before ?? '', /Mon/);
+  assert.match(withTitle[0].after ?? '', /Fri/);
+  assert.equal(withTitle[1].before, 'Club');
+  assert.equal(withTitle[1].after, 'Reading Club');
+
+  // Count-only edit and byDay edit both appear explicitly.
+  const countEdit = reviewFieldDiffs(
+    { recurrence: { frequency: 'weekly', count: 4 } },
+    { recurrence: { frequency: 'weekly', count: 10 } },
+  );
+  assert.deepEqual(countEdit, [
+    {
+      key: 'recurrence',
+      label: 'Recurrence',
+      kind: 'changed',
+      before: 'Weekly · 4 times',
+      after: 'Weekly · 10 times',
+    },
+  ]);
+
+  const byDayEdit = reviewFieldDiffs(
+    { recurrence: { frequency: 'weekly', byDay: ['MO', 'WE'], count: 1 } },
+    { recurrence: { frequency: 'weekly', byDay: ['TU', 'TH'], count: 2 } },
+  );
+  assert.deepEqual(byDayEdit, [
+    {
+      key: 'recurrence',
+      label: 'Recurrence',
+      kind: 'changed',
+      before: 'Weekly on Mon, Wed · 1 time',
+      after: 'Weekly on Tue, Thu · 2 times',
+    },
+  ]);
+
+  // Semantically identical recurrences (reordered keys or implicit interval: 1) produce no spurious diff.
+  assert.deepEqual(
+    reviewFieldDiffs(
+      { recurrence: { frequency: 'weekly', interval: 1, weekdays: ['MO'], until: '2027-01-31' } },
+      { recurrence: { until: '2027-01-31', weekdays: ['MO'], frequency: 'weekly' } },
+    ),
+    [],
+  );
+});
+
+test('reviewFieldDiffs surfaces changed record link targets without leaking raw internal IDs', () => {
+  const SECRET_IDS = ['rec-secret-old-991', 'rec-secret-new-992', 'ctx-hidden-1', 'ctx-hidden-2', 'did:dht:owner123'];
+
+  // Bare record link change (no labels, no modulePath) surfaces changed target without raw recordId.
+  const bareDiff = reviewFieldDiffs(
+    { linked: { recordId: 'rec-secret-old-991' } },
+    { linked: { recordId: 'rec-secret-new-992' } },
+  );
+  assert.deepEqual(bareDiff, [
+    {
+      key: 'linked',
+      label: 'Linked',
+      kind: 'changed',
+      before: 'Previous linked record',
+      after: 'Different linked record',
+    },
+  ]);
+
+  // Same modulePath + changed internal target IDs -> disambiguated without leaking recordId/contextId/tenantDid.
+  const samePathDiff = reviewFieldDiffs(
+    {
+      document: {
+        recordId: 'rec-secret-old-991',
+        modulePath: 'file',
+        contextId: 'ctx-hidden-1',
+        tenantDid: 'did:dht:owner123',
+      },
+    },
+    {
+      document: {
+        recordId: 'rec-secret-new-992',
+        modulePath: 'file',
+        contextId: 'ctx-hidden-2',
+        tenantDid: 'did:dht:owner123',
+      },
+    },
+  );
+  assert.deepEqual(samePathDiff, [
+    {
+      key: 'document',
+      label: 'Document',
+      kind: 'changed',
+      before: 'Previous linked file',
+      after: 'Different linked file',
+    },
+  ]);
+
+  // Distinct target labels provided via linkLabels map surface cleanly without exposing raw IDs.
+  const labeledDiff = reviewFieldDiffs(
+    { document: { recordId: 'rec-secret-old-991', modulePath: 'file' } },
+    { document: { recordId: 'rec-secret-new-992', modulePath: 'file' } },
+    undefined,
+    {
+      linkLabels: new Map([
+        ['rec-secret-old-991', 'Lease-2026.pdf'],
+        ['rec-secret-new-992', 'Lease-2027.pdf'],
+      ]),
+    },
+  );
+  assert.deepEqual(labeledDiff, [
+    {
+      key: 'document',
+      label: 'Document',
+      kind: 'changed',
+      before: 'Lease-2026.pdf',
+      after: 'Lease-2027.pdf',
+    },
+  ]);
+
+  // Distinct recordIds that share the exact same display name still show a target change without raw IDs.
+  const sameNameDiff = reviewFieldDiffs(
+    { document: { recordId: 'rec-secret-old-991', modulePath: 'file', name: 'Receipt.pdf' } },
+    { document: { recordId: 'rec-secret-new-992', modulePath: 'file', name: 'Receipt.pdf' } },
+  );
+  assert.deepEqual(sameNameDiff, [
+    {
+      key: 'document',
+      label: 'Document',
+      kind: 'changed',
+      before: 'Receipt.pdf (previous target)',
+      after: 'Receipt.pdf (different target)',
+    },
+  ]);
+
+  // Array of record links where one element switches target is never silently dropped.
+  const arrayLinkDiff = reviewFieldDiffs(
+    {
+      attachments: [
+        { recordId: 'rec-secret-old-991', modulePath: 'file' },
+        { recordId: 'rec-keep-1', modulePath: 'file' },
+      ],
+    },
+    {
+      attachments: [
+        { recordId: 'rec-secret-new-992', modulePath: 'file' },
+        { recordId: 'rec-keep-1', modulePath: 'file' },
+      ],
+    },
+  );
+  assert.deepEqual(arrayLinkDiff, [
+    {
+      key: 'attachments',
+      label: 'Attachments',
+      kind: 'changed',
+      before: '2 linked files (previous)',
+      after: '2 linked files (different target)',
+    },
+  ]);
+
+  const serialized = JSON.stringify([bareDiff, samePathDiff, labeledDiff, sameNameDiff, arrayLinkDiff]);
+  for (const secret of SECRET_IDS) {
+    assert.equal(serialized.includes(secret), false, `Diff output must never expose internal ID ${secret}`);
+  }
+});
+
+test('reviewFieldDiffs returns all diffs past the 6-row compact limit, including 7th address field and removals after row 6', () => {
+  assert.equal(COMPACT_DIFF_LIMIT, 6);
+
+  const addressKeys = ['formatted', 'street', 'city', 'county', 'postalCode', 'region', 'country'] as const;
+  const makeAddress = (suffix: number) => ({
+    fields: {
+      holder: {
+        address: Object.fromEntries(addressKeys.map(key => [key, `${key}${suffix}`])),
+      },
+    },
+  });
+
+  // 7-field address update returns all 7 diffs (compact default of 6 is applied by the UI, not silently dropped).
+  const sevenDiffs = reviewFieldDiffs(makeAddress(1), makeAddress(2));
+  assert.deepEqual(
+    sevenDiffs.map(d => d.key),
+    addressKeys.map(key => `fields.holder.address.${key}`),
+  );
+  assert.deepEqual(sevenDiffs[6], {
+    key: 'fields.holder.address.country',
+    label: 'Holder › Address › Country',
+    kind: 'changed',
+    before: 'country1',
+    after: 'country2',
+  });
+
+  // Explicit numeric limit still caps when requested by a caller.
+  assert.equal(reviewFieldDiffs(makeAddress(1), makeAddress(2), undefined, COMPACT_DIFF_LIMIT).length, 6);
+
+  // A field removal occurring after the 6th row is preserved in full (both as 7th and 8th row).
+  const beforeWithRemovable = {
+    fields: {
+      holder: {
+        address: {
+          formatted: '123 Main St',
+          street: '123 Main St',
+          city: 'Austin',
+          county: 'Travis',
+          postalCode: '78701',
+          region: 'TX',
+          country: 'USA',
+        },
+      },
+      issuingAuthority: 'Texas DPS',
+    },
+  };
+  const afterWithRemoval = {
+    fields: {
+      holder: {
+        address: {
+          formatted: '456 Oak Ave',
+          street: '456 Oak Ave',
+          city: 'Dallas',
+          county: 'Dallas',
+          postalCode: '75201',
+          region: 'Texas',
+          country: 'United States',
+        },
+      },
+    },
+  };
+  const diffsWithRemoval = reviewFieldDiffs(beforeWithRemovable, afterWithRemoval);
+  assert.equal(diffsWithRemoval.length, 8);
+  assert.deepEqual(diffsWithRemoval[6], {
+    key: 'fields.holder.address.country',
+    label: 'Holder › Address › Country',
+    kind: 'changed',
+    before: 'USA',
+    after: 'United States',
+  });
+  assert.deepEqual(diffsWithRemoval[7], {
+    key: 'fields.issuingAuthority',
+    label: 'Issuing authority',
+    kind: 'removed',
+    before: 'Texas DPS',
+  });
 });
 
 test('sensitive catalog policy narrows review enforcement to genuinely sensitive collections', () => {

@@ -1044,3 +1044,155 @@ test('nested identity-document update review shows full wrapping before → afte
   });
   expect(reviewPost!.body.decisions[0].recordId).toBeUndefined();
 });
+
+test('update reviews expand beyond 6 diff rows (including later removals) and surface recurrence and record link changes without leaking IDs', async ({
+  page,
+}) => {
+  const IDENTITY_DOCS = 'https://enbox.id/modules/identity-documents/v1';
+  const EVENTS = 'https://enbox.id/modules/events/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), IDENTITY_DOCS, EVENTS],
+  });
+
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'id-doc-eight-diffs',
+      jobId: 'job-eight-diffs',
+      module: IDENTITY_DOCS,
+      path: 'document',
+      operation: 'update',
+      recordId: 'doc-dl-existing-2',
+      before: {
+        label: 'Driver License',
+        documentType: 'drivers-licence',
+        fields: {
+          holder: {
+            address: {
+              formatted: '123 Main St, Austin, TX 78701, USA',
+              street: '123 Main St',
+              city: 'Austin',
+              county: 'Travis',
+              postalCode: '78701',
+              region: 'TX',
+              country: 'USA',
+            },
+          },
+          issuingAuthority: 'Texas DPS',
+        },
+      },
+      data: {
+        label: 'Driver License',
+        documentType: 'drivers-licence',
+        fields: {
+          holder: {
+            address: {
+              formatted: '456 Oak Ave, Dallas, TX 75201, United States',
+              street: '456 Oak Ave',
+              city: 'Dallas',
+              county: 'Dallas County',
+              postalCode: '75201',
+              region: 'Texas',
+              country: 'United States',
+            },
+          },
+        },
+      },
+      reason: 'This change contains sensitive data.',
+      evidence: { source: 'site', sourceId: 'm-id-2', excerpt: 'Update every field of my address.' },
+    }),
+    makeReview({
+      reviewId: 'event-recurrence-and-link',
+      jobId: 'job-event-diff',
+      module: EVENTS,
+      path: 'event',
+      operation: 'update',
+      recordId: 'event-club-1',
+      before: {
+        title: 'Club',
+        startsOn: '2027-01-04',
+        recurrence: { frequency: 'weekly', weekdays: ['MO'], until: '2027-01-31' },
+        place: {
+          recordId: 'rec-internal-place-old',
+          modulePath: 'place',
+          contextId: 'ctx-internal-old',
+        },
+      },
+      data: {
+        title: 'Reading Club',
+        startsOn: '2027-01-04',
+        recurrence: { frequency: 'weekly', weekdays: ['FR'], until: '2027-02-28' },
+        place: {
+          recordId: 'rec-internal-place-new',
+          modulePath: 'place',
+          contextId: 'ctx-internal-new',
+        },
+      },
+      reason: 'Review these fields before updating.',
+      evidence: { source: 'site', sourceId: 'm-ev-2', excerpt: 'Move Reading Club to Fridays and update venue.' },
+    }),
+  );
+
+  await page.goto('/?view=activity');
+
+  // 1. 7-field address update + 8th field removal: compact 6 rows initially + explicit expand control.
+  const idCard = page.getByRole('article', { name: 'Update this document in Identity Documents' });
+  await expect(idCard).toBeVisible();
+  const idDiffList = idCard.getByRole('list', { name: 'Proposed changes' });
+  await expect(idDiffList.locator('.review-diff')).toHaveCount(6);
+  await expect(idDiffList).not.toContainText('Holder › Address › Country');
+  await expect(idDiffList).not.toContainText('Issuing authority');
+  await expect(idDiffList).not.toContainText('Texas DPS');
+
+  const expandBtn = idCard.getByRole('button', { name: '+2 more changes (1 removal)' });
+  await expect(expandBtn).toBeVisible();
+  await expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+
+  // Verify button renders cleanly in both light and dark themes (distinct foreground/background colors).
+  for (const theme of ['light', 'dark'] as const) {
+    await page.evaluate(t => {
+      document.documentElement.dataset.theme = t;
+    }, theme);
+    const colors = await expandBtn.evaluate(el => {
+      const style = getComputedStyle(el);
+      return { color: style.color, backgroundColor: style.backgroundColor, borderColor: style.borderColor };
+    });
+    expect(colors.color).not.toBe(colors.backgroundColor);
+    expect(colors.backgroundColor).not.toBe('rgba(0, 0, 0, 0)');
+  }
+
+  // Expand to reveal the 7th changed field (Country) and 8th removed field (Issuing authority).
+  await expandBtn.click();
+  await expect(idDiffList.locator('.review-diff')).toHaveCount(8);
+  await expect(idDiffList.locator('.review-diff').nth(6).locator('.review-diff-label')).toHaveText(
+    'Holder › Address › Country',
+  );
+  await expect(idDiffList.locator('.review-diff').nth(6).locator('del')).toHaveText('USA');
+  await expect(idDiffList.locator('.review-diff').nth(6).locator('ins')).toHaveText('United States');
+  await expect(idDiffList.locator('.review-diff').nth(7).locator('.review-diff-label')).toHaveText('Issuing authority');
+  await expect(idDiffList.locator('.review-diff').nth(7).locator('del')).toHaveText('− Texas DPS');
+
+  const collapseBtn = idCard.getByRole('button', { name: 'Show fewer changes' });
+  await expect(collapseBtn).toBeVisible();
+  await expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+  await collapseBtn.click();
+  await expect(idDiffList.locator('.review-diff')).toHaveCount(6);
+  await expect(idCard.getByRole('button', { name: '+2 more changes (1 removal)' })).toHaveAttribute(
+    'aria-expanded',
+    'false',
+  );
+
+  // 2. Recurrence edit + changed record link render clearly without leaking internal record/context IDs.
+  const eventCard = page.getByRole('article', { name: 'Update this event in Events' });
+  await expect(eventCard).toBeVisible();
+  const eventDiffList = eventCard.getByRole('list', { name: 'Proposed changes' });
+  await expect(eventDiffList.locator('.review-diff')).toHaveCount(3);
+  await expect(eventDiffList).toContainText('Weekly on Mon');
+  await expect(eventDiffList).toContainText('Weekly on Fri');
+  await expect(eventDiffList).toContainText('Previous linked place');
+  await expect(eventDiffList).toContainText('Different linked place');
+  const eventText = await eventCard.innerText();
+  expect(eventText).not.toContain('rec-internal-place-old');
+  expect(eventText).not.toContain('rec-internal-place-new');
+  expect(eventText).not.toContain('ctx-internal-old');
+  expect(eventText).not.toContain('ctx-internal-new');
+});
