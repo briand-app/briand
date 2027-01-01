@@ -96,15 +96,39 @@ describe('confidential-dev-main (local confidential dev runner)', () => {
       const authHeaders = { authorization: `Bearer ${sessionRes.token}`, 'content-type': 'application/json' };
       const overview = (await (await fetch(`${srv.url}/api/account/overview`, { headers: authHeaders })).json()) as {
         accountId: string;
-        entitlements: { vmSeatActive: boolean; entitlementsEnforced: boolean };
-        workspace: { status: string; provider: string };
-        storage: { dwnNodes: unknown[] };
+        walletUrl: string;
+        suspended: boolean;
+        vmSeatActive: boolean;
+        vmSeatExpiresAt: string | null;
+        plan: {
+          label: string;
+          aiActive: boolean;
+          totalWeeks: number;
+          buckets: {
+            privateAi: { percentUsed: number; admissionState: string };
+            imageGen: { percentUsed: number; admissionState: string };
+            videoGen: { percentUsed: number; admissionState: string };
+          };
+          mediaImpactPct: Record<string, { estPct: number; maxPct: number }>;
+        } | null;
+        workspace: { provisioned: boolean; status: string; region: string | null; activeComputeSeconds: number };
       };
       assert.ok(overview.accountId.startsWith('dev_ws_'));
-      assert.equal(overview.entitlements.vmSeatActive, true);
-      assert.equal(overview.entitlements.entitlementsEnforced, false);
-      assert.equal(overview.workspace.provider, 'local');
-      assert.deepEqual(overview.storage.dwnNodes, []);
+      assert.equal(overview.suspended, false);
+      assert.equal(overview.vmSeatActive, true);
+      assert.equal('entitlements' in overview, false);
+      assert.equal('llmUsage' in overview, false);
+      assert.equal('storage' in overview, false);
+      assert.equal('walletCreditsUrl' in overview, false);
+      assert.equal(overview.plan?.aiActive, true);
+      assert.equal(overview.plan?.totalWeeks, 13);
+      assert.equal(overview.plan?.buckets.privateAi.admissionState, 'available');
+      assert.deepEqual(overview.plan?.mediaImpactPct['image:google/gemini-nano-banana-3'], { estPct: 1, maxPct: 4 });
+      assert.deepEqual(overview.plan?.mediaImpactPct['video:google/veo-3.1-lite:720p:6:audio'], {
+        estPct: 4,
+        maxPct: 6,
+      });
+      assert.equal(overview.workspace.region, 'local-dev');
 
       // 3. Queue & key-locker policy stubs (aligned field names: submission, checkpoint_ct, result, error)
       const createdQueueJob = (await (

@@ -3380,7 +3380,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.deepEqual(pointers.listActiveMedia(), []);
       assert.equal(msg16.mediaOrder, undefined, 'No mediaOrder placeholder should be created when rejected pre-spend');
       assert.match(String(msg16.content), /maximum of 16 attached files/i);
-      assert.match(String(msg16.content), /you weren’t charged/i);
+      assert.match(String(msg16.content), /nothing was counted against your weekly allowance/i);
+      assert.doesNotMatch(String(msg16.content), /\$\d|credits/i);
       const att16 = msg16.attachments as AttachmentRef[];
       assert.equal(att16.length, MAX_ASSISTANT_ATTACHMENTS, 'All 16 prior code files must remain attached');
 
@@ -3402,7 +3403,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.deepEqual(pointers.listActiveMedia(), []);
       assert.equal(msg16v.mediaOrder, undefined);
       assert.match(String(msg16v.content), /maximum of 16 attached files/i);
-      assert.match(String(msg16v.content), /you weren’t charged/i);
+      assert.match(String(msg16v.content), /nothing was counted against your weekly allowance/i);
+      assert.doesNotMatch(String(msg16v.content), /\$\d|credits/i);
       assert.equal((msg16v.attachments as AttachmentRef[]).length, MAX_ASSISTANT_ATTACHMENTS);
 
       // 5. Prior files already at 30 MiB (MAX_ATTACHMENTS_TOTAL_BYTES) -> rejected cleanly BEFORE provider call ($0)!
@@ -3426,7 +3428,8 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       assert.equal(proxy.imageCalls.length, 2, '30 MiB full message MUST reject BEFORE calling proxy.generateImage');
       assert.equal(msg30.mediaOrder, undefined);
       assert.match(String(msg30.content), /30 MiB attachment size limit/i);
-      assert.match(String(msg30.content), /you weren’t charged/i);
+      assert.match(String(msg30.content), /nothing was counted against your weekly allowance/i);
+      assert.doesNotMatch(String(msg30.content), /\$\d|credits/i);
     } finally {
       env.workspace.dispose();
       await env.cleanup();

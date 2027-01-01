@@ -17,19 +17,26 @@ import type { BackgroundWorkspace } from './service.js';
 import { UNATTENDED_WAKE_WRITE_MESSAGE } from './sessions.js';
 import { requestedModule } from './types.js';
 
-function resolveJobMeteringCategory(kind: BackgroundJobKind, input: unknown): MeteringTaskCategory {
+function resolveJobMeteringCategory(
+  kind: BackgroundJobKind,
+  input: unknown,
+  origin?: { channel?: string },
+): MeteringTaskCategory {
   if (kind === 'memory.dream') return 'dream';
   if (kind === 'routine.run') {
     return isRecord(input) && input.trigger === 'manual' ? 'interactive' : 'routine';
   }
-  if (kind === 'capture.records' && isRecord(input)) {
-    if (input.meteringCategory === 'routine') return 'routine';
-    if (
-      typeof input.sourceId === 'string' &&
-      input.sourceId.startsWith('routine:') &&
-      input.meteringCategory !== 'interactive'
-    ) {
-      return 'routine';
+  if (kind === 'capture.records') {
+    if (origin?.channel === 'mcp') return 'safety';
+    if (isRecord(input)) {
+      if (input.meteringCategory === 'routine') return 'routine';
+      if (
+        typeof input.sourceId === 'string' &&
+        input.sourceId.startsWith('routine:') &&
+        input.meteringCategory !== 'interactive'
+      ) {
+        return 'routine';
+      }
     }
   }
   return 'interactive';
@@ -41,7 +48,7 @@ export function registerWrappedJobHandler(
   handler: BackgroundJobHandler,
 ): void {
   host.coordinator.jobRunner.register(kind, async (input, context) => {
-    const category = resolveJobMeteringCategory(kind, input);
+    const category = resolveJobMeteringCategory(kind, input, context.lease.job.origin);
     try {
       if (kind.startsWith('apps.') && context.lease.job.origin?.channel === 'mcp') {
         const actor = context.lease.job.origin;

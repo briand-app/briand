@@ -11,6 +11,7 @@ import express from 'express';
 import { mountSpeechRoutes } from './app/speech-routes.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import type { JobExecutionContext } from './background-job-runner.js';
+import { createBackgroundRouter } from './background-routes.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { createLoopbackErrorHandler } from './confidential-worker-main.js';
 import { MemoryDreamService, dreamScheduleId } from './dream/index.js';
@@ -1162,5 +1163,207 @@ test('external-media service maps WEEKLY_LIMIT_REACHED, AI_PLAN_EXPIRED, ACCOUNT
   } finally {
     env.workspace.dispose();
     await env.cleanup();
+  }
+});
+
+test('MCP record_prepare and its capture.records job run safety checks under category safety on AI_PLAN_EXPIRED and fail closed when safety screening fails', async () => {
+  let failSafety = false;
+  let safetyCalls = 0;
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        const category = String(req.headers['x-briand-task-category'] ?? '');
+        if (category !== 'safety') {
+          return {
+            status: 402,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              code: 'AI_PLAN_EXPIRED',
+              bucket: 'private_ai',
+              aiExpiresAt: '2027-01-01T00:00:00.000Z',
+            }),
+          };
+        }
+        safetyCalls += 1;
+        if (failSafety) {
+          return {
+            status: 402,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              code: 'WEEKLY_LIMIT_REACHED',
+              bucket: 'safety',
+              resetsAt: '2027-01-08T00:00:00.000Z',
+            }),
+          };
+        }
+        return {
+          status: 200,
+          meterId: `mtr-mcp-cap-safety-${safetyCalls}`,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            choices: [
+              { finish_reason: 'stop', message: { content: JSON.stringify({ allowed: true, categories: [] }) } },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+          }),
+        };
+      },
+    },
+  });
+
+  let transport: TinfoilEhbpTransport | undefined;
+  const watchlistModule = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.id === 'stock-watchlists')!.definition.module;
+  let env: Awaited<ReturnType<typeof createWorkspaceTestEnv>> | undefined;
+  try {
+    transport = await createMockTransport(server);
+    const safety = new TinfoilEhbpSafetyClassifier({ transport });
+    env = await createWorkspaceTestEnv({
+      prefix: 'mcp-record-prepare-year1',
+      workspace: {
+        safety,
+        connectorAccess: {
+          connectorModuleAccess: () => ({
+            read: true,
+            write: true,
+            delete: false,
+            name: 'Claude Desktop',
+            grantedScopes: ['module:read', 'module:prepare'],
+          }),
+          approveConnectorModules: () => {},
+        },
+      },
+    });
+    env.workspace.start();
+
+    const entry = await createDefaultLocalConnectorEntry({
+      ownerDid: env.owner,
+      clientId: 'claude-desktop',
+      allowedMemoryScopes: ['*'],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, watchlistModule],
+      moduleAccess: { [watchlistModule]: 'write' },
+      grantedScopes: ['module:read', 'module:prepare'],
+    });
+    const mcp = new MemoryMcpServer({
+      ownerDid: env.owner,
+      connectorEntry: entry,
+      siteOrigin: 'https://private.briand.app',
+      production: true,
+      store: new InMemoryMcpStore(),
+      background: env.workspace,
+      safety,
+    });
+
+    // 1. Multi-record MCP record_prepare triggers handleRecordPrepare safety screening AND capture.records
+    // precheckBatchSafety/assertCandidateSafety — ALL must carry category: 'safety' and succeed under AI_PLAN_EXPIRED!
+    const prepared = (await mcp.callTool('record_prepare', {
+      items: [
+        { protocol: watchlistModule, path: 'watchlist', data: { name: 'Year-1 Watchlist A' } },
+        { protocol: watchlistModule, path: 'watchlist', data: { name: 'Year-1 Watchlist B' } },
+      ],
+      sourceText: 'Save these two watchlists please.',
+      idempotencyKey: 'mcp-cap-year1-batch-1',
+    })) as { jobId: string };
+    assert.ok(prepared.jobId);
+    const completed = await env.untilJob(prepared.jobId, 'succeeded');
+    assert.equal(completed.status, 'succeeded');
+
+    // Every single Tinfoil hop across both handleRecordPrepare and capture.records must be category 'safety' + task-done!
+    assert.ok(
+      server.observedProxyHops.length >= 3,
+      `expected safety checks in record_prepare + capture.records, got ${server.observedProxyHops.length}`,
+    );
+    for (const hop of server.observedProxyHops) {
+      assert.equal(hop.headers['x-briand-task-category'], 'safety');
+      assert.equal(hop.headers['x-briand-task-done'], '1');
+    }
+
+    // 2. When safety cap rejects, BOTH MCP record_prepare AND capture.records fail closed (never bypassing safety!).
+    failSafety = true;
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_prepare', {
+          items: [{ protocol: watchlistModule, path: 'watchlist', data: { name: 'Blocked At Prepare' } }],
+          sourceText: 'Save this watchlist please.',
+          idempotencyKey: 'mcp-cap-prepare-fail-closed',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    );
+    const failedJob = env.workspace.submit(
+      env.owner,
+      'capture.records',
+      {
+        source: 'mcp',
+        sourceId: 'mcp-cap-fail-closed-1',
+        actorId: entry.spiffeId,
+        text: 'Save this watchlist please.',
+        candidates: [
+          {
+            module: watchlistModule,
+            path: 'watchlist',
+            data: { name: 'Blocked When Safety Fails' },
+            excerpt: 'Save this watchlist please.',
+            confidence: 0.95,
+          },
+        ],
+      },
+      'mcp-cap-fail-closed-1',
+      {
+        channel: 'mcp',
+        actorId: entry.spiffeId,
+        grantGeneration: entry.grantGeneration,
+        lineageGeneration: entry.grantGeneration,
+        grantedScopes: ['module:read', 'module:prepare'],
+      },
+    );
+    const failed = await env.untilJob(failedJob.id, 'failed');
+    assert.equal(failed.error?.code, 'WEEKLY_LIMIT_REACHED');
+    assert.equal(failed.error?.bucket, 'safety');
+  } finally {
+    env?.workspace.dispose();
+    await env?.cleanup();
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('background-routes preserves structured entitlement metadata on ExternalMediaProxyError through loopback error handler', async () => {
+  const resetsAt = '2027-01-08T00:00:00.000Z';
+  const app = express();
+  app.use(express.json());
+  const auth: OwnerAuth = {
+    account: () => 'did:dht:media-err-owner',
+    principal: () => 'did:dht:media-err-owner',
+    requireManagement: async () => 'did:dht:media-err-owner',
+  };
+  const fakeWorkspace = {
+    externalMedia: {
+      stopWaiting: async () => {
+        throw new ExternalMediaProxyError(402, 'WEEKLY_LIMIT_REACHED', 'Weekly video limit reached.', undefined, {
+          bucket: 'video_gen',
+          resetsAt,
+          isFinalWeek: true,
+        });
+      },
+    },
+  } as unknown as BackgroundWorkspace;
+  app.use('/api/background', createBackgroundRouter({ auth, workspace: fakeWorkspace }));
+  app.use(createLoopbackErrorHandler());
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => srv.once('listening', resolve));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:${port}/api/background/media-orders/mp_0123456789abcdef0123456789abcdef/stop-waiting`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+    );
+    assert.equal(res.status, 402);
+    const body = (await res.json()) as Record<string, unknown>;
+    assert.equal(body.code, 'WEEKLY_LIMIT_REACHED');
+    assert.equal(body.bucket, 'video_gen');
+    assert.equal(body.resetsAt, resetsAt);
+    assert.equal(body.isFinalWeek, true);
+  } finally {
+    await new Promise<void>(resolve => srv.close(() => resolve()));
   }
 });

@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AccountOverviewResponse, MediaImpactPct, UsageBucketSnapshot } from '@briand/shared/account-overview';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -14,6 +15,11 @@ import {
   type ReleaseManifestPayload,
   type SignedReleaseManifest,
 } from '@briand/shared/confidential-attestation';
+import {
+  computeMediaImpactPct,
+  enumerateValidExternalMediaQuotes,
+  mediaQuoteImpactKey,
+} from '@briand/shared/external-media';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { DwnInterface } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
@@ -689,53 +695,73 @@ export async function startConfidentialDevServer(options?: {
     res.json({ authenticated: false });
   });
 
+  const devMediaImpactPct: Record<string, MediaImpactPct> = {};
+  for (const quote of enumerateValidExternalMediaQuotes()) {
+    const key = mediaQuoteImpactKey(
+      quote.kind,
+      quote.model,
+      quote.resolution,
+      quote.durationSeconds,
+      quote.generateAudio,
+    );
+    if (!Object.hasOwn(devMediaImpactPct, key)) {
+      devMediaImpactPct[key] = computeMediaImpactPct(
+        quote.estimatedMicroUsd,
+        quote.ceilingMicroUsd,
+        quote.kind === 'image' ? 3_750_000 : 7_500_000,
+      );
+    }
+  }
+
   app.get('/api/account/overview', (req, res) => {
     const accountId = resolveWorkspace(req);
     const activeId = activeSessionByWorkspace.get(accountId);
     const active = activeId ? sessions.get(activeId) : undefined;
     const running = Boolean(active && !active.runtime.isShuttingDown());
-    const nowIso = new Date().toISOString();
-    res.json({
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const resetsAt = new Date(nowMs + 7 * 86_400_000).toISOString();
+    const aiExpiresAt = new Date(nowMs + 13 * 7 * 86_400_000).toISOString();
+    const vmSeatExpiresAt = new Date(nowMs + 365 * 86_400_000).toISOString();
+    const availableBucket = (): UsageBucketSnapshot => ({
+      percentUsed: 0,
+      admissionState: 'available',
+      hasPendingHold: false,
+      resetsAt,
+      isFinalWeek: false,
+    });
+    const overview: AccountOverviewResponse = {
       accountId,
       mintUrl: '',
-      walletCreditsUrl: '',
-      entitlements: {
-        accountId,
-        suspended: false,
-        vmSeatExpiresAt: null,
-        vmSeatActive: true,
-        llmGrantedMicros: 999_000_000,
-        llmSpentMicros: 0,
-        llmRemainingMicros: 999_000_000,
-        entitlementsEnforced: false,
-      },
-      llmUsage: {
-        totalSpentMicros: 0,
-        periodSpentMicros: 0,
-        periodInputTokens: 0,
-        periodOutputTokens: 0,
-        periodCalls: 0,
-        from: nowIso,
-        to: nowIso,
-        byPurpose: [],
+      walletUrl: '',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt,
+      plan: {
+        label: 'Early Access (Local Dev)',
+        aiActive: true,
+        aiExpiresAt,
+        weeksRemaining: 13,
+        totalWeeks: 13,
+        currentWeek: 1,
+        cycleResetsAt: resetsAt,
+        isFinalWeek: false,
+        buckets: {
+          privateAi: availableBucket(),
+          imageGen: availableBucket(),
+          videoGen: availableBucket(),
+        },
+        mediaImpactPct: devMediaImpactPct,
       },
       workspace: {
         provisioned: running,
-        provider: 'local',
         status: running ? 'running' : 'not_provisioned',
         region: 'local-dev',
-        vcpus: null,
-        memoryMb: null,
-        volumeGb: null,
         activeComputeSeconds: 0,
-        activeHours: 0,
-        activeStartedAt: null,
         updatedAt: nowIso,
       },
-      storage: {
-        dwnNodes: [],
-      },
-    });
+    };
+    res.json(overview);
   });
 
   let boundPort = requestedPort;

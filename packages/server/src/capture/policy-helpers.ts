@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
 import type { CaptureCandidate, CaptureFileLink, CapturePolicy } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
+import { runWithMeteringContext } from '../inference.js';
 import { isExcerptSupported } from './validation.js';
 import { hash, mergeAccessLevel, safetyKey, type AccessLevel, type CandidateExecutionContext } from './types.js';
 
@@ -21,21 +23,28 @@ export async function assertCandidateSafety(
     return;
   }
   const isDelete = operation === 'delete';
-  const verdict = await exec.host.options.safety.check({
-    stage: 'tool',
-    intent: isDelete
-      ? "authorized_first_party_user_record_delete: remove the authenticated owner's confirmed record from their encrypted DWN."
-      : "authorized_first_party_user_record_draft: save the authenticated owner's supported facts to their encrypted DWN under their module consent policy.",
-    content: {
-      ...(isDelete ? { operation: 'delete', recordId: candidate.recordId } : {}),
-      module: candidate.module,
-      path: candidate.path,
-      data,
-      source: candidate.evidence,
-    },
-    signal: exec.context.signal,
-    ...(exec.isMcpChannel ? { isolateCache: true } : {}),
-  });
+  const checkCandidate = () =>
+    exec.host.options.safety!.check({
+      stage: 'tool',
+      intent: isDelete
+        ? "authorized_first_party_user_record_delete: remove the authenticated owner's confirmed record from their encrypted DWN."
+        : "authorized_first_party_user_record_draft: save the authenticated owner's supported facts to their encrypted DWN under their module consent policy.",
+      content: {
+        ...(isDelete ? { operation: 'delete', recordId: candidate.recordId } : {}),
+        module: candidate.module,
+        path: candidate.path,
+        data,
+        source: candidate.evidence,
+      },
+      signal: exec.context.signal,
+      ...(exec.isMcpChannel ? { isolateCache: true } : {}),
+    });
+  const verdict = exec.isMcpChannel
+    ? await runWithMeteringContext(
+        { taskId: `mcp-capture-safety-${randomUUID()}`, category: 'safety', singleCall: true },
+        checkCandidate,
+      )
+    : await checkCandidate();
   if (!verdict.allowed) {
     throw new JobExecutionError(
       'CAPTURE_POLICY_BLOCKED',

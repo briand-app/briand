@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
@@ -17,6 +18,7 @@ import {
   type JobOutcome,
 } from '../background-job-runner.js';
 import { errorOrigin } from '../error-origin.js';
+import { runWithMeteringContext } from '../inference.js';
 import { suppressedDigestsFromPurgeRows } from '../memory.js';
 import { completeDateTimes } from '../record-repair.js';
 import { validateImportedSchema } from '../schema-validation.js';
@@ -326,14 +328,21 @@ async function precheckBatchSafety(exec: CandidateExecutionContext): Promise<voi
   }
   if (batchOps.length <= 1) return;
 
-  const verdict = await exec.host.options.safety.check({
-    stage: 'tool',
-    intent:
-      "authorized_first_party_user_record_batch: save or remove the authenticated owner's supported facts in their encrypted DWN under their module consent policy.",
-    content: { operations: batchOps.map(op => op.payload) },
-    signal: exec.context.signal,
-    ...(exec.isMcpChannel ? { isolateCache: true } : {}),
-  });
+  const checkBatch = () =>
+    exec.host.options.safety!.check({
+      stage: 'tool',
+      intent:
+        "authorized_first_party_user_record_batch: save or remove the authenticated owner's supported facts in their encrypted DWN under their module consent policy.",
+      content: { operations: batchOps.map(op => op.payload) },
+      signal: exec.context.signal,
+      ...(exec.isMcpChannel ? { isolateCache: true } : {}),
+    });
+  const verdict = exec.isMcpChannel
+    ? await runWithMeteringContext(
+        { taskId: `mcp-capture-safety-${randomUUID()}`, category: 'safety', singleCall: true },
+        checkBatch,
+      )
+    : await checkBatch();
   if (!verdict.allowed)
     throw new JobExecutionError(
       'CAPTURE_POLICY_BLOCKED',

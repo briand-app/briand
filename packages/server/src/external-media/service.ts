@@ -825,7 +825,7 @@ export class ExternalMediaService {
       if (!verdict.allowed) {
         noteStep('media-safety', 'Safety check blocked request', 'failed', 'answer_generated');
         const blockedContent =
-          'This media prompt could not pass Briand’s safety checks, so nothing was sent or charged. Revise the prompt and try again.';
+          'This media prompt could not pass Briand’s safety checks, so nothing was sent or counted against your weekly allowance. Revise the prompt and try again.';
         state.answer = makeMediaAnswer(blockedContent, model);
         state.partialText = blockedContent;
         state.answerReady = true;
@@ -851,7 +851,7 @@ export class ExternalMediaService {
     }
     if (!state.assistantMessage && this.nowMs() > submitDeadlineAtMs) {
       const expiredContent =
-        'This media approval expired before it could be sent — you weren’t charged. Ask again if you’d still like to create it.';
+        'This media approval expired before it could be sent — nothing was counted against your weekly allowance. Ask again if you’d still like to create it.';
       state.answer = makeMediaAnswer(expiredContent, model);
       state.partialText = expiredContent;
       state.answerReady = true;
@@ -871,8 +871,8 @@ export class ExternalMediaService {
         const mediaNoun = kind === 'image' ? 'image' : 'video';
         const limitContent =
           existingAttachments.length >= MAX_ASSISTANT_ATTACHMENTS
-            ? `This reply already has the maximum of ${MAX_ASSISTANT_ATTACHMENTS} attached files, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`
-            : `This reply already reached Briand’s 30 MiB attachment size limit, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`;
+            ? `This reply already has the maximum of ${MAX_ASSISTANT_ATTACHMENTS} attached files, so the ${mediaNoun} couldn’t be added to this message — nothing was counted against your weekly allowance. Ask in a new message to create it.`
+            : `This reply already reached Briand’s 30 MiB attachment size limit, so the ${mediaNoun} couldn’t be added to this message — nothing was counted against your weekly allowance. Ask in a new message to create it.`;
         noteStep('media-placeholder', 'Attachment limit reached', 'failed', 'answer_generated');
         state.answer = makeMediaAnswer(limitContent, model);
         state.partialText = limitContent;

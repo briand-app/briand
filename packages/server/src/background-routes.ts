@@ -626,7 +626,15 @@ export function createBackgroundRouter(options: {
     }
     if (error instanceof ExternalMediaProxyError) {
       const status = error.status >= 400 && error.status < 600 ? error.status : 503;
-      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+      return next(
+        Object.assign(new TurnError(status, error.message), {
+          code: error.code,
+          ...(error.bucket !== undefined ? { bucket: error.bucket } : {}),
+          ...(error.resetsAt !== undefined ? { resetsAt: error.resetsAt } : {}),
+          ...(error.isFinalWeek !== undefined ? { isFinalWeek: error.isFinalWeek } : {}),
+          ...(error.aiExpiresAt !== undefined ? { aiExpiresAt: error.aiExpiresAt } : {}),
+        }),
+      );
     }
     if (error instanceof MicroAppBuildError) {
       return next(Object.assign(new TurnError(error.status, error.message), { code: error.code }));
