@@ -529,4 +529,75 @@ test('executeCodeLocally maps SANDBOX_EXEC_ERROR, exit 128, and runsc startup st
   );
   assert.equal(timedOut.ok, false);
   assert.match(timedOut.error ?? '', /timed out/i);
+
+  // Negative cases: never swallow real user script errors on exit 2/137/139, non-empty stdout, indented/case-folded stderr, or non-gVisor isolation.
+  const nonStartupCases: Array<{
+    label: string;
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    isolationMode: 'gvisor-runsc' | 'process-sandbox';
+  }> = [
+    {
+      label: 'indented esbuild-like line on exit 1',
+      exitCode: 1,
+      stdout: '',
+      stderr: '  Starting container: foo',
+      isolationMode: 'gvisor-runsc',
+    },
+    {
+      label: 'non-empty stdout with creating container prefix on exit 1',
+      exitCode: 1,
+      stdout: 'partial user output\n',
+      stderr: 'creating container: foo',
+      isolationMode: 'gvisor-runsc',
+    },
+    {
+      label: 'exit 2 with running container prefix',
+      exitCode: 2,
+      stdout: '',
+      stderr: 'running container: foo',
+      isolationMode: 'gvisor-runsc',
+    },
+    {
+      label: 'exit 137 (OOM) with running container prefix',
+      exitCode: 137,
+      stdout: '',
+      stderr: 'running container: killed',
+      isolationMode: 'gvisor-runsc',
+    },
+    {
+      label: 'exit 139 (SIGSEGV) with running container prefix',
+      exitCode: 139,
+      stdout: '',
+      stderr: 'running container: segv',
+      isolationMode: 'gvisor-runsc',
+    },
+    {
+      label: 'process-sandbox exit 1 with running container prefix',
+      exitCode: 1,
+      stdout: '',
+      stderr: 'running container: foo',
+      isolationMode: 'process-sandbox',
+    },
+  ];
+  for (const c of nonStartupCases) {
+    const out = await executeCodeLocally(
+      { code: 'return 1;' },
+      {
+        sandboxExecutor: async (workDir, cmd, opts) => ({
+          command: [...cmd],
+          cwd: workDir,
+          exitCode: c.exitCode,
+          stdout: c.stdout,
+          stderr: c.stderr,
+          durationMs: 10,
+          isolationMode: c.isolationMode,
+          profile: opts.profile,
+        }),
+      },
+    );
+    assert.equal(out.ok, false, c.label);
+    assert.match(out.error ?? '', /container:/i, c.label);
+  }
 });

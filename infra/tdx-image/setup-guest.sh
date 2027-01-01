@@ -320,17 +320,17 @@ OnFailure=poweroff.target
 
 [Service]
 Type=simple
+ExecStartPre=+/bin/sh -c '[ ! -L /run/briand-sandbox-staging ] && mkdir -p -m 0700 /run/briand-sandbox-staging && [ ! -L /run/briand-sandbox-staging ] && (mountpoint -q /run/briand-sandbox-staging || mount -t tmpfs -o nosuid,nodev,mode=0700,size=32m tmpfs /run/briand-sandbox-staging) && chown 0:0 /run/briand-sandbox-staging && chmod 0700 /run/briand-sandbox-staging'
 ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/fontconfig && chmod 0755 /var/cache/fontconfig && /usr/bin/fc-cache -s'
-ExecStartPre=/bin/sh -c 'mkdir -p -m 0700 /run/briand-sandbox-staging && (mountpoint -q /run/briand-sandbox-staging || mount -t tmpfs -o nosuid,nodev,mode=0700,size=32m tmpfs /run/briand-sandbox-staging) && chown 0:0 /run/briand-sandbox-staging && chmod 0700 /run/briand-sandbox-staging'
 ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
-ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && [ -d /run/briand-sandbox-staging ] && [ ! -L /run/briand-sandbox-staging ] && [ "\$(stat -c %%a:%%u:%%g /run/briand-sandbox-staging)" = "700:0:0" ] && mountpoint -q /run/briand-sandbox-staging && case ",\$(findmnt -n -o OPTIONS -T /run/briand-sandbox-staging)," in ,,|*,noexec,*) false;; *) true;; esac && exit 0; sleep 0.1; done; exit 1'
+ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && [ -d /run/briand-sandbox-staging ] && [ ! -L /run/briand-sandbox-staging ] && [ "\$(stat -c %%a:%%u:%%g /run/briand-sandbox-staging)" = "700:0:0" ] && mountpoint -q /run/briand-sandbox-staging && set -- ",\$(findmnt -n -o OPTIONS -T /run/briand-sandbox-staging)," && case "\$1" in ,,|*,noexec,*|*,ro,*) false;; esac && case "\$1" in *,rw,*) true;; *) false;; esac && case "\$1" in *,nosuid,*) true;; *) false;; esac && case "\$1" in *,nodev,*) true;; *) false;; esac && exit 0; sleep 0.1; done; exit 1'
 Restart=no
 ExecStopPost=+/usr/bin/systemctl poweroff --force --no-block
 Delegate=yes
 PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/run /var/lib/briand /tmp /var/cache /sys/fs/cgroup
+ReadWritePaths=/run /run/briand-sandbox-staging /var/lib/briand /tmp /var/cache /sys/fs/cgroup
 LimitCORE=0
 Environment=BRIAND_SANDBOX_SOCKET=/run/briand-sandbox.sock
 Environment=BRIAND_SANDBOX_STAGING_DIR=/run/briand-sandbox-staging

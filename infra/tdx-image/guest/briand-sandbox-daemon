@@ -145,6 +145,7 @@ function parseMountInfo(content) {
       mountOptions,
       superOptions,
       noexec: mountOptions.includes('noexec') || superOptions.includes('noexec'),
+      readOnly: mountOptions.includes('ro') || superOptions.includes('ro'),
     });
   }
   return entries;
@@ -189,6 +190,9 @@ function assertStagingDirExecutable(stagingPath, options = {}) {
   if (info.noexec) {
     throw new Error('STAGING_MOUNT_NOEXEC');
   }
+  if (info.readOnly) {
+    throw new Error('STAGING_MOUNT_READONLY');
+  }
   return info;
 }
 
@@ -196,11 +200,13 @@ function validateStagingDir(stagingPath, options = {}) {
   if (typeof stagingPath !== 'string' || !path.isAbsolute(stagingPath) || stagingPath.includes('\u0000')) {
     throw new Error('STAGING_DIR_INVALID');
   }
+  // Strip trailing slashes (preserving '/') so Linux lstat never follows a leaf symlink.
+  const normalizedPath = normalizeMountPath(stagingPath);
   const lstatFn = options.lstat || (p => fs.lstatSync(p));
   const statFn = options.stat || (p => fs.statSync(p));
   let st;
   try {
-    st = lstatFn(stagingPath);
+    st = lstatFn(normalizedPath);
   } catch {
     throw new Error('STAGING_DIR_NOT_FOUND');
   }
@@ -210,7 +216,7 @@ function validateStagingDir(stagingPath, options = {}) {
   let targetStat = st;
   if (st.isSymbolicLink()) {
     try {
-      targetStat = statFn(stagingPath);
+      targetStat = statFn(normalizedPath);
     } catch {
       throw new Error('STAGING_DIR_NOT_FOUND');
     }
@@ -222,20 +228,30 @@ function validateStagingDir(stagingPath, options = {}) {
     if (st.uid !== 0 || st.gid !== 0) {
       throw new Error('STAGING_DIR_OWNER_INVALID');
     }
-    if ((st.mode & 0o777) !== 0o700) {
+    if ((st.mode & 0o7777) !== 0o700) {
       throw new Error('STAGING_DIR_PERM_INVALID');
     }
   }
-  return assertStagingDirExecutable(stagingPath, options);
+  return assertStagingDirExecutable(normalizedPath, options);
 }
 
-const RUNSC_STARTUP_ERROR_RE =
-  /(?:^|\n)\s*(?:running container:|creating container:|starting container:)|the sandbox exited before the container started/i;
+const GVISOR_GLOG_LINE_RE = /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]\s/;
+const RUNSC_STARTUP_PREFIX_RE = /^(?:running container: |creating container: |starting container: )/;
+const RUNSC_SANDBOX_EXITED_MSG = 'the sandbox exited before the container started';
 
-function isRunscStartupFailure(exitCode, stderr) {
+function isRunscStartupFailure(exitCode, stderr, stdout = '') {
   if (exitCode === 128) return true;
   if (exitCode === 0) return false;
-  return typeof stderr === 'string' && RUNSC_STARTUP_ERROR_RE.test(stderr);
+  if (exitCode !== 1) return false;
+  if (typeof stdout === 'string' && stdout.length > 0) return false;
+  if (typeof stderr !== 'string' || stderr.length === 0) return false;
+  for (const rawLine of stderr.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) continue;
+    if (GVISOR_GLOG_LINE_RE.test(line)) continue;
+    return RUNSC_STARTUP_PREFIX_RE.test(line) || line.includes(RUNSC_SANDBOX_EXITED_MSG);
+  }
+  return false;
 }
 
 function resolveGroupId(groupName) {
@@ -916,7 +932,7 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = resol
     child.on('error', () => {
       finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Failed to invoke runsc.' });
     });
-    child.on('close', code => {
+    child.on('close', (code, sig) => {
       if (aborted) {
         finish({ ok: false, code: 'SANDBOX_ABORTED', error: 'Sandbox client disconnected.' });
         return;
@@ -929,9 +945,18 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = resol
         finish({ ok: false, code: 'SANDBOX_OUTPUT_OVERFLOW', error: 'Sandbox stdout exceeded cap.' });
         return;
       }
-      const exitCode = code ?? 1;
+      if (code === null) {
+        logEvent('sandbox_startup_failed', 'SANDBOX_EXEC_ERROR', req.profile, {
+          reason: 'runsc_signal',
+          ...(sig ? { signal: sig } : {}),
+        });
+        finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'gVisor sandbox failed to start.' }, true);
+        return;
+      }
+      const exitCode = code;
+      const stdoutText = clampOutput(Buffer.concat(outChunks), req.maxOutputBytes);
       const stderrText = clampOutput(Buffer.concat(errChunks), req.maxOutputBytes);
-      if (isRunscStartupFailure(exitCode, stderrText)) {
+      if (isRunscStartupFailure(exitCode, stderrText, stdoutText)) {
         logEvent('sandbox_startup_failed', 'SANDBOX_EXEC_ERROR', req.profile, {
           exitCode,
           reason: exitCode === 128 ? 'runsc_exit_128' : 'runsc_startup_prefix',
@@ -942,7 +967,7 @@ function runWithRunsc(req, runscPath = RUNSC_PATH, signal, stagingParent = resol
       finish({
         ok: true,
         exitCode,
-        stdout: clampOutput(Buffer.concat(outChunks), req.maxOutputBytes),
+        stdout: stdoutText,
         stderr: stderrText,
         durationMs: Math.max(1, Date.now() - started),
         isolationMode: 'gvisor-runsc',

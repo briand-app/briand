@@ -745,6 +745,7 @@ test('MicroAppService does not burn source_repair loops when build_mjs hits gVis
       env.runner.tick();
       const failed = await until(env.ledger, env.owner, job.id, 'failed');
       assert.equal(failed.error?.code, expectedCode, `mode=${mode}`);
+      assert.equal(failed.error?.retryable, true, `mode=${mode} must mark infra failure retryable`);
       assert.equal(generateCount, 1, `mode=${mode} must burn 0 LLM source_repair loops`);
       assert.equal(failed.progress?.repairs, undefined, `mode=${mode} must not increment sourceRepairs`);
       assert.equal(failed.progress?.verification?.status, 'unavailable', `mode=${mode}`);

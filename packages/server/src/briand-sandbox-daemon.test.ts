@@ -34,6 +34,7 @@ const daemon = daemonMod.exports as {
     mountOptions: string[];
     superOptions: string[];
     noexec: boolean;
+    readOnly: boolean;
   }>;
   findMountInfoForPath: (
     targetPath: string,
@@ -48,6 +49,7 @@ const daemon = daemonMod.exports as {
     mountOptions: string[];
     superOptions: string[];
     noexec: boolean;
+    readOnly: boolean;
   } | null;
   assertStagingDirExecutable: (
     stagingPath: string,
@@ -62,6 +64,7 @@ const daemon = daemonMod.exports as {
     mountOptions: string[];
     superOptions: string[];
     noexec: boolean;
+    readOnly: boolean;
   };
   validateStagingDir: (
     stagingPath: string,
@@ -83,8 +86,9 @@ const daemon = daemonMod.exports as {
     resolvedPath: string;
     mountPoint: string;
     noexec: boolean;
+    readOnly: boolean;
   };
-  isRunscStartupFailure: (exitCode: number, stderr: string) => boolean;
+  isRunscStartupFailure: (exitCode: number, stderr: string, stdout?: string) => boolean;
   validateRequest: (
     raw: unknown,
     options?: {
@@ -1125,6 +1129,8 @@ test('briand-sandbox-daemon defaults staging to /run/briand-sandbox-staging, sup
     '45 28 0:43 / /run/stacked rw,nosuid,nodev - tmpfs tmpfs rw,size=32768k,mode=700',
     '46 45 0:44 / /run/stacked rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=32768k,mode=700',
     '47 28 0:45 / /run/briand\\040stage rw,nosuid,nodev - tmpfs tmpfs rw,size=32768k,mode=700',
+    '48 28 0:46 / /run/ro-vfs ro,nosuid,nodev - tmpfs tmpfs rw,size=32768k,mode=700',
+    '49 28 0:47 / /run/ro-super rw,nosuid,nodev - tmpfs tmpfs ro,size=32768k,mode=700',
   ].join('\n');
 
   const mountOpts = {
@@ -1136,6 +1142,11 @@ test('briand-sandbox-daemon defaults staging to /run/briand-sandbox-staging, sup
   const okMount = daemon.assertStagingDirExecutable('/run/briand-sandbox-staging', mountOpts);
   assert.equal(okMount.mountPoint, '/run/briand-sandbox-staging');
   assert.equal(okMount.noexec, false);
+  assert.equal(okMount.readOnly, false);
+
+  // Read-only staging mounts (either VFS mount options or superblock options) fail closed.
+  assert.throws(() => daemon.assertStagingDirExecutable('/run/ro-vfs', mountOpts), /STAGING_MOUNT_READONLY/);
+  assert.throws(() => daemon.assertStagingDirExecutable('/run/ro-super', mountOpts), /STAGING_MOUNT_READONLY/);
 
   // Prefix boundary check: /run/briand-sandbox-staging-other matches /run (noexec), NOT /run/briand-sandbox-staging.
   assert.throws(
@@ -1201,9 +1212,13 @@ test('briand-sandbox-daemon defaults staging to /run/briand-sandbox-staging, sup
     assert.equal(resolvedExec.resolvedPath, realExecDir);
     assert.equal(resolvedExec.noexec, false);
 
-    // validateStagingDir rejects leaf symlinks by default and checks root ownership/mode when required.
+    // validateStagingDir rejects leaf symlinks (including trailing-slash bypasses) and checks root ownership/special mode bits.
     assert.throws(
       () => daemon.validateStagingDir(linkToExec, { readMountInfo: () => symMountInfo }),
+      /STAGING_DIR_SYMLINK/,
+    );
+    assert.throws(
+      () => daemon.validateStagingDir(`${linkToExec}/`, { readMountInfo: () => symMountInfo }),
       /STAGING_DIR_SYMLINK/,
     );
     assert.throws(
@@ -1215,15 +1230,18 @@ test('briand-sandbox-daemon defaults staging to /run/briand-sandbox-staging, sup
         }),
       /STAGING_DIR_OWNER_INVALID/,
     );
-    assert.throws(
-      () =>
-        daemon.validateStagingDir('/run/briand-sandbox-staging', {
-          requireRootOwnership: true,
-          lstat: () => ({ isSymbolicLink: () => false, isDirectory: () => true, uid: 0, gid: 0, mode: 0o40755 }),
-          ...mountOpts,
-        }),
-      /STAGING_DIR_PERM_INVALID/,
-    );
+    for (const badMode of [0o40755, 0o44700, 0o42700, 0o41700]) {
+      assert.throws(
+        () =>
+          daemon.validateStagingDir('/run/briand-sandbox-staging', {
+            requireRootOwnership: true,
+            lstat: () => ({ isSymbolicLink: () => false, isDirectory: () => true, uid: 0, gid: 0, mode: badMode }),
+            ...mountOpts,
+          }),
+        /STAGING_DIR_PERM_INVALID/,
+        `expected mode ${badMode.toString(8)} to be rejected`,
+      );
+    }
     const validated = daemon.validateStagingDir('/run/briand-sandbox-staging', {
       requireRootOwnership: true,
       lstat: () => ({ isSymbolicLink: () => false, isDirectory: () => true, uid: 0, gid: 0, mode: 0o40700 }),
@@ -1246,7 +1264,7 @@ test('briand-sandbox-daemon allows read-only sched_getparam/sched_getscheduler a
     assert.equal(syscalls.has('sched_setscheduler'), false, `${profile} must not allow sched_setscheduler`);
   }
 
-  // 2. Unit assertions for isRunscStartupFailure.
+  // 2. Unit assertions for isRunscStartupFailure (positive and negative).
   assert.equal(daemon.isRunscStartupFailure(128, ''), true);
   assert.equal(
     daemon.isRunscStartupFailure(
@@ -1262,13 +1280,30 @@ test('briand-sandbox-daemon allows read-only sched_getparam/sched_getscheduler a
     'W0101 05:00:00.000 1 foo.go:1] warn\ncreating container: rootfs EPERM',
     'urpc method "containerManager.SetNetworkArgs" failed: connection reset by peer: the sandbox exited before the container started',
   ]) {
-    assert.equal(daemon.isRunscStartupFailure(1, stderr), true, `expected startup failure for: ${stderr}`);
-    assert.equal(daemon.isRunscStartupFailure(0, stderr), false, `exit 0 must not be startup failure: ${stderr}`);
+    assert.equal(daemon.isRunscStartupFailure(1, stderr, ''), true, `expected startup failure for: ${stderr}`);
+    assert.equal(daemon.isRunscStartupFailure(0, stderr, ''), false, `exit 0 must not be startup failure: ${stderr}`);
+    assert.equal(
+      daemon.isRunscStartupFailure(1, stderr, 'user output\n'),
+      false,
+      `non-empty stdout must not be startup failure: ${stderr}`,
+    );
   }
-  assert.equal(daemon.isRunscStartupFailure(1, "App.tsx line 4: Cannot find name 'missing'"), false);
+  // Negative cases: never swallow real user exits (indented esbuild echoes, case-folded text, exit 2/137/139, later lines).
+  assert.equal(daemon.isRunscStartupFailure(1, "App.tsx line 4: Cannot find name 'missing'", ''), false);
+  assert.equal(daemon.isRunscStartupFailure(1, '  Starting container: foo\n', ''), false);
+  assert.equal(daemon.isRunscStartupFailure(1, '  running container: foo\n', ''), false);
+  assert.equal(daemon.isRunscStartupFailure(1, 'Running container: foo\n', ''), false);
+  assert.equal(daemon.isRunscStartupFailure(1, 'Error in App.tsx\ncreating container: foo\n', ''), false);
+  for (const userExit of [2, 137, 139]) {
+    assert.equal(
+      daemon.isRunscStartupFailure(userExit, 'running container: starting container: killed', ''),
+      false,
+      `exit ${userExit} must not be swallowed as runsc startup failure`,
+    );
+  }
 
-  // 3. End-to-end over daemon Unix socket: exit 128 and startup prefix -> SANDBOX_EXEC_ERROR without leaking runsc stderr;
-  //    normal exit 1 still returns ok:true with exitCode:1; BRIAND_SANDBOX_STAGING_DIR env override is honored.
+  // 3. End-to-end over daemon Unix socket: exit 128, startup prefix, and host-signal death (code === null) -> SANDBOX_EXEC_ERROR;
+  //    normal exit 1 / indented echoes still return ok:true with exitCode:1; BRIAND_SANDBOX_STAGING_DIR env override is honored.
   const dir = await mkdtemp(join(tmpdir(), 'briand-sbx-startup-err-'));
   const stagingEnvDir = join(dir, 'env-staging');
   const workDir = join(dir, 'work');
@@ -1298,6 +1333,13 @@ case "$MODE" in
     ;;
   prefix1)
     echo 'creating container: error setting up root FS: operation not permitted' >&2
+    exit 1
+    ;;
+  signal_kill)
+    kill -KILL $$
+    ;;
+  indented_user_err)
+    echo '  Starting container: foo' >&2
     exit 1
     ;;
   user_err)
@@ -1339,6 +1381,22 @@ esac
         !err.message.includes('operation not permitted'),
     );
 
+    writeFileSync(modeFile, 'signal_kill');
+    await assert.rejects(
+      () => executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', 'build.mjs'], { profile: 'build_mjs' }),
+      (err: unknown) =>
+        err instanceof WorkerSandboxSecurityError &&
+        err.code === 'SANDBOX_EXEC_ERROR' &&
+        err.message === 'gVisor sandbox failed to start.',
+    );
+
+    writeFileSync(modeFile, 'indented_user_err');
+    const indentedErr = await executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', 'build.mjs'], {
+      profile: 'build_mjs',
+    });
+    assert.equal(indentedErr.exitCode, 1);
+    assert.match(indentedErr.stderr, /Starting container: foo/);
+
     writeFileSync(modeFile, 'user_err');
     const userErr = await executeViaSandboxDaemon(sockPath, workDir, ['/usr/bin/node', 'build.mjs'], {
       profile: 'build_mjs',
@@ -1352,4 +1410,43 @@ esac
     else process.env.BRIAND_SANDBOX_STAGING_DIR = prevStagingEnv;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('setup-guest.sh configures briand-sandbox.service with ExecStartPre=+ staging tmpfs before fc-cache, explicit ReadWritePaths, and hardened ExecStartPost', () => {
+  const setupGuestPath = resolve(import.meta.dirname, '../../../infra/tdx-image/setup-guest.sh');
+  const src = readFileSync(setupGuestPath, 'utf8');
+  const unitMatch = /cat > \/etc\/systemd\/system\/briand-sandbox\.service <<EOF\n([\s\S]*?)\nEOF/.exec(src);
+  assert.ok(unitMatch, 'briand-sandbox.service heredoc must exist in setup-guest.sh');
+  const unit = unitMatch[1]!;
+
+  // Staging tmpfs mount MUST run with `+` in PID 1 mount namespace and BEFORE fc-cache.
+  const stagingPreRe =
+    /^ExecStartPre=\+.*mount -t tmpfs -o nosuid,nodev,mode=0700,size=32m tmpfs \/run\/briand-sandbox-staging/m;
+  const fcCachePreRe = /^ExecStartPre=.*\/usr\/bin\/fc-cache -s/m;
+  const stagingPreMatch = stagingPreRe.exec(unit);
+  const fcCachePreMatch = fcCachePreRe.exec(unit);
+  assert.ok(stagingPreMatch, 'staging tmpfs mount must use ExecStartPre=+');
+  assert.ok(fcCachePreMatch, 'fc-cache ExecStartPre must exist');
+  assert.ok(
+    stagingPreMatch.index < fcCachePreMatch.index,
+    'ExecStartPre=+ staging mount must run before fc-cache ExecStartPre',
+  );
+  assert.match(stagingPreMatch[0], /\[ ! -L \/run\/briand-sandbox-staging \]/);
+
+  // ReadWritePaths must explicitly include /run/briand-sandbox-staging and env must set BRIAND_SANDBOX_STAGING_DIR.
+  const rwMatch = /^ReadWritePaths=(.*)$/m.exec(unit);
+  assert.ok(rwMatch, 'ReadWritePaths must exist');
+  assert.ok(
+    rwMatch[1]!.split(/\s+/).includes('/run/briand-sandbox-staging'),
+    'ReadWritePaths must explicitly include /run/briand-sandbox-staging',
+  );
+  assert.match(unit, /^Environment=BRIAND_SANDBOX_STAGING_DIR=\/run\/briand-sandbox-staging$/m);
+
+  // ExecStartPost must validate rw, nosuid, nodev and reject noexec & ro.
+  const postMatch = /^ExecStartPost=(.*)$/m.exec(unit);
+  assert.ok(postMatch, 'ExecStartPost must exist');
+  assert.match(postMatch[1]!, /\*,noexec,\*\|\*,ro,\*/);
+  assert.match(postMatch[1]!, /\*,rw,\*/);
+  assert.match(postMatch[1]!, /\*,nosuid,\*/);
+  assert.match(postMatch[1]!, /\*,nodev,\*/);
 });

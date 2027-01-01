@@ -26,8 +26,20 @@ const DEFAULT_CODE_TIMEOUT_MS = 8_000;
 const MAX_CODE_TIMEOUT_MS = 15_000;
 const MAX_RESULT_JSON_BYTES = 32_000;
 const SAFE_SANDBOX_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
-const RUNSC_STARTUP_ERROR_RE =
-  /(?:^|\n)\s*(?:running container:|creating container:|starting container:)|the sandbox exited before the container started/i;
+const GVISOR_GLOG_LINE_RE = /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]\s/;
+const RUNSC_STARTUP_PREFIX_RE = /^(?:running container: |creating container: |starting container: )/;
+const RUNSC_SANDBOX_EXITED_MSG = 'the sandbox exited before the container started';
+
+function isRunscStartupStderr(stderr: string): boolean {
+  if (!stderr) return false;
+  for (const rawLine of stderr.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) continue;
+    if (GVISOR_GLOG_LINE_RE.test(line)) continue;
+    return RUNSC_STARTUP_PREFIX_RE.test(line) || line.includes(RUNSC_SANDBOX_EXITED_MSG);
+  }
+  return false;
+}
 
 export interface CodeSandboxInput {
   code: string;
@@ -203,7 +215,12 @@ export async function executeCodeLocally(
         error?: string;
       };
     } catch {
-      if (execResult.exitCode !== 0 && RUNSC_STARTUP_ERROR_RE.test(execResult.stderr)) {
+      if (
+        execResult.isolationMode === 'gvisor-runsc' &&
+        execResult.exitCode === 1 &&
+        execResult.stdout.length === 0 &&
+        isRunscStartupStderr(execResult.stderr)
+      ) {
         throw new WorkerSandboxSecurityError(
           'Code execution sandbox is temporarily unavailable. Please try again.',
           'SANDBOX_EXEC_ERROR',
