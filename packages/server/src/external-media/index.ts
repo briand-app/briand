@@ -28,6 +28,7 @@ export {
   InMemoryActiveMediaPointerStore,
   externalMediaOperationId,
   externalMediaUploadId,
+  normalizeFilenameWithMime,
   type ActiveMediaOrderView,
   type ActiveMediaPointerStore,
   type ExternalMediaServiceOptions,

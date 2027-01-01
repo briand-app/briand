@@ -280,7 +280,7 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
       conversation,
       userMessage,
       pendingMedia: makeVideoPendingMedia({
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         durationSeconds: 4,
         aspectRatio: '16:9',
         resolution: '720p',
@@ -406,18 +406,27 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
     await expect(card).toBeVisible();
     await expect(card.getByRole('heading', { name: 'Ready to create video' })).toBeVisible();
 
-    // 1) Gemini Omni 1.2 Flash initial state: 4s, 16:9, read-only "Includes audio" (no switch).
+    // 1) Veo 3.1 Lite initial state: 4s, 16:9, audio toggle switch ("Audio on"), Google Vertex disclosure.
     const modelSelect = card.getByLabel('Video model');
     const durationSelect = card.getByLabel('Video duration');
     const resolutionSelect = card.getByLabel('Video resolution');
     const aspectSelect = card.getByLabel('Video aspect ratio');
-    await expect(modelSelect).toHaveValue('google/gemini-omni-1.2-flash');
+    await expect(modelSelect).toHaveValue('google/veo-3.1-lite');
     await expect(durationSelect).toHaveValue('4');
     await expect(aspectSelect).toHaveValue('16:9');
-    await expect(card.locator('.media-audio-badge')).toContainText('Includes audio');
-    await expect(card.getByRole('switch')).toHaveCount(0);
-    await expect(card.locator('.media-approval-disclosure')).toContainText('Google (Google AI Studio)');
-    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.28 · max charge $0.35.');
+    const veoAudioSwitch = card.getByRole('switch');
+    await expect(veoAudioSwitch).toBeVisible();
+    await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'true');
+    await expect(veoAudioSwitch).toContainText('Audio on');
+    await expect(card.locator('.media-approval-disclosure')).toContainText('Google (Google Vertex)');
+    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.20 · max charge $0.30.');
+
+    // Toggle Veo 3.1 Lite audio off -> price updates cleanly to mute pricing ($0.12 / $0.20), then toggle back on.
+    await veoAudioSwitch.click();
+    await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'false');
+    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.12 · max charge $0.20.');
+    await veoAudioSwitch.click();
+    await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'true');
 
     // 2) Switch to FLUX 3.1 Video: duration 4s clamps -> 5s, Black Forest Labs disclosure + ceiling update, no audio switch.
     await modelSelect.selectOption('black-forest-labs/flux-3-1-video');
@@ -432,27 +441,29 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
     await expect(details).toContainText('quality (low)');
     await details.locator('summary').click();
 
-    // Select a FLUX-supported 4:3 aspect ratio, then switch back to Gemini to verify aspect clamping (4:3 -> 16:9).
+    // Select a FLUX-supported 4:3 aspect ratio, then switch back to Veo 3.1 Lite to verify clamping (4:3 -> 16:9, 5s -> 4s).
     await aspectSelect.selectOption('4:3');
     await expect(aspectSelect).toHaveValue('4:3');
-    await modelSelect.selectOption('google/gemini-omni-1.2-flash');
+    await modelSelect.selectOption('google/veo-3.1-lite');
     await expect(aspectSelect).toHaveValue('16:9');
+    await expect(durationSelect).toHaveValue('4');
 
     // 3) Switch to Seedance 2.6 Flash: audio switch renders & toggles, ByteDance (Seed) disclosure & token-billed estimate.
     await modelSelect.selectOption('bytedance/seedance-2.6-flash');
+    await durationSelect.selectOption('5');
     await expect(card.locator('.media-approval-disclosure')).toContainText('ByteDance (Seed)');
     const audioSwitch = card.getByRole('switch');
     await expect(audioSwitch).toBeVisible();
     await expect(audioSwitch).toHaveAttribute('aria-checked', 'true');
     await expect(audioSwitch).toContainText('Audio on');
     await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$0.35 (token-billed est.) · max charge $0.85.',
+      'Estimated ~$0.51 (token-billed est.) · max charge $0.85.',
     );
     await audioSwitch.click();
     await expect(audioSwitch).toHaveAttribute('aria-checked', 'false');
     await expect(audioSwitch).toContainText('Muted');
     await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$0.25 (token-billed est.) · max charge $0.60.',
+      'Estimated ~$0.51 (token-billed est.) · max charge $0.85.',
     );
 
     // 4) Edit prompt and trigger 409 STALE_MEDIA_QUOTE on first approval click.
@@ -472,15 +483,15 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
       aspectRatio: '16:9',
       generateAudio: false,
       expectedProviderOnly: ['seed'],
-      expectedCeilingMicroUsd: 600_000,
+      expectedCeilingMicroUsd: 850_000,
     });
 
-    // Refreshed card displays stale-quote notice, keeps edited prompt, and updates quote to revision 2 (1080p muted -> $0.85 ceiling).
+    // Refreshed card displays stale-quote notice, keeps edited prompt, and updates quote to revision 2 (1080p muted -> $1.50 ceiling).
     await expect(card.locator('.media-approval-notice')).toContainText('Pricing or provider terms updated.');
     await expect(card.getByLabel('Video prompt')).toHaveValue(customPrompt);
     await expect(resolutionSelect).toHaveValue('1080p');
     await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$0.40 (token-billed est.) · max charge $0.85.',
+      'Estimated ~$1.03 (token-billed est.) · max charge $1.50.',
     );
 
     // 5) Approve refreshed revision 2 -> MediaGenerationCard progress appears & reconcile fires with visible candidate.
@@ -590,7 +601,7 @@ test('Cancel on approval card and Stop waiting on MediaGenerationCard send exact
       mediaOrder: {
         purchaseId: stopPurchaseId,
         kind: 'video',
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         filename: 'sunset.mp4',
         submitDeadlineAtMs: Date.now() + 300_000,
         status: 'pending',
@@ -607,7 +618,7 @@ test('Cancel on approval card and Stop waiting on MediaGenerationCard send exact
       mediaProgress: {
         purchaseId: stopPurchaseId,
         kind: 'video',
-        model: 'google/gemini-omni-1.2-flash',
+        model: 'google/veo-3.1-lite',
         filename: 'sunset.mp4',
         conversationId: stopConv.id,
         assistantMessageRecordId: 'msg-stop-a1',
@@ -621,7 +632,7 @@ test('Cancel on approval card and Stop waiting on MediaGenerationCard send exact
     {
       purchaseId: stopPurchaseId,
       kind: 'video',
-      model: 'google/gemini-omni-1.2-flash',
+      model: 'google/veo-3.1-lite',
       filename: 'sunset.mp4',
       conversationId: stopConv.id,
       assistantMessageRecordId: 'msg-stop-a1',
