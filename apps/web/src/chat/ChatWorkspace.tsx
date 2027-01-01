@@ -97,7 +97,17 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
           onEditApp={(appItem, buildJobId) => nav.setEditingAppPane({ app: appItem, buildJobId })}
           onShareFeedback={
             chat.current && session.browser.did
-              ? () => chat.setFeedbackModal({ rating: 'note', source: 'response_details' })
+              ? () => {
+                  const conv = chat.current;
+                  if (!conv) return;
+                  chat.setFeedbackModal({
+                    scope: { kind: 'conversation', conversationId: conv.id },
+                    conversation: conv,
+                    messages: [...chat.messages],
+                    rating: 'note',
+                    source: 'response_details',
+                  });
+                }
               : undefined
           }
           onClose={() => {

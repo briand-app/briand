@@ -139,14 +139,19 @@ function AssistantMessageTools({
             className="text-button"
             aria-label="Thumbs up"
             title="Thumbs up"
-            onClick={() =>
+            onClick={() => {
+              const conv = chat.current;
+              if (!conv) return;
               chat.setFeedbackModal({
+                scope: { kind: 'conversation', conversationId: conv.id },
+                conversation: conv,
+                messages: [...chat.messages],
                 rating: 'up',
                 source: 'message_thumbs_up',
                 targetMessageId: m.id,
                 targetTraceId: m.runId,
-              })
-            }
+              });
+            }}
           >
             <ThumbsUp size={14} />
           </button>
@@ -155,14 +160,19 @@ function AssistantMessageTools({
             className="text-button"
             aria-label="Thumbs down"
             title="Thumbs down"
-            onClick={() =>
+            onClick={() => {
+              const conv = chat.current;
+              if (!conv) return;
               chat.setFeedbackModal({
+                scope: { kind: 'conversation', conversationId: conv.id },
+                conversation: conv,
+                messages: [...chat.messages],
                 rating: 'down',
                 source: 'message_thumbs_down',
                 targetMessageId: m.id,
                 targetTraceId: m.runId,
-              })
-            }
+              });
+            }}
           >
             <ThumbsDown size={14} />
           </button>

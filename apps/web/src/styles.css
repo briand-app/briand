@@ -1683,6 +1683,9 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
 .feedback-check-nested {
   margin-left: 24px; padding-top: 10px; border-top: 1px solid var(--line);
 }
+.feedback-check-subnested {
+  margin-left: 48px; padding-top: 10px; border-top: 1px dashed var(--line);
+}
 .feedback-check-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .feedback-check-title {
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap;
@@ -1772,6 +1775,7 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
   .feedback-check { gap: 8px 10px; padding: 2px 0; }
   .feedback-check input { margin-top: 3px; width: 17px; height: 17px; }
   .feedback-check-nested { margin-left: 16px; }
+  .feedback-check-subnested { margin-left: 32px; }
 }
 
 @media (max-width: 760px) and (max-height: 740px) {

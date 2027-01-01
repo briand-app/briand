@@ -32,16 +32,22 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
 
       {chat.feedbackModal &&
         ownerDid &&
-        (chat.feedbackModal.conversation || chat.current || chat.feedbackModal.failure) && (
+        (chat.feedbackModal.scope.kind !== 'conversation' || Boolean(chat.feedbackModal.conversation)) && (
           <Suspense fallback={null}>
             <FeedbackDialog
-              key={ownerDid}
+              key={`${ownerDid}:${chat.feedbackModal.scope.kind}:${
+                chat.feedbackModal.scope.kind === 'conversation'
+                  ? chat.feedbackModal.scope.conversationId
+                  : chat.feedbackModal.scope.kind === 'job'
+                    ? chat.feedbackModal.scope.jobId
+                    : 'general'
+              }:${chat.feedbackModal.targetMessageId ?? ''}:${chat.feedbackModal.targetTraceId ?? ''}`}
               owner={ownerDid}
-              conversation={chat.feedbackModal.conversation ?? chat.current}
-              messages={
-                chat.feedbackModal.messages ??
-                (chat.feedbackModal.conversation ? undefined : chat.current ? chat.messages : undefined)
+              scope={chat.feedbackModal.scope}
+              conversation={
+                chat.feedbackModal.scope.kind === 'conversation' ? chat.feedbackModal.conversation : undefined
               }
+              messages={chat.feedbackModal.scope.kind === 'conversation' ? chat.feedbackModal.messages : undefined}
               jobs={data.backgroundWork.jobs}
               briandVersion={session.serverStatus?.version}
               initialRating={chat.feedbackModal.rating}

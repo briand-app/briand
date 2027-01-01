@@ -102,6 +102,68 @@ function sanitizeMessageForBundle(message: Message): Record<string, unknown> {
   };
 }
 
+export type FeedbackScope =
+  | { kind: 'conversation'; conversationId: string }
+  | { kind: 'job'; jobId: string; conversationId?: null }
+  | { kind: 'general'; conversationId?: null };
+
+export interface FeedbackMemoryAndRecordCounts {
+  memoryCount: number;
+  candidateRecordCount: number;
+}
+
+const REVIEW_SAFE_KEYS = new Set([
+  'id',
+  'schemaVersion',
+  'reviewId',
+  'jobId',
+  'status',
+  'waitCode',
+  'reason',
+  'createdAt',
+  'updatedAt',
+  'committedRecordId',
+  'requiredAccess',
+  'reviewedDataCid',
+  'validationIssues',
+  'module',
+  'path',
+  'operation',
+]);
+
+const REVIEW_CANDIDATE_SAFE_KEYS = new Set([
+  'id',
+  'operation',
+  'replaceData',
+  'module',
+  'path',
+  'recordId',
+  'parentContextId',
+  'parentCandidateId',
+  'confidence',
+  'ambiguous',
+  'expectedDataCid',
+  'requireReview',
+  'keepOriginalFiles',
+]);
+
+const RECEIPT_SAFE_KEYS = new Set([
+  'id',
+  'schemaVersion',
+  'operationId',
+  'operation',
+  'module',
+  'path',
+  'recordId',
+  'parentContextId',
+  'afterDataCid',
+  'createdAt',
+  'undoneAt',
+  'status',
+]);
+
+const REFERENCED_RECORD_SAFE_KEYS = new Set(['module', 'moduleLabel', 'path', 'recordId', 'action', 'operationId']);
+
 interface ConversationTraceGraph {
   traces: AnyTraceRecord[];
   messageIds: Set<string>;
@@ -110,13 +172,80 @@ interface ConversationTraceGraph {
   linkedJobs: BackgroundJob[];
 }
 
+function resolveBundleScope(params: {
+  scope?: FeedbackScope;
+  conversation?: Conversation;
+  messages?: Message[];
+  targetTraceId?: string;
+  failure?: FeedbackFailureContext;
+}): {
+  scope: FeedbackScope;
+  conversation?: Conversation;
+  messages: Message[];
+  conversationId?: string;
+  extraTraceIds: string[];
+  jobOnly: boolean;
+} {
+  const scope: FeedbackScope =
+    params.scope ??
+    (params.conversation
+      ? { kind: 'conversation', conversationId: params.conversation.id }
+      : params.failure?.jobId
+        ? { kind: 'job', jobId: params.failure.jobId, conversationId: null }
+        : { kind: 'general', conversationId: null });
+
+  if (scope.kind === 'job') {
+    const extraTraceIds = [
+      ...new Set([scope.jobId, params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id))),
+    ];
+    return {
+      scope,
+      conversation: undefined,
+      messages: [],
+      conversationId: undefined,
+      extraTraceIds,
+      jobOnly: true,
+    };
+  }
+
+  if (scope.kind === 'general') {
+    const extraTraceIds = [
+      ...new Set([params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id))),
+    ];
+    return {
+      scope,
+      conversation: undefined,
+      messages: [],
+      conversationId: undefined,
+      extraTraceIds,
+      jobOnly: true,
+    };
+  }
+
+  const conversation = params.conversation?.id === scope.conversationId ? params.conversation : undefined;
+  const messages = (params.messages ?? []).filter(m => !m.conversationId || m.conversationId === scope.conversationId);
+  const extraTraceIds = [
+    ...new Set([params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id))),
+  ];
+  return {
+    scope,
+    conversation,
+    messages,
+    conversationId: scope.conversationId,
+    extraTraceIds,
+    jobOnly: false,
+  };
+}
+
 async function collectConversationTraceGraph(
   owner: string,
   conversationId: string | undefined,
   messages: readonly Message[],
   jobs: readonly BackgroundJob[] = [],
   extraTraceIds: readonly string[] = [],
+  options?: { jobOnly?: boolean },
 ): Promise<ConversationTraceGraph> {
+  const jobOnly = Boolean(options?.jobOnly);
   const allRaw =
     typeof browserData.allTraces === 'function'
       ? await browserData.allTraces(owner).catch(() => [] as AnyTraceRecord[])
@@ -125,16 +254,19 @@ async function collectConversationTraceGraph(
         : [];
   const all = Array.isArray(allRaw) ? allRaw : [];
 
-  const messageIds = new Set(messages.map(m => m.id));
+  const messageIds = new Set(jobOnly ? [] : messages.map(m => m.id));
   const traceIds = new Set<string>(extraTraceIds.filter(Boolean));
   const linkedAppIds = new Set<string>();
 
-  for (const m of messages) {
-    if (m.runId) traceIds.add(m.runId);
-    for (const id of m.appBuildJobIds ?? []) traceIds.add(id);
+  if (!jobOnly) {
+    for (const m of messages) {
+      if (m.runId) traceIds.add(m.runId);
+      for (const id of m.appBuildJobIds ?? []) traceIds.add(id);
+    }
   }
 
   const jobMatches = (job: BackgroundJob): boolean => {
+    if (jobOnly) return traceIds.has(job.id);
     const jobMsgId = jobUserMessageId(job);
     const appId = jobAppId(job);
     return (
@@ -157,6 +289,9 @@ async function collectConversationTraceGraph(
   const matches = (trace: AnyTraceRecord): boolean => {
     const traceId = trace.traceId || trace.id || '';
     const parentJobId = 'parentJobId' in trace ? str(trace.parentJobId) : undefined;
+    if (jobOnly) {
+      return (traceId !== '' && traceIds.has(traceId)) || Boolean(parentJobId && traceIds.has(parentJobId));
+    }
     const appId = 'appId' in trace ? str(trace.appId) : undefined;
     const msgId =
       ('messageId' in trace ? str(trace.messageId) : undefined) ??
@@ -249,28 +384,28 @@ export interface SerializedConversationBundle {
 
 export async function fetchConversationBundleData(params: {
   owner: string;
+  scope?: FeedbackScope;
   conversation?: Conversation;
   messages?: Message[];
   jobs: BackgroundJob[];
   targetTraceId?: string;
   failure?: FeedbackFailureContext;
 }): Promise<ConversationBundleSources> {
-  const { owner, conversation, jobs } = params;
-  const messages = params.messages ?? [];
-  const conversationId = conversation?.id;
-  const extraTraceIds = [params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id));
+  const { owner, jobs } = params;
+  const resolved = resolveBundleScope(params);
+  const { conversation, messages, conversationId, extraTraceIds, jobOnly } = resolved;
   const safeList = async (path: 'app' | 'appVersion' | 'review' | 'receipt') =>
     typeof browserData.listBriandPath === 'function'
       ? browserData.listBriandPath<Record<string, unknown>>(path, owner).catch(() => [])
       : [];
 
   const [graph, appRows, appVersionRows, allMemories, reviewRows, receiptRows] = await Promise.all([
-    collectConversationTraceGraph(owner, conversationId, messages, jobs, extraTraceIds),
+    collectConversationTraceGraph(owner, conversationId, messages, jobs, extraTraceIds, { jobOnly }),
     safeList('app'),
     safeList('appVersion'),
-    browserData.memories(owner).catch(() => [] as Memory[]),
+    jobOnly ? Promise.resolve([] as Memory[]) : browserData.memories(owner).catch(() => [] as Memory[]),
     safeList('review'),
-    safeList('receipt'),
+    jobOnly ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>) : safeList('receipt'),
   ]);
   const { traces, messageIds, traceIds, linkedAppIds, linkedJobs } = graph;
 
@@ -415,21 +550,181 @@ export function buildConversationBundle(
 
 export function createFallbackBundleSources(params: {
   owner: string;
+  scope?: FeedbackScope;
   conversation?: Conversation;
   messages?: Message[];
   jobs?: BackgroundJob[];
+  targetTraceId?: string;
+  failure?: FeedbackFailureContext;
 }): ConversationBundleSources {
+  const resolved = resolveBundleScope(params);
+  const targetIds = new Set(resolved.extraTraceIds);
+  const messageIds = new Set(resolved.messages.map(m => m.id));
+  const linkedJobs = (params.jobs ?? []).filter(job => {
+    if (resolved.jobOnly) return targetIds.has(job.id);
+    const jobMsgId = jobUserMessageId(job);
+    return (
+      Boolean(resolved.conversationId && jobConversationId(job) === resolved.conversationId) ||
+      Boolean(jobMsgId && messageIds.has(jobMsgId)) ||
+      targetIds.has(job.id)
+    );
+  });
   return {
     owner: params.owner,
-    conversation: params.conversation,
-    safeMessages: (params.messages ?? []).map(sanitizeMessageForBundle),
+    conversation: resolved.conversation,
+    safeMessages: resolved.messages.map(sanitizeMessageForBundle),
     traces: [],
-    linkedJobs: params.jobs ?? [],
+    linkedJobs,
     linkedApps: [],
     linkedAppVersions: [],
     linkedMemories: [],
     linkedReviews: [],
     linkedReceipts: [],
+  };
+}
+
+function pickKeys(source: Record<string, unknown>, allowed: ReadonlySet<string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (allowed.has(key) && value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+function stripReviewCandidatePayloads(review: Record<string, unknown>): Record<string, unknown> {
+  const out = pickKeys(review, REVIEW_SAFE_KEYS);
+  if (isRecord(review.candidate)) {
+    out.candidate = pickKeys(review.candidate, REVIEW_CANDIDATE_SAFE_KEYS);
+  }
+  return out;
+}
+
+function stripReceiptRecordPayloads(receipt: Record<string, unknown>): Record<string, unknown> {
+  return pickKeys(receipt, RECEIPT_SAFE_KEYS);
+}
+
+function stripTraceMemoriesAndRecords(trace: AnyTraceRecord): AnyTraceRecord {
+  const copy: Record<string, unknown> = { ...(trace as unknown as Record<string, unknown>) };
+  delete copy.recalledMemories;
+  delete copy.saves;
+  delete copy.outcomes;
+  delete copy.candidateData;
+  if (Array.isArray(copy.referencedRecords)) {
+    copy.referencedRecords = copy.referencedRecords
+      .filter(isRecord)
+      .map(rec => pickKeys(rec, REFERENCED_RECORD_SAFE_KEYS));
+  }
+  if (copy.kind === 'memory.dream' && Array.isArray(copy.actions)) {
+    copy.actions = copy.actions.map(action => {
+      if (!isRecord(action)) return action;
+      const { content: _c, previousContent: _pc, keywords: _kw, ...rest } = action;
+      return rest;
+    });
+  }
+  return copy as unknown as AnyTraceRecord;
+}
+
+function stripJobMemoriesAndRecords(job: Record<string, unknown>): Record<string, unknown> {
+  if (!isRecord(job.result)) return job;
+  const resultCopy: Record<string, unknown> = { ...job.result };
+  delete resultCopy.recalledMemories;
+  delete resultCopy.memories;
+  delete resultCopy.saves;
+  delete resultCopy.candidateData;
+  if (isRecord(resultCopy.run)) {
+    resultCopy.run = stripTraceMemoriesAndRecords(resultCopy.run as unknown as AnyTraceRecord);
+  }
+  if (Array.isArray(resultCopy.reviews)) {
+    resultCopy.reviews = resultCopy.reviews.map(item => (isRecord(item) ? stripReviewCandidatePayloads(item) : item));
+  }
+  if (Array.isArray(resultCopy.receipts)) {
+    resultCopy.receipts = resultCopy.receipts.map(item => (isRecord(item) ? stripReceiptRecordPayloads(item) : item));
+  }
+  return { ...job, result: resultCopy };
+}
+
+function stripMemoriesAndRecordPayloads(bundle: FeedbackUploadFullBundle): void {
+  delete bundle.memories;
+  bundle.includedSections = {
+    ...bundle.includedSections,
+    memoriesAndReceipts: false,
+  };
+  if (bundle.traces) {
+    bundle.traces = bundle.traces.map(stripTraceMemoriesAndRecords);
+  }
+  if (bundle.jobs) {
+    bundle.jobs = bundle.jobs.map(stripJobMemoriesAndRecords);
+  }
+  if (bundle.reviews) {
+    bundle.reviews = bundle.reviews.map(stripReviewCandidatePayloads);
+  }
+  if (bundle.receipts) {
+    bundle.receipts = bundle.receipts.map(stripReceiptRecordPayloads);
+  }
+}
+
+export function countUploadMemoriesAndCandidateRecords(
+  sources: ConversationBundleSources,
+): FeedbackMemoryAndRecordCounts {
+  const memoryKeys = new Set<string>();
+  for (let i = 0; i < sources.linkedMemories.length; i++) {
+    const mem = sources.linkedMemories[i] as unknown as Record<string, unknown>;
+    memoryKeys.add(str(mem.id) ?? `linked:${i}`);
+  }
+  for (let t = 0; t < sources.traces.length; t++) {
+    const trace = sources.traces[t] as unknown as Record<string, unknown>;
+    if (Array.isArray(trace.recalledMemories)) {
+      for (let i = 0; i < trace.recalledMemories.length; i++) {
+        const item = trace.recalledMemories[i];
+        const id = isRecord(item) ? str(item.id) : undefined;
+        memoryKeys.add(id ?? `trace:${t}:recalled:${i}`);
+      }
+    }
+    if (trace.kind === 'memory.dream' && Array.isArray(trace.actions)) {
+      for (let i = 0; i < trace.actions.length; i++) {
+        const action = trace.actions[i];
+        if (isRecord(action) && (typeof action.content === 'string' || typeof action.previousContent === 'string')) {
+          memoryKeys.add(str(action.memoryId) ?? `trace:${t}:dream:${i}`);
+        }
+      }
+    }
+  }
+
+  let candidateRecordCount = 0;
+  for (const review of sources.linkedReviews) {
+    const candidate = isRecord(review.candidate) ? review.candidate : undefined;
+    const hasCandidateData =
+      (candidate &&
+        (candidate.data !== undefined ||
+          candidate.candidateData !== undefined ||
+          (isRecord(candidate.evidence) &&
+            typeof candidate.evidence.excerpt === 'string' &&
+            candidate.evidence.excerpt.length > 0))) ||
+      review.before !== undefined ||
+      review.after !== undefined ||
+      review.data !== undefined ||
+      review.candidateData !== undefined ||
+      (Array.isArray(review.recordChoices) && review.recordChoices.length > 0) ||
+      (Array.isArray(review.parentChoices) && review.parentChoices.length > 0);
+    if (hasCandidateData) candidateRecordCount += 1;
+  }
+  for (const receipt of sources.linkedReceipts) {
+    const hasRecordPayload =
+      receipt.before !== undefined ||
+      receipt.after !== undefined ||
+      receipt.data !== undefined ||
+      receipt.candidateData !== undefined ||
+      receipt.detail !== undefined ||
+      receipt.title !== undefined ||
+      (isRecord(receipt.evidence) &&
+        typeof receipt.evidence.excerpt === 'string' &&
+        receipt.evidence.excerpt.length > 0);
+    if (hasRecordPayload) candidateRecordCount += 1;
+  }
+
+  return {
+    memoryCount: memoryKeys.size,
+    candidateRecordCount,
   };
 }
 
@@ -761,6 +1056,7 @@ function buildCappedFullBundle(
     failure?: FeedbackFailureContext;
     feedbackId?: string;
     submittedAt?: string;
+    includeMemoriesAndRecords?: boolean;
   },
   maxBytes: number,
 ): { fullBundle: FeedbackUploadFullBundle; truncated: boolean } {
@@ -777,6 +1073,10 @@ function buildCappedFullBundle(
   });
   const { ownerDid: _omittedOwnerDid, ...withoutOwner } = localBundle;
   const bundle: FeedbackUploadFullBundle = redactSecrets(scrubUploadValue(withoutOwner, sources.owner, true));
+
+  if (!params.includeMemoriesAndRecords) {
+    stripMemoriesAndRecordPayloads(bundle);
+  }
 
   if (syncFullBundleSummaryCounts(bundle) <= maxBytes) {
     return { fullBundle: bundle, truncated: false };
@@ -877,6 +1177,7 @@ export function buildUploadFeedbackPayload(
     briandVersion?: string;
     attachDiagnostics: boolean;
     includeFullDiagnostics: boolean;
+    includeMemoriesAndRecords?: boolean;
     targetMessageId?: string;
     targetTraceId?: string;
     failure?: FeedbackFailureContext;
@@ -954,6 +1255,7 @@ export function buildUploadFeedbackPayload(
       failure: params.failure,
       feedbackId: params.feedbackId,
       submittedAt: params.submittedAt,
+      includeMemoriesAndRecords: Boolean(params.includeMemoriesAndRecords),
     },
     effectiveBudget,
   );

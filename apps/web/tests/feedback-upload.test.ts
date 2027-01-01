@@ -43,6 +43,9 @@ const { browserData } = await import('../src/enbox');
 const {
   buildConversationBundle,
   buildUploadFeedbackPayload,
+  countUploadMemoriesAndCandidateRecords,
+  createFallbackBundleSources,
+  fetchConversationBundleData,
   MAX_FEEDBACK_FULL_BUNDLE_BYTES,
   MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES,
   utf8ByteLength,
@@ -376,6 +379,591 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
     assert.equal(payload.rating, 'up');
   });
 
+  it('default full opt-in strips memories, trace recalledMemories/saves, review candidateData/before, and receipt payloads while keeping messages, traces, apps, and review/receipt metadata', () => {
+    const sources = makeRichSources({
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'job-turn-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          userMessageId: 'msg-user-1',
+          assistantMessageId: 'msg-asst-1',
+          status: 'failed',
+          model: 'deepseek-v4-1-flash',
+          durationMs: 4321,
+          recalledMemoryIds: ['mem-1'],
+          recalledMemories: [
+            {
+              id: 'mem-1',
+              content: 'PRIVATE_MEMORY_HOME_ADDRESS_42_MAPLE',
+              kind: 'fact',
+            },
+          ],
+          referencedRecords: [
+            {
+              module: 'https://enbox.id/modules/identity-documents/v1',
+              path: 'document',
+              recordId: 'rec-doc-1',
+              title: 'PRIVATE_REFERENCED_RECORD_TITLE',
+              action: 'updated',
+            },
+          ],
+          saves: { passportNumber: 'PRIVATE_SAVES_PAYLOAD' },
+          rounds: [],
+          createdAt: '2027-01-01T00:00:00.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: 'job-capture-1',
+          kind: 'capture.records',
+          conversationId: 'conv-1',
+          source: 'site',
+          sourceId: 'msg-user-1',
+          status: 'waiting_review',
+          outcomes: [{ candidate: { data: { ssn: 'PRIVATE_CAPTURE_OUTCOME_DATA' } } }],
+          createdAt: '2027-01-01T00:00:02.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: 'job-dream-1',
+          kind: 'memory.dream',
+          conversationId: 'conv-1',
+          status: 'completed',
+          mode: 'auto',
+          trigger: 'manual',
+          conversationsScanned: 1,
+          memoriesScanned: 1,
+          recordsScanned: 0,
+          actions: [
+            {
+              type: 'merged',
+              memoryId: 'mem-1',
+              content: 'PRIVATE_DREAM_MERGED_MEMORY',
+              previousContent: 'PRIVATE_DREAM_PREVIOUS_MEMORY',
+              keywords: ['PRIVATE_DREAM_KEYWORD'],
+              reason: 'Merged duplicate fact',
+              applied: true,
+            },
+          ],
+          summary: 'Merged 1 memory',
+          createdAt: '2027-01-01T00:00:03.000Z',
+        },
+      ],
+      linkedJobs: [
+        {
+          id: 'job-turn-1',
+          kind: 'assistant.turn',
+          status: 'failed',
+          title: 'Reply in Taxes',
+          stage: 'saving_records',
+          attempts: 2,
+          maxAttempts: 3,
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:05.000Z',
+          nextAttemptAt: '2027-01-01T00:00:05.000Z',
+          result: {
+            run: {
+              traceId: 'job-turn-1',
+              kind: 'assistant.turn',
+              recalledMemories: [{ id: 'mem-1', content: 'PRIVATE_JOB_RESULT_MEMORY' }],
+              saves: { secret: 'PRIVATE_JOB_RESULT_SAVE' },
+            },
+          },
+        },
+      ],
+      linkedReviews: [
+        {
+          id: 'rev-row-1',
+          reviewId: 'capture-rev-1',
+          jobId: 'job-turn-1',
+          status: 'pending',
+          waitCode: 'CAPTURE_REVIEW_REQUIRED',
+          candidateData: { rawField: 'PRIVATE_TOPLEVEL_CANDIDATE_DATA' },
+          recordChoices: [{ recordId: 'rec-1', label: 'PRIVATE_RECORD_CHOICE_LABEL' }],
+          parentChoices: [{ contextId: 'ctx-1', label: 'PRIVATE_PARENT_CHOICE_LABEL', module: 'm', path: 'p' }],
+          candidate: {
+            id: 'cand-1',
+            module: 'https://enbox.id/modules/identity-documents/v1',
+            path: 'document',
+            operation: 'update',
+            data: { holderName: 'PRIVATE_HOLDER_NAME', address: '42 Maple Secret Ave' },
+            evidence: { excerpt: 'PRIVATE_REVIEW_EXCERPT' },
+          },
+          before: { holderName: 'PRIVATE_OLD_HOLDER_NAME' },
+        },
+      ],
+      linkedReceipts: [
+        {
+          id: 'rcpt-1',
+          operationId: 'op-1',
+          module: 'https://enbox.id/modules/identity-documents/v1',
+          path: 'document',
+          recordId: 'rec-1',
+          operation: 'update',
+          title: 'PRIVATE_RECEIPT_TITLE',
+          detail: 'PRIVATE_RECEIPT_DETAIL',
+          before: { holderName: 'PRIVATE_RECEIPT_BEFORE' },
+          after: { holderName: 'PRIVATE_RECEIPT_AFTER' },
+          evidence: { excerpt: 'PRIVATE_RECEIPT_EXCERPT' },
+        },
+      ],
+    });
+
+    const counts = countUploadMemoriesAndCandidateRecords(sources);
+    assert.deepEqual(counts, { memoryCount: 1, candidateRecordCount: 2 });
+
+    const { payload, json } = buildUploadFeedbackPayload(sources, {
+      rating: 'down',
+      note: 'Full trace without memories/records sub-opt-in',
+      source: 'turn_error',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      targetMessageId: 'msg-user-1',
+      targetTraceId: 'job-turn-1',
+    });
+
+    assert.equal(payload.includeFullDiagnostics, true);
+    assert.equal(payload.diagnostics?.mode, 'full');
+    const fb = payload.diagnostics?.fullBundle;
+    assert.ok(fb);
+    assert.equal(fb.memories, undefined);
+    assert.equal(fb.summary.memoryCount, 0);
+    assert.equal(fb.includedSections.memoriesAndReceipts, false);
+
+    // Stripped memory & candidate/saved record payload canaries must be absent everywhere in the upload JSON.
+    const strippedCanaries = [
+      'PRIVATE_MEMORY_HOME_ADDRESS_42_MAPLE',
+      'PRIVATE_REFERENCED_RECORD_TITLE',
+      'PRIVATE_SAVES_PAYLOAD',
+      'PRIVATE_CAPTURE_OUTCOME_DATA',
+      'PRIVATE_DREAM_MERGED_MEMORY',
+      'PRIVATE_DREAM_PREVIOUS_MEMORY',
+      'PRIVATE_DREAM_KEYWORD',
+      'PRIVATE_JOB_RESULT_MEMORY',
+      'PRIVATE_JOB_RESULT_SAVE',
+      'PRIVATE_TOPLEVEL_CANDIDATE_DATA',
+      'PRIVATE_RECORD_CHOICE_LABEL',
+      'PRIVATE_PARENT_CHOICE_LABEL',
+      'PRIVATE_HOLDER_NAME',
+      '42 Maple Secret Ave',
+      'PRIVATE_REVIEW_EXCERPT',
+      'PRIVATE_OLD_HOLDER_NAME',
+      'PRIVATE_RECEIPT_TITLE',
+      'PRIVATE_RECEIPT_DETAIL',
+      'PRIVATE_RECEIPT_BEFORE',
+      'PRIVATE_RECEIPT_AFTER',
+      'PRIVATE_RECEIPT_EXCERPT',
+    ];
+    for (const canary of strippedCanaries) {
+      assert.equal(json.includes(canary), false, `default full upload must strip "${canary}"`);
+    }
+
+    // Messages, traces, apps, appVersions, and review/receipt metadata ARE preserved.
+    assert.equal(fb.messages?.length, 2);
+    assert.equal(fb.traces?.length, 3);
+    assert.equal(fb.apps?.length, 1);
+    assert.equal(fb.appVersions?.length, 1);
+    assert.deepEqual(fb.reviews?.[0], {
+      id: 'rev-row-1',
+      reviewId: 'capture-rev-1',
+      jobId: 'job-turn-1',
+      status: 'pending',
+      waitCode: 'CAPTURE_REVIEW_REQUIRED',
+      candidate: {
+        id: 'cand-1',
+        module: 'https://enbox.id/modules/identity-documents/v1',
+        path: 'document',
+        operation: 'update',
+      },
+    });
+    assert.deepEqual(fb.receipts?.[0], {
+      id: 'rcpt-1',
+      operationId: 'op-1',
+      module: 'https://enbox.id/modules/identity-documents/v1',
+      path: 'document',
+      recordId: 'rec-1',
+      operation: 'update',
+    });
+
+    // Local Download JSON export stays completely untouched with full memories, reviews, and ownerDid.
+    const local = buildConversationBundle(sources, {
+      rating: 'down',
+      note: 'Local export',
+      includeDiagnostics: true,
+    });
+    assert.equal(local.bundle.ownerDid, OWNER_DID);
+    assert.equal(local.bundle.memories?.length, 1);
+    assert.equal(local.json.includes('PRIVATE_MEMORY_HOME_ADDRESS_42_MAPLE'), true);
+    assert.equal(local.json.includes('PRIVATE_HOLDER_NAME'), true);
+  });
+
+  it('explicit includeMemoriesAndRecords sub-opt-in includes memories and review/receipt record payloads redacted and capped', () => {
+    const dataUrl = `data:image/png;base64,${'A'.repeat(256)}`;
+    const sources = makeRichSources({
+      linkedMemories: [
+        {
+          id: 'mem-1',
+          content: `PRIVATE_MEMORY_HOME_ADDRESS_42_MAPLE with key sk-proj-memsecret1234567890 and ${OWNER_DID} and ${dataUrl}`,
+          category: 'personal',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+      linkedReviews: [
+        {
+          id: 'rev-row-1',
+          reviewId: 'capture-rev-1',
+          jobId: 'job-turn-1',
+          status: 'pending',
+          candidate: {
+            id: 'cand-1',
+            module: 'https://enbox.id/modules/identity-documents/v1',
+            path: 'document',
+            operation: 'update',
+            data: {
+              holderName: 'PRIVATE_HOLDER_NAME',
+              token: 'Bearer live_review_bearer_9988776655',
+            },
+          },
+          before: { holderName: 'PRIVATE_OLD_HOLDER_NAME' },
+        },
+      ],
+      linkedReceipts: [
+        {
+          id: 'rcpt-1',
+          operationId: 'op-1',
+          module: 'https://enbox.id/modules/identity-documents/v1',
+          path: 'document',
+          recordId: 'rec-1',
+          after: { holderName: 'PRIVATE_RECEIPT_AFTER', key: 'ghp_1234567890abcdefghij1234567890' },
+        },
+      ],
+    });
+
+    const { payload, json, bytes } = buildUploadFeedbackPayload(sources, {
+      rating: 'down',
+      note: 'Opted into memories & candidate records',
+      source: 'turn_error',
+      attachDiagnostics: true,
+      includeFullDiagnostics: true,
+      includeMemoriesAndRecords: true,
+      targetTraceId: 'job-turn-1',
+    });
+
+    assert.equal(payload.includeFullDiagnostics, true);
+    assert.equal(payload.diagnostics?.mode, 'full');
+    assert.equal(payload.diagnostics?.fullBundle?.includedSections.memoriesAndReceipts, true);
+    assert.equal(payload.diagnostics?.fullBundle?.memories?.length, 1);
+    assert.equal(payload.diagnostics?.fullBundle?.summary.memoryCount, 1);
+    assert.equal(json.includes('PRIVATE_MEMORY_HOME_ADDRESS_42_MAPLE'), true);
+    assert.equal(json.includes('PRIVATE_HOLDER_NAME'), true);
+    assert.equal(json.includes('PRIVATE_OLD_HOLDER_NAME'), true);
+    assert.equal(json.includes('PRIVATE_RECEIPT_AFTER'), true);
+    // Secrets, ownerDid, and binary data URLs remain redacted/stripped.
+    assert.equal(json.includes('sk-proj-memsecret1234567890'), false);
+    assert.equal(json.includes('live_review_bearer_9988776655'), false);
+    assert.equal(json.includes('ghp_1234567890abcdefghij1234567890'), false);
+    assert.equal(json.includes(OWNER_DID), false);
+    assert.equal(json.includes('"ownerDid"'), false);
+    assert.equal(json.includes('data:image/png;base64'), false);
+    assert.ok(bytes <= MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES);
+
+    // Oversized memories & candidate records still respect <= 900 KiB fullBundle / <= 1 MiB total.
+    const hugeMemories = Array.from({ length: 40 }, (_, i) => ({
+      id: `mem-big-${i}`,
+      content: `memory-${i}-${'M'.repeat(28_000)}`,
+      category: 'personal',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+    }));
+    const hugeReviews = Array.from({ length: 20 }, (_, i) => ({
+      id: `rev-big-${i}`,
+      reviewId: `rev-big-${i}`,
+      jobId: 'job-turn-1',
+      status: 'pending',
+      candidate: {
+        id: `cand-big-${i}`,
+        module: 'https://enbox.id/modules/identity-documents/v1',
+        path: 'document',
+        data: { blobText: 'R'.repeat(30_000) },
+      },
+    }));
+    const capped = buildUploadFeedbackPayload(
+      makeRichSources({ linkedMemories: hugeMemories, linkedReviews: hugeReviews }),
+      {
+        rating: 'down',
+        note: 'Huge memories + candidate records',
+        source: 'topbar',
+        attachDiagnostics: true,
+        includeFullDiagnostics: true,
+        includeMemoriesAndRecords: true,
+        targetTraceId: 'job-turn-1',
+      },
+    );
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.payload.diagnostics?.fullBundle?.truncated, true);
+    assert.ok(utf8ByteLength(JSON.stringify(capped.payload.diagnostics?.fullBundle)) <= MAX_FEEDBACK_FULL_BUNDLE_BYTES);
+    assert.ok(capped.bytes <= MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES);
+  });
+
+  it('job-only scope excludes unrelated open conversation, messages, memories, jobs, and traces (even sharing appId) in both sanitized and full modes', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const unrelatedConvId = 'conv-unrelated-orlando';
+    const unrelatedJobId = 'job-turn-orlando';
+    const standaloneJobId = 'job-standalone-app-build';
+    const otherAppBuildJobId = 'job-old-build-same-app';
+
+    (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+      {
+        schemaVersion: 1,
+        traceId: unrelatedJobId,
+        kind: 'assistant.turn',
+        conversationId: unrelatedConvId,
+        userMessageId: 'msg-orlando-1',
+        status: 'failed',
+        model: 'deepseek-v4-1-flash',
+        recalledMemoryIds: ['mem-orlando'],
+        recalledMemories: [{ id: 'mem-orlando', content: 'UNRELATED_ORLANDO_MEMORY' }],
+        createdAt: '2027-01-01T00:00:00.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: otherAppBuildJobId,
+        kind: 'apps.build',
+        conversationId: unrelatedConvId,
+        appId: 'app-broken',
+        status: 'completed',
+        request: 'UNRELATED_CONV_APP_REQUEST',
+        planningAttempts: [],
+        codeAttempts: [],
+        createdAt: '2027-01-01T00:00:30.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: standaloneJobId,
+        kind: 'apps.build',
+        appId: 'app-broken',
+        status: 'failed',
+        planningAttempts: [],
+        codeAttempts: [],
+        error: { code: 'BUILD_SANDBOX_FAILED', message: 'Sandbox exited early' },
+        createdAt: '2027-01-01T00:01:00.000Z',
+      },
+    ];
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [
+      {
+        id: 'mem-orlando',
+        content: 'UNRELATED_ORLANDO_MEMORY',
+        category: 'travel',
+        updatedAt: '2027-01-01T00:00:00.000Z',
+        conversationId: unrelatedConvId,
+      },
+    ];
+    (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+      async path => {
+        if (path === 'review') {
+          return [
+            {
+              id: 'rev-unrelated',
+              data: {
+                reviewId: 'rev-unrelated',
+                jobId: unrelatedJobId,
+                status: 'pending',
+                candidate: {
+                  module: 'https://enbox.id/modules/events/v1',
+                  path: 'event',
+                  data: { title: 'UNRELATED_ORLANDO_EVENT' },
+                  evidence: { conversationId: unrelatedConvId, messageId: 'msg-orlando-1' },
+                },
+              },
+            },
+          ];
+        }
+        if (path === 'receipt') {
+          return [
+            {
+              id: 'rcpt-unrelated',
+              data: {
+                operationId: 'op-unrelated',
+                title: 'UNRELATED_ORLANDO_RECEIPT',
+                evidence: { conversationId: unrelatedConvId, messageId: 'msg-orlando-1' },
+              },
+            },
+          ];
+        }
+        return [];
+      };
+
+    const allJobs: BackgroundJob[] = [
+      {
+        id: unrelatedJobId,
+        kind: 'assistant.turn',
+        status: 'failed',
+        title: 'Reply in Orlando Trip Itinerary',
+        stage: 'answering',
+        attempts: 3,
+        maxAttempts: 3,
+        createdAt: '2027-01-01T00:00:00.000Z',
+        updatedAt: '2027-01-01T00:00:05.000Z',
+        nextAttemptAt: '2027-01-01T00:00:05.000Z',
+        progress: { conversation: { id: unrelatedConvId, title: 'Orlando Trip Itinerary' } },
+      },
+      {
+        id: otherAppBuildJobId,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Earlier build in Orlando chat',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:00:30.000Z',
+        updatedAt: '2027-01-01T00:00:35.000Z',
+        nextAttemptAt: '2027-01-01T00:00:35.000Z',
+        result: { app: { appId: 'app-broken' } },
+      },
+      {
+        id: standaloneJobId,
+        kind: 'apps.build',
+        status: 'failed',
+        title: 'Broken standalone app build',
+        stage: 'writing_app',
+        attempts: 2,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:01:00.000Z',
+        updatedAt: '2027-01-01T00:01:10.000Z',
+        nextAttemptAt: '2027-01-01T00:01:10.000Z',
+        error: { code: 'BUILD_SANDBOX_FAILED', message: 'App build failed after repairs.' },
+      },
+    ];
+
+    try {
+      // Even if a caller accidentally passes unrelated conversation + messages alongside job scope, job scope wins.
+      const jobSources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'job', jobId: standaloneJobId, conversationId: null },
+        conversation: {
+          id: unrelatedConvId,
+          title: 'Orlando Trip Itinerary',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-orlando-1',
+            conversationId: unrelatedConvId,
+            role: 'user',
+            content: 'Save these itinerary items for Orlando.',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: allJobs,
+        targetTraceId: standaloneJobId,
+        failure: {
+          source: 'background-job',
+          title: 'Broken standalone app build',
+          jobId: standaloneJobId,
+          jobKind: 'apps.build',
+          jobStatus: 'failed',
+          errorCode: 'BUILD_SANDBOX_FAILED',
+          errorMessage: 'App build failed after repairs.',
+        },
+      });
+
+      assert.equal(jobSources.conversation, undefined);
+      assert.deepEqual(jobSources.safeMessages, []);
+      assert.deepEqual(jobSources.linkedMemories, []);
+      assert.deepEqual(jobSources.linkedReviews, []);
+      assert.deepEqual(jobSources.linkedReceipts, []);
+      assert.deepEqual(
+        jobSources.linkedJobs.map(j => j.id),
+        [standaloneJobId],
+      );
+      assert.deepEqual(
+        jobSources.traces.map(t => t.traceId),
+        [standaloneJobId],
+      );
+
+      // Fallback sources also strictly respect job-only scope.
+      const fallback = createFallbackBundleSources({
+        owner: OWNER_DID,
+        scope: { kind: 'job', jobId: standaloneJobId, conversationId: null },
+        conversation: {
+          id: unrelatedConvId,
+          title: 'Orlando Trip Itinerary',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-orlando-1',
+            conversationId: unrelatedConvId,
+            role: 'user',
+            content: 'Save these itinerary items for Orlando.',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: allJobs,
+        targetTraceId: standaloneJobId,
+      });
+      assert.equal(fallback.conversation, undefined);
+      assert.deepEqual(fallback.safeMessages, []);
+      assert.deepEqual(
+        fallback.linkedJobs.map(j => j.id),
+        [standaloneJobId],
+      );
+
+      // Verify ZERO unrelated data in BOTH sanitized and full uploads (including with includeMemoriesAndRecords=true).
+      for (const mode of ['sanitized', 'full', 'full_with_memories'] as const) {
+        const uploaded = buildUploadFeedbackPayload(jobSources, {
+          rating: 'down',
+          note: 'Standalone build failed',
+          source: 'background_job_error',
+          attachDiagnostics: true,
+          includeFullDiagnostics: mode !== 'sanitized',
+          includeMemoriesAndRecords: mode === 'full_with_memories',
+          targetTraceId: standaloneJobId,
+          failure: {
+            source: 'background-job',
+            title: 'Broken standalone app build',
+            jobId: standaloneJobId,
+            jobKind: 'apps.build',
+            jobStatus: 'failed',
+            errorCode: 'BUILD_SANDBOX_FAILED',
+            errorMessage: 'App build failed after repairs.',
+          },
+        });
+        assert.equal(uploaded.payload.diagnostics?.summary.conversationId, undefined);
+        assert.deepEqual(
+          uploaded.payload.diagnostics?.summary.jobs?.map(j => j.id),
+          [standaloneJobId],
+        );
+        assert.deepEqual(
+          uploaded.payload.diagnostics?.summary.traces?.map(t => t.id),
+          [standaloneJobId],
+        );
+        for (const forbidden of [
+          unrelatedConvId,
+          unrelatedJobId,
+          otherAppBuildJobId,
+          'Orlando Trip Itinerary',
+          'Save these itinerary items for Orlando.',
+          'UNRELATED_ORLANDO_MEMORY',
+          'UNRELATED_CONV_APP_REQUEST',
+          'UNRELATED_ORLANDO_EVENT',
+          'UNRELATED_ORLANDO_RECEIPT',
+        ]) {
+          assert.equal(uploaded.json.includes(forbidden), false, `${mode} job upload must not leak "${forbidden}"`);
+        }
+      }
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
+  });
+
   it('full mode omits ownerDid, strips inline binary data URLs, and redacts API keys, Bearer tokens, JWTs, and PEM keys', () => {
     const pemKey =
       '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----';
@@ -514,11 +1102,12 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
 });
 
 describe('FeedbackDialog UI, confidential allowlist, and /v1/feedback upload wiring', () => {
-  it('renders both Download JSON and Send to Briand, defaults includeFullDiagnostics=false, and shows E2EE disclosure', () => {
+  it('renders both Download JSON and Send to Briand, lists all full-bundle categories with live counts before consent, defaults full opt-in OFF, and shows accurate E2EE disclosure', () => {
     const sources = makeRichSources();
     const html = renderToStaticMarkup(
       createElement(FeedbackDialog, {
         owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: 'conv-1' },
         conversation: sources.conversation,
         messages: [],
         jobs: sources.linkedJobs,
@@ -536,19 +1125,55 @@ describe('FeedbackDialog UI, confidential allowlist, and /v1/feedback upload wir
     assert.match(html, /Download JSON/);
     assert.match(html, /Send to Briand/);
     assert.match(html, /Attach sanitized diagnostics/);
-    assert.match(html, /Error codes, job stages, models, timings — no messages or memories/);
-    assert.match(html, /Also include redacted conversation &amp; trace details/);
-    assert.match(html, /Leaves enclave in plaintext; API keys\/secrets redacted; helps debug complex issues/);
-    assert.match(
-      html,
-      /Sending uploads your note and selected diagnostics to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device\./,
-    );
+    assert.match(html, /Error codes, job stages, models, timings — no messages, memories, or saved record data/);
+    assert.match(html, /Also include redacted conversation, traces, jobs, apps &amp; review metadata/);
+    // All non-zero included categories are disclosed with live counts before consent!
+    assert.match(html, /2 messages · 2 traces · 1 job · 1 review · 1 receipt · 1 app · 1 app version/);
+    assert.match(html, /Excludes recalled memories and saved record candidate data unless opted in below/);
+    assert.match(html, /outside your encrypted enclave/);
+    assert.match(html, /Download JSON stays 100% local on your device/);
 
-    // Verify checkbox defaults: Checkbox 1 checked, Checkbox 2 unchecked!
+    // Verify checkbox defaults: Checkbox 1 checked, Checkbox 2 unchecked, Checkbox 3 hidden until Checkbox 2 is checked.
     const checkboxMatches = [...html.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)].map(m => m[0]);
     assert.equal(checkboxMatches.length, 2);
     assert.match(checkboxMatches[0]!, /\bchecked=""/);
     assert.doesNotMatch(checkboxMatches[1]!, /\bchecked=""/);
+
+    // Job-scoped dialog displays job-only copy and omits conversation messages.
+    const jobOnlySources: ConversationBundleSources = {
+      owner: OWNER_DID,
+      safeMessages: [],
+      traces: [sources.traces[1]!],
+      linkedJobs: [sources.linkedJobs[0]!],
+      linkedApps: [],
+      linkedAppVersions: [],
+      linkedMemories: [],
+      linkedReviews: [],
+      linkedReceipts: [],
+    };
+    const jobHtml = renderToStaticMarkup(
+      createElement(FeedbackDialog, {
+        owner: OWNER_DID,
+        scope: { kind: 'job', jobId: 'job-turn-1', conversationId: null },
+        jobs: sources.linkedJobs,
+        initialRating: 'down',
+        source: 'background_job_error',
+        targetTraceId: 'job-turn-1',
+        failure: {
+          source: 'background-job',
+          jobId: 'job-turn-1',
+          jobKind: 'apps.build',
+          jobStatus: 'failed',
+          errorCode: 'BUILD_SANDBOX_FAILED',
+          errorMessage: 'App build failed.',
+        },
+        initialSources: jobOnlySources,
+        onClose: () => {},
+      }),
+    );
+    assert.match(jobHtml, /Also include redacted job traces, apps &amp; review metadata/);
+    assert.match(jobHtml, /1 trace · 1 job/);
+    assert.doesNotMatch(jobHtml, /0 messages/);
   });
 
   it('submits exact payload to POST /v1/feedback via gatewayApi without waking TDX VM or sending X-Enbox-Owner', async () => {

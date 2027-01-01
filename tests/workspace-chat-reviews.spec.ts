@@ -768,6 +768,37 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
     versionId: mock.versionId,
     source: { tsx: 'export default function App(){return null}', css: 'main{}' },
   });
+  mock.records.memory.push({
+    id: 'mem-1',
+    content: 'Prefers dark mode',
+    category: 'preference',
+    conversationId: convId,
+    updatedAt: date,
+  });
+  mock.records.review.push({
+    id: 'rev-fb-1',
+    reviewId: 'rev-fb-1',
+    jobId: 'turn-fb-1',
+    status: 'pending',
+    candidate: {
+      id: 'cand-fb-1',
+      module: tasks.protocol,
+      path: 'task',
+      operation: 'save',
+      data: { title: 'Private dentist follow-up', state: 'todo' },
+      evidence: { conversationId: convId, messageId: 'msg-u1', excerpt: 'Build a calendar app' },
+    },
+  });
+  mock.records.receipt.push({
+    id: 'rcpt-fb-1',
+    operationId: 'op-fb-1',
+    module: tasks.protocol,
+    path: 'task',
+    recordId: 'rec-fb-1',
+    operation: 'create',
+    after: { title: 'Saved private task payload' },
+    evidence: { conversationId: convId, messageId: 'msg-u1' },
+  });
 
   await page.goto('/?conversation=' + encodeURIComponent(convId));
   await expect(page.getByText('I built your calendar app.')).toBeVisible();
@@ -788,18 +819,24 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await panel.getByRole('button', { name: 'Close panel' }).click();
 
   // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active,
-  // sanitized diagnostics ON by default, full details OFF by default, Download JSON stays 100% local,
-  // and explicit Send to Briand submits sanitized payload to POST /v1/feedback.
+  // sanitized diagnostics ON by default, full details OFF by default with live counts for every category,
+  // Download JSON stays 100% local, and explicit Send to Briand submits sanitized payload to POST /v1/feedback.
   await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Send feedback' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
   await expect(dialog.getByRole('checkbox', { name: /Attach sanitized diagnostics/ })).toBeChecked();
-  await expect(
-    dialog.getByRole('checkbox', { name: /Also include redacted conversation & trace details/ }),
-  ).not.toBeChecked();
+  const fullCheckbox = dialog.getByTestId('feedback-full-opt-in');
+  await expect(fullCheckbox).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-memories-opt-in')).toHaveCount(0);
   await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText('outside your encrypted enclave');
-  await expect(dialog).toContainText('2 messages · 2 traces');
+  await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText(
+    'no messages, memories, or saved record data',
+  );
+  // Every included full-bundle category is shown with live counts before consent.
+  await expect(dialog.getByTestId('feedback-full-categories')).toContainText(
+    '2 messages · 2 traces · 1 review · 1 receipt · 1 app · 1 app version',
+  );
 
   await dialog.getByLabel('Optional note').fill('Clicking a field hid the form.');
   const downloadPromise = page.waitForEvent('download');
@@ -812,6 +849,8 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   expect(exported.rating).toBe('down');
   expect(exported.note).toBe('Clicking a field hid the form.');
   expect(exported.traces).toHaveLength(2);
+  expect(exported.memories).toHaveLength(1);
+  expect(exported.reviews?.[0]?.candidate?.data?.title).toBe('Private dentist follow-up');
   expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
   expect(mock.requests.some(r => r.path === '/v1/feedback')).toBe(false);
   await expect(dialog).toContainText('Diagnostics JSON downloaded to your device.');
@@ -826,7 +865,49 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   expect(uploadedReq?.body?.diagnostics?.mode).toBe('sanitized');
   expect(uploadedReq?.body?.diagnostics?.fullBundle).toBeUndefined();
   expect(JSON.stringify(uploadedReq?.body)).not.toContain('ownerDid');
+  expect(JSON.stringify(uploadedReq?.body)).not.toContain('Prefers dark mode');
+  expect(JSON.stringify(uploadedReq?.body)).not.toContain('Private dentist follow-up');
   expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+
+  // 3. Opting into full upload reveals the default-OFF memories & candidate records sub-opt-in with live counts;
+  // sending without sub-opt-in strips memories & candidate/saved record payloads while keeping messages/traces/apps/review metadata.
+  await fullCheckbox.check();
+  const memoriesCheckbox = dialog.getByTestId('feedback-memories-opt-in');
+  await expect(memoriesCheckbox).toBeVisible();
+  await expect(memoriesCheckbox).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-memories-counts')).toContainText('1 memory · 2 candidate records');
+  await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText(
+    'excluding recalled memories and saved record candidate data',
+  );
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullNoMemReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullNoMemReq?.body?.includeFullDiagnostics).toBe(true);
+  expect(fullNoMemReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullNoMemReq?.body?.diagnostics?.fullBundle?.messages).toHaveLength(2);
+  expect(fullNoMemReq?.body?.diagnostics?.fullBundle?.apps).toHaveLength(1);
+  expect(fullNoMemReq?.body?.diagnostics?.fullBundle?.reviews?.[0]?.reviewId).toBe('rev-fb-1');
+  expect(fullNoMemReq?.body?.diagnostics?.fullBundle?.memories).toBeUndefined();
+  expect(JSON.stringify(fullNoMemReq?.body)).not.toContain('Prefers dark mode');
+  expect(JSON.stringify(fullNoMemReq?.body)).not.toContain('Private dentist follow-up');
+  expect(JSON.stringify(fullNoMemReq?.body)).not.toContain('Saved private task payload');
+  expect(JSON.stringify(fullNoMemReq?.body)).not.toContain('ownerDid');
+
+  // 4. Explicitly checking memories & candidate records sub-opt-in updates disclosure and includes them redacted.
+  await memoriesCheckbox.check();
+  await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText(
+    'recalled memories, and saved/candidate record payloads',
+  );
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullWithMemReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullWithMemReq?.body?.includeFullDiagnostics).toBe(true);
+  expect(fullWithMemReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullWithMemReq?.body?.diagnostics?.fullBundle?.memories).toHaveLength(1);
+  expect(JSON.stringify(fullWithMemReq?.body)).toContain('Prefers dark mode');
+  expect(JSON.stringify(fullWithMemReq?.body)).toContain('Private dentist follow-up');
+  expect(JSON.stringify(fullWithMemReq?.body)).toContain('Saved private task payload');
+  expect(JSON.stringify(fullWithMemReq?.body)).not.toContain('ownerDid');
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });
 
@@ -928,7 +1009,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(dialog.getByText(/Attempt 3 of 3/)).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
   await expect(dialog.getByRole('checkbox', { name: /Attach sanitized diagnostics/ })).toBeChecked();
-  await expect(dialog).toContainText('1 traces');
+  await expect(dialog).toContainText('1 trace');
 
   await dialog.getByLabel('Optional note').fill('Spun while saving itinerary items, failed twice.');
   const firstDownloadPromise = page.waitForEvent('download');
@@ -956,7 +1037,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   const standaloneDialog = page.getByRole('dialog', { name: 'Report an issue' });
   await expect(standaloneDialog).toBeVisible();
   await expect(standaloneDialog.getByText('BUILD_SANDBOX_FAILED', { exact: true })).toBeVisible();
-  await expect(standaloneDialog).toContainText('1 traces');
+  await expect(standaloneDialog).toContainText('1 trace');
   await standaloneDialog.getByLabel('Optional note').fill('App build failed cleanly.');
   const secondDownloadPromise = page.waitForEvent('download');
   await standaloneDialog.getByRole('button', { name: 'Download JSON' }).click();
@@ -972,7 +1053,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   expect(secondExport.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
 
   // Opting into full diagnostics includes redacted fullBundle (without ownerDid) on explicit Send to Briand.
-  await standaloneDialog.getByRole('checkbox', { name: /Also include redacted conversation & trace details/ }).check();
+  await standaloneDialog.getByTestId('feedback-full-opt-in').check();
   await standaloneDialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(standaloneDialog.getByTestId('feedback-sent-receipt')).toContainText('fb_0123456789abcdef01234567');
   const fullUploadReq = mock.requests.find(r => r.path === '/v1/feedback' && r.method === 'POST');
@@ -983,4 +1064,160 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   expect(fullUploadReq?.body?.diagnostics?.fullBundle).toBeTruthy();
   expect(JSON.stringify(fullUploadReq?.body)).not.toContain('ownerDid');
   expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+});
+
+test('standalone job report opened via sidebar navigation from an active chat never leaks unrelated conversation, messages, memories, or traces', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const convId = 'conv-sidebar-leak-1';
+  const failedTurnJobId = 'job-turn-sidebar-1';
+  const standaloneJobId = 'job-standalone-sidebar-1';
+  seedConversation(mock.records, { id: convId, title: 'Orlando Trip Itinerary' }, [
+    {
+      id: 'msg-u-orlando',
+      logicalId: `${failedTurnJobId}-user`,
+      role: 'user',
+      content: 'Save these itinerary items for Orlando.',
+    },
+  ]);
+  mock.records.memory.push({
+    id: 'mem-orlando-1',
+    content: 'Flies out of SFO on Friday mornings',
+    category: 'travel',
+    conversationId: convId,
+    updatedAt: date,
+  });
+  mock.records.trace.push(
+    {
+      id: 'trace-turn-orlando',
+      schemaVersion: 1,
+      traceId: failedTurnJobId,
+      kind: 'assistant.turn',
+      conversationId: convId,
+      userMessageId: 'msg-u-orlando',
+      status: 'failed',
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+      durationMs: 12000,
+      recalledMemoryIds: ['mem-orlando-1'],
+      recalledMemories: [{ id: 'mem-orlando-1', content: 'Flies out of SFO on Friday mornings' }],
+      error: { code: 'EXECUTION_FAILED', message: 'DWN rate limit' },
+      rounds: [],
+      createdAt: date,
+    },
+    {
+      id: 'trace-standalone-sidebar',
+      schemaVersion: 1,
+      traceId: standaloneJobId,
+      kind: 'apps.build',
+      appId: 'app-broken',
+      status: 'failed',
+      planningAttempts: [],
+      codeAttempts: [],
+      error: { code: 'BUILD_SANDBOX_FAILED', message: 'Sandbox exited early' },
+      createdAt: date,
+    },
+  );
+  mock.jobs.push(
+    makeJob({
+      id: failedTurnJobId,
+      kind: 'assistant.turn',
+      status: 'failed',
+      title: 'Reply in Orlando Trip Itinerary',
+      stage: 'answering',
+      attempts: 3,
+      createdAt: '2026-11-25T15:00:00Z',
+      updatedAt: '2026-11-25T15:01:00Z',
+      nextAttemptAt: '2026-11-25T15:01:00Z',
+      completedAt: '2026-11-25T15:01:00Z',
+      error: { code: 'EXECUTION_FAILED', message: 'Could not finish.' },
+      progress: {
+        conversation: { id: convId, title: 'Orlando Trip Itinerary' },
+        userMessage: { id: 'msg-u-orlando' },
+      },
+    }),
+    makeJob({
+      id: standaloneJobId,
+      kind: 'apps.build',
+      status: 'failed',
+      title: 'Broken standalone app build',
+      stage: 'writing_app',
+      attempts: 2,
+      maxAttempts: 2,
+      createdAt: '2026-11-25T14:55:00Z',
+      updatedAt: '2026-11-25T14:56:00Z',
+      nextAttemptAt: '2026-11-25T14:56:00Z',
+      completedAt: '2026-11-25T14:56:00Z',
+      error: { code: 'BUILD_SANDBOX_FAILED', message: 'App build failed after repairs.' },
+    }),
+  );
+
+  // Start in the active Orlando chat so `chat.current` and `chat.messages` stay populated in memory.
+  await page.goto('/?conversation=' + encodeURIComponent(convId));
+  await expect(page.getByText('Save these itinerary items for Orlando.')).toBeVisible();
+
+  // Navigate to Inbox via the sidebar WITHOUT a page reload (preserving active chat selection state).
+  await navigation(page);
+  await page.locator('.primary-workspace-nav [title="Inbox"]').click();
+  const jobCard = page.locator('.background-job').filter({ hasText: 'Broken standalone app build' });
+  await expect(jobCard).toBeVisible();
+
+  const forbiddenCanaries = [
+    convId,
+    'Orlando Trip Itinerary',
+    'Save these itinerary items for Orlando.',
+    'Flies out of SFO on Friday mornings',
+    failedTurnJobId,
+    'trace-turn-orlando',
+    'ownerDid',
+  ];
+
+  // 1. Default sanitized POST must omit unrelated conversationId, messages, memories, jobs, and traces.
+  await jobCard.getByRole('button', { name: 'Report issue' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Report an issue' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText('BUILD_SANDBOX_FAILED', { exact: true })).toBeVisible();
+  await expect(dialog).not.toContainText('Measuring…');
+  await expect(dialog.getByTestId('feedback-full-categories')).toHaveText('1 trace · 1 job');
+  await dialog.getByLabel('Optional note').fill('Sanitized standalone report');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toContainText('fb_0123456789abcdef01234567');
+
+  const sanitizedReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(sanitizedReq).toBeTruthy();
+  expect(sanitizedReq?.body?.includeFullDiagnostics).toBe(false);
+  expect(sanitizedReq?.body?.diagnostics?.mode).toBe('sanitized');
+  expect(sanitizedReq?.body?.diagnostics?.summary?.conversationId).toBeUndefined();
+  expect(sanitizedReq?.body?.diagnostics?.summary?.jobs?.map((j: { id: string }) => j.id)).toEqual([standaloneJobId]);
+  expect(sanitizedReq?.body?.diagnostics?.summary?.traces?.map((t: { id: string }) => t.id)).toEqual([standaloneJobId]);
+  const sanitizedSerialized = JSON.stringify(sanitizedReq?.body);
+  for (const canary of forbiddenCanaries) {
+    expect(sanitizedSerialized).not.toContain(canary);
+  }
+
+  // 2. Opting into full details on the same standalone job report must STILL exclude all unrelated chat data.
+  await dialog.getByTestId('feedback-full-opt-in').check();
+  await expect(dialog.getByTestId('feedback-memories-opt-in')).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-memories-counts')).toContainText('0 memories · 0 candidate records');
+  await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText('for this job only');
+  await dialog.getByLabel('Optional note').fill('Full standalone report');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+
+  const fullReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullReq).toBeTruthy();
+  expect(fullReq?.body?.includeFullDiagnostics).toBe(true);
+  expect(fullReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullReq?.body?.diagnostics?.summary?.conversationId).toBeUndefined();
+  expect(fullReq?.body?.diagnostics?.fullBundle?.conversation).toBeUndefined();
+  expect(fullReq?.body?.diagnostics?.fullBundle?.messages).toEqual([]);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.jobs?.map((j: { id: string }) => j.id)).toEqual([standaloneJobId]);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.traces?.map((t: { traceId: string }) => t.traceId)).toEqual([
+    standaloneJobId,
+  ]);
+  const fullSerialized = JSON.stringify(fullReq?.body);
+  for (const canary of forbiddenCanaries) {
+    expect(fullSerialized).not.toContain(canary);
+  }
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });

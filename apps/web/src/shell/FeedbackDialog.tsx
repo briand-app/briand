@@ -16,12 +16,18 @@ import { Modal, errorText } from '../shared/ui';
 import {
   buildConversationBundle,
   buildUploadFeedbackPayload,
+  countUploadMemoriesAndCandidateRecords,
   createFallbackBundleSources,
   fetchConversationBundleData,
   type ConversationBundleSources,
+  type FeedbackScope,
 } from '../trace-bundle';
 
 const EMPTY_MESSAGES: Message[] = [];
+
+function plural(count: number, singular: string, pluralWord = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : pluralWord}`;
+}
 
 export function deriveFeedbackSource(params: {
   source?: string;
@@ -80,6 +86,7 @@ export async function submitFeedbackToBriand(
 
 export interface FeedbackDialogProps {
   owner: string;
+  scope?: FeedbackScope;
   conversation?: Conversation;
   messages?: Message[];
   jobs: BackgroundJob[];
@@ -96,6 +103,7 @@ export interface FeedbackDialogProps {
 
 export default function FeedbackDialog({
   owner,
+  scope,
   conversation,
   messages = EMPTY_MESSAGES,
   jobs,
@@ -113,6 +121,7 @@ export default function FeedbackDialog({
   const [note, setNote] = useState('');
   const [attachDiagnostics, setAttachDiagnostics] = useState(true);
   const [includeFullDiagnostics, setIncludeFullDiagnostics] = useState(false);
+  const [includeMemoriesAndRecords, setIncludeMemoriesAndRecords] = useState(false);
   const [sources, setSources] = useState<ConversationBundleSources | null>(initialSources ?? null);
   const [loadingBundle, setLoadingBundle] = useState(!initialSources);
   const [sending, setSending] = useState(false);
@@ -124,14 +133,47 @@ export default function FeedbackDialog({
     submittedAt: new Date().toISOString(),
   }));
 
+  const effectiveScope = useMemo<FeedbackScope>(
+    () =>
+      scope ??
+      (conversation
+        ? { kind: 'conversation', conversationId: conversation.id }
+        : failure?.jobId
+          ? { kind: 'job', jobId: failure.jobId, conversationId: null }
+          : { kind: 'general', conversationId: null }),
+    [scope, conversation, failure?.jobId],
+  );
+  const scopedConversation =
+    effectiveScope.kind === 'conversation' && conversation?.id === effectiveScope.conversationId
+      ? conversation
+      : undefined;
+  const scopedMessages = effectiveScope.kind === 'conversation' ? messages : EMPTY_MESSAGES;
+
   const resolvedSource = useMemo(
     () => deriveFeedbackSource({ source, failure, targetMessageId, initialRating }),
     [source, failure, targetMessageId, initialRating],
   );
   const appVersion = briandVersion || getBuildFingerprint();
-  const conversationKey = conversation?.id || (failure?.jobId ? `job:${failure.jobId}` : 'global');
-  const fetchSnapshotRef = useRef({ conversation, messages, jobs, failure });
-  fetchSnapshotRef.current = { conversation, messages, jobs, failure };
+  const conversationKey =
+    effectiveScope.kind === 'conversation'
+      ? effectiveScope.conversationId
+      : effectiveScope.kind === 'job'
+        ? `job:${effectiveScope.jobId}`
+        : 'global';
+  const fetchSnapshotRef = useRef({
+    scope: effectiveScope,
+    conversation: scopedConversation,
+    messages: scopedMessages,
+    jobs,
+    failure,
+  });
+  fetchSnapshotRef.current = {
+    scope: effectiveScope,
+    conversation: scopedConversation,
+    messages: scopedMessages,
+    jobs,
+    failure,
+  };
 
   useEffect(() => {
     if (initialSources) {
@@ -144,6 +186,7 @@ export default function FeedbackDialog({
     const snap = fetchSnapshotRef.current;
     void fetchConversationBundleData({
       owner,
+      scope: snap.scope,
       conversation: snap.conversation,
       messages: snap.messages,
       jobs: snap.jobs,
@@ -161,9 +204,12 @@ export default function FeedbackDialog({
           setSources(
             createFallbackBundleSources({
               owner,
+              scope: snap.scope,
               conversation: snap.conversation,
               messages: snap.messages,
               jobs: snap.jobs,
+              targetTraceId,
+              failure: snap.failure,
             }),
           );
           setError(errorText(err));
@@ -173,18 +219,21 @@ export default function FeedbackDialog({
     return () => {
       cancelled = true;
     };
-  }, [owner, conversation?.id, targetTraceId, failure?.jobId, initialSources]);
+  }, [owner, conversationKey, targetTraceId, failure?.jobId, initialSources]);
 
   const effectiveSources = useMemo(
     () =>
       sources ??
       createFallbackBundleSources({
         owner,
-        conversation,
-        messages,
+        scope: effectiveScope,
+        conversation: scopedConversation,
+        messages: scopedMessages,
         jobs,
+        targetTraceId,
+        failure,
       }),
-    [sources, owner, conversation, messages, jobs],
+    [sources, owner, effectiveScope, scopedConversation, scopedMessages, jobs, targetTraceId, failure],
   );
 
   const assembled = useMemo(() => {
@@ -211,6 +260,7 @@ export default function FeedbackDialog({
         appVersion,
         attachDiagnostics: true,
         includeFullDiagnostics: false,
+        includeMemoriesAndRecords: false,
         targetMessageId,
         targetTraceId,
         failure,
@@ -229,6 +279,7 @@ export default function FeedbackDialog({
         appVersion,
         attachDiagnostics: false,
         includeFullDiagnostics: false,
+        includeMemoriesAndRecords: false,
         targetMessageId,
         targetTraceId,
         failure,
@@ -244,6 +295,7 @@ export default function FeedbackDialog({
       appVersion,
       attachDiagnostics: true,
       includeFullDiagnostics: true,
+      includeMemoriesAndRecords,
       targetMessageId,
       targetTraceId,
       failure,
@@ -253,6 +305,7 @@ export default function FeedbackDialog({
   }, [
     attachDiagnostics,
     includeFullDiagnostics,
+    includeMemoriesAndRecords,
     sanitizedUpload,
     effectiveSources,
     rating,
@@ -264,6 +317,75 @@ export default function FeedbackDialog({
     failure,
     feedbackMeta,
   ]);
+
+  const memoryAndRecordCounts = useMemo(
+    () => countUploadMemoriesAndCandidateRecords(effectiveSources),
+    [effectiveSources],
+  );
+
+  const sanitizedMeta = useMemo(() => {
+    const diagSummary = sanitizedUpload.payload.diagnostics?.summary;
+    const parts = [plural(diagSummary?.traces?.length ?? effectiveSources.traces.length, 'trace')];
+    const jobCount = diagSummary?.jobs?.length ?? effectiveSources.linkedJobs.length;
+    const reviewCount = diagSummary?.reviewSummary?.length ?? 0;
+    if (jobCount > 0) parts.push(plural(jobCount, 'job'));
+    if (reviewCount > 0) parts.push(plural(reviewCount, 'review'));
+    return parts.join(' · ');
+  }, [sanitizedUpload, effectiveSources]);
+
+  const fullCategoriesMeta = useMemo(() => {
+    const parts: string[] = [];
+    if (effectiveScope.kind === 'conversation' || effectiveSources.safeMessages.length > 0) {
+      parts.push(plural(effectiveSources.safeMessages.length, 'message'));
+    }
+    parts.push(plural(effectiveSources.traces.length, 'trace'));
+    if (effectiveScope.kind === 'job' || effectiveSources.linkedJobs.length > 0) {
+      parts.push(plural(effectiveSources.linkedJobs.length, 'job'));
+    }
+    if (effectiveSources.linkedReviews.length > 0) {
+      parts.push(plural(effectiveSources.linkedReviews.length, 'review'));
+    }
+    if (effectiveSources.linkedReceipts.length > 0) {
+      parts.push(plural(effectiveSources.linkedReceipts.length, 'receipt'));
+    }
+    if (effectiveSources.linkedApps.length > 0) {
+      parts.push(plural(effectiveSources.linkedApps.length, 'app'));
+    }
+    if (effectiveSources.linkedAppVersions.length > 0) {
+      parts.push(plural(effectiveSources.linkedAppVersions.length, 'app version'));
+    }
+    return parts.join(' · ');
+  }, [effectiveScope.kind, effectiveSources]);
+
+  const memoriesAndRecordsMeta = useMemo(
+    () =>
+      `${plural(memoryAndRecordCounts.memoryCount, 'memory', 'memories')} · ${plural(memoryAndRecordCounts.candidateRecordCount, 'candidate record')}`,
+    [memoryAndRecordCounts],
+  );
+
+  const isJobScope = effectiveScope.kind === 'job';
+  const fullCheckboxLabel = isJobScope
+    ? 'Also include redacted job traces, apps & review metadata'
+    : effectiveScope.kind === 'general'
+      ? 'Also include redacted diagnostic details'
+      : 'Also include redacted conversation, traces, jobs, apps & review metadata';
+
+  const e2eeDisclosure = useMemo(() => {
+    if (!attachDiagnostics) {
+      return 'Sending uploads only your rating and note to Briand’s servers outside your encrypted enclave (no diagnostics attached), while Download JSON stays 100% local on your device.';
+    }
+    if (!includeFullDiagnostics) {
+      return 'Sending uploads your note and sanitized diagnostic metadata (error codes, job stages, models, timings — no messages, memories, or saved record data) to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
+    }
+    if (!includeMemoriesAndRecords) {
+      return isJobScope
+        ? 'Sending uploads your note plus redacted traces, job details, linked apps, and review/receipt metadata for this job only (excluding unrelated chats, recalled memories, and saved record data) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
+        : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, and review/receipt metadata (excluding recalled memories and saved record candidate data) in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
+    }
+    return isJobScope
+      ? 'Sending uploads your note plus redacted traces, job details, linked apps, and linked memories or saved/candidate record payloads for this job only in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.'
+      : 'Sending uploads your note plus redacted messages, traces, jobs, apps/versions, recalled memories, and saved/candidate record payloads in plaintext to Briand’s servers outside your encrypted enclave, while Download JSON stays 100% local on your device.';
+  }, [attachDiagnostics, includeFullDiagnostics, includeMemoriesAndRecords, isJobScope]);
 
   const clearSubmissionFeedback = () => {
     if (sentReceipt) setSentReceipt(null);
@@ -292,7 +414,6 @@ export default function FeedbackDialog({
     }
   };
 
-  const summary = assembled?.bundle.summary;
   const hasSendableContent = note.trim().length > 0 || rating !== 'note' || attachDiagnostics;
   const canSend = !sending && !sentReceipt && !(attachDiagnostics && loadingBundle) && hasSendableContent;
 
@@ -390,7 +511,10 @@ export default function FeedbackDialog({
               onChange={e => {
                 const next = e.target.checked;
                 setAttachDiagnostics(next);
-                if (!next) setIncludeFullDiagnostics(false);
+                if (!next) {
+                  setIncludeFullDiagnostics(false);
+                  setIncludeMemoriesAndRecords(false);
+                }
                 clearSubmissionFeedback();
               }}
             />
@@ -401,11 +525,11 @@ export default function FeedbackDialog({
                   {loadingBundle
                     ? 'Measuring…'
                     : attachDiagnostics
-                      ? `${formatBytes(sanitizedUpload.bytes)}${summary ? ` · ${summary.traceCount} traces` : ''}`
+                      ? `${formatBytes(sanitizedUpload.bytes)}${sanitizedMeta ? ` · ${sanitizedMeta}` : ''}`
                       : 'Note only'}
                 </span>
               </span>
-              <small>Error codes, job stages, models, timings — no messages or memories</small>
+              <small>Error codes, job stages, models, timings — no messages, memories, or saved record data</small>
             </span>
           </label>
 
@@ -413,32 +537,68 @@ export default function FeedbackDialog({
             <label className="feedback-check feedback-check-nested">
               <input
                 type="checkbox"
+                data-testid="feedback-full-opt-in"
                 checked={includeFullDiagnostics}
                 onChange={e => {
-                  setIncludeFullDiagnostics(e.target.checked);
+                  const next = e.target.checked;
+                  setIncludeFullDiagnostics(next);
+                  if (!next) setIncludeMemoriesAndRecords(false);
                   clearSubmissionFeedback();
                 }}
               />
               <span className="feedback-check-copy">
                 <span className="feedback-check-title">
-                  <span>Also include redacted conversation &amp; trace details</span>
-                  {!loadingBundle && summary && (
-                    <span className="feedback-check-meta">
-                      {includeFullDiagnostics
-                        ? `${formatBytes(activeUpload.bytes)} · ${summary.messageCount} messages · ${summary.traceCount} traces${activeUpload.truncated ? ' (capped at 900 KB)' : ''}`
-                        : `${summary.messageCount} messages · ${summary.traceCount} traces`}
+                  <span>{fullCheckboxLabel}</span>
+                  {!loadingBundle && (
+                    <span className="feedback-check-meta" data-testid="feedback-full-categories">
+                      {includeFullDiagnostics && !includeMemoriesAndRecords
+                        ? `${formatBytes(activeUpload.bytes)} · ${fullCategoriesMeta}${activeUpload.truncated ? ' (capped at 900 KB)' : ''}`
+                        : fullCategoriesMeta}
                     </span>
                   )}
                 </span>
-                <small>Leaves enclave in plaintext; API keys/secrets redacted; helps debug complex issues</small>
+                <small>
+                  {isJobScope
+                    ? 'Includes this job’s traces, job details, linked apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes unrelated chats, recalled memories, and saved record candidate data.'
+                    : 'Includes messages, traces, jobs, apps/versions, and review/receipt metadata (API keys & secrets redacted). Excludes recalled memories and saved record candidate data unless opted in below.'}
+                </small>
+              </span>
+            </label>
+          )}
+
+          {attachDiagnostics && includeFullDiagnostics && (
+            <label className="feedback-check feedback-check-subnested">
+              <input
+                type="checkbox"
+                data-testid="feedback-memories-opt-in"
+                checked={includeMemoriesAndRecords}
+                onChange={e => {
+                  setIncludeMemoriesAndRecords(e.target.checked);
+                  clearSubmissionFeedback();
+                }}
+              />
+              <span className="feedback-check-copy">
+                <span className="feedback-check-title">
+                  <span>Also include recalled memories &amp; saved record candidate data</span>
+                  {!loadingBundle && (
+                    <span className="feedback-check-meta" data-testid="feedback-memories-counts">
+                      {includeMemoriesAndRecords
+                        ? `${formatBytes(activeUpload.bytes)} total · ${memoriesAndRecordsMeta}${activeUpload.truncated ? ' (capped at 900 KB)' : ''}`
+                        : memoriesAndRecordsMeta}
+                    </span>
+                  )}
+                </span>
+                <small>
+                  Adds recalled memories, review candidate/before payloads, and saved receipt record data (still
+                  secret-redacted; capped at 900 KB).
+                </small>
               </span>
             </label>
           )}
         </div>
 
         <p className="feedback-privacy" data-testid="feedback-e2ee-disclosure">
-          Sending uploads your note and selected diagnostics to Briand’s servers outside your encrypted enclave, while
-          Download JSON stays 100% local on your device.
+          {e2eeDisclosure}
         </p>
 
         {sentReceipt && (
