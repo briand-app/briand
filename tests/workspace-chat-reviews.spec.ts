@@ -1245,6 +1245,16 @@ test('conversation feedback omits another chat’s build job, trace, and request
     { id: 'other-message', role: 'user', content: 'Private other request' },
   ]);
 
+  // The new preview in chat A retains the previous publication from chat B in the job snapshot.
+  const updatedApp = {
+    ...mock.app,
+    status: 'published',
+    currentVersion: mock.versionId,
+    publishedVersion: 'ver-other-chat',
+    publishedUrl: 'https://example.test/versions/ver-other-chat',
+    publishedAt: '2026-11-14T12:34:56Z',
+    publicationJobId: 'job-publish-other-chat',
+  };
   mock.jobs.push(
     makeJob({
       id: buildJobId,
@@ -1253,7 +1263,7 @@ test('conversation feedback omits another chat’s build job, trace, and request
       title: 'Calendar App Chat A build',
       stage: 'completed',
       appContext: { conversationId: convId, messageId: 'msg-shared-u1' },
-      result: { app: { appId: mock.app.appId, currentVersion: mock.versionId }, versionId: mock.versionId },
+      result: { app: updatedApp, versionId: mock.versionId },
     }),
     makeJob({
       id: otherBuildJobId,
@@ -1338,11 +1348,12 @@ test('conversation feedback omits another chat’s build job, trace, and request
       createdAt: date,
     },
   );
-  // Even when the shared app record's latest buildJobId came from the other chat, chat A must not leak it.
-  mock.records.app.push({ id: 'app-rec-shared', ...mock.app, buildJobId: otherBuildJobId });
+  // Even when the shared app record's latest buildJobId and prior publication came from the other chat, chat A must not leak them.
+  mock.records.app.push({ id: 'app-rec-shared', ...updatedApp, buildJobId: otherBuildJobId });
   mock.records.appVersion.push(
     {
       id: 'ver-rec-shared-a',
+      parentVersion: 'ver-other-chat',
       appId: mock.app.appId,
       versionId: mock.versionId,
       source: { tsx: 'export default function App(){return "chatA"}', css: 'main{}' },
@@ -1368,6 +1379,9 @@ test('conversation feedback omits another chat’s build job, trace, and request
     otherConvId,
     'Private other request',
     'ver-other-chat',
+    updatedApp.publishedUrl,
+    updatedApp.publishedAt,
+    updatedApp.publicationJobId,
   ];
 
   // 1. Default sanitized POST must omit the other conversation's job ID, trace ID, request text, and routine payloads.

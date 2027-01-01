@@ -632,6 +632,14 @@ export async function fetchConversationBundleData(params: {
       const versionId = str(row.versionId);
       if (!appId || !versionId || !linkedAppIds.has(appId)) return false;
       return Boolean(allowedVersionsByApp.get(appId)?.has(versionId));
+    })
+    .map(row => {
+      if (!('parentVersion' in row)) return row;
+      const appId = str(row.appId);
+      const parentVersion = str(row.parentVersion);
+      if (parentVersion && appId && allowedVersionsByApp.get(appId)?.has(parentVersion)) return row;
+      const { parentVersion: _omittedParentVersion, ...scoped } = row;
+      return scoped;
     });
 
   const recalledMemIds = new Set<string>();
@@ -1665,6 +1673,77 @@ function syncFullBundleSummaryCounts(bundle: FeedbackUploadFullBundle): number {
   return utf8ByteLength(JSON.stringify(bundle));
 }
 
+function stripAppSnapshotPublicationFields(app: Record<string, unknown>): void {
+  delete app.publishedVersion;
+  delete app.publishedUrl;
+  delete app.publishedAt;
+  delete app.publicationJobId;
+}
+
+function stripToolRunEmbeddedJobSnapshots(toolRuns: unknown, seen: WeakSet<object>): void {
+  if (!Array.isArray(toolRuns)) return;
+  for (const run of toolRuns) {
+    if (isRecord(run) && isRecord(run.result) && isRecord(run.result.job)) {
+      stripJobAppSnapshotPublication(run.result.job, seen);
+    }
+  }
+}
+
+function stripRoundsEmbeddedJobSnapshots(rounds: unknown, seen: WeakSet<object>): void {
+  if (!Array.isArray(rounds)) return;
+  for (const round of rounds) {
+    if (!isRecord(round)) continue;
+    stripToolRunEmbeddedJobSnapshots(round.toolRuns, seen);
+    if (Array.isArray(round.subagents)) {
+      for (const sub of round.subagents) {
+        if (!isRecord(sub)) continue;
+        stripToolRunEmbeddedJobSnapshots(sub.toolRuns, seen);
+        stripRoundsEmbeddedJobSnapshots(sub.rounds, seen);
+      }
+    }
+  }
+}
+
+function stripTraceEmbeddedJobSnapshots(trace: Record<string, unknown>, seen = new WeakSet<object>()): void {
+  if (seen.has(trace)) return;
+  seen.add(trace);
+  stripToolRunEmbeddedJobSnapshots(trace.toolRuns, seen);
+  stripRoundsEmbeddedJobSnapshots(trace.rounds, seen);
+  if (Array.isArray(trace.passes)) {
+    for (const pass of trace.passes) {
+      if (!isRecord(pass)) continue;
+      stripToolRunEmbeddedJobSnapshots(pass.toolRuns, seen);
+      stripRoundsEmbeddedJobSnapshots(pass.rounds, seen);
+    }
+  }
+  if (Array.isArray(trace.planningAttempts)) {
+    for (const attempt of trace.planningAttempts) {
+      if (!isRecord(attempt)) continue;
+      stripToolRunEmbeddedJobSnapshots(attempt.toolRuns, seen);
+      stripRoundsEmbeddedJobSnapshots(attempt.rounds, seen);
+    }
+  }
+}
+
+function stripJobAppSnapshotPublication(job: Record<string, unknown>, seen = new WeakSet<object>()): void {
+  if (seen.has(job)) return;
+  seen.add(job);
+  if (isRecord(job.result)) {
+    if (isRecord(job.result.app)) {
+      stripAppSnapshotPublicationFields(job.result.app);
+    }
+    if (isRecord(job.result.run)) {
+      stripTraceEmbeddedJobSnapshots(job.result.run, seen);
+    }
+  }
+  if (isRecord(job.progress) && isRecord(job.progress.app)) {
+    stripAppSnapshotPublicationFields(job.progress.app);
+  }
+  if (isRecord(job.publicationJob)) {
+    stripJobAppSnapshotPublication(job.publicationJob, seen);
+  }
+}
+
 function buildCappedFullBundle(
   sources: ConversationBundleSources,
   params: {
@@ -1693,6 +1772,20 @@ function buildCappedFullBundle(
   });
   const { ownerDid: _omittedOwnerDid, ...withoutOwner } = localBundle;
   const bundle: FeedbackUploadFullBundle = redactSecrets(scrubUploadValue(withoutOwner, sources.owner, true));
+
+  // Publication metadata belongs in the scoped top-level apps list. Embedded app snapshots
+  // inside job payloads (including fallback bundles and embedded tool-run jobs) can retain
+  // an earlier out-of-scope publication from another conversation.
+  if (bundle.jobs) {
+    for (const job of bundle.jobs) {
+      stripJobAppSnapshotPublication(job);
+    }
+  }
+  if (bundle.traces) {
+    for (const trace of bundle.traces) {
+      stripTraceEmbeddedJobSnapshots(trace as unknown as Record<string, unknown>);
+    }
+  }
 
   if (!params.includeMemoriesAndRecords) {
     stripMemoriesAndRecordPayloads(bundle);

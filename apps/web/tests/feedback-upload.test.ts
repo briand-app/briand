@@ -2386,6 +2386,467 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
     }
   });
 
+  it('successful revision of an app previously published by another chat omits foreign publication snapshots and out-of-scope parentVersion across all upload modes while retaining in-scope parentVersion and in-scope top-level publication metadata', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const appId = 'app-revised-shared-pub';
+    const chatA = 'conv-rev-chatA';
+    const chatB = 'conv-rev-chatB';
+    const buildJobA1 = 'job-rev-chatA-1';
+    const buildJobA2 = 'job-rev-chatA-2';
+    const buildJobB = 'job-rev-chatB';
+    const foreignPubJobId = 'job-pub-other-chat';
+    const foreignVersion = 'ver-other-chat';
+    const foreignPublishedUrl = 'https://example.test/versions/ver-other-chat';
+    const foreignPublishedAt = '2026-12-15T09:15:00.000Z';
+    const chatAV1 = 'ver-chatA-v1';
+    const chatAV2 = 'ver-chatA-v2';
+
+    const foreignEmbeddedAppSnapshot = {
+      schemaVersion: 1,
+      appId,
+      name: 'Chat A Revised Planner',
+      description: 'Updated in chat A',
+      status: 'published',
+      currentVersion: chatAV1,
+      publishedVersion: foreignVersion,
+      publishedUrl: foreignPublishedUrl,
+      publishedAt: foreignPublishedAt,
+      publicationJobId: foreignPubJobId,
+    };
+
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [];
+
+    try {
+      // Part 1: Chat A successfully revises an app previously published by Chat B.
+      // Chat A's job.result.app, job.progress.app, nested publicationJob snapshot, and embedded
+      // trace toolRun.result.job carry Chat B's publication fields, and appVersions[0] has parentVersion: 'ver-other-chat'.
+      const chatABuildJob: BackgroundJob = {
+        id: buildJobA1,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Revise shared planner in chat A',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:01:00.000Z',
+        updatedAt: '2027-01-01T00:01:10.000Z',
+        nextAttemptAt: '2027-01-01T00:01:10.000Z',
+        appContext: { conversationId: chatA, messageId: 'msg-ra-1' },
+        result: {
+          app: { ...foreignEmbeddedAppSnapshot },
+          versionId: chatAV1,
+        },
+        progress: {
+          appName: 'Chat A Revised Planner',
+          app: { ...foreignEmbeddedAppSnapshot },
+        } as unknown as BackgroundJob['progress'],
+        publicationJob: {
+          id: 'job-nested-pub-snapshot',
+          kind: 'apps.publish',
+          status: 'succeeded',
+          title: 'Nested snapshot',
+          stage: 'published',
+          attempts: 1,
+          maxAttempts: 2,
+          createdAt: '2027-01-01T00:01:10.000Z',
+          updatedAt: '2027-01-01T00:01:11.000Z',
+          nextAttemptAt: '2027-01-01T00:01:11.000Z',
+          appContext: { conversationId: chatA, buildJobId: buildJobA1 },
+          result: {
+            app: { ...foreignEmbeddedAppSnapshot },
+          },
+        },
+      };
+
+      (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+        {
+          schemaVersion: 1,
+          traceId: 'turn-rev-chatA',
+          kind: 'assistant.turn',
+          conversationId: chatA,
+          userMessageId: 'msg-ra-1',
+          assistantMessageId: 'msg-ra-2',
+          status: 'completed',
+          model: 'deepseek-v4-1-flash',
+          queuedApps: [{ jobId: buildJobA1, kind: 'apps.build' }],
+          rounds: [
+            {
+              round: 1,
+              phase: 'act',
+              model: 'deepseek-v4-1-flash',
+              finishReason: 'tool_calls',
+              durationMs: 250,
+              usage: { promptTokens: 40, completionTokens: 10, totalTokens: 50 },
+              reasoningDetails: [],
+              toolCalls: [{ id: 'tc-ab-1', name: 'app_build', arguments: JSON.stringify({ appId }) }],
+              toolRuns: [
+                {
+                  id: 'tc-ab-1',
+                  name: 'app_build',
+                  status: 'completed',
+                  durationMs: 40,
+                  arguments: { appId },
+                  result: {
+                    status: 'already_queued',
+                    jobId: buildJobA1,
+                    job: {
+                      id: buildJobA1,
+                      kind: 'apps.build',
+                      status: 'succeeded',
+                      result: { app: { ...foreignEmbeddedAppSnapshot }, versionId: chatAV1 },
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+          createdAt: '2027-01-01T00:01:00.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: buildJobA1,
+          kind: 'apps.build',
+          conversationId: chatA,
+          messageId: 'msg-ra-1',
+          appId,
+          versionId: chatAV1,
+          status: 'completed',
+          request: 'Add dark mode in chat A',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:01:00.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: buildJobB,
+          kind: 'apps.build',
+          conversationId: chatB,
+          messageId: 'msg-rb-1',
+          appId,
+          versionId: foreignVersion,
+          status: 'completed',
+          request: 'Private chat B request',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:00:10.000Z',
+        },
+      ];
+      (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+        async path => {
+          if (path === 'app') {
+            return [
+              {
+                id: 'app-row-rev-shared',
+                data: {
+                  ...foreignEmbeddedAppSnapshot,
+                  buildJobId: buildJobA1,
+                },
+              },
+            ];
+          }
+          if (path === 'appVersion') {
+            return [
+              {
+                id: 'ver-row-chatA-v1',
+                data: {
+                  appId,
+                  versionId: chatAV1,
+                  parentVersion: foreignVersion,
+                  source: { tsx: 'export default () => "Chat A v1"', css: 'main{}' },
+                },
+              },
+              {
+                id: 'ver-row-chatB',
+                data: {
+                  appId,
+                  versionId: foreignVersion,
+                  source: { tsx: 'export default () => "Chat B private"', css: 'main{}' },
+                },
+              },
+            ];
+          }
+          return [];
+        };
+
+      const chatASources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: chatA },
+        conversation: {
+          id: chatA,
+          title: 'Chat A Revised Planner',
+          createdAt: '2027-01-01T00:01:00.000Z',
+          updatedAt: '2027-01-01T00:01:15.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-ra-1',
+            conversationId: chatA,
+            role: 'user',
+            content: 'Add dark mode in chat A',
+            createdAt: '2027-01-01T00:01:00.000Z',
+          },
+          {
+            id: 'msg-ra-2',
+            conversationId: chatA,
+            role: 'assistant',
+            content: 'Updated your planner in chat A.',
+            runId: 'turn-rev-chatA',
+            appBuildJobIds: [buildJobA1],
+            createdAt: '2027-01-01T00:01:10.000Z',
+          },
+        ],
+        jobs: [chatABuildJob],
+      });
+
+      assert.equal(chatASources.linkedAppVersions.length, 1);
+      assert.equal(chatASources.linkedAppVersions[0]?.versionId, chatAV1);
+      assert.equal('parentVersion' in (chatASources.linkedAppVersions[0] ?? {}), false);
+
+      const forbiddenForeignFields = [
+        foreignVersion,
+        foreignPublishedUrl,
+        foreignPublishedAt,
+        foreignPubJobId,
+        buildJobB,
+        chatB,
+        'Chat B private',
+      ];
+
+      for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
+        const uploaded = buildUploadFeedbackPayload(chatASources, {
+          rating: 'down',
+          note: `Revised published app check (${mode})`,
+          source: 'message_thumbs_down',
+          attachDiagnostics: true,
+          includeFullDiagnostics: mode !== 'sanitized',
+          includeMemoriesAndRecords: mode === 'full_with_extra',
+        });
+        for (const forbidden of forbiddenForeignFields) {
+          assert.equal(uploaded.json.includes(forbidden), false, `${mode} serialized POST must omit "${forbidden}"`);
+        }
+        if (mode !== 'sanitized') {
+          const fb = uploaded.payload.diagnostics?.fullBundle;
+          assert.equal(fb?.apps?.[0]?.currentVersion, chatAV1);
+          assert.equal(fb?.appVersions?.[0]?.versionId, chatAV1);
+          assert.equal('parentVersion' in (fb?.appVersions?.[0] ?? {}), false);
+        }
+      }
+
+      // Fallback sources (when fetchConversationBundleData did not run) must also strip embedded job publication snapshots.
+      const fallbackSources = createFallbackBundleSources({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: chatA },
+        conversation: {
+          id: chatA,
+          title: 'Chat A Revised Planner',
+          createdAt: '2027-01-01T00:01:00.000Z',
+          updatedAt: '2027-01-01T00:01:15.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-ra-1',
+            conversationId: chatA,
+            role: 'user',
+            content: 'Add dark mode in chat A',
+            createdAt: '2027-01-01T00:01:00.000Z',
+          },
+        ],
+        jobs: [chatABuildJob],
+      });
+      for (const includeMemoriesAndRecords of [false, true]) {
+        const fallbackUpload = buildUploadFeedbackPayload(fallbackSources, {
+          rating: 'down',
+          note: 'Fallback bundle check',
+          attachDiagnostics: true,
+          includeFullDiagnostics: true,
+          includeMemoriesAndRecords,
+        });
+        for (const forbidden of [foreignVersion, foreignPublishedUrl, foreignPublishedAt, foreignPubJobId]) {
+          assert.equal(
+            fallbackUpload.json.includes(forbidden),
+            false,
+            `fallback full upload (extra=${includeMemoriesAndRecords}) must omit "${forbidden}"`,
+          );
+        }
+      }
+
+      // Part 2: When a parent version IS in scope (same chat's v1 -> v2) and v2 is published in scope,
+      // parentVersion IS retained on v2 and valid top-level apps publication metadata IS retained.
+      const scopedPubUrl = 'https://example.test/versions/ver-chatA-v2';
+      const scopedPubAt = '2027-01-01T00:03:00.000Z';
+      const scopedPubJobId = 'job-pub-chatA-v2';
+      (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+        {
+          schemaVersion: 1,
+          traceId: buildJobA1,
+          kind: 'apps.build',
+          conversationId: chatA,
+          messageId: 'msg-ra-1',
+          appId,
+          versionId: chatAV1,
+          status: 'completed',
+          request: 'Build v1 in chat A',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:01:00.000Z',
+        },
+        {
+          schemaVersion: 1,
+          traceId: buildJobA2,
+          kind: 'apps.build',
+          conversationId: chatA,
+          messageId: 'msg-ra-3',
+          appId,
+          versionId: chatAV2,
+          status: 'completed',
+          request: 'Revise to v2 in chat A',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:02:00.000Z',
+        },
+      ];
+      (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+        async path => {
+          if (path === 'app') {
+            return [
+              {
+                id: 'app-row-rev-shared',
+                data: {
+                  schemaVersion: 1,
+                  appId,
+                  name: 'Chat A Revised Planner',
+                  status: 'published',
+                  currentVersion: chatAV2,
+                  publishedVersion: chatAV2,
+                  publishedUrl: scopedPubUrl,
+                  publishedAt: scopedPubAt,
+                  publicationJobId: scopedPubJobId,
+                  buildJobId: buildJobA2,
+                },
+              },
+            ];
+          }
+          if (path === 'appVersion') {
+            return [
+              {
+                id: 'ver-row-chatA-v1',
+                data: {
+                  appId,
+                  versionId: chatAV1,
+                  parentVersion: foreignVersion,
+                  source: { tsx: 'export default () => "Chat A v1"', css: 'main{}' },
+                },
+              },
+              {
+                id: 'ver-row-chatA-v2',
+                data: {
+                  appId,
+                  versionId: chatAV2,
+                  parentVersion: chatAV1,
+                  source: { tsx: 'export default () => "Chat A v2"', css: 'main{}' },
+                },
+              },
+            ];
+          }
+          return [];
+        };
+
+      const inScopeParentSources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: chatA },
+        conversation: {
+          id: chatA,
+          title: 'Chat A Revised Planner',
+          createdAt: '2027-01-01T00:01:00.000Z',
+          updatedAt: '2027-01-01T00:03:00.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-ra-1',
+            conversationId: chatA,
+            role: 'user',
+            content: 'Build v1 in chat A',
+            createdAt: '2027-01-01T00:01:00.000Z',
+          },
+          {
+            id: 'msg-ra-3',
+            conversationId: chatA,
+            role: 'user',
+            content: 'Revise to v2 in chat A',
+            createdAt: '2027-01-01T00:02:00.000Z',
+          },
+        ],
+        jobs: [
+          {
+            id: buildJobA2,
+            kind: 'apps.build',
+            status: 'succeeded',
+            title: 'Revise to v2 in chat A',
+            stage: 'completed',
+            attempts: 1,
+            maxAttempts: 2,
+            createdAt: '2027-01-01T00:02:00.000Z',
+            updatedAt: '2027-01-01T00:02:10.000Z',
+            nextAttemptAt: '2027-01-01T00:02:10.000Z',
+            appContext: { conversationId: chatA, messageId: 'msg-ra-3' },
+            result: {
+              app: {
+                appId,
+                currentVersion: chatAV2,
+                publishedVersion: chatAV2,
+                publishedUrl: scopedPubUrl,
+              },
+              versionId: chatAV2,
+            },
+            publicationJob: {
+              id: scopedPubJobId,
+              kind: 'apps.publish',
+              status: 'succeeded',
+              title: 'Publish v2',
+              stage: 'published',
+              attempts: 1,
+              maxAttempts: 2,
+              createdAt: '2027-01-01T00:02:50.000Z',
+              updatedAt: '2027-01-01T00:03:00.000Z',
+              nextAttemptAt: '2027-01-01T00:03:00.000Z',
+              appContext: { conversationId: chatA, buildJobId: buildJobA2 },
+            },
+          },
+        ],
+      });
+
+      const v1Row = inScopeParentSources.linkedAppVersions.find(v => v.versionId === chatAV1);
+      const v2Row = inScopeParentSources.linkedAppVersions.find(v => v.versionId === chatAV2);
+      assert.ok(v1Row);
+      assert.ok(v2Row);
+      assert.equal('parentVersion' in v1Row, false);
+      assert.equal(v2Row.parentVersion, chatAV1);
+
+      const fullWithInScopeParent = buildUploadFeedbackPayload(inScopeParentSources, {
+        rating: 'down',
+        note: 'Same-chat v1 -> v2 check',
+        attachDiagnostics: true,
+        includeFullDiagnostics: true,
+        includeMemoriesAndRecords: false,
+      });
+      const fb = fullWithInScopeParent.payload.diagnostics?.fullBundle;
+      assert.equal(fb?.apps?.[0]?.publishedVersion, chatAV2);
+      assert.equal(fb?.apps?.[0]?.publishedUrl, scopedPubUrl);
+      assert.equal(fb?.apps?.[0]?.publishedAt, scopedPubAt);
+      assert.equal(fb?.apps?.[0]?.publicationJobId, scopedPubJobId);
+      const uploadedV2 = fb?.appVersions?.find(v => v.versionId === chatAV2);
+      assert.equal(uploadedV2?.parentVersion, chatAV1);
+      assert.equal(fullWithInScopeParent.json.includes(foreignVersion), false);
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
+  });
+
   it('explicit includeMemoriesAndRecords sub-opt-in includes memories and review/receipt record payloads redacted and capped', () => {
     const dataUrl = `data:image/png;base64,${'A'.repeat(256)}`;
     const sources = makeRichSources({
