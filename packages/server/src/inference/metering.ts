@@ -64,7 +64,7 @@ export async function runWithMeteringContext<T>(input: MeteringContextInput, fn:
       return await fn();
     } finally {
       if (!ctx.singleCall && ctx.dispatchedCalls > 0 && ctx.releasers.size > 0) {
-        await Promise.allSettled([...ctx.releasers].map(release => release(ctx.taskId)));
+        await Promise.allSettled([...ctx.releasers].map(async release => release(ctx.taskId)));
       }
     }
   });

@@ -19,6 +19,7 @@ import { ExternalMediaProxyError, formatMediaStatusCopy, type ExternalMediaProxy
 import { EntitlementError, type OwnerAuth } from './http-error.js';
 import {
   DEFAULT_TINFOIL_MODELS,
+  InferenceError,
   TinfoilEhbpError,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
@@ -1365,5 +1366,306 @@ test('background-routes preserves structured entitlement metadata on ExternalMed
     assert.equal(body.isFinalWeek, true);
   } finally {
     await new Promise<void>(resolve => srv.close(() => resolve()));
+  }
+});
+
+test('eight sequential first-call 503 failures release task slots so the 9th turn succeeds under a concurrency cap of 8', async () => {
+  const MAX_CONCURRENT_TASKS = 8;
+  const admittedTasks = new Set<string>();
+  let calls = 0;
+
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        calls += 1;
+        const taskId = String(req.headers['x-briand-task-id'] ?? '');
+        const taskDone = req.headers['x-briand-task-done'] === '1';
+        assert.ok(taskId, 'expected X-Briand-Task-Id on inference request');
+        assert.equal(taskDone, false, 'multi-call turns must not set X-Briand-Task-Done: 1');
+
+        if (!admittedTasks.has(taskId)) {
+          if (admittedTasks.size >= MAX_CONCURRENT_TASKS) {
+            return {
+              rawStatusWithoutNonce: 429,
+              contentType: 'application/json',
+              rawUnencryptedErrorBody: JSON.stringify({ code: 'TOO_MANY_CONCURRENT_TASKS' }),
+            };
+          }
+          admittedTasks.add(taskId);
+        }
+
+        if (calls <= MAX_CONCURRENT_TASKS) {
+          return {
+            rawStatusWithoutNonce: 503,
+            contentType: 'application/json',
+            rawUnencryptedErrorBody: JSON.stringify({ error: 'upstream_unavailable' }),
+          };
+        }
+
+        return {
+          status: 200,
+          meterId: 'mtr-turn-9',
+          streamChunks: [
+            `data: ${JSON.stringify({ choices: [{ delta: { content: 'Turn 9 ok' } }] })}\n\n`,
+            `data: ${JSON.stringify({
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+        };
+      },
+      handleTaskRelease: async req => {
+        const taskId = String(req.body.taskId ?? '');
+        const released = admittedTasks.delete(taskId);
+        return { status: 200, body: { ok: true, released } };
+      },
+    },
+  });
+
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+    const provider = new TinfoilEhbpProvider(transport);
+
+    for (let i = 1; i <= MAX_CONCURRENT_TASKS; i += 1) {
+      const taskId = `task-503-${i}`;
+      await assert.rejects(
+        () =>
+          runWithMeteringContext({ taskId, category: 'interactive', singleCall: false }, () =>
+            provider.run({ messages: [{ role: 'user', content: `Turn ${i}` }] }),
+          ),
+        (err: unknown) => err instanceof InferenceError && err.status === 502 && err.code === 'TINFOIL_PROVIDER_ERROR',
+      );
+      assert.equal(server.observedTaskReleases.length, i, `turn ${i} must release its admitted task slot in finally`);
+      assert.deepEqual(server.observedTaskReleases[i - 1]!.body, { taskId });
+      assert.equal(admittedTasks.size, 0, `no leaked admitted tasks after turn ${i}`);
+      assert.equal(server.observedSettles.length, 0);
+    }
+
+    const ninth = await runWithMeteringContext(
+      { taskId: 'task-ok-9', category: 'interactive', singleCall: false },
+      () => provider.run({ messages: [{ role: 'user', content: 'Turn 9' }] }),
+    );
+    assert.equal(ninth.content, 'Turn 9 ok');
+    assert.equal(server.observedSettles.length, 1);
+    assert.equal(server.observedSettles[0]!.body.requestId, 'mtr-turn-9');
+    assert.equal(server.observedTaskReleases.length, MAX_CONCURRENT_TASKS + 1);
+    assert.deepEqual(
+      server.observedTaskReleases.map(r => r.body.taskId),
+      [
+        'task-503-1',
+        'task-503-2',
+        'task-503-3',
+        'task-503-4',
+        'task-503-5',
+        'task-503-6',
+        'task-503-7',
+        'task-503-8',
+        'task-ok-9',
+      ],
+    );
+    assert.equal(admittedTasks.size, 0);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('multi-call task retrying internally after a first-sub-call 503 keeps admission open and fires task-release exactly once on exit', async () => {
+  const admittedTasks = new Set<string>();
+  let callCount = 0;
+  let secondCallSawExistingAdmission = false;
+
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        callCount += 1;
+        const taskId = String(req.headers['x-briand-task-id'] ?? '');
+        if (callCount === 1) {
+          admittedTasks.add(taskId);
+          return {
+            rawStatusWithoutNonce: 503,
+            contentType: 'application/json',
+            rawUnencryptedErrorBody: JSON.stringify({ error: 'transient_upstream_503' }),
+          };
+        }
+        secondCallSawExistingAdmission = admittedTasks.has(taskId);
+        return {
+          status: 200,
+          meterId: 'mtr-internal-retry-2',
+          streamChunks: [
+            `data: ${JSON.stringify({ choices: [{ delta: { content: 'Recovered on retry' } }] })}\n\n`,
+            `data: ${JSON.stringify({
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 80, completion_tokens: 15, total_tokens: 95 },
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ],
+        };
+      },
+      handleTaskRelease: async req => {
+        const taskId = String(req.body.taskId ?? '');
+        const released = admittedTasks.delete(taskId);
+        return { status: 200, body: { ok: true, released } };
+      },
+    },
+  });
+
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+    const provider = new TinfoilEhbpProvider(transport);
+
+    const output = await runWithMeteringContext(
+      { taskId: 'task-internal-retry', category: 'interactive', singleCall: false },
+      async () => {
+        await assert.rejects(
+          () => provider.run({ messages: [{ role: 'user', content: 'First sub-call' }] }),
+          (err: unknown) => err instanceof InferenceError && err.code === 'TINFOIL_PROVIDER_ERROR',
+        );
+        // Failed sub-call must NOT release the outer task's admission slot early.
+        assert.equal(server.observedTaskReleases.length, 0);
+        assert.equal(admittedTasks.has('task-internal-retry'), true);
+
+        const retryRes = await provider.run({ messages: [{ role: 'user', content: 'Retry sub-call' }] });
+        assert.equal(server.observedTaskReleases.length, 0);
+        return retryRes.content;
+      },
+    );
+
+    assert.equal(output, 'Recovered on retry');
+    assert.equal(secondCallSawExistingAdmission, true);
+    assert.equal(server.observedProxyHops.length, 2);
+    assert.equal(server.observedProxyHops[0]!.headers['x-briand-task-id'], 'task-internal-retry');
+    assert.equal(server.observedProxyHops[1]!.headers['x-briand-task-id'], 'task-internal-retry');
+    assert.equal(server.observedProxyHops[0]!.headers['x-briand-task-done'], undefined);
+    assert.equal(server.observedProxyHops[1]!.headers['x-briand-task-done'], undefined);
+    assert.equal(server.observedSettles.length, 1);
+    assert.equal(server.observedSettles[0]!.body.requestId, 'mtr-internal-retry-2');
+    assert.equal(server.observedTaskReleases.length, 1);
+    assert.deepEqual(server.observedTaskReleases[0]!.body, { taskId: 'task-internal-retry' });
+    assert.equal(admittedTasks.size, 0);
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+});
+
+test('multi-call releaseTask fires for failed embeddings, TTS, STT (postFormData), and network errors, and handles unknown-task no-ops or release failures without throwing', async () => {
+  let taskReleaseMode: 'noop' | 'fail503' = 'noop';
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async () => ({
+        rawStatusWithoutNonce: 503,
+        contentType: 'application/json',
+        rawUnencryptedErrorBody: JSON.stringify({ error: 'upstream_503' }),
+      }),
+      handleTaskRelease: async () =>
+        taskReleaseMode === 'fail503'
+          ? { status: 503, body: { error: 'release_unavailable' } }
+          : { status: 200, body: { ok: true, released: false } },
+    },
+  });
+
+  let transport: TinfoilEhbpTransport | undefined;
+  let netFailTransport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await createMockTransport(server);
+    const embeddings = new TinfoilEhbpEmbeddingProvider({ transport });
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
+    const transcriber = new TinfoilEhbpSpeechTranscriber({ transport });
+
+    // 1. Multi-call embeddings, TTS (postJson), and STT (postFormData) all register releaser before fetch.
+    await assert.rejects(() =>
+      runWithMeteringContext({ taskId: 'task-embed-503', category: 'interactive', singleCall: false }, () =>
+        embeddings.embed(['hello world']),
+      ),
+    );
+    await assert.rejects(() =>
+      runWithMeteringContext({ taskId: 'task-tts-503', category: 'interactive', singleCall: false }, () =>
+        synth.synthesize({ text: 'Speak this' }, { signal: new AbortController().signal }),
+      ),
+    );
+    await assert.rejects(() =>
+      runWithMeteringContext({ taskId: 'task-stt-503', category: 'interactive', singleCall: false }, () =>
+        transcriber.transcribe(
+          { audio: makeWavBytes(64).toString('base64'), format: 'wav' },
+          { signal: new AbortController().signal },
+        ),
+      ),
+    );
+    assert.deepEqual(
+      server.observedTaskReleases.map(r => r.body.taskId),
+      ['task-embed-503', 'task-tts-503', 'task-stt-503'],
+    );
+
+    // 2. Network error on inference fetch still fires releaseTask in finally; unknown-task 200 no-op completes in 1 call.
+    netFailTransport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-proxy-test-token',
+        sessionId: 'sess-meter-01',
+        mode: 'router-ehbp',
+        allowLoopbackProxyForTests: true,
+        meteringRetryDelayMs: 5,
+        fetch: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (url.endsWith('/v1/chat/completions')) {
+            throw new TypeError('fetch failed');
+          }
+          return fetch(input, init);
+        },
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    await assert.rejects(
+      () =>
+        runWithMeteringContext({ taskId: 'task-net-err', category: 'interactive', singleCall: false }, () =>
+          netFailTransport!.postJson('/v1/chat/completions', {
+            model: DEFAULT_TINFOIL_MODELS.chat,
+            messages: [{ role: 'user', content: 'hi' }],
+          }),
+        ),
+      (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_NETWORK_ERROR',
+    );
+    assert.deepEqual(
+      server.observedTaskReleases.map(r => r.body.taskId),
+      ['task-embed-503', 'task-tts-503', 'task-stt-503', 'task-net-err'],
+    );
+
+    // 3. Persistent 503 on task-release retries once and never throws out of finally or masks the original error.
+    taskReleaseMode = 'fail503';
+    const beforeReleases = server.observedTaskReleases.length;
+    await assert.rejects(
+      () =>
+        runWithMeteringContext({ taskId: 'task-release-503', category: 'interactive', singleCall: false }, async () => {
+          await embeddings.embed(['fails with 503']);
+        }),
+      (err: unknown) => err instanceof Error && /Confidential embeddings provider/.test(err.message),
+    );
+    const releaseAttempts = server.observedTaskReleases.slice(beforeReleases);
+    assert.equal(releaseAttempts.length, 2, 'task-release retries once on 503 and swallows persistent failure');
+    assert.equal(releaseAttempts[0]!.body.taskId, 'task-release-503');
+    assert.equal(releaseAttempts[1]!.body.taskId, 'task-release-503');
+
+    // 4. A synchronously throwing releaser inside runWithMeteringContext never escapes finally.
+    const result = await runWithMeteringContext(
+      { taskId: 'task-sync-throw-releaser', category: 'interactive', singleCall: false },
+      async () => {
+        const ctx = getMeteringContext()!;
+        ctx.dispatchedCalls += 1;
+        ctx.releasers.add(() => {
+          throw new Error('sync releaser boom');
+        });
+        return 'ok';
+      },
+    );
+    assert.equal(result, 'ok');
+  } finally {
+    await netFailTransport?.close().catch(() => {});
+    await transport?.close().catch(() => {});
+    await server.stop();
   }
 });

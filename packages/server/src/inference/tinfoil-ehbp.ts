@@ -1221,6 +1221,16 @@ function createGuardedProxyFetch(config: {
 
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const body = init?.body ?? (input instanceof Request ? input.body : undefined);
+    // Register multi-round task cleanup BEFORE attempting the network request:
+    // the blind proxy admits `admittedTasks[taskId]` before upstream dispatch, and on an
+    // upstream 5xx, redirect, or network error the proxy releases only the per-call hold.
+    // Registering here guarantees `runWithMeteringContext`'s outer `finally` fires
+    // `POST /v1/metering/task-release` when the outer task finishes (never early on a failed
+    // sub-call that retries internally). Unknown-task releases are 200 no-ops on the proxy.
+    if (activeMeterCtx && !activeMeterCtx.singleCall) {
+      activeMeterCtx.dispatchedCalls += 1;
+      activeMeterCtx.releasers.add(config.metering.releaseTask);
+    }
     let response: Response;
     try {
       response = await send(requestUrl.href, {
@@ -1264,10 +1274,6 @@ function createGuardedProxyFetch(config: {
     }
 
     if (response.status >= 200 && response.status < 300) {
-      if (activeMeterCtx && !activeMeterCtx.singleCall) {
-        activeMeterCtx.dispatchedCalls += 1;
-        activeMeterCtx.releasers.add(config.metering.releaseTask);
-      }
       // Capture X-Briand-Meter-Id immediately upon receiving 2xx response headers
       // before response decryption or body streaming so short-timeout/aborted calls never leak holds.
       const meterId = response.headers.get(METER_ID_HEADER)?.trim();
