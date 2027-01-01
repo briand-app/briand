@@ -787,17 +787,23 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await expect(buildCard.locator('pre.trace-pre')).toContainText('codeAttempts');
   await panel.getByRole('button', { name: 'Close panel' }).click();
 
-  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active + Attach diagnostics toggle and exports locally with zero server upload.
+  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active,
+  // sanitized diagnostics ON by default, full details OFF by default, Download JSON stays 100% local,
+  // and explicit Send to Briand submits sanitized payload to POST /v1/feedback.
   await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Export diagnostics JSON' });
+  const dialog = page.getByRole('dialog', { name: 'Send feedback' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(dialog.getByRole('checkbox', { name: /Attach diagnostics/ })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: /Attach sanitized diagnostics/ })).toBeChecked();
+  await expect(
+    dialog.getByRole('checkbox', { name: /Also include redacted conversation & trace details/ }),
+  ).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-e2ee-disclosure')).toContainText('outside your encrypted enclave');
   await expect(dialog).toContainText('2 messages · 2 traces');
 
-  await dialog.getByLabel('Optional note to include in export').fill('Clicking a field hid the form.');
+  await dialog.getByLabel('Optional note').fill('Clicking a field hid the form.');
   const downloadPromise = page.waitForEvent('download');
-  await dialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  await dialog.getByRole('button', { name: 'Download JSON' }).click();
   const download = await downloadPromise;
   const stream = await download.createReadStream();
   let jsonText = '';
@@ -807,7 +813,20 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   expect(exported.note).toBe('Clicking a field hid the form.');
   expect(exported.traces).toHaveLength(2);
   expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+  expect(mock.requests.some(r => r.path === '/v1/feedback')).toBe(false);
   await expect(dialog).toContainText('Diagnostics JSON downloaded to your device.');
+
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toContainText('fb_0123456789abcdef01234567');
+  const uploadedReq = mock.requests.find(r => r.path === '/v1/feedback' && r.method === 'POST');
+  expect(uploadedReq).toBeTruthy();
+  expect(uploadedReq?.body?.rating).toBe('down');
+  expect(uploadedReq?.body?.source).toBe('message_thumbs_down');
+  expect(uploadedReq?.body?.includeFullDiagnostics).toBe(false);
+  expect(uploadedReq?.body?.diagnostics?.mode).toBe('sanitized');
+  expect(uploadedReq?.body?.diagnostics?.fullBundle).toBeUndefined();
+  expect(JSON.stringify(uploadedReq?.body)).not.toContain('ownerDid');
+  expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });
 
@@ -903,19 +922,17 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(turnAlert.getByRole('button', { name: 'Retry' })).toBeVisible();
   await turnAlert.getByRole('button', { name: 'Report issue' }).click();
 
-  const dialog = page.getByRole('dialog', { name: 'Export issue diagnostics' });
+  const dialog = page.getByRole('dialog', { name: 'Report an issue' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText('EXECUTION_FAILED', { exact: true })).toBeVisible();
   await expect(dialog.getByText(/Attempt 3 of 3/)).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(dialog.getByRole('checkbox', { name: /Attach diagnostics/ })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: /Attach sanitized diagnostics/ })).toBeChecked();
   await expect(dialog).toContainText('1 traces');
 
-  await dialog
-    .getByLabel('Optional note to include in export')
-    .fill('Spun while saving itinerary items, failed twice.');
+  await dialog.getByLabel('Optional note').fill('Spun while saving itinerary items, failed twice.');
   const firstDownloadPromise = page.waitForEvent('download');
-  await dialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  await dialog.getByRole('button', { name: 'Download JSON' }).click();
   const firstDownload = await firstDownloadPromise;
   let firstJson = '';
   for await (const chunk of (await firstDownload.createReadStream())!) firstJson += chunk.toString();
@@ -936,20 +953,34 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(jobCard).toBeVisible();
   await jobCard.getByRole('button', { name: 'Report issue' }).click();
 
-  const standaloneDialog = page.getByRole('dialog', { name: 'Export issue diagnostics' });
+  const standaloneDialog = page.getByRole('dialog', { name: 'Report an issue' });
   await expect(standaloneDialog).toBeVisible();
   await expect(standaloneDialog.getByText('BUILD_SANDBOX_FAILED', { exact: true })).toBeVisible();
   await expect(standaloneDialog).toContainText('1 traces');
-  await standaloneDialog.getByLabel('Optional note to include in export').fill('App build failed cleanly.');
+  await standaloneDialog.getByLabel('Optional note').fill('App build failed cleanly.');
   const secondDownloadPromise = page.waitForEvent('download');
-  await standaloneDialog.getByRole('button', { name: 'Export diagnostics JSON' }).click();
+  await standaloneDialog.getByRole('button', { name: 'Download JSON' }).click();
   const secondDownload = await secondDownloadPromise;
   let secondJson = '';
   for await (const chunk of (await secondDownload.createReadStream())!) secondJson += chunk.toString();
   const secondExport = JSON.parse(secondJson);
 
   expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
+  expect(mock.requests.some(r => r.path === '/v1/feedback')).toBe(false);
   expect(secondExport.failure?.source).toBe('background-job');
   expect(secondExport.failure?.jobId).toBe(standaloneJobId);
   expect(secondExport.traces.map((t: { traceId: string }) => t.traceId)).toContain(standaloneJobId);
+
+  // Opting into full diagnostics includes redacted fullBundle (without ownerDid) on explicit Send to Briand.
+  await standaloneDialog.getByRole('checkbox', { name: /Also include redacted conversation & trace details/ }).check();
+  await standaloneDialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(standaloneDialog.getByTestId('feedback-sent-receipt')).toContainText('fb_0123456789abcdef01234567');
+  const fullUploadReq = mock.requests.find(r => r.path === '/v1/feedback' && r.method === 'POST');
+  expect(fullUploadReq).toBeTruthy();
+  expect(fullUploadReq?.body?.source).toBe('background_job_error');
+  expect(fullUploadReq?.body?.includeFullDiagnostics).toBe(true);
+  expect(fullUploadReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullUploadReq?.body?.diagnostics?.fullBundle).toBeTruthy();
+  expect(JSON.stringify(fullUploadReq?.body)).not.toContain('ownerDid');
+  expect(mock.requests.some(r => r.path === '/api/feedback')).toBe(false);
 });

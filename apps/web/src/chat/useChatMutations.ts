@@ -134,6 +134,7 @@ export function useChatMutations({
       : 'The background operation could not finish.';
     setFeedbackModal({
       rating: 'down',
+      source: 'background_job_error',
       targetTraceId: job.id,
       ...(linkedConv ? { conversation: linkedConv, messages: linkedMessages } : {}),
       failure: buildJobFailureContext(job, { source: 'background-job', errorMessage }),

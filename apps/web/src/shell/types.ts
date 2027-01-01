@@ -52,6 +52,7 @@ export interface PurgePreviewState {
 /** Context passed into `FeedbackDialog` for ratings, chat failures, or job failures. */
 export interface FeedbackModalState {
   rating: FeedbackRating;
+  source?: string;
   targetMessageId?: string;
   targetTraceId?: string;
   failure?: FeedbackFailureContext;

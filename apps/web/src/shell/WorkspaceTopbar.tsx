@@ -113,7 +113,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
                 className="text-button topbar-feedback-btn"
                 aria-label="Share feedback and traces"
                 title="Share feedback"
-                onClick={() => chat.setFeedbackModal({ rating: 'note' })}
+                onClick={() => chat.setFeedbackModal({ rating: 'note', source: 'topbar' })}
               >
                 <MessageSquare size={15} /> <span className="topbar-action-label">Share feedback</span>
               </button>

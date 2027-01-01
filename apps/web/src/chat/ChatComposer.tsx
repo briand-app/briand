@@ -129,6 +129,7 @@ export function ChatComposer({
                 onClick={() =>
                   chat.setFeedbackModal({
                     rating: 'down',
+                    source: 'error_banner',
                     failure: {
                       source: 'error-banner',
                       ...(session.errorCode ? { errorCode: session.errorCode } : {}),

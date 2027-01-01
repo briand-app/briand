@@ -181,8 +181,9 @@ export function setKeyLockerEnabledForTesting(enabled: boolean | undefined): voi
 }
 
 /**
- * Non-content control routes that may travel directly over HTTPS/WSS to `private-api.briand.app`.
- * Every content, inference, connector, job, review, policy, feedback, usage, and record path
+ * Non-content control routes and explicit opt-in feedback upload (`POST /v1/feedback`)
+ * that may travel directly over HTTPS/WSS to `private-api.briand.app`.
+ * Every content, inference, connector, job, review, policy, legacy feedback, usage, and record path
  * MUST traverse the verified end-to-end encrypted channel or `K_user`-encrypted queue.
  * Aligned 1:1 with `@cf-relay` (#12).
  */
@@ -199,6 +200,7 @@ const ALLOWED_CONFIDENTIAL_HTTP_PATHS: ReadonlyArray<RegExp> = [
   /^\/v1\/queue\/(?:jobs|stream|purge)$/,
   /^\/v1\/queue\/jobs\/[A-Za-z0-9._:-]+$/,
   /^\/v1\/account\/key-locker-policy$/,
+  /^\/v1\/feedback$/,
 ];
 
 /** Plaintext routes strictly forbidden on `private.briand.app` (matches `@cf-relay` 410 list). */

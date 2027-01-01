@@ -1,5 +1,5 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { redactSecrets } from '@briand/shared/memory';
+import { redactSecrets, redactSecretText } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import type {
   AnyTraceRecord,
@@ -7,12 +7,36 @@ import type {
   FeedbackFailureContext,
   FeedbackIncludedSections,
   FeedbackRating,
+  FeedbackUploadDiagnosticsSummary,
+  FeedbackUploadFullBundle,
+  FeedbackUploadJobStepSummary,
+  FeedbackUploadJobSummary,
+  FeedbackUploadPayload,
+  FeedbackUploadReviewSummary,
+  FeedbackUploadTraceSummary,
   SharedFeedbackBundle,
 } from '@briand/shared/traces';
 import type { Conversation, Memory, Message } from './api';
 import { browserData } from './enbox';
 
+export const MAX_FEEDBACK_NOTE_CHARS = 4000;
+export const MAX_FEEDBACK_SOURCE_CHARS = 64;
+export const MAX_FEEDBACK_VERSION_CHARS = 64;
+export const MAX_FEEDBACK_FULL_BUNDLE_BYTES = 900 * 1024;
+export const MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES = 1_048_576;
+
+const MAX_FEEDBACK_ERROR_MESSAGE_CHARS = 500;
+const MAX_FEEDBACK_SUMMARY_ITEMS = 50;
+const INLINE_DATA_URL_RE =
+  /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,\s"']+)*;base64,[A-Za-z0-9+/=\s]{64,}/gi;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const UTF8_ENCODER = new TextEncoder();
+
 const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
 
 export function buildJobFailureContext(
   job: BackgroundJob,
@@ -383,8 +407,565 @@ export function buildConversationBundle(
   };
 
   const bundle = redactSecrets(rawBundle);
-  const compactBytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;
+  const compactBytes = utf8ByteLength(JSON.stringify(bundle));
   bundle.summary.approxBytes = compactBytes;
   const json = JSON.stringify(bundle, null, 2);
   return { bundle, json, bytes: compactBytes + String(compactBytes).length - 1 };
+}
+
+export function createFallbackBundleSources(params: {
+  owner: string;
+  conversation?: Conversation;
+  messages?: Message[];
+  jobs?: BackgroundJob[];
+}): ConversationBundleSources {
+  return {
+    owner: params.owner,
+    conversation: params.conversation,
+    safeMessages: (params.messages ?? []).map(sanitizeMessageForBundle),
+    traces: [],
+    linkedJobs: params.jobs ?? [],
+    linkedApps: [],
+    linkedAppVersions: [],
+    linkedMemories: [],
+    linkedReviews: [],
+    linkedReceipts: [],
+  };
+}
+
+function scrubUploadString(text: string, ownerDid: string | undefined, stripDataUrls: boolean): string {
+  let out = stripDataUrls ? text.replace(INLINE_DATA_URL_RE, '[binary-omitted]') : text;
+  if (ownerDid && ownerDid.length >= 8 && out.includes(ownerDid)) {
+    out = out.split(ownerDid).join('[redacted-owner]');
+  }
+  return out;
+}
+
+function isBinaryLike(value: unknown): boolean {
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+  if (typeof Blob !== 'undefined' && value instanceof Blob) return true;
+  return false;
+}
+
+function scrubUploadValueInternal(
+  value: unknown,
+  ownerDid: string | undefined,
+  stripDataUrls: boolean,
+  depth: number,
+  seen: WeakSet<object>,
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return scrubUploadString(value, ownerDid, stripDataUrls);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value !== 'object') return undefined;
+  if (isBinaryLike(value)) return '[binary-omitted]';
+  if (depth > 30 || seen.has(value)) return undefined;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => scrubUploadValueInternal(item, ownerDid, stripDataUrls, depth + 1, seen));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (DANGEROUS_KEYS.has(key) || key.toLowerCase() === 'ownerdid') continue;
+      const scrubbed = scrubUploadValueInternal(item, ownerDid, stripDataUrls, depth + 1, seen);
+      if (scrubbed !== undefined) out[key] = scrubbed;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function scrubUploadValue<T>(value: T, ownerDid: string | undefined, stripDataUrls: boolean): T {
+  return scrubUploadValueInternal(value, ownerDid, stripDataUrls, 0, new WeakSet<object>()) as T;
+}
+
+function sanitizeUploadText(
+  text: string | undefined,
+  ownerDid: string | undefined,
+  maxChars: number,
+): string | undefined {
+  if (!text) return undefined;
+  const cleaned = redactSecretText(scrubUploadString(text, ownerDid, true)).trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+}
+
+function sanitizeJobSteps(rawSteps: unknown): FeedbackUploadJobStepSummary[] | undefined {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) return undefined;
+  const out: FeedbackUploadJobStepSummary[] = [];
+  for (const step of rawSteps) {
+    if (!isRecord(step)) continue;
+    const id = str(step.id);
+    const status = str(step.status);
+    if (!id || !status) continue;
+    const stage = str(step.stage);
+    out.push({ id, status, ...(stage ? { stage } : {}) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function computeDurationMs(startedAt: unknown, endedAt: unknown): number | undefined {
+  if (typeof startedAt !== 'string' || typeof endedAt !== 'string') return undefined;
+  const start = Date.parse(startedAt);
+  const end = Date.parse(endedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return Math.round(end - start);
+}
+
+function sanitizeJobSummary(job: BackgroundJob, ownerDid: string | undefined): FeedbackUploadJobSummary {
+  const errorCode = str(job.error?.code);
+  const errorMessage = sanitizeUploadText(job.error?.message, ownerDid, MAX_FEEDBACK_ERROR_MESSAGE_CHARS);
+  const durationMs = computeDurationMs(job.createdAt, job.completedAt || job.updatedAt);
+  const steps = sanitizeJobSteps(job.progress?.steps);
+  return {
+    id: job.id,
+    kind: job.kind,
+    status: job.status,
+    ...(job.stage ? { stage: job.stage } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(typeof job.attempts === 'number' && Number.isFinite(job.attempts) ? { attempts: job.attempts } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(steps ? { steps } : {}),
+  };
+}
+
+function collectToolNamesFromList(list: unknown, out: Set<string>): void {
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const name = str(item.name);
+    if (name) out.add(name);
+  }
+}
+
+function collectToolNamesFromRounds(rounds: unknown, out: Set<string>): void {
+  if (!Array.isArray(rounds)) return;
+  for (const round of rounds) {
+    if (!isRecord(round)) continue;
+    collectToolNamesFromList(round.toolRuns, out);
+    collectToolNamesFromList(round.toolCalls, out);
+  }
+}
+
+function collectToolNamesFromTrace(trace: AnyTraceRecord): string[] | undefined {
+  const names = new Set<string>();
+  const rec = trace as unknown as Record<string, unknown>;
+  collectToolNamesFromList(rec.toolRuns, names);
+  collectToolNamesFromRounds(rec.rounds, names);
+  if (Array.isArray(rec.passes)) {
+    for (const pass of rec.passes) {
+      if (!isRecord(pass)) continue;
+      collectToolNamesFromList(pass.toolRuns, names);
+      collectToolNamesFromRounds(pass.rounds, names);
+    }
+  }
+  if (Array.isArray(rec.planningAttempts)) {
+    for (const attempt of rec.planningAttempts) {
+      if (!isRecord(attempt)) continue;
+      collectToolNamesFromList(attempt.toolRuns, names);
+      collectToolNamesFromRounds(attempt.rounds, names);
+    }
+  }
+  return names.size > 0 ? [...names] : undefined;
+}
+
+function extractModelFromTrace(trace: AnyTraceRecord): string | undefined {
+  const rec = trace as unknown as Record<string, unknown>;
+  const direct = str(rec.model);
+  if (direct) return direct;
+  if (isRecord(rec.buildModels)) {
+    const codeModel = str(rec.buildModels.appCode) ?? str(rec.buildModels.appPlanning);
+    if (codeModel) return codeModel;
+  }
+  if (Array.isArray(rec.rounds)) {
+    for (const round of rec.rounds) {
+      if (isRecord(round) && str(round.model)) return str(round.model);
+    }
+  }
+  if (Array.isArray(rec.passes)) {
+    for (const pass of rec.passes) {
+      if (isRecord(pass) && str(pass.model)) return str(pass.model);
+    }
+  }
+  if (Array.isArray(rec.codeAttempts)) {
+    for (const attempt of rec.codeAttempts) {
+      if (isRecord(attempt) && str(attempt.model)) return str(attempt.model);
+    }
+  }
+  if (Array.isArray(rec.planningAttempts)) {
+    for (const attempt of rec.planningAttempts) {
+      if (isRecord(attempt) && str(attempt.model)) return str(attempt.model);
+    }
+  }
+  return undefined;
+}
+
+function sanitizeTraceSummary(trace: AnyTraceRecord): FeedbackUploadTraceSummary {
+  const id = trace.traceId || trace.id || '';
+  const model = extractModelFromTrace(trace);
+  const status = str(trace.status);
+  const errorCode = str(trace.error?.code);
+  const durationMs =
+    typeof trace.durationMs === 'number' && Number.isFinite(trace.durationMs) && trace.durationMs >= 0
+      ? Math.round(trace.durationMs)
+      : undefined;
+  const toolNames = collectToolNamesFromTrace(trace);
+  return {
+    id,
+    kind: trace.kind,
+    ...(model ? { model } : {}),
+    ...(status ? { status } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(toolNames ? { toolNames } : {}),
+  };
+}
+
+function sanitizeReviewSummary(row: Record<string, unknown>): FeedbackUploadReviewSummary | undefined {
+  const candidate = isRecord(row.candidate) ? row.candidate : undefined;
+  const reviewId = str(row.reviewId) ?? str(row.id);
+  const module = str(candidate?.module) ?? str(row.module);
+  const path = str(candidate?.path) ?? str(row.path);
+  if (!reviewId || !module || !path) return undefined;
+  const operation = str(candidate?.operation) ?? str(row.operation) ?? 'create';
+  const status = str(row.status) ?? 'unknown';
+  const waitCode = str(row.waitCode);
+  return {
+    reviewId,
+    module,
+    path,
+    operation,
+    status,
+    ...(waitCode ? { waitCode } : {}),
+  };
+}
+
+function keepRecentWithPinned<T>(items: readonly T[], limit: number, isPinned: (item: T) => boolean): T[] {
+  if (items.length <= limit) return [...items];
+  const tail = items.slice(items.length - limit);
+  const tailSet = new Set(tail);
+  const pinnedMissing = items.filter(item => isPinned(item) && !tailSet.has(item));
+  if (pinnedMissing.length === 0) return tail;
+  const kept = [...pinnedMissing, ...tail];
+  return kept.slice(0, limit);
+}
+
+function buildSanitizedDiagnosticsSummary(
+  sources: ConversationBundleSources,
+  params: {
+    briandVersion?: string;
+    targetMessageId?: string;
+    targetTraceId?: string;
+    failure?: FeedbackFailureContext;
+  },
+): FeedbackUploadDiagnosticsSummary {
+  const normalizedVersion = params.briandVersion?.trim().slice(0, MAX_FEEDBACK_VERSION_CHARS) || undefined;
+  const pinnedJobIds = new Set([params.targetTraceId, params.failure?.jobId].filter((id): id is string => Boolean(id)));
+
+  const jobSummaries = sources.linkedJobs.map(job => sanitizeJobSummary(job, sources.owner));
+  if (params.failure?.jobId && !jobSummaries.some(j => j.id === params.failure?.jobId)) {
+    const failErrorMessage = sanitizeUploadText(
+      params.failure.errorMessage,
+      sources.owner,
+      MAX_FEEDBACK_ERROR_MESSAGE_CHARS,
+    );
+    const failSteps = sanitizeJobSteps(params.failure.steps);
+    jobSummaries.push({
+      id: params.failure.jobId,
+      kind: params.failure.jobKind || 'unknown',
+      status: params.failure.jobStatus || 'failed',
+      ...(params.failure.jobStage ? { stage: params.failure.jobStage } : {}),
+      ...(params.failure.errorCode ? { errorCode: params.failure.errorCode } : {}),
+      ...(failErrorMessage ? { errorMessage: failErrorMessage } : {}),
+      ...(typeof params.failure.attempts === 'number' && Number.isFinite(params.failure.attempts)
+        ? { attempts: params.failure.attempts }
+        : {}),
+      ...(failSteps ? { steps: failSteps } : {}),
+    });
+  }
+  const jobs = keepRecentWithPinned(jobSummaries, MAX_FEEDBACK_SUMMARY_ITEMS, j => pinnedJobIds.has(j.id));
+
+  const traceSummaries = sources.traces.map(sanitizeTraceSummary);
+  const traces = keepRecentWithPinned(traceSummaries, MAX_FEEDBACK_SUMMARY_ITEMS, t => pinnedJobIds.has(t.id));
+
+  const reviewSummaryAll = sources.linkedReviews
+    .map(sanitizeReviewSummary)
+    .filter((item): item is FeedbackUploadReviewSummary => Boolean(item));
+  const reviewSummary = reviewSummaryAll.slice(-MAX_FEEDBACK_SUMMARY_ITEMS);
+
+  let clientError: string | undefined;
+  if (params.failure) {
+    const rawMsg = params.failure.errorMessage?.trim() ?? '';
+    const code = params.failure.errorCode?.trim();
+    const combined = code && rawMsg && !rawMsg.startsWith(code) ? `${code}: ${rawMsg}` : rawMsg || code || undefined;
+    clientError = sanitizeUploadText(combined, sources.owner, MAX_FEEDBACK_ERROR_MESSAGE_CHARS);
+  }
+
+  const rawSummary: FeedbackUploadDiagnosticsSummary = {
+    ...(normalizedVersion ? { briandVersion: normalizedVersion } : {}),
+    ...(sources.conversation?.id ? { conversationId: sources.conversation.id } : {}),
+    ...(params.targetMessageId ? { messageId: params.targetMessageId } : {}),
+    ...(jobs.length > 0 ? { jobs } : {}),
+    ...(traces.length > 0 ? { traces } : {}),
+    ...(reviewSummary.length > 0 ? { reviewSummary } : {}),
+    ...(clientError ? { clientError } : {}),
+  };
+
+  return scrubUploadValue(redactSecrets(rawSummary), sources.owner, true);
+}
+
+function truncateLongStringsInternal(value: unknown, maxChars: number, depth: number): unknown {
+  if (typeof value === 'string') {
+    if (value.length <= maxChars) return value;
+    const suffix = '… [truncated]';
+    const keep = Math.max(0, maxChars - suffix.length);
+    return value.slice(0, keep) + suffix;
+  }
+  if (!value || typeof value !== 'object' || depth > 24) return value;
+  if (Array.isArray(value)) {
+    return value.map(item => truncateLongStringsInternal(item, maxChars, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = truncateLongStringsInternal(v, maxChars, depth + 1);
+  }
+  return out;
+}
+
+function syncFullBundleSummaryCounts(bundle: FeedbackUploadFullBundle): number {
+  bundle.summary.messageCount = bundle.messages?.length ?? 0;
+  bundle.summary.traceCount = bundle.traces?.length ?? 0;
+  bundle.summary.appCount = bundle.apps?.length ?? 0;
+  bundle.summary.appVersionCount = bundle.appVersions?.length ?? 0;
+  bundle.summary.memoryCount = bundle.memories?.length ?? 0;
+  bundle.summary.reviewCount = bundle.reviews?.length ?? 0;
+  bundle.summary.receiptCount = bundle.receipts?.length ?? 0;
+  bundle.summary.jobCount = bundle.jobs?.length ?? 0;
+  bundle.summary.approxBytes = 0;
+  const baseBytes = utf8ByteLength(JSON.stringify(bundle));
+  bundle.summary.approxBytes = baseBytes;
+  return utf8ByteLength(JSON.stringify(bundle));
+}
+
+function buildCappedFullBundle(
+  sources: ConversationBundleSources,
+  params: {
+    briandVersion?: string;
+    rating: FeedbackRating;
+    note?: string;
+    targetMessageId?: string;
+    targetTraceId?: string;
+    failure?: FeedbackFailureContext;
+    feedbackId?: string;
+    submittedAt?: string;
+  },
+  maxBytes: number,
+): { fullBundle: FeedbackUploadFullBundle; truncated: boolean } {
+  const { bundle: localBundle } = buildConversationBundle(sources, {
+    briandVersion: params.briandVersion,
+    rating: params.rating,
+    note: params.note,
+    targetMessageId: params.targetMessageId,
+    targetTraceId: params.targetTraceId,
+    failure: params.failure,
+    includeDiagnostics: true,
+    feedbackId: params.feedbackId,
+    submittedAt: params.submittedAt,
+  });
+  const { ownerDid: _omittedOwnerDid, ...withoutOwner } = localBundle;
+  const bundle: FeedbackUploadFullBundle = redactSecrets(scrubUploadValue(withoutOwner, sources.owner, true));
+
+  if (syncFullBundleSummaryCounts(bundle) <= maxBytes) {
+    return { fullBundle: bundle, truncated: false };
+  }
+
+  bundle.truncated = true;
+
+  const trimArrayOldest = <T>(arr: T[] | undefined, isProtected?: (item: T) => boolean): boolean => {
+    if (!arr || arr.length === 0) return false;
+    let changed = false;
+    while (arr.length > 0 && syncFullBundleSummaryCounts(bundle) > maxBytes) {
+      const removableIndices: number[] = [];
+      for (let i = 0; i < arr.length; i++) {
+        if (!isProtected || !isProtected(arr[i]!)) removableIndices.push(i);
+      }
+      if (removableIndices.length === 0) break;
+      // Drop oldest chunk aggressively when many items exist to keep truncation O(log N) fast.
+      const dropCount = removableIndices.length > 8 ? Math.ceil(removableIndices.length / 2) : 1;
+      const toRemove = new Set(removableIndices.slice(0, dropCount));
+      const next = arr.filter((_, idx) => !toRemove.has(idx));
+      arr.splice(0, arr.length, ...next);
+      changed = true;
+    }
+    return changed;
+  };
+
+  // Stage 1: Drop oldest traces (preserving targetTraceId first).
+  trimArrayOldest(
+    bundle.traces,
+    params.targetTraceId ? t => t.traceId === params.targetTraceId || t.id === params.targetTraceId : undefined,
+  );
+  // Stage 2: Drop oldest messages (preserving targetMessageId first).
+  trimArrayOldest(bundle.messages, params.targetMessageId ? m => str(m.id) === params.targetMessageId : undefined);
+  // Stage 3: Drop oldest auxiliary records.
+  trimArrayOldest(bundle.appVersions);
+  trimArrayOldest(bundle.apps);
+  trimArrayOldest(bundle.memories);
+  trimArrayOldest(bundle.receipts);
+  trimArrayOldest(bundle.reviews);
+  trimArrayOldest(bundle.jobs);
+
+  // Stage 4: If a single oversized item still pushes us past maxBytes, truncate long string fields cleanly.
+  for (const charCap of [16_384, 4_096, 1_024, 256]) {
+    if (syncFullBundleSummaryCounts(bundle) <= maxBytes) break;
+    if (bundle.traces) {
+      bundle.traces = truncateLongStringsInternal(bundle.traces, charCap, 0) as AnyTraceRecord[];
+    }
+    if (bundle.messages) {
+      bundle.messages = truncateLongStringsInternal(bundle.messages, charCap, 0) as Array<Record<string, unknown>>;
+    }
+    if (bundle.jobs) {
+      bundle.jobs = truncateLongStringsInternal(bundle.jobs, charCap, 0) as Array<Record<string, unknown>>;
+    }
+    if (bundle.failure) {
+      bundle.failure = truncateLongStringsInternal(bundle.failure, charCap, 0) as FeedbackFailureContext;
+    }
+    if (bundle.conversation) {
+      bundle.conversation = truncateLongStringsInternal(bundle.conversation, charCap, 0) as Record<string, unknown>;
+    }
+  }
+
+  // Stage 5: Last resort if target trace/message alone is still structurally > maxBytes.
+  if (syncFullBundleSummaryCounts(bundle) > maxBytes) {
+    trimArrayOldest(bundle.traces);
+    trimArrayOldest(bundle.messages);
+  }
+  if (syncFullBundleSummaryCounts(bundle) > maxBytes) {
+    delete bundle.traces;
+    delete bundle.messages;
+    delete bundle.jobs;
+    delete bundle.apps;
+    delete bundle.appVersions;
+    delete bundle.memories;
+    delete bundle.reviews;
+    delete bundle.receipts;
+    delete bundle.conversation;
+    delete bundle.failure;
+    syncFullBundleSummaryCounts(bundle);
+  }
+
+  return { fullBundle: bundle, truncated: true };
+}
+
+export interface SerializedFeedbackUploadPayload {
+  payload: FeedbackUploadPayload;
+  json: string;
+  bytes: number;
+  truncated: boolean;
+}
+
+export function buildUploadFeedbackPayload(
+  sources: ConversationBundleSources,
+  params: {
+    rating: FeedbackRating;
+    note?: string;
+    source?: string;
+    appVersion?: string;
+    briandVersion?: string;
+    attachDiagnostics: boolean;
+    includeFullDiagnostics: boolean;
+    targetMessageId?: string;
+    targetTraceId?: string;
+    failure?: FeedbackFailureContext;
+    feedbackId?: string;
+    submittedAt?: string;
+    maxFullBundleBytes?: number;
+  },
+): SerializedFeedbackUploadPayload {
+  const version = (params.appVersion ?? params.briandVersion)?.trim().slice(0, MAX_FEEDBACK_VERSION_CHARS) || undefined;
+  const normalizedSource = params.source?.trim().slice(0, MAX_FEEDBACK_SOURCE_CHARS) || 'feedback_dialog';
+  const noteText = sanitizeUploadText(params.note ?? '', sources.owner, MAX_FEEDBACK_NOTE_CHARS) ?? '';
+  const includeFull = Boolean(params.attachDiagnostics && params.includeFullDiagnostics);
+
+  if (!params.attachDiagnostics) {
+    const payload: FeedbackUploadPayload = {
+      rating: params.rating,
+      note: noteText,
+      source: normalizedSource,
+      ...(version ? { appVersion: version } : {}),
+      includeFullDiagnostics: false,
+    };
+    const json = JSON.stringify(payload);
+    return { payload, json, bytes: utf8ByteLength(json), truncated: false };
+  }
+
+  const summary = buildSanitizedDiagnosticsSummary(sources, {
+    briandVersion: version,
+    targetMessageId: params.targetMessageId,
+    targetTraceId: params.targetTraceId,
+    failure: params.failure,
+  });
+
+  if (!includeFull) {
+    const payload: FeedbackUploadPayload = {
+      rating: params.rating,
+      note: noteText,
+      source: normalizedSource,
+      ...(version ? { appVersion: version } : {}),
+      includeFullDiagnostics: false,
+      diagnostics: {
+        mode: 'sanitized',
+        summary,
+      },
+    };
+    const json = JSON.stringify(payload);
+    return { payload, json, bytes: utf8ByteLength(json), truncated: false };
+  }
+
+  const basePayload: FeedbackUploadPayload = {
+    rating: params.rating,
+    note: noteText,
+    source: normalizedSource,
+    ...(version ? { appVersion: version } : {}),
+    includeFullDiagnostics: true,
+    diagnostics: {
+      mode: 'full',
+      summary,
+    },
+  };
+  const overheadBytes = utf8ByteLength(JSON.stringify(basePayload));
+  const requestedCap = params.maxFullBundleBytes ?? MAX_FEEDBACK_FULL_BUNDLE_BYTES;
+  const effectiveBudget = Math.max(
+    1024,
+    Math.min(requestedCap, MAX_FEEDBACK_UPLOAD_PAYLOAD_BYTES - overheadBytes - 64),
+  );
+
+  const { fullBundle, truncated } = buildCappedFullBundle(
+    sources,
+    {
+      briandVersion: version,
+      rating: params.rating,
+      note: noteText,
+      targetMessageId: params.targetMessageId,
+      targetTraceId: params.targetTraceId,
+      failure: params.failure,
+      feedbackId: params.feedbackId,
+      submittedAt: params.submittedAt,
+    },
+    effectiveBudget,
+  );
+
+  const payload: FeedbackUploadPayload = {
+    ...basePayload,
+    diagnostics: {
+      mode: 'full',
+      summary,
+      fullBundle,
+    },
+  };
+  const json = JSON.stringify(payload);
+  return { payload, json, bytes: utf8ByteLength(json), truncated };
 }

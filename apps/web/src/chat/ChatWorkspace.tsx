@@ -96,7 +96,9 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
           onClearApp={() => nav.setActiveAppPane(undefined)}
           onEditApp={(appItem, buildJobId) => nav.setEditingAppPane({ app: appItem, buildJobId })}
           onShareFeedback={
-            chat.current && session.browser.did ? () => chat.setFeedbackModal({ rating: 'note' }) : undefined
+            chat.current && session.browser.did
+              ? () => chat.setFeedbackModal({ rating: 'note', source: 'response_details' })
+              : undefined
           }
           onClose={() => {
             nav.setDetailsOpen(false);

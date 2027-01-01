@@ -269,7 +269,8 @@ export async function mockStandardApiRoutes(
   } = {},
 ) {
   await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
+    url =>
+      url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/') || url.pathname === '/v1/feedback',
     async route => {
       const request = route.request();
       const url = new URL(request.url());

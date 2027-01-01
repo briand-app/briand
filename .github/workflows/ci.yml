@@ -309,8 +309,11 @@ jobs:
       - name: Run confidential and PWA web tests
         run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts
 
-      - name: Run external media web UI tests
-        run: node --import tsx --test apps/web/tests/external-media-ui.test.ts
+      - name: Run external media and feedback upload web UI tests
+        run: >-
+          node --import tsx --test
+          apps/web/tests/external-media-ui.test.ts
+          apps/web/tests/feedback-upload.test.ts
 
       - name: Build confidential web bundle with pinned cosigning manifest keys
         env:

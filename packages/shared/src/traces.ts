@@ -347,6 +347,77 @@ export interface SharedFeedbackBundle {
   memories?: Array<Record<string, unknown>>;
   reviews?: Array<Record<string, unknown>>;
   receipts?: Array<Record<string, unknown>>;
+  truncated?: boolean;
+}
+
+export interface FeedbackUploadJobStepSummary {
+  id: string;
+  status: string;
+  stage?: string;
+}
+
+export interface FeedbackUploadJobSummary {
+  id: string;
+  kind: string;
+  status: string;
+  stage?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  attempts?: number;
+  durationMs?: number;
+  steps?: FeedbackUploadJobStepSummary[];
+}
+
+export interface FeedbackUploadTraceSummary {
+  id: string;
+  kind: string;
+  model?: string;
+  status?: string;
+  errorCode?: string;
+  durationMs?: number;
+  toolNames?: string[];
+}
+
+export interface FeedbackUploadReviewSummary {
+  reviewId: string;
+  module: string;
+  path: string;
+  operation: string;
+  status: string;
+  waitCode?: string;
+}
+
+export interface FeedbackUploadDiagnosticsSummary {
+  briandVersion?: string;
+  conversationId?: string;
+  messageId?: string;
+  jobs?: FeedbackUploadJobSummary[];
+  traces?: FeedbackUploadTraceSummary[];
+  reviewSummary?: FeedbackUploadReviewSummary[];
+  clientError?: string;
+}
+
+export type FeedbackUploadFullBundle = Omit<SharedFeedbackBundle, 'ownerDid'>;
+
+export interface FeedbackUploadDiagnostics {
+  mode: 'sanitized' | 'full';
+  summary: FeedbackUploadDiagnosticsSummary;
+  fullBundle?: FeedbackUploadFullBundle;
+}
+
+export interface FeedbackUploadPayload {
+  rating: FeedbackRating;
+  note: string;
+  source: string;
+  appVersion?: string;
+  includeFullDiagnostics: boolean;
+  diagnostics?: FeedbackUploadDiagnostics;
+}
+
+export interface FeedbackUploadResponse {
+  ok: true;
+  id: string;
+  receivedAt: string;
 }
 
 export interface FeedbackRecord {

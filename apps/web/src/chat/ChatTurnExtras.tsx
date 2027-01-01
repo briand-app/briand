@@ -86,6 +86,7 @@ function FailedTurnBanner({
                 job
                   ? {
                       rating: 'down',
+                      source: 'turn_error',
                       targetMessageId: target?.id,
                       targetTraceId: job.id,
                       failure: buildJobFailureContext(job, {
@@ -96,6 +97,7 @@ function FailedTurnBanner({
                     }
                   : {
                       rating: 'down',
+                      source: 'turn_error',
                       targetMessageId: target?.id ?? failedTurn?.messageId,
                       targetTraceId: failedTurn?.jobId,
                       failure: {

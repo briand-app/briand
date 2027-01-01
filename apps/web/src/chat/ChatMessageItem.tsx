@@ -139,7 +139,14 @@ function AssistantMessageTools({
             className="text-button"
             aria-label="Thumbs up"
             title="Thumbs up"
-            onClick={() => chat.setFeedbackModal({ rating: 'up', targetMessageId: m.id, targetTraceId: m.runId })}
+            onClick={() =>
+              chat.setFeedbackModal({
+                rating: 'up',
+                source: 'message_thumbs_up',
+                targetMessageId: m.id,
+                targetTraceId: m.runId,
+              })
+            }
           >
             <ThumbsUp size={14} />
           </button>
@@ -148,7 +155,14 @@ function AssistantMessageTools({
             className="text-button"
             aria-label="Thumbs down"
             title="Thumbs down"
-            onClick={() => chat.setFeedbackModal({ rating: 'down', targetMessageId: m.id, targetTraceId: m.runId })}
+            onClick={() =>
+              chat.setFeedbackModal({
+                rating: 'down',
+                source: 'message_thumbs_down',
+                targetMessageId: m.id,
+                targetTraceId: m.runId,
+              })
+            }
           >
             <ThumbsDown size={14} />
           </button>

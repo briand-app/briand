@@ -221,6 +221,9 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
           job.status = action === 'cancel' ? 'cancelled' : action === 'authorize' ? 'succeeded' : 'queued';
         return reply({ job });
       }
+      if (path === '/v1/feedback' && method === 'POST') {
+        return reply({ ok: true, id: 'fb_0123456789abcdef01234567', receivedAt: date }, 201);
+      }
       if (path === '/api/feedback' && method === 'POST') {
         return reply(
           { submissionId: 'fb-srv-1', feedbackId: body?.feedbackId || 'fb-1', createdAt: date, bytes: 1024 },

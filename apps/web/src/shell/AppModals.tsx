@@ -45,6 +45,7 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
               jobs={data.backgroundWork.jobs}
               briandVersion={session.serverStatus?.version}
               initialRating={chat.feedbackModal.rating}
+              source={chat.feedbackModal.source}
               targetMessageId={chat.feedbackModal.targetMessageId}
               targetTraceId={chat.feedbackModal.targetTraceId}
               failure={chat.feedbackModal.failure}
