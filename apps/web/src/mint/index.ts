@@ -57,9 +57,11 @@ export {
   type RedeemTypedInviteResult,
 } from './protocol';
 export {
+  assertCanConsumeInviteGrantsLocked,
   buildWalletStorageClaimUrl,
   clearPendingAiRedeem,
   clearPendingStorageHandoff,
+  clearPendingStorageHandoffForOwner,
   createStarterStorageMessageListener,
   encodeStarterHandoffToken,
   ensureFreshStorageHandoffLink,
@@ -78,8 +80,10 @@ export {
   redeemInviteForAccount,
   retryPendingAiRedeem,
   samePendingAiRedeem,
+  samePendingStorageHandoff,
   setPendingInviteCode,
   setPendingStorageHandoff,
+  subscribeInviteStateChanges,
   type ReconcileStorageHandoffResult,
   type RedeemAiTokenOnGatewayFn,
   type RedeemInviteForAccountResult,

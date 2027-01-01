@@ -990,3 +990,244 @@ test('Finding #4: OnboardingForm recovers dropped 200 after page reload with Res
   expect(consumedUses).toBe(1);
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
 });
+
+async function makeOnboardingMintFixture() {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+    true,
+    ['sign', 'verify'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const privateKey: KeyObject = createPrivateKey({ key: privJwk as never, format: 'jwk' });
+  const future = new Date(Date.now() + 90 * 86_400_000).toISOString();
+  const specs = [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr' },
+    { aud: 'briand', unit: 'plan-13w' },
+  ];
+  const keys = specs.map(s => ({
+    kty: 'RSA',
+    n: pubJwk.n,
+    e: pubJwk.e,
+    alg: 'PS384',
+    use: 'sig',
+    kid: `${s.aud}:${s.unit}:2027-Q1`,
+    aud: s.aud,
+    unit: s.unit,
+    epoch: '2027-Q1',
+    notAfter: future,
+    redeemBefore: future,
+    active: true,
+  }));
+  const blindSign = (blindedMsgB64u: string) => {
+    const bytes = Buffer.from(blindedMsgB64u, 'base64url');
+    const sig = privateEncrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, bytes);
+    return Buffer.from(sig).toString('base64url');
+  };
+  return {
+    blindSign,
+    config: {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: specs,
+      templates: {},
+      currentEpoch: '2027-Q1',
+      keys,
+    },
+  };
+}
+
+test('P0 #2: cancelling Wallet Connect after Mint commit resets draft and retries Connect cleanly without re-submitting code', async ({
+  page,
+}) => {
+  const { blindSign, config } = await makeOnboardingMintFixture();
+  let mintRedeemCalls = 0;
+  let connectAttempts = 0;
+  let gatewayRedeems = 0;
+
+  await setupOnboardingFixture(page, { connected: false });
+  await page.route('**/__dwn-test/wallet/connect', async route => {
+    connectAttempts += 1;
+    if (connectAttempts === 1) {
+      return route.fulfill({ status: 400, json: { error: '[@enbox/browser] Connect cancelled.' } });
+    }
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: { ...EARLY_ACCESS_INFO, valid: mintRedeemCalls === 0, remainingUses: mintRedeemCalls === 0 ? 1 : 0 },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: { signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(o.blindedMsg) })) },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff', route =>
+    route.fulfill({
+      status: 201,
+      json: {
+        handoffId: 'handoff_cancel_retry_1',
+        reclaimSecret: 'sec_cr_1',
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      },
+    }),
+  );
+  await page.route('**/api/onboarding/storage-handoff/*', route =>
+    route.fulfill({ json: { available: true, claimed: true } }),
+  );
+  await page.route('**/api/entitlements/redeem', route => {
+    gatewayRedeems += 1;
+    return route.fulfill({ json: makeRedeemSuccess() });
+  });
+
+  await page.goto('/');
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  await onboarding.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-CANCEL-RETRY');
+  await onboarding.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(onboarding).toContainText('Early Access');
+
+  // 1st click: Mint redeems once, Wallet Connect is cancelled -> UI transitions cleanly to prepared state!
+  await onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
+  await expect(onboarding).toContainText('Finish setting up your wallet');
+  await expect(page.getByText('Connection cancelled — nothing was shared.')).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+  expect(connectAttempts).toBe(1);
+
+  // 2nd click: MUST NOT re-submit stale ENBOX-CANCEL-RETRY or hit SAME_OWNER_PENDING_STORAGE_ERROR!
+  await onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
+  await expect.poll(() => gatewayRedeems).toBe(1);
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+  expect(connectAttempts).toBe(2);
+});
+
+test('P1 #12: transient relay 503 after Mint commit switches cleanly to prepared state and retries handoff upload without re-calling Mint', async ({
+  page,
+}) => {
+  const { blindSign, config } = await makeOnboardingMintFixture();
+  let mintRedeemCalls = 0;
+  let handoffPosts = 0;
+
+  await setupOnboardingFixture(page, { connected: false });
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route => route.fulfill({ json: config }));
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: { ...EARLY_ACCESS_INFO, valid: mintRedeemCalls === 0, remainingUses: mintRedeemCalls === 0 ? 1 : 0 },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: { signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(o.blindedMsg) })) },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff', route => {
+    handoffPosts += 1;
+    if (handoffPosts === 1) {
+      return route.fulfill({ status: 503, json: { error: 'Storage relay temporarily busy.' } });
+    }
+    return route.fulfill({
+      status: 201,
+      json: {
+        handoffId: 'handoff_retry_503_ok',
+        reclaimSecret: 'sec_503',
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff/*', route =>
+    route.fulfill({ json: { available: true, claimed: true } }),
+  );
+  await page.route('**/api/entitlements/redeem', route => route.fulfill({ json: makeRedeemSuccess() }));
+
+  await page.goto('/');
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  await onboarding.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-RELAY-503');
+  await onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
+
+  // Relay 503 after Mint commit must surface error AND flip cleanly into prepared state!
+  await expect(page.getByRole('alert')).toContainText('Storage relay temporarily busy.');
+  await expect(onboarding).toContainText('Finish setting up your wallet');
+  expect(mintRedeemCalls).toBe(1);
+  expect(handoffPosts).toBe(1);
+
+  // Clicking Connect retries ONLY the relay upload (zero 2nd Mint call) and completes onboarding!
+  await onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+  expect(mintRedeemCalls).toBe(1);
+  expect(handoffPosts).toBe(2);
+});
+
+test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA label once Check rejects it', async ({
+  page,
+}) => {
+  await setupOnboardingFixture(page, { connected: false });
+  const code = 'ENBOX-EXPIRED-RESUME';
+  const codeHash = createHash('sha256').update(code).digest('hex');
+
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: {
+        valid: false,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: 0,
+        expiresAt: null,
+      },
+    }),
+  );
+
+  await page.goto('/');
+  await page.evaluate(
+    ({ hash }) => {
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          inviteCodeHash: hash,
+          mintUrl: 'https://mint.enbox.id',
+          createdAtMs: Date.now() - 60_000,
+          states: [
+            {
+              inviteCodeHash: hash,
+              kid: 'briand:plan-13w:2027-Q1',
+              aud: 'briand',
+              unit: 'plan-13w',
+              preparedMsg: 'pm',
+              blindedMsg: 'bm',
+              inv: 'inv',
+            },
+          ],
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
+
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  await onboarding.getByRole('textbox', { name: 'Invite code' }).fill(code);
+  await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toBeVisible();
+
+  // Simulate tab remaining open past the 5-minute window
+  await page.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem('briand:prepared-blind-state:v1') || 'null');
+    localStorage.setItem(
+      'briand:prepared-blind-state:v1',
+      JSON.stringify({ ...raw, createdAtMs: Date.now() - 10 * 60_000 }),
+    );
+  });
+
+  await onboarding.getByRole('button', { name: /Resume activation/ }).click();
+  await expect(onboarding.getByRole('alert')).toContainText('invalid, already used, or expired');
+  await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toHaveCount(0);
+  await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeVisible();
+});

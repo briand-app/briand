@@ -35,7 +35,9 @@ export function UsageWidget({
     if (privateAi?.admissionState === 'weekly_limit' || privateAi?.admissionState === 'buffer_exhausted') {
       if (privateAi.isFinalWeek) {
         const end = formatShortDate(plan.aiExpiresAt ?? privateAi.resetsAt);
-        return end ? `Final week (13/13) · Ends ${end}` : `Final week (${plan.currentWeek}/${plan.totalWeeks})`;
+        return end
+          ? `Final week (${plan.currentWeek}/${plan.totalWeeks}) · Ends ${end}`
+          : `Final week (${plan.currentWeek}/${plan.totalWeeks})`;
       }
       return `Limit reached · ${formatResetCountdown(privateAi.resetsAt)}`;
     }

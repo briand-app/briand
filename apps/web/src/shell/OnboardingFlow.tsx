@@ -116,6 +116,8 @@ export function OnboardingFlow({
     ? (invite.preview ??
       (pendingInvitePreview && pendingInviteCode?.trim() === invite.confirmedCode ? pendingInvitePreview : null))
     : null;
+  const starterPrepared = storageHandoffReady || aiRedeemReady;
+  const showPrepared = starterPrepared && !pendingInviteCode;
   const isResumableInvite = Boolean(invitePreview?.resumable || invite.resumable);
   const preConnectBusy = preparingStorage || walletConnecting;
 
@@ -142,8 +144,11 @@ export function OnboardingFlow({
       invite.syncDraft(incoming);
     } else if (!incoming) {
       lastSyncedIncomingRef.current = '';
+      if (starterPrepared) {
+        invite.reset('');
+      }
     }
-  }, [pendingInviteCode, invite.syncDraft]);
+  }, [pendingInviteCode, starterPrepared, invite.syncDraft, invite.reset]);
 
   // Auto-check a deep-linked or prefilled invite code at most once.
   useEffect(() => {
@@ -164,8 +169,12 @@ export function OnboardingFlow({
 
   async function handleStarterContinue() {
     if (preConnectBusy || invite.checking) return;
+    if (showPrepared) {
+      onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
+      return;
+    }
     const currentDraft = invite.draftRef.current.trim();
-    if (!currentDraft && (storageHandoffReady || aiRedeemReady)) {
+    if (!currentDraft && starterPrepared) {
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
@@ -200,8 +209,6 @@ export function OnboardingFlow({
       invitePreview && (invitePreview.valid || invitePreview.resumable)
         ? summarizeInviteGrants(invitePreview.grants)
         : null;
-    const starterPrepared = storageHandoffReady || aiRedeemReady;
-    const showPrepared = starterPrepared && !pendingInviteCode;
     const hasStarterReady = starterPrepared || Boolean(invite.trimmed);
 
     return (

@@ -55,6 +55,7 @@ export function useWorkspaceSession({
   const { focusedJobId, dataOpen } = nav;
   const {
     sessionFenceRef,
+    storageHandoffVersion,
     applyingInvite,
     inviteApplyError,
     applyConnectIntent,
@@ -234,6 +235,7 @@ export function useWorkspaceSession({
     loadingData,
     backgroundConnection.phase,
     backgroundConnection.stage,
+    storageHandoffVersion,
     profileWizardMode,
   ]);
 

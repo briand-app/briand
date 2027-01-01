@@ -343,8 +343,8 @@ export default function MediaApprovalCard({
         <div className="media-approval-warning" role="status" data-testid="media-approval-bucket-paused">
           <AlertTriangle size={14} aria-hidden="true" />
           <span>
-            {isVideo ? 'Video' : 'Image'} generation is paused ({formatBucketSubtitle(mediaBucket, plan)}). Private AI
-            chat remains available.
+            {isVideo ? 'Video' : 'Image'} generation is paused ({formatBucketSubtitle(mediaBucket, plan)}).
+            {plan.aiActive && !isBucketPaused(plan.buckets.privateAi) ? ' Private AI chat remains available.' : ''}
           </span>
         </div>
       )}

@@ -11,17 +11,21 @@ import {
   createStarterStorageMessageListener,
   getPendingAiRedeem,
   getPendingInviteCode,
+  getPendingStorageHandoff,
   hasMatchingPreparedBatch,
   hasUnboundOnboardingStorageHandoff,
   hasUnboundPendingAiRedeem,
   hasUnresolvedOnboardingHandoff,
   inspectInviteForRedemption,
   type InvitePreview,
+  PENDING_AI_REDEEM_KEY,
+  PENDING_STORAGE_HANDOFF_KEY,
   prepareOnboardingStorageHandoff,
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   retryPendingAiRedeem,
   setPendingInviteCode,
+  subscribeInviteStateChanges,
   type StorageLike,
 } from '../mint';
 import { setStarterHandoffToken } from '../wallet-approval';
@@ -148,6 +152,7 @@ export function useInviteCodePreview({
     draftRef.current = nextDraft;
     setConfirmedCode('');
     setLocalPreview(null);
+    setResumableMatch(false);
     setError('');
   }, []);
 
@@ -167,12 +172,14 @@ export function useInviteCodePreview({
         if (!result.ok) {
           setLocalPreview(null);
           setConfirmedCode('');
+          setResumableMatch(false);
           setError(result.error);
           callbacksRef.current.onCheckError?.(result.error);
           return null;
         }
         setLocalPreview(result.preview);
         setConfirmedCode(result.code);
+        setResumableMatch(Boolean(result.preview.resumable));
         callbacksRef.current.onVerified?.(result.code, result.preview);
         return { code: result.code, preview: result.preview };
       } finally {
@@ -240,6 +247,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
   const [pendingInvitePreview, setPendingInvitePreviewState] = useState<InvitePreview | null>(null);
   const [storageHandoffReady, setStorageHandoffReady] = useState<boolean>(() => hasUnboundOnboardingStorageHandoff());
   const [aiRedeemReady, setAiRedeemReady] = useState<boolean>(() => hasUnboundPendingAiRedeem());
+  const [storageHandoffVersion, setStorageHandoffVersion] = useState(0);
   const [preparingStorage, setPreparingStorage] = useState(false);
   const [applyingInvite, setApplyingInvite] = useState(false);
   const [inviteAppliedNote, setInviteAppliedNote] = useState('');
@@ -257,6 +265,26 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     setStorageHandoffReady(hasUnboundOnboardingStorageHandoff());
     setAiRedeemReady(hasUnboundPendingAiRedeem());
   }, []);
+
+  useEffect(() => {
+    const bump = () => {
+      syncLocalReadyFlags();
+      setStorageHandoffVersion(v => v + 1);
+    };
+    const unsubscribe = subscribeInviteStateChanges(bump);
+    if (typeof window === 'undefined') return unsubscribe;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== PENDING_STORAGE_HANDOFF_KEY && event.key !== PENDING_AI_REDEEM_KEY) {
+        return;
+      }
+      bump();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [syncLocalReadyFlags]);
 
   const setPendingInvite = useCallback((code: string | null) => {
     pendingInviteCodeRef.current = code;
@@ -432,6 +460,32 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     }
   }, [dataConnected, needsRenewal, browser.did, ensureConnectedSetup]);
 
+  useEffect(() => {
+    const owner = browser.did;
+    if (!dataConnected || needsRenewal || !owner || typeof window === 'undefined') return;
+    const reconcileIfPending = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!hasUnresolvedOnboardingHandoff(undefined, owner)) return;
+      void reconcileOnboardingStorageHandoff({ ownerDid: owner })
+        .then(res => {
+          if (res.claimed || !hasUnresolvedOnboardingHandoff(undefined, owner)) {
+            syncLocalReadyFlags();
+            setStorageHandoffVersion(v => v + 1);
+          }
+        })
+        .catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') reconcileIfPending();
+    };
+    window.addEventListener('focus', reconcileIfPending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', reconcileIfPending);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [dataConnected, needsRenewal, browser.did, syncLocalReadyFlags]);
+
   const applyConnectIntent = useCallback(
     (intent?: OnboardingConnectIntent): string | null | undefined => {
       if (intent?.mode === 'starter') {
@@ -459,6 +513,10 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
         explicitInviteCode !== undefined ? explicitInviteCode : pendingInviteCodeRef.current?.trim() || null;
       const hasInviteOrHandoff = Boolean(inviteForAttempt) || hasUnboundOnboardingStorageHandoff();
       if (!hasInviteOrHandoff) return undefined;
+      const hadUnboundStorageBefore = hasUnboundOnboardingStorageHandoff();
+      const hadUnboundAiBefore = hasUnboundPendingAiRedeem();
+      const storageCreatedBefore = hadUnboundStorageBefore ? (getPendingStorageHandoff()?.createdAt ?? null) : null;
+      const aiIntentBefore = hadUnboundAiBefore ? (getPendingAiRedeem()?.intentId ?? null) : null;
       setPreparingStorage(true);
       try {
         const handoff = await prepareOnboardingStorageHandoff({
@@ -482,6 +540,23 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
         }
         return undefined;
       } finally {
+        const hasUnboundStorageNow = hasUnboundOnboardingStorageHandoff();
+        const hasUnboundAiNow = hasUnboundPendingAiRedeem();
+        const storageCommitted =
+          hasUnboundStorageNow &&
+          (!hadUnboundStorageBefore || (getPendingStorageHandoff()?.createdAt ?? null) !== storageCreatedBefore);
+        const aiCommitted =
+          hasUnboundAiNow && (!hadUnboundAiBefore || (getPendingAiRedeem()?.intentId ?? null) !== aiIntentBefore);
+        if (storageCommitted || aiCommitted) {
+          if (!isAttemptStale() || (inviteForAttempt && pendingInviteCodeRef.current?.trim() === inviteForAttempt)) {
+            pendingInviteCodeRef.current = null;
+            pendingInvitePreviewRef.current = null;
+            setPendingInviteCode(null);
+            setPendingInviteState(null);
+            setPendingInvitePreviewState(null);
+          }
+        }
+        syncLocalReadyFlags();
         setPreparingStorage(false);
       }
     },
@@ -532,6 +607,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     pendingInvitePreview,
     storageHandoffReady,
     aiRedeemReady,
+    storageHandoffVersion,
     preparingStorage,
     applyingInvite,
     inviteAppliedNote,

@@ -1000,8 +1000,160 @@ test('Finding #8: delegated browser queries authorized Briand & Files modules ex
     .getByTestId('usage-popover')
     .getByRole('button', { name: /Plan & Usage/ })
     .click();
+  await expect(page.getByTestId('plan-storage-unavailable')).toContainText('Unavailable');
   const storageSection = page.getByTestId('node-storage-section');
   await expect(storageSection).toContainText('Unavailable');
   await expect(storageSection).not.toContainText('~0 MB / 1 GB');
   await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('P1 #13: focus reconciles pending storage within 15m and 2-step explicit clear unblocks expired >15m relay 404 without accidental Dismiss wipe', async ({
+  page,
+}) => {
+  let relayStatus: 'unclaimed' | 'claimed' | '404' = 'unclaimed';
+  let reconcileGets = 0;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_clear_storage_e2e' }),
+  });
+
+  await page.route('**/api/onboarding/storage-handoff/*', route => {
+    reconcileGets += 1;
+    if (relayStatus === '404') {
+      return route.fulfill({ status: 404, json: { error: 'Handoff expired' } });
+    }
+    return route.fulfill({ json: { available: relayStatus === 'unclaimed', claimed: relayStatus === 'claimed' } });
+  });
+
+  const seedPendingStorage = async (handoffId: string) => {
+    await page.evaluate(id => {
+      localStorage.setItem(
+        'briand:pending-storage-handoff',
+        JSON.stringify({
+          mintUrl: 'https://mint.enbox.id',
+          tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: `msg-${id}`, sig: `sig-${id}` }],
+          handoffId: id,
+          apiBase: window.location.origin,
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          handoffToken: id,
+          boundOwnerDid: 'did:jwk:user',
+          createdAt: '2027-01-01T00:00:00.000Z',
+        }),
+      );
+    }, handoffId);
+  };
+
+  // Part 1: Focus reconcile within 15m clears banner automatically when Wallet confirmed claim
+  await page.goto('/?view=settings');
+  await seedPendingStorage('handoff_focus_clear');
+  await page.reload();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+
+  relayStatus = 'claimed';
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByTestId('pending-storage-handoff-box')).toHaveCount(0);
+  const afterFocus = await page.evaluate(() => localStorage.getItem('briand:pending-storage-handoff'));
+  expect(afterFocus).toBeNull();
+  expect(reconcileGets).toBeGreaterThanOrEqual(1);
+
+  // Part 2: Expired >15m relay tombstone (404) — Dismiss stays safe, 2-step explicit confirmation clears cleanly!
+  relayStatus = '404';
+  await seedPendingStorage('handoff_expired_404');
+  await page.reload();
+  const box = page.getByTestId('pending-storage-handoff-box');
+  await expect(box).toBeVisible();
+
+  // Dismiss MUST NOT wipe tokens or reveal clear step!
+  await box.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(page.getByTestId('pending-storage-minimized')).toBeVisible();
+  const afterDismiss = await page.evaluate(() => localStorage.getItem('briand:pending-storage-handoff'));
+  expect(afterDismiss).not.toBeNull();
+
+  // Re-open banner and use 2-step escape hatch: Step 1 -> Cancel keeps tokens, Step 1 -> Step 2 clears them
+  await page.getByTestId('pending-storage-minimized').getByRole('button', { name: 'Show claim link' }).click();
+  await expect(box).toBeVisible();
+  await page.getByTestId('pending-storage-clear-trigger').click();
+  await expect(page.getByTestId('pending-storage-clear-confirm')).toBeVisible();
+  // Tokens must STILL be present before Step 2 confirmation!
+  expect(await page.evaluate(() => localStorage.getItem('briand:pending-storage-handoff'))).not.toBeNull();
+
+  await page.getByTestId('pending-storage-clear-confirm').getByRole('button', { name: 'Keep pending' }).click();
+  await expect(page.getByTestId('pending-storage-clear-confirm')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('briand:pending-storage-handoff'))).not.toBeNull();
+
+  await page.getByTestId('pending-storage-clear-trigger').click();
+  await page.getByTestId('confirm-clear-pending-storage').click();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('briand:pending-storage-handoff'))).toBeNull();
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('P2 #22: expired plan does not fire a duplicate overview fetch on mount or bypass the 60s focus throttle', async ({
+  page,
+}) => {
+  let overviewCalls = 0;
+  await setupUsageFixture(page, {
+    overview: () => {
+      overviewCalls += 1;
+      return makeAccountOverview({
+        accountId: 'ac_expired_throttle',
+        plan: {
+          aiActive: false,
+          aiExpiresAt: '2026-12-01T00:00:00.000Z',
+          weeksRemaining: 0,
+          currentWeek: 13,
+          totalWeeks: 13,
+          cycleResetsAt: null,
+          isFinalWeek: true,
+          buckets: {
+            privateAi: {
+              percentUsed: 100,
+              admissionState: 'plan_expired',
+              hasPendingHold: false,
+              resetsAt: '2026-12-01T00:00:00.000Z',
+              isFinalWeek: true,
+            },
+            imageGen: {
+              percentUsed: 0,
+              admissionState: 'plan_expired',
+              hasPendingHold: false,
+              resetsAt: '2026-12-01T00:00:00.000Z',
+              isFinalWeek: true,
+            },
+            videoGen: {
+              percentUsed: 0,
+              admissionState: 'plan_expired',
+              hasPendingHold: false,
+              resetsAt: '2026-12-01T00:00:00.000Z',
+              isFinalWeek: true,
+            },
+          },
+        },
+      });
+    },
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('composer-usage-paused-banner')).toBeVisible();
+  // Capture post-mount baseline (Vite React StrictMode runs mount effect twice, so check deltas from settled mount).
+  await page.waitForTimeout(100);
+  const callsAfterMount = overviewCalls;
+  expect(callsAfterMount).toBeLessThanOrEqual(2);
+
+  // No immediate setTimeout(..., 0) recovery timer fires after mount
+  await page.waitForTimeout(250);
+  expect(overviewCalls).toBe(callsAfterMount);
+
+  // Dispatching focus, visibilitychange, and opening Settings MUST stay throttled by the 60s window!
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(200);
+  expect(overviewCalls).toBe(callsAfterMount);
+
+  await page.getByRole('button', { name: /Settings and identity/ }).click();
+  await expect(page.getByTestId('plan-and-usage-section')).toBeVisible();
+  await page.waitForTimeout(200);
+  expect(overviewCalls).toBe(callsAfterMount);
 });

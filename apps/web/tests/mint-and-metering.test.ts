@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { constants, createHash, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import module from 'node:module';
 import { describe, it } from 'node:test';
 import * as React from 'react';
@@ -33,7 +34,9 @@ import {
   PENDING_STORAGE_HANDOFF_KEY,
   PREPARED_BLIND_RECOVERY_TTL_MS,
   PREPARED_BLIND_STATE_KEY,
+  assertCanConsumeInviteGrantsLocked,
   clearMintConfigCache,
+  clearPendingStorageHandoffForOwner,
   createStarterStorageMessageListener,
   ensureFreshStorageHandoffLink,
   fromBase64Url,
@@ -46,6 +49,7 @@ import {
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   redeemTypedInvite,
+  samePendingStorageHandoff,
   summarizeInviteGrants,
   toBase64Url,
   verifyGrantsHaveActiveKeys,
@@ -53,6 +57,7 @@ import {
   type BlindIssuerJwk,
   type MintConfigDocument,
   type MintGrantSpec,
+  type PendingStorageHandoff,
   type StorageLike,
 } from '../src/mint';
 import {
@@ -98,10 +103,26 @@ if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function')
 }
 
 const { default: MediaApprovalCard } = await import('../src/chat/MediaApprovalCard');
+const { InviteRedeemCard } = await import('../src/shell/InviteRedeemCard');
 const { UsageWidget } = await import('../src/shell/UsageWidget');
 const { UsagePopover } = await import('../src/shell/UsagePopover');
 const { PlanAndUsageSection } = await import('../src/settings/PlanAndUsageSection');
 const { NodeStorageSection } = await import('../src/settings/WorkspaceAndStorageSections');
+
+function setGlobalProp(key: 'window' | 'document' | 'localStorage', value: unknown): PropertyDescriptor | undefined {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, key);
+  if (value === undefined) {
+    delete (globalThis as Record<string, unknown>)[key];
+  } else {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  return prev;
+}
+
+function restoreGlobalProp(key: 'window' | 'document' | 'localStorage', prev: PropertyDescriptor | undefined): void {
+  if (prev) Object.defineProperty(globalThis, key, prev);
+  else delete (globalThis as Record<string, unknown>)[key];
+}
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -1054,14 +1075,13 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
     );
 
     const listeners: Array<(event: MessageEvent) => void> = [];
-    const prevWindow = (globalThis as { window?: unknown }).window;
-    (globalThis as { window?: unknown }).window = {
+    const prevWindow = setGlobalProp('window', {
       addEventListener: (_type: string, fn: (event: MessageEvent) => void) => listeners.push(fn),
       removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => {
         const idx = listeners.indexOf(fn);
         if (idx >= 0) listeners.splice(idx, 1);
       },
-    };
+    });
 
     try {
       let claimedCallbacks = 0;
@@ -1125,8 +1145,7 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
 
       stop();
     } finally {
-      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
-      else (globalThis as { window?: unknown }).window = prevWindow;
+      restoreGlobalProp('window', prevWindow);
     }
 
     // Relay reconciliation: claimed: true clears tokens
@@ -1276,6 +1295,7 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
       delegateDid: 'did:jwk:browser-delegate',
       agent: {
         permissions: {
+          isGrantRevoked: async () => false,
           getPermissionForRequest: async (req: { module?: string }) => {
             const ok =
               req.module === BRIAND_PRIVATE_PROTOCOL_URI ||
@@ -1437,5 +1457,568 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
     assert.match(nodeStorageHtml, /Unavailable/);
     assert.doesNotMatch(nodeStorageHtml, /~0 MB \/ 1 GB/);
     assert.doesNotMatch(nodeStorageHtml, /\$\d|credits/i);
+  });
+});
+
+describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #22/#23)', () => {
+  it('P0 #1: unified assertCanConsumeInviteGrantsLocked blocks unbound & foreign AI overwrites across onboarding, account redeem, and popup while still permitting orthogonal invites', async () => {
+    clearMintConfigCache();
+    const keys = await makeEpochKeys('2027-Q1');
+    const config: MintConfigDocument = {
+      version: 2,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      units: [...ALL_SPECS],
+      templates: TEMPLATES,
+      currentEpoch: '2027-Q1',
+      keys: [...keys.values()].map(k => k.jwk),
+    };
+
+    let mintRedeemCalls = 0;
+    const makeFetch =
+      (templateByCode: Record<string, string>): typeof fetch =>
+      async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/invites/info')) {
+          const body = JSON.parse(String(init?.body)) as { inviteCode: string };
+          const tpl = TEMPLATES[templateByCode[body.inviteCode] ?? 'briand-early-access']!;
+          return new Response(
+            JSON.stringify({
+              valid: true,
+              template: tpl.id,
+              label: tpl.label,
+              grants: tpl.grants,
+              remainingUses: 1,
+              expiresAt: null,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/v1/invites/redeem')) {
+          mintRedeemCalls += 1;
+          const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+          return new Response(
+            JSON.stringify({
+              signatures: body.outputs.map(o => ({
+                kid: o.kid,
+                blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg),
+              })),
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/api/onboarding/storage-handoff')) {
+          return new Response(
+            JSON.stringify({
+              handoffId: 'handoff_p0_1',
+              reclaimSecret: 'sec_p0_1',
+              expiresAt: new Date(Date.now() + 900_000).toISOString(),
+            }),
+            { status: 201 },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+    const fetchFn = makeFetch({
+      'CODE-AI-A': 'briand-ai-13w',
+      'CODE-AI-B': 'briand-ai-13w',
+      'CODE-EA-B': 'briand-early-access',
+      'CODE-DWN-ONLY': 'dwn-storage-1gb-1yr',
+    });
+
+    // 1. Direct guard check: distinct messages for unbound vs foreign pending AI
+    const storage = createMemoryStorage();
+    const unboundAiRecord = {
+      intentId: 'intent-unbound-a',
+      token: { kid: 'briand:plan-13w:2027-Q1', msg: 'ai-a-msg', sig: 'ai-a-sig' },
+      createdAt: '2027-01-01T00:00:00.000Z',
+    };
+    storage.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify(unboundAiRecord));
+
+    await assert.rejects(
+      () =>
+        assertCanConsumeInviteGrantsLocked({
+          grants: TEMPLATES['briand-ai-13w']!.grants,
+          ownerDid: undefined,
+          storage,
+          fetchFn,
+        }),
+      /Finish activating your pending Private AI plan in this browser/i,
+    );
+
+    // 2. Onboarding prepareOnboardingStorageHandoff refuses BOTH briand-ai-13w and briand-early-access
+    // when an UNBOUND pending AI token already exists — ZERO Mint /redeem calls, Token A preserved!
+    await assert.rejects(
+      () =>
+        prepareOnboardingStorageHandoff({
+          inviteCode: 'CODE-AI-B',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+        }),
+      /Finish activating your pending Private AI plan in this browser/i,
+    );
+    await assert.rejects(
+      () =>
+        prepareOnboardingStorageHandoff({
+          inviteCode: 'CODE-EA-B',
+          apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+          storage,
+          fetchFn,
+        }),
+      /Finish activating your pending Private AI plan in this browser/i,
+    );
+    assert.equal(mintRedeemCalls, 0);
+    assert.equal(getPendingAiRedeem(undefined, storage)?.intentId, 'intent-unbound-a');
+
+    // 3. Storage-only invite (`dwn-storage-1gb-1yr`) MUST still be allowed when ONLY AI is pending (onboarding & account)!
+    const dwnHandoff = await prepareOnboardingStorageHandoff({
+      inviteCode: 'CODE-DWN-ONLY',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+    });
+    assert.ok(dwnHandoff);
+    assert.equal(mintRedeemCalls, 1);
+    assert.equal(getPendingAiRedeem(undefined, storage)?.intentId, 'intent-unbound-a');
+    // Clear storage handoff so we can test redeemInviteForAccount with storage-only while AI is pending
+    storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
+
+    const storageForAccount = await redeemInviteForAccount({
+      ownerDid: 'did:dht:alice',
+      inviteCode: 'CODE-DWN-ONLY',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      storage,
+      fetchFn,
+      redeemOnGateway: async () => {
+        throw new Error('Must not redeem AI for storage-only invite');
+      },
+    });
+    assert.equal(storageForAccount.appliedAi, false);
+    assert.ok(storageForAccount.storageHandoff);
+    assert.equal(mintRedeemCalls, 2);
+    assert.equal(getPendingAiRedeem(undefined, storage)?.intentId, 'intent-unbound-a');
+
+    // 4. Popup enbox:claim-starter-storage MUST block briand-early-access when PENDING_AI_REDEEM_KEY holds
+    // EITHER an unbound OR a foreign bound AI token (BEFORE hitting Mint!), while still permitting dwn-storage-1gb-1yr!
+    storage.removeItem(PENDING_STORAGE_HANDOFF_KEY);
+    const listeners: Array<(event: MessageEvent) => void> = [];
+    const prevWindow = setGlobalProp('window', {
+      addEventListener: (_type: string, fn: (event: MessageEvent) => void) => listeners.push(fn),
+      removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    });
+    try {
+      let currentCode = 'CODE-EA-B';
+      const stop = createStarterStorageMessageListener({
+        getInviteCode: () => currentCode,
+        storage,
+        fetchFn,
+        allowedOrigins: ['https://wallet.enbox.id'],
+      });
+      const dispatchAndWait = (reqId: string) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for popup response (${reqId})`)), 5_000);
+          for (const fn of [...listeners]) {
+            fn({
+              origin: 'https://wallet.enbox.id',
+              source: {
+                postMessage: (msg: Record<string, unknown>) => {
+                  if (msg.requestId === reqId) {
+                    clearTimeout(timer);
+                    resolve(msg);
+                  }
+                },
+              },
+              data: { type: 'enbox:claim-starter-storage', requestId: reqId },
+            } as unknown as MessageEvent);
+          }
+        });
+
+      // 4a. Unbound pending AI blocks popup claim of briand-early-access
+      const unboundResp = await dispatchAndWait('req-unbound-ai');
+      assert.equal(unboundResp.type, 'enbox:starter-storage-error');
+      assert.match(String(unboundResp.error), /Finish activating your pending Private AI plan/i);
+      assert.equal(mintRedeemCalls, 2);
+      assert.equal(getPendingAiRedeem(undefined, storage)?.intentId, 'intent-unbound-a');
+
+      // 4b. Bound foreign pending AI blocks popup claim of briand-early-access with distinct foreign message
+      storage.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify({ ...unboundAiRecord, boundOwnerDid: 'did:dht:wallet-a' }));
+      const foreignResp = await dispatchAndWait('req-foreign-ai');
+      assert.equal(foreignResp.type, 'enbox:starter-storage-error');
+      assert.match(String(foreignResp.error), /Another wallet’s plan activation is still pending/i);
+      assert.equal(mintRedeemCalls, 2);
+      assert.equal(getPendingAiRedeem('did:dht:wallet-a', storage)?.intentId, 'intent-unbound-a');
+
+      // 4c. Popup claim of storage-only invite (`dwn-storage-1gb-1yr`) succeeds without disturbing bound AI token!
+      currentCode = 'CODE-DWN-ONLY';
+      const dwnResp = await dispatchAndWait('req-dwn-only');
+      assert.equal(dwnResp.type, 'enbox:starter-storage-tokens');
+      assert.equal(mintRedeemCalls, 3);
+      assert.equal(getPendingAiRedeem('did:dht:wallet-a', storage)?.intentId, 'intent-unbound-a');
+
+      stop();
+    } finally {
+      restoreGlobalProp('window', prevWindow);
+    }
+  });
+
+  it('P1 #13: clearPendingStorageHandoffForOwner enforces owner & token compare-and-swap and InviteRedeemCard gates clear behind 2-step confirmation', async () => {
+    const storage = createMemoryStorage();
+    const handoffA: PendingStorageHandoff = {
+      mintUrl: 'https://mint.enbox.id',
+      tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'msg-a', sig: 'sig-a' }],
+      handoffId: 'handoff_a_1',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      boundOwnerDid: 'did:dht:alice',
+      createdAt: '2027-01-01T00:00:00.000Z',
+    };
+    const handoffAReissued: PendingStorageHandoff = {
+      ...handoffA,
+      handoffId: 'handoff_a_2',
+      expiresAt: '2027-01-01T00:30:00.000Z',
+    };
+    const handoffB: PendingStorageHandoff = {
+      mintUrl: 'https://mint.enbox.id',
+      tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2027-Q1', msg: 'msg-b', sig: 'sig-b' }],
+      handoffId: 'handoff_b_1',
+      apiBase: DEFAULT_PUBLIC_API_ORIGIN,
+      boundOwnerDid: 'did:dht:alice',
+      createdAt: '2027-01-01T00:05:00.000Z',
+    };
+
+    assert.equal(samePendingStorageHandoff(handoffA, handoffAReissued), true);
+    assert.equal(samePendingStorageHandoff(handoffA, handoffB), false);
+
+    storage.setItem(PENDING_STORAGE_HANDOFF_KEY, JSON.stringify(handoffA));
+    // Foreign owner cannot clear Alice's storage handoff
+    assert.equal(await clearPendingStorageHandoffForOwner('did:dht:bob', handoffA, storage), false);
+    assert.ok(getPendingStorageHandoff('did:dht:alice', storage));
+
+    // Stale tab expecting handoffA cannot wipe replacement handoffB
+    storage.setItem(PENDING_STORAGE_HANDOFF_KEY, JSON.stringify(handoffB));
+    assert.equal(await clearPendingStorageHandoffForOwner('did:dht:alice', handoffA, storage), false);
+    assert.equal(getPendingStorageHandoff('did:dht:alice', storage)?.tokens[0]?.msg, 'msg-b');
+
+    // Matching owner & tokens clears cleanly
+    assert.equal(await clearPendingStorageHandoffForOwner('did:dht:alice', handoffB, storage), true);
+    assert.equal(storage.getItem(PENDING_STORAGE_HANDOFF_KEY), null);
+
+    // SSR of InviteRedeemCard with pending storage renders Step 1 trigger and NOT Step 2 confirm button initially
+    storage.setItem(PENDING_STORAGE_HANDOFF_KEY, JSON.stringify(handoffA));
+    const prevLS = setGlobalProp('localStorage', storage);
+    try {
+      const html = renderToStaticMarkup(
+        createElement(InviteRedeemCard, { ownerDid: 'did:dht:alice', onRedeemed: () => {} }),
+      );
+      assert.match(html, /pending-storage-clear-trigger/);
+      assert.match(html, /Already claimed in Wallet\?/);
+      assert.doesNotMatch(html, /confirm-clear-pending-storage/);
+    } finally {
+      restoreGlobalProp('localStorage', prevLS);
+    }
+  });
+
+  it('P1 #14: revoked optional Files grant (local revocation OR 401/403 query) still sums core Briand storage without returning Unavailable', async () => {
+    const revocationChecks: Array<{ grantRecordId: string; remote?: boolean }> = [];
+    const queriedModules: string[] = [];
+
+    // Case A: local revocation check detects revoked Files grant -> skips Files, sums core Briand
+    const locallyRevokedEnbox = {
+      connectedDid: 'did:dht:alice',
+      delegateDid: 'did:jwk:browser-delegate',
+      agent: {
+        permissions: {
+          getPermissionForRequest: async (req: { module?: string }) => ({
+            grant: { id: `grant-${req.module}` },
+          }),
+          isGrantRevoked: async (args: { grantRecordId: string; remote?: boolean }) => {
+            revocationChecks.push({ grantRecordId: args.grantRecordId, remote: args.remote });
+            return args.grantRecordId === `grant-${FILES_PROTOCOL_URI}`;
+          },
+        },
+      },
+      dwn: {
+        records: {
+          query: async (req: { filter?: { module?: string } }) => {
+            const mod = req.filter?.module ?? '';
+            queriedModules.push(mod);
+            if (mod === BRIAND_PRIVATE_PROTOCOL_URI) {
+              return { status: { code: 200 }, records: [{ id: 'core-1', descriptor: { dataSize: 10 * 1024 * 1024 } }] };
+            }
+            if (mod === WORKSPACE_SECRETS_PROTOCOL_URI) {
+              return { status: { code: 200 }, records: [] };
+            }
+            return { status: { code: 401, detail: 'GrantAuthorizationGrantRevoked' }, records: [] };
+          },
+        },
+      },
+    };
+
+    const estA = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => locallyRevokedEnbox,
+      getApprovedModules: async () => [],
+    });
+    assert.equal(estA.unavailable, false);
+    assert.equal(estA.usedBytes, 10 * 1024 * 1024);
+    assert.equal(estA.recordCount, 1);
+    assert.ok(revocationChecks.some(c => c.grantRecordId === `grant-${FILES_PROTOCOL_URI}` && c.remote === false));
+    assert.equal(queriedModules.includes(FILES_PROTOCOL_URI), false);
+
+    // Case B: local revocation cache misses revocation (returns false) and Files query returns 401 -> still skips optional module!
+    const remoteRevokedEnbox = {
+      ...locallyRevokedEnbox,
+      agent: {
+        permissions: {
+          getPermissionForRequest: locallyRevokedEnbox.agent.permissions.getPermissionForRequest,
+          isGrantRevoked: async () => false,
+        },
+      },
+    };
+    const estB = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => remoteRevokedEnbox,
+      getApprovedModules: async () => ['https://enbox.id/modules/notes/v1'],
+    });
+    assert.equal(estB.unavailable, false);
+    assert.equal(estB.usedBytes, 10 * 1024 * 1024);
+    assert.equal(estB.recordCount, 1);
+
+    // Case C: 401 on REQUIRED core Briand module still returns Unavailable
+    const coreRevokedEnbox = {
+      ...remoteRevokedEnbox,
+      dwn: {
+        records: {
+          query: async () => ({ status: { code: 401, detail: 'GrantAuthorizationGrantRevoked' }, records: [] }),
+        },
+      },
+    };
+    const estC = await estimateClientDwnStorage('did:dht:alice', {
+      getLocalAccess: async () => coreRevokedEnbox,
+      getApprovedModules: async () => [],
+    });
+    assert.equal(estC.unavailable, true);
+  });
+
+  it('P2 #22: expired plan (!plan.aiActive) returns null deadline, avoids duplicate immediate timer, and preserves 60s focus throttle', () => {
+    const now = Date.parse('2027-01-10T12:00:00.000Z');
+    const expiredOverview: AccountOverviewResponse = {
+      accountId: 'ac_exp_1',
+      mintUrl: 'https://mint.enbox.id',
+      walletUrl: 'https://wallet.enbox.id/settings/storage',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt: '2028-01-01T00:00:00.000Z',
+      plan: makePlan({
+        aiActive: false,
+        aiExpiresAt: '2027-01-01T00:00:00.000Z',
+        weeksRemaining: 0,
+        currentWeek: 13,
+        totalWeeks: 13,
+        cycleResetsAt: null,
+        isFinalWeek: true,
+      }),
+      workspace: {
+        provisioned: false,
+        status: 'not_provisioned',
+        region: null,
+        activeComputeSeconds: 0,
+        updatedAt: null,
+      },
+    };
+
+    const deadlineMs = computeNextRecoveryDeadlineMs(expiredOverview);
+    assert.equal(deadlineMs, null);
+    assert.equal(computeRecoveryTimerDelayMs(expiredOverview, now, null), null);
+    // Focus 5s after fetch MUST be throttled (60s window preserved)
+    assert.equal(shouldRefreshOnFocus(now - 5_000, deadlineMs, now), false);
+    // Focus 60s after fetch refreshes normally
+    assert.equal(shouldRefreshOnFocus(now - USAGE_STALE_WINDOW_MS, deadlineMs, now), true);
+  });
+
+  it('P2 #23: stacked 26/26 final-week label, non-contradictory expired MediaApprovalCard copy, and SettingsPage storageEstimate wiring', async () => {
+    const stackedPlan = makePlan({
+      currentWeek: 26,
+      totalWeeks: 26,
+      weeksRemaining: 1,
+      isFinalWeek: true,
+      aiExpiresAt: '2027-07-01T12:00:00.000Z',
+      buckets: {
+        privateAi: {
+          percentUsed: 100,
+          admissionState: 'weekly_limit',
+          hasPendingHold: false,
+          resetsAt: '2027-07-01T12:00:00.000Z',
+          isFinalWeek: true,
+        },
+        imageGen: {
+          percentUsed: 100,
+          admissionState: 'weekly_limit',
+          hasPendingHold: false,
+          resetsAt: '2027-07-01T12:00:00.000Z',
+          isFinalWeek: true,
+        },
+        videoGen: {
+          percentUsed: 10,
+          admissionState: 'available',
+          hasPendingHold: false,
+          resetsAt: '2027-07-01T12:00:00.000Z',
+          isFinalWeek: true,
+        },
+      },
+    });
+    const overview: AccountOverviewResponse = {
+      accountId: 'ac_stacked_26',
+      mintUrl: 'https://mint.enbox.id',
+      walletUrl: 'https://wallet.enbox.id/settings/storage',
+      suspended: false,
+      vmSeatActive: true,
+      vmSeatExpiresAt: '2028-01-01T00:00:00.000Z',
+      plan: stackedPlan,
+      workspace: {
+        provisioned: false,
+        status: 'not_provisioned',
+        region: null,
+        activeComputeSeconds: 0,
+        updatedAt: null,
+      },
+    };
+    const usageController: AccountUsageController = {
+      overview,
+      plan: stackedPlan,
+      loading: false,
+      error: '',
+      storageEstimate: UNAVAILABLE_STORAGE_ESTIMATE,
+      walletStorageHref: 'https://wallet.enbox.id/settings/storage',
+      refresh: async () => overview,
+      refreshStorageEstimate: async () => {},
+      applyOverview: () => {},
+      retry: async () => overview,
+    };
+
+    // 1. UsageWidget renders (26/26) and NOT hardcoded (13/13)
+    const widgetHtml = renderToStaticMarkup(
+      createElement(UsageWidget, { usage: usageController, compact: false, onOpenSettings: () => {} }),
+    );
+    assert.match(widgetHtml, /Final week \(26\/26\)/);
+    assert.doesNotMatch(widgetHtml, /\(13\/13\)/);
+
+    // 2. MediaApprovalCard omits "Private AI chat remains available." on plan_expired AND when privateAi is paused,
+    //    and includes it ONLY when plan.aiActive && !isBucketPaused(plan.buckets.privateAi)!
+    const imageQuote = quoteExternalMedia({
+      kind: 'image',
+      model: 'google/gemini-nano-banana-3',
+      aspectRatio: '1:1',
+      resolution: '1K',
+    });
+    const imageJob: BackgroundJob = {
+      id: 'job-img-copy-1',
+      kind: 'assistant.turn',
+      status: 'waiting_review',
+      title: 'Create image',
+      stage: 'waiting_review',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      nextAttemptAt: '2027-01-01T00:00:00.000Z',
+      error: { code: MEDIA_GENERATION_APPROVAL_WAIT_CODE, message: 'Approval required' },
+      progress: {
+        pendingMedia: {
+          requestId: 'req-img-copy',
+          revision: 1,
+          status: 'pending',
+          draft: {
+            kind: 'image',
+            prompt: 'A quiet pine forest at dawn',
+            model: imageQuote.model,
+            filename: 'forest.png',
+            aspectRatio: imageQuote.aspectRatio,
+            resolution: imageQuote.resolution,
+            quote: imageQuote,
+          },
+        },
+      },
+    };
+
+    const expiredPlan = makePlan({
+      aiActive: false,
+      aiExpiresAt: '2027-05-01T00:00:00.000Z',
+      buckets: {
+        privateAi: {
+          percentUsed: 100,
+          admissionState: 'plan_expired',
+          hasPendingHold: false,
+          resetsAt: '2027-05-01T00:00:00.000Z',
+          isFinalWeek: true,
+        },
+        imageGen: {
+          percentUsed: 20,
+          admissionState: 'plan_expired',
+          hasPendingHold: false,
+          resetsAt: '2027-05-01T00:00:00.000Z',
+          isFinalWeek: true,
+        },
+        videoGen: {
+          percentUsed: 10,
+          admissionState: 'plan_expired',
+          hasPendingHold: false,
+          resetsAt: '2027-05-01T00:00:00.000Z',
+          isFinalWeek: true,
+        },
+      },
+    });
+    const expiredCardHtml = renderToStaticMarkup(
+      createElement(MediaApprovalCard, { job: imageJob, plan: expiredPlan, onChanged: () => {} }),
+    );
+    assert.match(expiredCardHtml, /Image generation is paused/);
+    assert.doesNotMatch(expiredCardHtml, /Private AI chat remains available/);
+
+    // Both imageGen & privateAi weekly_limit -> must NOT claim Private AI chat remains available
+    const bothPausedCardHtml = renderToStaticMarkup(
+      createElement(MediaApprovalCard, { job: imageJob, plan: stackedPlan, onChanged: () => {} }),
+    );
+    assert.match(bothPausedCardHtml, /Image generation is paused/);
+    assert.doesNotMatch(bothPausedCardHtml, /Private AI chat remains available/);
+
+    // Only imageGen paused while privateAi is available -> DOES show Private AI chat remains available
+    const onlyImagePausedPlan = makePlan({
+      buckets: {
+        ...makePlan().buckets,
+        imageGen: {
+          percentUsed: 100,
+          admissionState: 'weekly_limit',
+          hasPendingHold: false,
+          resetsAt: '2027-01-08T12:00:00.000Z',
+          isFinalWeek: false,
+        },
+      },
+    });
+    const imageOnlyPausedHtml = renderToStaticMarkup(
+      createElement(MediaApprovalCard, { job: imageJob, plan: onlyImagePausedPlan, onChanged: () => {} }),
+    );
+    assert.match(imageOnlyPausedHtml, /Image generation is paused/);
+    assert.match(imageOnlyPausedHtml, /Private AI chat remains available\./);
+
+    // 3. SettingsPage wires storageEstimate into PlanAndUsageSection (plan-storage-unavailable renders!)
+    const settingsSource = readFileSync(new URL('../src/settings/SettingsPage.tsx', import.meta.url), 'utf8');
+    const planSectionJsx = settingsSource.match(/<PlanAndUsageSection[\s\S]*?\/>/)?.[0] ?? '';
+    assert.match(planSectionJsx, /storageEstimate=\{storageEstimate\}/);
+    const planHtml = renderToStaticMarkup(
+      createElement(PlanAndUsageSection, {
+        ownerDid: 'did:dht:alice',
+        overview,
+        loadingOverview: false,
+        overviewError: '',
+        storageEstimate: UNAVAILABLE_STORAGE_ESTIMATE,
+        onReloadOverview: () => {},
+        onRedeemedOverview: () => {},
+      }),
+    );
+    assert.match(planHtml, /data-testid="plan-storage-unavailable"/);
+    assert.match(planHtml, /Cloud Storage: Unavailable/);
   });
 });

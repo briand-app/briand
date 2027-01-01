@@ -295,6 +295,7 @@ export default function SettingsPage({
               overview={overview}
               loadingOverview={loadingOverview}
               overviewError={overviewError}
+              storageEstimate={storageEstimate}
               onReloadOverview={reloadOverview}
               onRedeemedOverview={next => {
                 retrySignInNow();

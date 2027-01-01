@@ -32,7 +32,7 @@ const STORAGE_ESTIMATE_PAGE_LIMIT = 200;
  */
 export function computeNextRecoveryDeadlineMs(overview: AccountOverviewResponse | null): number | null {
   const plan = overview?.plan;
-  if (!plan) return null;
+  if (!plan || !plan.aiActive) return null;
   const candidates: number[] = [];
   const pushIso = (iso: string | null | undefined) => {
     if (!iso) return;
@@ -40,12 +40,10 @@ export function computeNextRecoveryDeadlineMs(overview: AccountOverviewResponse 
     if (Number.isFinite(ms)) candidates.push(ms);
   };
   pushIso(plan.aiExpiresAt);
-  if (plan.aiActive) {
-    pushIso(plan.cycleResetsAt);
-    pushIso(plan.buckets.privateAi.resetsAt);
-    pushIso(plan.buckets.imageGen.resetsAt);
-    pushIso(plan.buckets.videoGen.resetsAt);
-  }
+  pushIso(plan.cycleResetsAt);
+  pushIso(plan.buckets.privateAi.resetsAt);
+  pushIso(plan.buckets.imageGen.resetsAt);
+  pushIso(plan.buckets.videoGen.resetsAt);
   if (candidates.length === 0) return null;
   return Math.min(...candidates);
 }
@@ -153,20 +151,20 @@ export async function estimateClientDwnStorage(
       apiLike?.delegateDid && typeof apiLike?.agent?.permissions?.getPermissionForRequest === 'function',
     );
 
-    const moduleTargets: Array<{ moduleUri: string; required: boolean; grantVerified: boolean }> = [];
+    const moduleTargets: Array<{ moduleUri: string; required: boolean }> = [];
     const seenModules = new Set<string>();
 
     if (options.modules) {
       for (const uri of options.modules) {
         if (!uri || seenModules.has(uri)) continue;
         seenModules.add(uri);
-        moduleTargets.push({ moduleUri: uri, required: true, grantVerified: false });
+        moduleTargets.push({ moduleUri: uri, required: true });
       }
     } else {
       for (const uri of defaultCoreStorageModules()) {
         if (!uri || seenModules.has(uri)) continue;
         seenModules.add(uri);
-        moduleTargets.push({ moduleUri: uri, required: true, grantVerified: false });
+        moduleTargets.push({ moduleUri: uri, required: true });
       }
 
       const optionalCandidates: string[] = [FILES_PROTOCOL_URI];
@@ -184,14 +182,12 @@ export async function estimateClientDwnStorage(
         if (!uri || seenModules.has(uri)) continue;
         seenModules.add(uri);
         if (canCheckDelegateGrants) {
-          const allowed = await hasDelegatedModuleGrants(enbox as Enbox, uri, ['read'], { revocation: 'none' }).catch(
+          const allowed = await hasDelegatedModuleGrants(enbox as Enbox, uri, ['read'], { revocation: 'local' }).catch(
             () => false,
           );
           if (!allowed) continue;
-          moduleTargets.push({ moduleUri: uri, required: false, grantVerified: true });
-        } else {
-          moduleTargets.push({ moduleUri: uri, required: false, grantVerified: false });
         }
+        moduleTargets.push({ moduleUri: uri, required: false });
       }
     }
 
@@ -212,8 +208,8 @@ export async function estimateClientDwnStorage(
         });
         const statusCode = page?.status?.code;
         if (typeof statusCode === 'number' && statusCode >= 300) {
-          // Optional modules without local permission inspection may return 401/403 when ungranted.
-          if (!target.required && !target.grantVerified && (statusCode === 401 || statusCode === 403)) {
+          // Optional modules may be ungranted or revoked independently of core Briand access.
+          if (!target.required && (statusCode === 401 || statusCode === 403)) {
             break;
           }
           return UNAVAILABLE_STORAGE_ESTIMATE;
