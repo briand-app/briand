@@ -1412,26 +1412,62 @@ esac
   }
 });
 
-test('setup-guest.sh configures briand-sandbox.service with ExecStartPre=+ staging tmpfs before fc-cache, explicit ReadWritePaths, and hardened ExecStartPost', () => {
+test('setup-guest.sh configures a native systemd staging .mount unit and wires briand-sandbox.service to require it with hardened ExecStartPost', () => {
   const setupGuestPath = resolve(import.meta.dirname, '../../../infra/tdx-image/setup-guest.sh');
   const src = readFileSync(setupGuestPath, 'utf8');
+  const mountUnitName = 'run-briand\\x2dsandbox\\x2dstaging.mount';
+
+  // Native systemd .mount unit mounts /run/briand-sandbox-staging in PID 1's mount namespace.
+  const mountUnitMatch =
+    /cat <<'UNIT' > '\/etc\/systemd\/system\/run-briand\\x2dsandbox\\x2dstaging\.mount'\n([\s\S]*?)\nUNIT/.exec(src);
+  assert.ok(mountUnitMatch, `${mountUnitName} heredoc must exist in setup-guest.sh`);
+  const mountUnit = mountUnitMatch[1]!;
+  assert.match(mountUnit, /^DefaultDependencies=no$/m);
+  assert.match(mountUnit, /^Conflicts=umount\.target$/m);
+  const beforeMatch = /^Before=(.*)$/m.exec(mountUnit);
+  assert.ok(beforeMatch, `${mountUnitName} must declare Before=`);
+  const beforeDeps = beforeMatch[1]!.split(/\s+/);
+  assert.ok(beforeDeps.includes('local-fs.target'), `${mountUnitName} must order Before local-fs.target`);
+  assert.ok(beforeDeps.includes('umount.target'), `${mountUnitName} must order Before umount.target`);
+  assert.ok(beforeDeps.includes('briand-sandbox.service'), `${mountUnitName} must order Before briand-sandbox.service`);
+  assert.match(mountUnit, /^What=tmpfs$/m);
+  assert.match(mountUnit, /^Where=\/run\/briand-sandbox-staging$/m);
+  assert.match(mountUnit, /^Type=tmpfs$/m);
+  assert.match(mountUnit, /^Options=rw,nosuid,nodev,mode=0700,size=32m$/m);
+  assert.match(mountUnit, /^DirectoryMode=0700$/m);
+  assert.match(mountUnit, /^WantedBy=local-fs\.target$/m);
+
+  // Unit file permissions and local-fs.target.wants symlink must use single-quoted escaped paths.
+  assert.ok(src.includes(`chmod 0644 '/etc/systemd/system/${mountUnitName}'`), `${mountUnitName} must have chmod 0644`);
+  assert.ok(
+    src.includes(`ln -sfn '../${mountUnitName}' '/etc/systemd/system/local-fs.target.wants/${mountUnitName}'`),
+    `${mountUnitName} must be enabled in local-fs.target.wants/`,
+  );
+
+  // briand-sandbox.service must require and order after the native .mount unit, never mount via ExecStartPre.
   const unitMatch = /cat > \/etc\/systemd\/system\/briand-sandbox\.service <<EOF\n([\s\S]*?)\nEOF/.exec(src);
   assert.ok(unitMatch, 'briand-sandbox.service heredoc must exist in setup-guest.sh');
   const unit = unitMatch[1]!;
 
-  // Staging tmpfs mount MUST run with `+` in PID 1 mount namespace and BEFORE fc-cache.
-  const stagingPreRe =
-    /^ExecStartPre=\+.*mount -t tmpfs -o nosuid,nodev,mode=0700,size=32m tmpfs \/run\/briand-sandbox-staging/m;
-  const fcCachePreRe = /^ExecStartPre=.*\/usr\/bin\/fc-cache -s/m;
-  const stagingPreMatch = stagingPreRe.exec(unit);
-  const fcCachePreMatch = fcCachePreRe.exec(unit);
-  assert.ok(stagingPreMatch, 'staging tmpfs mount must use ExecStartPre=+');
-  assert.ok(fcCachePreMatch, 'fc-cache ExecStartPre must exist');
+  const requiresMatch = /^Requires=(.*)$/m.exec(unit);
+  assert.ok(requiresMatch, 'Requires must exist on briand-sandbox.service');
   assert.ok(
-    stagingPreMatch.index < fcCachePreMatch.index,
-    'ExecStartPre=+ staging mount must run before fc-cache ExecStartPre',
+    requiresMatch[1]!.split(/\s+/).includes(mountUnitName),
+    `briand-sandbox.service Requires= must include ${mountUnitName}`,
   );
-  assert.match(stagingPreMatch[0], /\[ ! -L \/run\/briand-sandbox-staging \]/);
+  const afterMatch = /^After=(.*)$/m.exec(unit);
+  assert.ok(afterMatch, 'After must exist on briand-sandbox.service');
+  assert.ok(
+    afterMatch[1]!.split(/\s+/).includes(mountUnitName),
+    `briand-sandbox.service After= must include ${mountUnitName}`,
+  );
+
+  assert.doesNotMatch(
+    unit,
+    /^ExecStartPre=.*mount -t tmpfs/m,
+    'briand-sandbox.service must not attempt mount -t tmpfs in ExecStartPre (systemd v255 runs ExecStartPre=+ in a disposable mount namespace)',
+  );
+  assert.match(unit, /^ExecStartPre=.*\/usr\/bin\/fc-cache -s/m, 'fc-cache ExecStartPre must exist');
 
   // ReadWritePaths must explicitly include /run/briand-sandbox-staging and env must set BRIAND_SANDBOX_STAGING_DIR.
   const rwMatch = /^ReadWritePaths=(.*)$/m.exec(unit);
@@ -1442,9 +1478,11 @@ test('setup-guest.sh configures briand-sandbox.service with ExecStartPre=+ stagi
   );
   assert.match(unit, /^Environment=BRIAND_SANDBOX_STAGING_DIR=\/run\/briand-sandbox-staging$/m);
 
-  // ExecStartPost must validate rw, nosuid, nodev and reject noexec & ro.
+  // ExecStartPost must validate ownership/mode, mountpoint, rw, nosuid, nodev and reject noexec & ro.
   const postMatch = /^ExecStartPost=(.*)$/m.exec(unit);
   assert.ok(postMatch, 'ExecStartPost must exist');
+  assert.match(postMatch[1]!, /700:0:0/);
+  assert.match(postMatch[1]!, /mountpoint -q \/run\/briand-sandbox-staging/);
   assert.match(postMatch[1]!, /\*,noexec,\*\|\*,ro,\*/);
   assert.match(postMatch[1]!, /\*,rw,\*/);
   assert.match(postMatch[1]!, /\*,nosuid,\*/);

@@ -310,17 +310,35 @@ WantedBy=multi-user.target
 EOF
   ln -sf /etc/systemd/system/briand-mcp-ingress.service /etc/systemd/system/multi-user.target.wants/briand-mcp-ingress.service
 else
+cat <<'UNIT' > '/etc/systemd/system/run-briand\x2dsandbox\x2dstaging.mount'
+[Unit]
+Description=Root-only executable tmpfs for Briand gVisor sandbox staging
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target briand-sandbox.service
+
+[Mount]
+What=tmpfs
+Where=/run/briand-sandbox-staging
+Type=tmpfs
+Options=rw,nosuid,nodev,mode=0700,size=32m
+DirectoryMode=0700
+
+[Install]
+WantedBy=local-fs.target
+UNIT
+chmod 0644 '/etc/systemd/system/run-briand\x2dsandbox\x2dstaging.mount'
+
 cat > /etc/systemd/system/briand-sandbox.service <<EOF
 [Unit]
 Description=Briand Root-Owned gVisor Sandbox Supervisor (runsc systrap Unix socket)
-After=local-fs.target briand-block-metadata.service
-Requires=briand-block-metadata.service
+After=local-fs.target run-briand\x2dsandbox\x2dstaging.mount briand-block-metadata.service
+Requires=run-briand\x2dsandbox\x2dstaging.mount briand-block-metadata.service
 Before=briand-worker.service
 OnFailure=poweroff.target
 
 [Service]
 Type=simple
-ExecStartPre=+/bin/sh -c '[ ! -L /run/briand-sandbox-staging ] && mkdir -p -m 0700 /run/briand-sandbox-staging && [ ! -L /run/briand-sandbox-staging ] && (mountpoint -q /run/briand-sandbox-staging || mount -t tmpfs -o nosuid,nodev,mode=0700,size=32m tmpfs /run/briand-sandbox-staging) && chown 0:0 /run/briand-sandbox-staging && chmod 0700 /run/briand-sandbox-staging'
 ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/fontconfig && chmod 0755 /var/cache/fontconfig && /usr/bin/fc-cache -s'
 ExecStart=/usr/bin/node /usr/local/bin/briand-sandbox-daemon
 ExecStartPost=/bin/sh -c 'for _ in \$(seq 1 50); do [ -S /run/briand-sandbox.sock ] && [ "\$(stat -c %%a:%%G /run/briand-sandbox.sock)" = "660:briand" ] && [ -d /run/briand-sandbox-staging ] && [ ! -L /run/briand-sandbox-staging ] && [ "\$(stat -c %%a:%%u:%%g /run/briand-sandbox-staging)" = "700:0:0" ] && mountpoint -q /run/briand-sandbox-staging && set -- ",\$(findmnt -n -o OPTIONS -T /run/briand-sandbox-staging)," && case "\$1" in ,,|*,noexec,*|*,ro,*) false;; esac && case "\$1" in *,rw,*) true;; *) false;; esac && case "\$1" in *,nosuid,*) true;; *) false;; esac && case "\$1" in *,nodev,*) true;; *) false;; esac && exit 0; sleep 0.1; done; exit 1'
@@ -383,6 +401,8 @@ StandardError=${WORKER_STDIO}
 [Install]
 WantedBy=multi-user.target
 EOF
+  mkdir -p /etc/systemd/system/local-fs.target.wants
+  ln -sfn '../run-briand\x2dsandbox\x2dstaging.mount' '/etc/systemd/system/local-fs.target.wants/run-briand\x2dsandbox\x2dstaging.mount'
   ln -sf /etc/systemd/system/briand-sandbox.service /etc/systemd/system/multi-user.target.wants/briand-sandbox.service
   ln -sf /etc/systemd/system/briand-worker.service /etc/systemd/system/multi-user.target.wants/briand-worker.service
 fi
