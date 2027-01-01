@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { findModule, moduleDirectory, SENSITIVE_CATALOG_MODULE_IDS } from '@briand/shared/module-directory';
+import { formatExactMoney, normalizeDecimalAmount } from '@briand/shared/record-display';
 import {
   COMPACT_DIFF_LIMIT,
   canOneClickSaveAll,
@@ -555,6 +556,70 @@ test('reviewFieldDiffs returns all diffs past the 6-row compact limit, including
     kind: 'removed',
     before: 'Texas DPS',
   });
+});
+
+test('reviewFieldDiffs compares exact decimal money amounts without float precision loss and keeps distinct displays', () => {
+  const money = (amount: string | number, currency = 'USD') => ({ amount: { amount, currency } });
+
+  // Beyond IEEE-754 double precision: Number('90071992547409.90') === Number('90071992547409.91').
+  const largeDiff = reviewFieldDiffs(money('90071992547409.90'), money('90071992547409.91'));
+  assert.equal(largeDiff.length, 1);
+  assert.equal(largeDiff[0].key, 'amount');
+  assert.equal(largeDiff[0].kind, 'changed');
+  assert.notEqual(largeDiff[0].before, largeDiff[0].after);
+  assert.match(largeDiff[0].before ?? '', /90,071,992,547,409\.90|90071992547409\.90/);
+  assert.match(largeDiff[0].after ?? '', /90,071,992,547,409\.91|90071992547409\.91/);
+
+  // Tiny fractional delta beyond float precision and currency default 2 fraction digits.
+  const tinyDiff = reviewFieldDiffs(money('1.000000000000000001'), money('1.000000000000000002'));
+  assert.equal(tinyDiff.length, 1);
+  assert.equal(tinyDiff[0].key, 'amount');
+  assert.equal(tinyDiff[0].kind, 'changed');
+  assert.notEqual(tinyDiff[0].before, tinyDiff[0].after);
+  assert.ok(tinyDiff[0].before?.includes('1.000000000000000001'));
+  assert.ok(tinyDiff[0].after?.includes('1.000000000000000002'));
+
+  // 80-character decimal strings (beyond Intl.NumberFormat 20-fraction-digit limit) stay distinct and unrounded.
+  const ultraPrev = `0.${'0'.repeat(77)}1`;
+  const ultraNext = `0.${'0'.repeat(77)}2`;
+  const ultraDiff = reviewFieldDiffs(money(ultraPrev), money(ultraNext));
+  assert.equal(ultraDiff.length, 1);
+  assert.equal(ultraDiff[0].kind, 'changed');
+  assert.equal(ultraDiff[0].before, `USD ${ultraPrev}`);
+  assert.equal(ultraDiff[0].after, `USD ${ultraNext}`);
+
+  // Equivalent numeric representations compare equal without spurious diffs.
+  assert.deepEqual(reviewFieldDiffs(money(10), money('10.00')), []);
+  assert.deepEqual(reviewFieldDiffs(money('10.0'), money('10.00')), []);
+  assert.deepEqual(reviewFieldDiffs(money('10.00'), money('010.000')), []);
+  assert.deepEqual(reviewFieldDiffs(money('+010.00', 'usd'), money('10', ' USD ')), []);
+
+  // Signed and unsigned zeros compare equal.
+  assert.deepEqual(reviewFieldDiffs(money('-0.00'), money('0')), []);
+  assert.deepEqual(reviewFieldDiffs(money('-0.00'), money(0)), []);
+  assert.deepEqual(reviewFieldDiffs(money(-0), money('+0.000')), []);
+
+  // Normal currency change continues to render nicely.
+  const normalDiff = reviewFieldDiffs(money('1.00'), money('1.01'));
+  assert.deepEqual(normalDiff, [
+    {
+      key: 'amount',
+      label: 'Amount',
+      kind: 'changed',
+      before: '$1.00',
+      after: '$1.01',
+    },
+  ]);
+
+  // Direct pure-string normalization and exact money formatting checks.
+  assert.equal(normalizeDecimalAmount('90071992547409.90'), '90071992547409.9');
+  assert.equal(normalizeDecimalAmount('90071992547409.91'), '90071992547409.91');
+  assert.equal(normalizeDecimalAmount('010.000'), '10');
+  assert.equal(normalizeDecimalAmount('-0.00'), '0');
+  assert.equal(normalizeDecimalAmount('+.500'), '0.5');
+  assert.equal(normalizeDecimalAmount('-.500'), '-0.5');
+  assert.equal(formatExactMoney({ amount: '1.000000000000000001', currency: 'usd' }), 'USD 1.000000000000000001');
+  assert.equal(formatExactMoney({ amount: '90071992547409.90', currency: 'USD' }), 'USD 90071992547409.90');
 });
 
 test('sensitive catalog policy narrows review enforcement to genuinely sensitive collections', () => {

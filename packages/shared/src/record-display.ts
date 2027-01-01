@@ -99,17 +99,117 @@ const resolve = (schema: JsonSchema | undefined, root: JsonSchema | undefined): 
 };
 const childSchema = (schema: SchemaObject | undefined, key: string) => schema?.properties?.[key];
 
+const DECIMAL_AMOUNT_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+const MAX_DECIMAL_EXPONENT = 1000;
+
+/**
+ * Normalizes a finite decimal amount using pure string manipulation (no float conversion for strings):
+ * trims whitespace, strips leading `+`, leading integer zeros, and redundant trailing fractional zeros,
+ * normalizes `-0` / `-0.00` to `'0'`, and preserves arbitrary precision (including 80+ char decimals).
+ */
+export function normalizeDecimalAmount(raw: string | number): string | undefined {
+  let str: string;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return undefined;
+    if (raw === 0) return '0';
+    str = String(raw);
+  } else {
+    str = raw.trim();
+    if (!str) return undefined;
+  }
+
+  const match = DECIMAL_AMOUNT_RE.exec(str);
+  if (!match) return undefined;
+
+  const sign = match[1] === '-' ? '-' : '';
+  let intPart = match[2] ?? '';
+  let fracPart = match[3] ?? match[4] ?? '';
+  const expStr = match[5];
+
+  if (!/[1-9]/.test(intPart) && !/[1-9]/.test(fracPart)) return '0';
+
+  if (expStr !== undefined) {
+    const exp = Number.parseInt(expStr, 10);
+    if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_DECIMAL_EXPONENT) return undefined;
+    const digits = intPart + fracPart;
+    const point = intPart.length + exp;
+    if (point <= 0) {
+      intPart = '0';
+      fracPart = '0'.repeat(-point) + digits;
+    } else if (point >= digits.length) {
+      intPart = digits + '0'.repeat(point - digits.length);
+      fracPart = '';
+    } else {
+      intPart = digits.slice(0, point);
+      fracPart = digits.slice(point);
+    }
+  }
+
+  const normInt = intPart.replace(/^0+/, '') || '0';
+  const normFrac = fracPart.replace(/0+$/, '');
+  if (normInt === '0' && normFrac === '') return '0';
+  return normFrac ? `${sign}${normInt}.${normFrac}` : `${sign}${normInt}`;
+}
+
+function padDecimalFraction(normalized: string, minFractionDigits: number): string {
+  if (minFractionDigits <= 0) return normalized;
+  const dot = normalized.indexOf('.');
+  if (dot === -1) return `${normalized}.${'0'.repeat(minFractionDigits)}`;
+  const fracLen = normalized.length - dot - 1;
+  return fracLen < minFractionDigits ? `${normalized}${'0'.repeat(minFractionDigits - fracLen)}` : normalized;
+}
+
+/** Exact unrounded decimal amount with currency code, preserving all significant digits. */
+export function formatExactMoney(value: { amount: string | number; currency: string }): string {
+  const currency = value.currency.trim().toUpperCase();
+  const normalized = normalizeDecimalAmount(value.amount);
+  if (!normalized) {
+    const raw = String(value.amount).trim();
+    return currency ? `${currency} ${raw}`.trim() : raw;
+  }
+  let minFractionDigits = 0;
+  if (currency) {
+    try {
+      minFractionDigits =
+        new Intl.NumberFormat(undefined, { style: 'currency', currency }).resolvedOptions().minimumFractionDigits ?? 0;
+    } catch {
+      minFractionDigits = 0;
+    }
+  }
+  const amountText = padDecimalFraction(normalized, minFractionDigits);
+  return currency ? `${currency} ${amountText}` : amountText;
+}
+
 const isMoney = (value: unknown): value is { amount: string | number; currency: string } =>
   isFields(value) &&
   (typeof value.amount === 'string' || typeof value.amount === 'number') &&
   typeof value.currency === 'string';
 function formatMoney(value: { amount: string | number; currency: string }): string {
+  const currency = value.currency.trim().toUpperCase();
+  const normalized = normalizeDecimalAmount(value.amount);
+  if (!normalized || !currency) {
+    const raw = String(value.amount).trim();
+    return currency ? `${raw} ${currency}`.trim() : raw;
+  }
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency: value.currency }).format(
-      Number(value.amount),
-    );
+    const base = new Intl.NumberFormat(undefined, { style: 'currency', currency });
+    const { minimumFractionDigits = 0, maximumFractionDigits = 2 } = base.resolvedOptions();
+    const dot = normalized.indexOf('.');
+    const fracLen = dot === -1 ? 0 : normalized.length - dot - 1;
+    if (fracLen <= maximumFractionDigits) {
+      return base.format(normalized as Intl.StringNumericLiteral);
+    }
+    if (fracLen <= 20) {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency,
+        minimumFractionDigits,
+        maximumFractionDigits: fracLen,
+      }).format(normalized as Intl.StringNumericLiteral);
+    }
+    return `${currency} ${padDecimalFraction(normalized, minimumFractionDigits)}`;
   } catch {
-    return `${value.amount} ${value.currency}`;
+    return `${currency} ${normalized}`;
   }
 }
 
@@ -282,7 +382,7 @@ export function displayValue(
     });
   }
   if (!isFields(value)) return undefined;
-  if (isMoney(value)) return formatMoney(value);
+  if (isMoney(value)) return formatMoney(value) || undefined;
   const recurrence = recurrenceText(value, s, root, depth, seen);
   if (recurrence) return recurrence;
   const link = recordLinkText(value);

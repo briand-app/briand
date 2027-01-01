@@ -3,8 +3,10 @@ import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
 import {
   displayValue,
   fieldShape,
+  formatExactMoney,
   humanize,
   isTechnicalField,
+  normalizeDecimalAmount,
   plural,
   recordLinkLabel,
 } from '@briand/shared/record-display';
@@ -213,7 +215,9 @@ const MAX_DIFF_DEPTH = 6;
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 
-const isMoneyObject = (value: Record<string, unknown>): boolean =>
+const isMoneyObject = (
+  value: Record<string, unknown>,
+): value is Record<string, unknown> & { amount: string | number; currency: string } =>
   (typeof value.amount === 'string' || typeof value.amount === 'number') && typeof value.currency === 'string';
 
 const isRecurrenceObject = (value: Record<string, unknown>): boolean =>
@@ -244,9 +248,8 @@ function normalizeMoneyForEquality(value: Record<string, unknown>): Record<strin
   const normalized: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
     if (isTechnicalField(key) || isEmptyDiffValue(entry)) continue;
-    if (key === 'amount') {
-      const numeric = Number(entry);
-      normalized[key] = Number.isFinite(numeric) ? numeric : String(entry).trim();
+    if (key === 'amount' && (typeof entry === 'string' || typeof entry === 'number')) {
+      normalized[key] = normalizeDecimalAmount(entry) ?? String(entry).trim();
     } else if (key === 'currency' && typeof entry === 'string') {
       normalized[key] = entry.trim().toUpperCase();
     } else {
@@ -418,11 +421,26 @@ function resolveCollidingDiff(
         ...disambiguateRecordLinkArrayCollision(prevVal, nextVal, prev ?? 'Linked record', linkLabels),
       };
     }
+    const hasMoney =
+      prevVal.some(item => isPlainObject(item) && isMoneyObject(item)) ||
+      nextVal.some(item => isPlainObject(item) && isMoneyObject(item));
+    if (hasMoney) {
+      const formatMoneyList = (items: readonly unknown[]) =>
+        items
+          .map(item => (isPlainObject(item) && isMoneyObject(item) ? formatExactMoney(item) : displayValue(item)))
+          .filter((part): part is string => Boolean(part))
+          .join(', ');
+      const exactPrev = formatMoneyList(prevVal);
+      const exactNext = formatMoneyList(nextVal);
+      if (exactPrev && exactNext && exactPrev !== exactNext) {
+        return { kind: 'changed', before: exactPrev, after: exactNext };
+      }
+    }
   }
   if (isPlainObject(prevVal) && isMoneyObject(prevVal) && isPlainObject(nextVal) && isMoneyObject(nextVal)) {
-    const rawPrev = `${prevVal.amount} ${String(prevVal.currency).trim().toUpperCase()}`;
-    const rawNext = `${nextVal.amount} ${String(nextVal.currency).trim().toUpperCase()}`;
-    if (rawPrev !== rawNext) return { kind: 'changed', before: rawPrev, after: rawNext };
+    const exactPrev = formatExactMoney(prevVal);
+    const exactNext = formatExactMoney(nextVal);
+    if (exactPrev !== exactNext) return { kind: 'changed', before: exactPrev, after: exactNext };
   }
   if (typeof prevVal === 'string' && typeof nextVal === 'string' && prevVal !== nextVal) {
     return { kind: 'changed', before: prevVal, after: nextVal };
