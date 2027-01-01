@@ -358,6 +358,7 @@ export class MemoryMcpServer {
       return { offlineQuarantined: false };
     } catch (err) {
       if (err instanceof MemoryMcpError) throw err;
+      if (err instanceof EntitlementError) throw err;
       throw new MemoryMcpError(
         'Memory safety classifier failed closed while screening proposal.',
         503,

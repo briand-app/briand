@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export type MeteringTaskCategory = 'interactive' | 'routine' | 'dream' | 'safety';
 
@@ -32,12 +32,19 @@ export function isValidMeteringCategory(value: unknown): value is MeteringTaskCa
   return typeof value === 'string' && ALLOWED_CATEGORIES.has(value);
 }
 
+/** Matches `briand-internal` blind-proxy `TASK_ID_PATTERN` strictly. */
+export const METERING_TASK_ID_PATTERN = /^[A-Za-z0-9._:-]{1,96}$/;
+
 export function sanitizeMeteringTaskId(raw?: string): string {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
-  if (trimmed && trimmed.length <= 128 && !/[\r\n\s]/.test(trimmed)) {
+  if (!trimmed) {
+    return `task-${randomUUID()}`;
+  }
+  if (METERING_TASK_ID_PATTERN.test(trimmed)) {
     return trimmed;
   }
-  return `task-${randomUUID()}`;
+  const hash = createHash('sha256').update(trimmed).digest('hex').slice(0, 32);
+  return `task-${hash}`;
 }
 
 export function getMeteringContext(): ActiveMeteringContext | undefined {

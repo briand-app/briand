@@ -22,6 +22,7 @@ export {
 } from './types.js';
 export { projectAttachmentContexts, projectMemoryContext } from './context.js';
 export {
+  METERING_TASK_ID_PATTERN,
   ensureMeteringContext,
   estimatePromptCharsFromMessages,
   getMeteringContext,

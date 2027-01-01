@@ -149,6 +149,27 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
     };
   }
 
+  /**
+   * Counts manual `memory.dream` jobs submitted by `owner` within the rolling `windowMs`
+   * ending at `nowMs`. Scheduled `memory.dream` jobs (`trigger !== 'manual'`) are excluded.
+   */
+  countRecentManualDreamRuns(owner: string, windowMs: number, nowMs = this.now()): number {
+    const cutoff = nowMs - windowMs;
+    const rows = this.db
+      .prepare(
+        "SELECT id, payload FROM background_jobs WHERE owner_did=? AND kind='memory.dream' AND created_at>? ORDER BY created_at DESC",
+      )
+      .all(owner, cutoff) as Array<{ id: string; payload: string }>;
+    let count = 0;
+    for (const row of rows) {
+      const decoded = this.unseal(owner, row.id, 'payload', row.payload) as { input?: unknown } | undefined;
+      if (isRecord(decoded?.input) && decoded.input.trigger === 'manual') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   listSchedules(owner: string): BackgroundSchedule[] {
     const rows = this.db
       .prepare('SELECT * FROM background_schedules WHERE owner_did=? ORDER BY created_at,id')

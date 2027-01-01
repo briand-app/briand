@@ -100,7 +100,7 @@ export class BackgroundWorkspace {
     });
     const searchTools = options.searchTools;
     this.microapps = new MicroAppService(this, { ...options, searchTools });
-    this.memoryDream = new MemoryDreamService(this, { safety: options.safety });
+    this.memoryDream = new MemoryDreamService(this, { safety: options.safety, now: options.now });
     this.routines = new RoutineService(this, {
       safety: options.safety,
       webPush: options.webPush,

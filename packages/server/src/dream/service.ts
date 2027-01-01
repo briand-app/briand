@@ -14,6 +14,7 @@ import {
 import { isRecord } from '@briand/shared/record-schema';
 import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
+import { BackgroundJobError } from '../background-jobs.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { readAuthorizedCollectionSnapshots } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
@@ -38,6 +39,8 @@ export { MAX_PROMPT_BYTES };
 
 const QUIET_SWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+export const MANUAL_DREAM_MAX_RUNS_PER_24H = 2;
+export const MANUAL_DREAM_RATE_LIMIT_WINDOW_MS = 24 * HOUR_MS;
 
 export const dreamScheduleId = (ownerDid: string): string => `memory-dream-${sha256(ownerDid).slice(0, 32)}`;
 
@@ -219,6 +222,22 @@ export class MemoryDreamService {
 
   runNow(ownerDid: string, requestId: string, modeOverride?: MemoryDreamMode): BackgroundJob {
     const mode = modeOverride ?? this.getScheduleConfig(ownerDid).config.mode;
+    const jobs = this.workspace.coordinator.jobs;
+    const idempotencyKey = `memory.dream:${requestId}`.trim();
+    if (!jobs.findByIdempotencyKey(ownerDid, idempotencyKey)) {
+      const recentManualRuns = jobs.countRecentManualDreamRuns(
+        ownerDid,
+        MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+        this.options.now ? this.options.now() : undefined,
+      );
+      if (recentManualRuns >= MANUAL_DREAM_MAX_RUNS_PER_24H) {
+        throw new BackgroundJobError(
+          'You can run manual memory cleanup up to twice every 24 hours. Automatic cleanup will continue on schedule.',
+          'DREAM_RATE_LIMITED',
+          429,
+        );
+      }
+    }
     return this.workspace.submit(ownerDid, 'memory.dream', { trigger: 'manual', force: true, mode }, requestId, {
       channel: 'site',
       actorId: ownerDid,

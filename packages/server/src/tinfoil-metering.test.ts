@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -14,17 +15,24 @@ import type { JobExecutionContext } from './background-job-runner.js';
 import { createBackgroundRouter } from './background-routes.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { createLoopbackErrorHandler } from './confidential-worker-main.js';
-import { MemoryDreamService, dreamScheduleId } from './dream/index.js';
+import {
+  MANUAL_DREAM_MAX_RUNS_PER_24H,
+  MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+  MemoryDreamService,
+  dreamScheduleId,
+} from './dream/index.js';
 import { ExternalMediaProxyError, formatMediaStatusCopy, type ExternalMediaProxy } from './external-media/index.js';
 import { EntitlementError, type OwnerAuth } from './http-error.js';
 import {
   DEFAULT_TINFOIL_MODELS,
   InferenceError,
+  METERING_TASK_ID_PATTERN,
   TinfoilEhbpError,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   getMeteringContext,
   runWithMeteringContext,
+  sanitizeMeteringTaskId,
   type MeteringTaskCategory,
 } from './inference/index.js';
 import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
@@ -910,7 +918,7 @@ test('MCP write safety screening uses category safety on AI_PLAN_EXPIRED while o
     assert.equal(server.observedSettles[0]!.body.requestId, 'mtr-mcp-safety-1');
     assert.equal(server.observedSettles[0]!.body.taskDone, true);
 
-    // 3. When safety screening fails, MCP writes STILL fail closed (SAFETY_UNAVAILABLE, never bypassed!).
+    // 3. When safety screening hits WEEKLY_LIMIT_REACHED, MCP writes STILL fail closed AND propagate 402 WEEKLY_LIMIT_REACHED!
     failSafety = true;
     await assert.rejects(
       () =>
@@ -919,8 +927,14 @@ test('MCP write safety screening uses category safety on AI_PLAN_EXPIRED while o
           kind: 'preference',
           idempotencyKey: 'mcp-year1-prop-2',
         }),
-      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+      (err: unknown) =>
+        err instanceof MemoryMcpError &&
+        err.status === 402 &&
+        err.code === 'WEEKLY_LIMIT_REACHED' &&
+        err.message.includes('manage your plan') &&
+        !/\$\d|credits/i.test(err.message),
     );
+    assert.equal(submittedJobs.length, 1, 'fail-closed safety cap never submits the write job');
 
     // 4. EntitlementError message uses "manage your plan" with ZERO "credits".
     await assert.rejects(
@@ -1287,7 +1301,7 @@ test('MCP record_prepare and its capture.records job run safety checks under cat
       assert.equal(hop.headers['x-briand-task-done'], '1');
     }
 
-    // 2. When safety cap rejects, BOTH MCP record_prepare AND capture.records fail closed (never bypassing safety!).
+    // 2. When safety cap rejects, BOTH MCP record_prepare AND capture.records fail closed with structured 402 WEEKLY_LIMIT_REACHED!
     failSafety = true;
     await assert.rejects(
       () =>
@@ -1296,7 +1310,12 @@ test('MCP record_prepare and its capture.records job run safety checks under cat
           sourceText: 'Save this watchlist please.',
           idempotencyKey: 'mcp-cap-prepare-fail-closed',
         }),
-      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+      (err: unknown) =>
+        err instanceof MemoryMcpError &&
+        err.status === 402 &&
+        err.code === 'WEEKLY_LIMIT_REACHED' &&
+        err.message.includes('manage your plan') &&
+        !/\$\d|credits/i.test(err.message),
     );
     const failedJob = env.workspace.submit(
       env.owner,
@@ -1676,5 +1695,429 @@ test('multi-call releaseTask fires for failed embeddings, TTS, STT (postFormData
     await netFailTransport?.close().catch(() => {});
     await transport?.close().catch(() => {});
     await server.stop();
+  }
+});
+
+test('sanitizeMeteringTaskId aligns strictly with proxy TASK_ID_PATTERN across long stt/steer IDs and invalid chars', async () => {
+  // 1. Empty / whitespace inputs still generate fresh random task UUIDs matching TASK_ID_PATTERN.
+  const emptyA = sanitizeMeteringTaskId();
+  const emptyB = sanitizeMeteringTaskId('   \t\n ');
+  assert.match(emptyA, METERING_TASK_ID_PATTERN);
+  assert.match(emptyB, METERING_TASK_ID_PATTERN);
+  assert.ok(emptyA.startsWith('task-'));
+  assert.ok(emptyB.startsWith('task-'));
+  assert.notEqual(emptyA, emptyB);
+
+  // 2. Valid IDs up to 96 chars (including boundary 96) pass through unchanged (trimmed).
+  const boundary96 = `stt-${'a'.repeat(92)}`;
+  assert.equal(boundary96.length, 96);
+  assert.equal(sanitizeMeteringTaskId(boundary96), boundary96);
+  assert.equal(sanitizeMeteringTaskId('  job:alpha_1.2-3  '), 'job:alpha_1.2-3');
+
+  // 3. Oversized 97..160 char stt-${rpcId} / tts-${rpcId} / steer-${jobId} / plan-${jobId} and non-matching chars
+  // deterministically hash to `task-${sha256(trimmed).slice(0, 32)}` matching TASK_ID_PATTERN.
+  const oversizedAndInvalid = [
+    `stt-${'r'.repeat(93)}`, // 97 chars
+    `stt-${'r'.repeat(156)}`, // 160 chars
+    `tts-${'t'.repeat(120)}`, // 124 chars
+    `steer-${'j'.repeat(85)}-1234abcd`, // 100 chars
+    `plan-${'p'.repeat(110)}-deadbeef`, // 124 chars
+    'steer-job/with spaces?and$symbols',
+    'task-with\nnewline-and\tcontrols',
+    'task-unicode-café',
+  ];
+  const seenOutputs = new Set<string>();
+  for (const raw of oversizedAndInvalid) {
+    const trimmed = raw.trim();
+    const expected = `task-${createHash('sha256').update(trimmed).digest('hex').slice(0, 32)}`;
+    const first = sanitizeMeteringTaskId(raw);
+    const second = sanitizeMeteringTaskId(raw);
+    assert.equal(first, expected, `expected deterministic sha256 hash for ${raw}`);
+    assert.equal(second, first, `same input must always map to the same sanitized taskId`);
+    assert.match(first, METERING_TASK_ID_PATTERN);
+    assert.ok(first.length <= 96);
+    seenOutputs.add(first);
+  }
+  assert.equal(seenOutputs.size, oversizedAndInvalid.length, 'distinct inputs must hash to distinct taskIds');
+
+  // 4. End-to-end check: mountSpeechRoutes with a 120-char rpcId produces a TASK_ID_PATTERN-compliant deterministic taskId.
+  const seenSpeechTaskIds: string[] = [];
+  const app = express();
+  const auth: OwnerAuth = {
+    account: () => 'did:dht:long-rpc-owner',
+    principal: () => 'did:dht:long-rpc-owner',
+    requireManagement: async () => 'did:dht:long-rpc-owner',
+  };
+  mountSpeechRoutes(app, {
+    auth,
+    speechTranscriber: {
+      transcribe: async () => {
+        seenSpeechTaskIds.push(getMeteringContext()?.taskId ?? '');
+        return {
+          text: 'ok',
+          model: DEFAULT_TINFOIL_MODELS.speechTranscription,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        };
+      },
+    },
+  });
+  app.use(createLoopbackErrorHandler());
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => srv.once('listening', resolve));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  try {
+    const longRpcId = 'x'.repeat(120);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(`http://127.0.0.1:${port}/api/inference/transcribe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-briand-loopback-rpc-id': longRpcId },
+        body: JSON.stringify({ audio: makeWavBytes(64).toString('base64'), format: 'wav' }),
+      });
+      assert.equal(res.status, 200);
+    }
+    assert.equal(seenSpeechTaskIds.length, 2);
+    assert.equal(seenSpeechTaskIds[0], seenSpeechTaskIds[1]);
+    assert.match(seenSpeechTaskIds[0]!, METERING_TASK_ID_PATTERN);
+    assert.equal(seenSpeechTaskIds[0], sanitizeMeteringTaskId(`stt-${longRpcId}`));
+  } finally {
+    await new Promise<void>(resolve => srv.close(() => resolve()));
+  }
+});
+
+test('MemoryMcpServer.screenProposalSafety propagates EntitlementError (402 WEEKLY_LIMIT_REACHED, 402 VM_SEAT_REQUIRED, 403 ACCOUNT_SUSPENDED) across MCP write tools while keeping generic errors at 503', async () => {
+  const ownerDid = 'did:dht:mcp-entitlement-screen';
+  const watchlistModule = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.id === 'stock-watchlists')!.definition.module;
+  const entry = await createDefaultLocalConnectorEntry({
+    ownerDid,
+    clientId: 'claude-desktop',
+    allowedMemoryScopes: ['*'],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, watchlistModule],
+    moduleAccess: { [watchlistModule]: 'write' },
+    grantedScopes: [
+      'memory:read',
+      'memory:propose',
+      'module:read',
+      'module:prepare',
+      'conversation:sync',
+      'apps:manage',
+    ],
+  });
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  const submitted: string[] = [];
+  const waitingAppJob = ledger.enqueue({
+    ownerDid,
+    kind: 'apps.build',
+    title: 'Build app',
+    input: { modules: [watchlistModule] },
+    idempotencyKey: 'ent-screen-app-wait',
+    origin: {
+      channel: 'mcp',
+      actorId: entry.spiffeId,
+      grantGeneration: entry.grantGeneration,
+      lineageGeneration: entry.grantGeneration,
+      grantedScopes: ['apps:manage'],
+    },
+  });
+  const lease = ledger.claim(30_000, ['apps.build'])!;
+  ledger.wait(
+    lease,
+    'waiting_review',
+    { code: 'APP_CLARIFICATION_REQUIRED', message: 'Clarify layout.' },
+    { question: 'Which columns?' },
+  );
+
+  let nextSafetyError: Error = new Error('transient');
+  const fakeBg = {
+    coordinator: { jobs: ledger, jobRunner: { tick() {} } },
+    capture: {
+      directory: async () => [
+        { bundle: ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.id === 'stock-watchlists')!, capture: { mode: 'review' } },
+      ],
+    },
+    connectorOwnsApp: () => true,
+    submit: (owner: string, kind: any, input: unknown, key: string, origin: any) => {
+      submitted.push(kind);
+      return ledger.enqueue({ ownerDid: owner, kind, title: kind, input, idempotencyKey: `${kind}:${key}`, origin });
+    },
+  } as unknown as BackgroundWorkspace;
+
+  const mcp = new MemoryMcpServer({
+    ownerDid,
+    connectorEntry: entry,
+    siteOrigin: 'https://private.briand.app',
+    production: true,
+    store: new InMemoryMcpStore(),
+    background: fakeBg,
+    safety: {
+      check: async () => {
+        throw nextSafetyError;
+      },
+    },
+  });
+
+  try {
+    // 1. Direct screenProposalSafety rethrows EntitlementError intact.
+    const weeklyErr = new EntitlementError('Weekly safety screening allowance reached.', 402, 'WEEKLY_LIMIT_REACHED', {
+      bucket: 'safety',
+      resetsAt: '2027-01-08T00:00:00.000Z',
+    });
+    nextSafetyError = weeklyErr;
+    await assert.rejects(
+      () => mcp.screenProposalSafety('Prefers aisle seats.'),
+      (err: unknown) => err === weeklyErr,
+    );
+
+    // 2. callTool translates EntitlementError across memory_propose, record_prepare, conversation_sync, app_build, job_respond(answer).
+    const entitlementCases = [
+      {
+        error: new EntitlementError('Weekly safety screening allowance reached.', 402, 'WEEKLY_LIMIT_REACHED', {
+          bucket: 'safety',
+          resetsAt: '2027-01-08T00:00:00.000Z',
+        }),
+        status: 402,
+        code: 'WEEKLY_LIMIT_REACHED',
+      },
+      {
+        error: new EntitlementError('An active Briand plan is required.', 402, 'VM_SEAT_REQUIRED'),
+        status: 402,
+        code: 'VM_SEAT_REQUIRED',
+      },
+      {
+        error: new EntitlementError('This account is currently suspended.', 403, 'ACCOUNT_SUSPENDED'),
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+      },
+    ];
+
+    for (const [idx, c] of entitlementCases.entries()) {
+      nextSafetyError = c.error;
+      const assertStructured = (err: unknown) =>
+        err instanceof MemoryMcpError &&
+        err.status === c.status &&
+        err.code === c.code &&
+        err.message.includes('https://private.briand.app/?view=settings') &&
+        !/\$\d|credits/i.test(err.message);
+
+      await assert.rejects(
+        () =>
+          mcp.callTool('memory_propose', {
+            content: `User prefers option ${idx}.`,
+            kind: 'preference',
+            idempotencyKey: `ent-mem-${idx}`,
+          }),
+        assertStructured,
+      );
+      await assert.rejects(
+        () =>
+          mcp.callTool('record_prepare', {
+            items: [{ protocol: watchlistModule, path: 'watchlist', data: { name: `Watchlist ${idx}` } }],
+            sourceText: `Save watchlist ${idx}`,
+            idempotencyKey: `ent-rec-${idx}`,
+          }),
+        assertStructured,
+      );
+      await assert.rejects(
+        () =>
+          mcp.callTool('conversation_sync', {
+            title: `Sync ${idx}`,
+            idempotencyKey: `ent-sync-${idx}`,
+            messages: [{ role: 'user', content: `Hello ${idx}` }],
+          }),
+        assertStructured,
+      );
+      await assert.rejects(
+        () =>
+          mcp.callTool('app_build', {
+            request: `Build watchlist tracker ${idx}`,
+            modules: [watchlistModule],
+            idempotencyKey: `ent-app-${idx}`,
+          }),
+        assertStructured,
+      );
+      await assert.rejects(
+        () =>
+          mcp.callTool('job_respond', {
+            jobId: waitingAppJob.id,
+            action: 'answer',
+            answer: `Show symbol and price ${idx}`,
+          }),
+        assertStructured,
+      );
+    }
+
+    // 3. Generic safety errors STILL fail closed as 503 SAFETY_UNAVAILABLE.
+    nextSafetyError = new Error('Tinfoil safety upstream timeout');
+    await assert.rejects(
+      () =>
+        mcp.callTool('memory_propose', {
+          content: 'Prefers concise answers.',
+          kind: 'preference',
+          idempotencyKey: 'generic-safety-fail-1',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    );
+    assert.equal(submitted.length, 0, 'blocked safety checks must never submit jobs');
+  } finally {
+    ledger.close();
+  }
+});
+
+test('POST /api/background/jobs rejects direct memory.dream and POST /api/background/memory/dream/run enforces persistent 24h manual rate limit without blocking scheduled runs', async () => {
+  let nowMs = Date.parse('2027-01-06T12:00:00.000Z');
+  const env = await createWorkspaceTestEnv({
+    prefix: 'dream-manual-rl',
+    now: () => nowMs,
+  });
+  let currentOwner = env.owner;
+  const auth: OwnerAuth = {
+    account: () => currentOwner,
+    principal: () => currentOwner,
+    requireManagement: async () => currentOwner,
+  };
+  const mountApp = () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/background', createBackgroundRouter({ auth, workspace: env.workspace }));
+    app.use(createLoopbackErrorHandler());
+    return app;
+  };
+  const srv = mountApp().listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => srv.once('listening', resolve));
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}/api/background`;
+
+  try {
+    // 1. Direct POST /api/background/jobs with kind: 'memory.dream' is rejected with 400.
+    const directRes = await fetch(`${baseUrl}/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'memory.dream',
+        input: { trigger: 'manual', force: true, mode: 'auto' },
+        requestId: 'direct-dream-bypass-1',
+      }),
+    });
+    assert.equal(directRes.status, 400);
+    const directBody = (await directRes.json()) as { error?: string };
+    assert.match(String(directBody.error ?? ''), /cannot be submitted directly/i);
+
+    // 2. Scheduled memory.dream runs do NOT consume the manual 24h allowance.
+    env.ledger.upsertSchedule({
+      ownerDid: env.owner,
+      id: dreamScheduleId(env.owner),
+      kind: 'memory.dream',
+      title: 'Consolidate memories',
+      input: { trigger: 'schedule', mode: 'auto' },
+      intervalMs: 12 * 60 * 60 * 1000,
+      enabled: true,
+      nextRunAt: nowMs - 1_000,
+    });
+    assert.equal(env.ledger.enqueueDueSchedules(), 1, 'initial scheduled dream enqueues normally');
+
+    // 3. First two manual triggers succeed (202), and replaying the 2nd requestId is idempotent (not 429).
+    const run1 = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-1', mode: 'auto' }),
+    });
+    assert.equal(run1.status, 202);
+    const job1 = ((await run1.json()) as { job: { id: string } }).job;
+    assert.ok(job1.id);
+
+    nowMs += 60_000; // +1m
+    const run2 = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-2', mode: 'auto' }),
+    });
+    assert.equal(run2.status, 202);
+    const job2 = ((await run2.json()) as { job: { id: string } }).job;
+    assert.ok(job2.id && job2.id !== job1.id);
+
+    const replay2 = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-2', mode: 'auto' }),
+    });
+    assert.equal(replay2.status, 202);
+    assert.equal(((await replay2.json()) as { job: { id: string } }).job.id, job2.id);
+
+    // 4. Third manual trigger within rolling 24h returns clean 429 DREAM_RATE_LIMITED with zero $/credits copy.
+    const run3 = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-3', mode: 'auto' }),
+    });
+    assert.equal(run3.status, 429);
+    const run3Body = (await run3.json()) as { code?: string; error?: string };
+    assert.equal(run3Body.code, 'DREAM_RATE_LIMITED');
+    assert.doesNotMatch(String(run3Body.error ?? ''), /\$\d|credits/i);
+    assert.equal(
+      env.ledger.countRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS),
+      MANUAL_DREAM_MAX_RUNS_PER_24H,
+    );
+
+    // 5. Rate limit persists across SQLite reopen (process restart).
+    const reopenedLedger = new BackgroundJobLedger({ path: env.ledgerPath, secret: env.secret, now: () => nowMs });
+    try {
+      assert.equal(
+        reopenedLedger.countRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS),
+        MANUAL_DREAM_MAX_RUNS_PER_24H,
+      );
+      const restartedDream = new MemoryDreamService(
+        {
+          coordinator: { jobs: reopenedLedger, jobRunner: { tick() {} } },
+          submit: () => {
+            throw new Error('should be rate-limited before submit');
+          },
+        } as unknown as BackgroundWorkspace,
+        { now: () => nowMs },
+      );
+      assert.throws(
+        () => restartedDream.runNow(env.owner, 'manual-dream-after-restart', 'auto'),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
+          (err as { status?: number }).status === 429,
+      );
+    } finally {
+      reopenedLedger.close();
+    }
+
+    // 6. Another owner is unaffected by the first owner's manual dream rate limit.
+    currentOwner = 'did:dht:other-dream-owner';
+    const otherOwnerRun = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'other-owner-manual-1', mode: 'auto' }),
+    });
+    assert.equal(otherOwnerRun.status, 202);
+    currentOwner = env.owner;
+
+    // 7. Scheduled runs remain completely unaffected while manual triggers are rate-limited.
+    nowMs += 12 * 60 * 60 * 1000; // +12h (still inside 24h window for manual runs 1 & 2, next schedule is due!)
+    assert.equal(env.ledger.enqueueDueSchedules(), 1, 'scheduled dream still enqueues when manual limit is reached');
+    const stillBlocked = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-still-blocked', mode: 'auto' }),
+    });
+    assert.equal(stillBlocked.status, 429);
+    assert.equal(((await stillBlocked.json()) as { code?: string }).code, 'DREAM_RATE_LIMITED');
+
+    // 8. Once 24h has elapsed since manual run #1, a new manual run succeeds again (rolling window).
+    nowMs = Date.parse('2027-01-06T12:00:00.000Z') + MANUAL_DREAM_RATE_LIMIT_WINDOW_MS;
+    const afterWindow = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-after-24h', mode: 'auto' }),
+    });
+    assert.equal(afterWindow.status, 202);
+  } finally {
+    await new Promise<void>(resolve => srv.close(() => resolve()));
+    env.workspace.dispose();
+    await env.cleanup();
   }
 });

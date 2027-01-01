@@ -91,7 +91,7 @@ export function createBackgroundRouter(options: {
     exact(req.body, ['kind', 'input', 'requestId']);
     const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
     if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
-    if (['conversation.sync', 'memory.propose', 'module.access', 'media.generate'].includes(kind))
+    if (['conversation.sync', 'memory.propose', 'module.access', 'media.generate', 'memory.dream'].includes(kind))
       throw new TurnError(400, 'This job cannot be submitted directly.');
     let input = req.body.input;
     if (kind === 'capture.records') {
