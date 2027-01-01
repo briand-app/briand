@@ -1653,10 +1653,29 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
             {
               id: 'app-row-shared-failed',
               data: {
+                schemaVersion: 1,
                 appId: sharedAppId,
-                name: 'Shared Calendar',
-                status: 'preview',
+                name: 'Other chat dashboard',
+                description: 'Private other request',
+                manifest: {
+                  schemaVersion: 1,
+                  appId: sharedAppId,
+                  name: 'Other chat dashboard',
+                  description: 'Private other request',
+                  runtimeVersion: 1,
+                  bindings: [],
+                  dataSources: [],
+                },
+                verification: {
+                  status: 'passed',
+                  summary: 'Verified other chat dashboard',
+                },
+                status: 'published',
                 currentVersion: 'ver-other-chat',
+                publishedVersion: 'ver-other-chat',
+                publishedUrl: 'https://example.test/versions/ver-other-chat',
+                publishedAt: '2027-01-01T00:00:35.000Z',
+                publicationJobId: 'job-publish-chatB',
                 buildJobId: appBuildJobIdOnRecord,
               },
             },
@@ -1721,7 +1740,16 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
       },
     ];
 
-    const forbidden = [completedJobB, chatB, 'ver-other-chat', 'Private other request'];
+    const forbidden = [
+      completedJobB,
+      chatB,
+      'ver-other-chat',
+      'Private other request',
+      'Other chat dashboard',
+      'https://example.test/versions/ver-other-chat',
+      'Verified other chat dashboard',
+      'job-publish-chatB',
+    ];
 
     try {
       // Case 1: app.buildJobId still points to chat B's completed build; Case 2: app.buildJobId was
@@ -1766,7 +1794,7 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
           sources.traces.map(t => t.traceId),
           ['turn-failed-chatA', failedJobA],
         );
-        assert.equal(sources.linkedApps.length, 1);
+        assert.deepEqual(sources.linkedApps, [{ id: 'app-row-shared-failed', appId: sharedAppId }]);
         assert.deepEqual(sources.linkedAppVersions, []);
 
         for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
@@ -1786,12 +1814,15 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
             );
           }
           if (mode !== 'sanitized') {
+            assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.apps, [
+              { id: 'app-row-shared-failed', appId: sharedAppId },
+            ]);
             assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.appVersions, []);
           }
         }
       }
 
-      // Case 3: Standalone job report for a failed revision on the shared app must also omit other chats' versions.
+      // Case 3: Standalone job report for a failed revision on the shared app must also omit other chats' versions & metadata.
       for (const latestBuildJobId of [completedJobB, standaloneFailedJob]) {
         appBuildJobIdOnRecord = latestBuildJobId;
         const jobSources = await fetchConversationBundleData({
@@ -1808,6 +1839,7 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
           jobSources.traces.map(t => t.traceId),
           [standaloneFailedJob],
         );
+        assert.deepEqual(jobSources.linkedApps, [{ id: 'app-row-shared-failed', appId: sharedAppId }]);
         assert.deepEqual(jobSources.linkedAppVersions, []);
 
         for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
@@ -1828,6 +1860,9 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
             );
           }
           if (mode !== 'sanitized') {
+            assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.apps, [
+              { id: 'app-row-shared-failed', appId: sharedAppId },
+            ]);
             assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.appVersions, []);
           }
         }
@@ -2064,6 +2099,286 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
       assert.equal(explicitFull.json.includes('Older other chat source'), false);
       assert.equal(explicitFull.json.includes('Current legacy build source'), false);
       assert.equal(explicitFull.json.includes('ver-older-other-chat'), false);
+      assert.deepEqual(explicitSources.linkedApps, [{ id: 'app-row-explicit', appId }]);
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
+  });
+
+  it('scoped completed build keeps current app metadata, strips out-of-scope publication fields, retains in-scope publication fields, and guards unversioned rows', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const appId = 'app-scoped-pub-check';
+    const convId = 'conv-scoped-pub-check';
+    const buildJobA = 'job-scoped-build-a';
+    const pubJobA = 'job-scoped-pub-a';
+    const foreignBuildJob = 'job-foreign-build-b';
+    const foreignPubJob = 'job-foreign-pub-b';
+    const scopedVersion = 'ver-chatA-current';
+    const foreignPublishedVersion = 'ver-chatB-published';
+
+    let currentAppRowData: Record<string, unknown> = {};
+    let currentTraces: AnyTraceRecord[] = [];
+    let currentJobs: BackgroundJob[] = [];
+
+    (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => currentTraces;
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [];
+    (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+      async path => {
+        if (path === 'app') return [{ id: 'app-row-scoped', data: currentAppRowData }];
+        if (path === 'appVersion') {
+          return [
+            {
+              id: 'ver-row-scoped',
+              data: { appId, versionId: scopedVersion, source: { tsx: 'export default () => "Chat A app"' } },
+            },
+            {
+              id: 'ver-row-foreign-pub',
+              data: {
+                appId,
+                versionId: foreignPublishedVersion,
+                source: { tsx: 'export default () => "Foreign published source"' },
+              },
+            },
+          ];
+        }
+        return [];
+      };
+
+    const baseManifest = {
+      schemaVersion: 1,
+      appId,
+      name: 'Chat A Planner',
+      description: 'Scoped planner built in chat A',
+      runtimeVersion: 1,
+      bindings: [],
+      dataSources: [],
+    };
+    const baseVerification = { status: 'passed', summary: 'Chat A planner passed checks' };
+
+    const fetchForChatA = () =>
+      fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: convId },
+        conversation: {
+          id: convId,
+          title: 'Chat A Planner',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:01:00.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-sp-1',
+            conversationId: convId,
+            role: 'user',
+            content: 'Build my planner app',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: currentJobs,
+      });
+
+    try {
+      // (a) currentVersion IS in scope, while publishedVersion & buildJobId point out of scope ->
+      // keep scoped current app metadata, strip out-of-scope buildJobId and ALL publication fields.
+      currentTraces = [
+        {
+          schemaVersion: 1,
+          traceId: buildJobA,
+          kind: 'apps.build',
+          conversationId: convId,
+          messageId: 'msg-sp-1',
+          appId,
+          versionId: scopedVersion,
+          status: 'completed',
+          request: 'Build my planner app',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:00:10.000Z',
+        },
+      ];
+      currentJobs = [];
+      currentAppRowData = {
+        schemaVersion: 1,
+        appId,
+        name: 'Chat A Planner',
+        description: 'Scoped planner built in chat A',
+        manifest: baseManifest,
+        verification: baseVerification,
+        status: 'published',
+        currentVersion: scopedVersion,
+        publishedVersion: foreignPublishedVersion,
+        publishedUrl: 'https://example.test/versions/ver-chatB-published',
+        publishedAt: '2027-01-01T00:00:05.000Z',
+        publicationJobId: foreignPubJob,
+        buildJobId: foreignBuildJob,
+      };
+
+      const strippedPubSources = await fetchForChatA();
+      assert.equal(strippedPubSources.linkedApps.length, 1);
+      const strippedApp = strippedPubSources.linkedApps[0]!;
+      assert.equal(strippedApp.name, 'Chat A Planner');
+      assert.equal(strippedApp.description, 'Scoped planner built in chat A');
+      assert.deepEqual(strippedApp.manifest, baseManifest);
+      assert.deepEqual(strippedApp.verification, baseVerification);
+      assert.equal(strippedApp.currentVersion, scopedVersion);
+      assert.equal('buildJobId' in strippedApp, false);
+      assert.equal('publishedVersion' in strippedApp, false);
+      assert.equal('publishedUrl' in strippedApp, false);
+      assert.equal('publishedAt' in strippedApp, false);
+      assert.equal('publicationJobId' in strippedApp, false);
+      assert.deepEqual(
+        strippedPubSources.linkedAppVersions.map(v => v.versionId),
+        [scopedVersion],
+      );
+
+      for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
+        const uploaded = buildUploadFeedbackPayload(strippedPubSources, {
+          rating: 'down',
+          note: `Out-of-scope publish check (${mode})`,
+          attachDiagnostics: true,
+          includeFullDiagnostics: mode !== 'sanitized',
+          includeMemoriesAndRecords: mode === 'full_with_extra',
+        });
+        for (const forbidden of [
+          foreignPublishedVersion,
+          'https://example.test/versions/ver-chatB-published',
+          foreignPubJob,
+          foreignBuildJob,
+          'Foreign published source',
+        ]) {
+          assert.equal(uploaded.json.includes(forbidden), false, `${mode} must not leak "${forbidden}"`);
+        }
+        if (mode !== 'sanitized') {
+          assert.equal(uploaded.json.includes('Chat A Planner'), true);
+          assert.equal(uploaded.json.includes('Scoped planner built in chat A'), true);
+        }
+      }
+
+      // (b) Both currentVersion AND publishedVersion ARE in scope -> keep scoped app metadata AND publication fields.
+      currentJobs = [
+        {
+          id: buildJobA,
+          kind: 'apps.build',
+          status: 'succeeded',
+          title: 'Build Chat A Planner',
+          stage: 'completed',
+          attempts: 1,
+          maxAttempts: 2,
+          createdAt: '2027-01-01T00:00:10.000Z',
+          updatedAt: '2027-01-01T00:00:20.000Z',
+          nextAttemptAt: '2027-01-01T00:00:20.000Z',
+          appContext: { conversationId: convId, messageId: 'msg-sp-1' },
+          result: { app: { appId, currentVersion: scopedVersion }, versionId: scopedVersion },
+          publicationJob: {
+            id: pubJobA,
+            kind: 'apps.publish',
+            status: 'succeeded',
+            title: 'Publish Chat A Planner',
+            stage: 'published',
+            attempts: 1,
+            maxAttempts: 2,
+            createdAt: '2027-01-01T00:00:20.000Z',
+            updatedAt: '2027-01-01T00:00:25.000Z',
+            nextAttemptAt: '2027-01-01T00:00:25.000Z',
+            appContext: { conversationId: convId, buildJobId: buildJobA },
+          },
+        },
+      ];
+      currentAppRowData = {
+        schemaVersion: 1,
+        appId,
+        name: 'Chat A Planner',
+        description: 'Scoped planner built in chat A',
+        manifest: baseManifest,
+        verification: baseVerification,
+        status: 'published',
+        currentVersion: scopedVersion,
+        publishedVersion: scopedVersion,
+        publishedUrl: 'https://example.test/versions/ver-chatA-current',
+        publishedAt: '2027-01-01T00:00:25.000Z',
+        publicationJobId: pubJobA,
+        buildJobId: buildJobA,
+      };
+
+      const keptPubSources = await fetchForChatA();
+      assert.equal(keptPubSources.linkedApps.length, 1);
+      const keptApp = keptPubSources.linkedApps[0]!;
+      assert.equal(keptApp.name, 'Chat A Planner');
+      assert.equal(keptApp.currentVersion, scopedVersion);
+      assert.equal(keptApp.buildJobId, buildJobA);
+      assert.equal(keptApp.publishedVersion, scopedVersion);
+      assert.equal(keptApp.publishedUrl, 'https://example.test/versions/ver-chatA-current');
+      assert.equal(keptApp.publishedAt, '2027-01-01T00:00:25.000Z');
+      assert.equal(keptApp.publicationJobId, pubJobA);
+
+      // When publishedVersion IS in scope but publicationJobId is out of scope, keep publication metadata and drop only publicationJobId.
+      currentAppRowData = {
+        ...currentAppRowData,
+        publicationJobId: foreignPubJob,
+      };
+      const keptPubForeignJobApp = (await fetchForChatA()).linkedApps[0]!;
+      assert.equal(keptPubForeignJobApp.publishedVersion, scopedVersion);
+      assert.equal(keptPubForeignJobApp.publishedUrl, 'https://example.test/versions/ver-chatA-current');
+      assert.equal('publicationJobId' in keptPubForeignJobApp, false);
+
+      // (c) Unversioned app rows: foreign buildJobId or missing buildJobId without scoped versions -> ONLY { id, appId };
+      // in-scope first build (no currentVersion yet, buildJobId in scope) -> retains chat A's build metadata.
+      currentTraces = [
+        {
+          schemaVersion: 1,
+          traceId: buildJobA,
+          kind: 'apps.build',
+          conversationId: convId,
+          messageId: 'msg-sp-1',
+          appId,
+          status: 'failed',
+          request: 'Build my planner app',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:00:10.000Z',
+        },
+      ];
+      currentJobs = [];
+
+      currentAppRowData = {
+        schemaVersion: 1,
+        appId,
+        name: 'Other chat draft',
+        description: 'Private other draft',
+        status: 'failed',
+        buildJobId: foreignBuildJob,
+      };
+      assert.deepEqual((await fetchForChatA()).linkedApps, [{ id: 'app-row-scoped', appId }]);
+
+      currentAppRowData = {
+        schemaVersion: 1,
+        appId,
+        name: 'Unattributed app row',
+        description: 'Private unattributed description',
+        status: 'preview',
+      };
+      assert.deepEqual((await fetchForChatA()).linkedApps, [{ id: 'app-row-scoped', appId }]);
+
+      currentAppRowData = {
+        schemaVersion: 1,
+        appId,
+        name: 'Chat A Initial Build',
+        description: 'Initial build started in chat A',
+        manifest: baseManifest,
+        status: 'failed',
+        buildJobId: buildJobA,
+        publishedUrl: 'https://example.test/stray-url',
+      };
+      const initialBuildSources = await fetchForChatA();
+      assert.equal(initialBuildSources.linkedApps.length, 1);
+      assert.equal(initialBuildSources.linkedApps[0]?.name, 'Chat A Initial Build');
+      assert.equal(initialBuildSources.linkedApps[0]?.buildJobId, buildJobA);
+      assert.equal('publishedUrl' in (initialBuildSources.linkedApps[0] ?? {}), false);
     } finally {
       (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
       (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;

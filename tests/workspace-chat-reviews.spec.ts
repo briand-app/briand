@@ -1424,7 +1424,7 @@ test('conversation feedback omits another chat’s build job, trace, and request
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });
 
-test('failed app revision omits another chat’s stored app version and TSX source in sanitized and full feedback uploads', async ({
+test('failed app revision omits another chat’s stored app version, TSX source, and live published metadata in sanitized and full feedback uploads', async ({
   page,
 }) => {
   const mock = await mockWorkspace(page);
@@ -1539,11 +1539,25 @@ test('failed app revision omits another chat’s stored app version and TSX sour
       createdAt: date,
     },
   );
-  // Shared app record reflects chat B's latest completed version; chat A's failed revision has no versionId.
+  // Shared app record reflects chat B's latest published version; chat A's failed revision has no versionId.
   mock.records.app.push({
     id: 'app-rec-shared-failed',
     ...mock.app,
+    name: 'Other chat dashboard',
+    description: 'Private other request',
+    manifest: {
+      ...mock.app.manifest,
+      name: 'Other chat dashboard',
+      description: 'Private other request',
+    },
+    verification: {
+      status: 'passed',
+      summary: 'Verified other chat dashboard',
+    },
+    status: 'published',
     currentVersion: 'ver-other-chat',
+    publishedVersion: 'ver-other-chat',
+    publishedUrl: 'https://example.test/versions/ver-other-chat',
     buildJobId: otherBuildJobId,
   });
   mock.records.appVersion.push({
@@ -1567,9 +1581,12 @@ test('failed app revision omits another chat’s stored app version and TSX sour
     otherConvId,
     'Private other request',
     'ver-other-chat',
+    'Other chat dashboard',
+    'https://example.test/versions/ver-other-chat',
+    'Verified other chat dashboard',
   ];
 
-  // 1. Default sanitized POST must omit the other conversation's job, trace, version, and routine payloads.
+  // 1. Default sanitized POST must omit the other conversation's job, trace, version, live metadata, and routine payloads.
   await dialog.getByLabel('Optional note').fill('Sanitized failed-revision check');
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
@@ -1584,7 +1601,7 @@ test('failed app revision omits another chat’s stored app version and TSX sour
     expect(sanitizedJson).not.toContain(forbidden);
   }
 
-  // 2. Full details WITHOUT extra-data opt-in must have ZERO ver-other-chat and ZERO "Private other request" anywhere.
+  // 2. Full details WITHOUT extra-data opt-in must retain only scoped { id, appId } with ZERO foreign live metadata or TSX source.
   await dialog.getByTestId('feedback-full-opt-in').check();
   const extraDataCheckbox = dialog.getByTestId('feedback-memories-opt-in');
   await expect(extraDataCheckbox).not.toBeChecked();
@@ -1599,7 +1616,9 @@ test('failed app revision omits another chat’s stored app version and TSX sour
   expect(fullReq?.body?.diagnostics?.fullBundle?.traces?.map((t: { traceId: string }) => t.traceId).sort()).toEqual(
     [buildJobId, 'turn-shared-failed-1'].sort(),
   );
-  expect(fullReq?.body?.diagnostics?.fullBundle?.apps).toHaveLength(1);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.apps).toEqual([
+    { id: 'app-rec-shared-failed', appId: mock.app.appId },
+  ]);
   expect(fullReq?.body?.diagnostics?.fullBundle?.appVersions).toEqual([]);
   const fullJson = JSON.stringify(fullReq?.body);
   expect(fullJson).toContain('Build a calendar app for chat A');
@@ -1607,11 +1626,14 @@ test('failed app revision omits another chat’s stored app version and TSX sour
     expect(fullJson).not.toContain(forbidden);
   }
 
-  // 3. Even with extra-data opt-in enabled, chat B's app version and TSX source remain completely excluded.
+  // 3. Even with extra-data opt-in enabled, chat B's app version, TSX source, and live published metadata remain excluded.
   await extraDataCheckbox.check();
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
   const fullExtraReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullExtraReq?.body?.diagnostics?.fullBundle?.apps).toEqual([
+    { id: 'app-rec-shared-failed', appId: mock.app.appId },
+  ]);
   expect(fullExtraReq?.body?.diagnostics?.fullBundle?.appVersions).toEqual([]);
   const fullExtraJson = JSON.stringify(fullExtraReq?.body);
   expect(fullExtraJson).toContain('Synthetic routine instruction');

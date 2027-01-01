@@ -594,18 +594,34 @@ export async function fetchConversationBundleData(params: {
   }
 
   const linkedApps = rawLinkedApps.map(row => {
-    // Never leak another conversation's latest buildJobId or currentVersion through shared app metadata.
+    // An unscoped current version also owns the live name, description, manifest, verification,
+    // and publication metadata; return only stable app identifiers unless the live state is in scope.
     const appId = str(row.appId);
     const buildJobId = str(row.buildJobId);
     const currentVersion = str(row.currentVersion);
-    const stripBuildJobId = Boolean(buildJobId && !traceIds.has(buildJobId));
-    const stripCurrentVersion = Boolean(
-      currentVersion && (!appId || !allowedVersionsByApp.get(appId)?.has(currentVersion)),
+    const versions = appId ? allowedVersionsByApp.get(appId) : undefined;
+    const publishedVersion = str(row.publishedVersion);
+    const publicationJobId = str(row.publicationJobId);
+    const currentVersionOutOfScope = Boolean(currentVersion && !versions?.has(currentVersion));
+    const unversionedOutOfScope = Boolean(
+      !currentVersion &&
+        ((publishedVersion && !versions?.has(publishedVersion)) ||
+          (buildJobId && !traceIds.has(buildJobId)) ||
+          (!buildJobId && (!versions || versions.size === 0))),
     );
-    if (!stripBuildJobId && !stripCurrentVersion) return row;
+    if (currentVersionOutOfScope || unversionedOutOfScope) {
+      return (appId ? { id: row.id, appId } : { id: row.id }) as Record<string, unknown>;
+    }
     const copy: Record<string, unknown> = { ...row };
-    if (stripBuildJobId) delete copy.buildJobId;
-    if (stripCurrentVersion) delete copy.currentVersion;
+    if (buildJobId && !traceIds.has(buildJobId)) delete copy.buildJobId;
+    if (!publishedVersion || !versions?.has(publishedVersion)) {
+      delete copy.publishedVersion;
+      delete copy.publishedUrl;
+      delete copy.publishedAt;
+      delete copy.publicationJobId;
+    } else if (publicationJobId && !traceIds.has(publicationJobId)) {
+      delete copy.publicationJobId;
+    }
     return copy;
   });
 
