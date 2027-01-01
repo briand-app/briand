@@ -843,15 +843,26 @@ test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentia
 });
 
 test('error-text classifies ApiError, entitlement, transient connect, tenant-inactive, and renewal errors cleanly', () => {
-  const llmApiErr = new ApiError('No credits', 402, [], 'LLM_CREDITS_REQUIRED');
+  const llmApiErr = new ApiError('Plan ended', 402, [], 'LLM_CREDITS_REQUIRED');
   assert.equal(errorCodeOf(llmApiErr), 'LLM_CREDITS_REQUIRED');
   assert.equal(isEntitlementErrorCode(errorCodeOf(llmApiErr)), true);
-  assert.match(errorText(llmApiErr), /AI credits/i);
+  assert.match(errorText(llmApiErr), /Private AI plan has ended.*Plan & Usage/i);
+  assert.doesNotMatch(errorText(llmApiErr), /\$\d|credits/i);
 
-  const vmPlainErr = Object.assign(new Error('Pass missing'), { code: 'VM_SEAT_REQUIRED' });
+  const weeklyLimitErr = new ApiError('Weekly limit', 402, [], 'WEEKLY_LIMIT_REACHED', {
+    bucket: 'private_ai',
+    resetsAt: '2026-01-12T00:00:00.000Z',
+  });
+  assert.equal(errorCodeOf(weeklyLimitErr), 'WEEKLY_LIMIT_REACHED');
+  assert.equal(isEntitlementErrorCode(errorCodeOf(weeklyLimitErr)), true);
+  assert.match(errorText(weeklyLimitErr), /Private AI allowance/i);
+  assert.doesNotMatch(errorText(weeklyLimitErr), /\$\d|credits/i);
+
+  const vmPlainErr = Object.assign(new Error('Plan missing'), { code: 'VM_SEAT_REQUIRED' });
   assert.equal(errorCodeOf(vmPlainErr), 'VM_SEAT_REQUIRED');
   assert.equal(isEntitlementErrorCode(errorCodeOf(vmPlainErr)), true);
-  assert.match(errorText(vmPlainErr), /Workspace Pass/i);
+  assert.match(errorText(vmPlainErr), /active workspace plan.*Plan & Usage/i);
+  assert.doesNotMatch(errorText(vmPlainErr), /\$\d|credits/i);
 
   assert.match(errorText(Object.assign(new Error('Quota'), { status: 507 })), /storage is full/i);
   assert.match(errorText(Object.assign(new Error('Too big'), { code: 'DWN_PAYLOAD_TOO_LARGE' })), /too large/i);
@@ -880,8 +891,10 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
 
   const cancelled = Object.assign(new Error('User cancelled connect'), { name: 'ConnectDeniedError' });
   for (const permanent of [
-    new ApiError('Pass missing', 402, [], 'VM_SEAT_REQUIRED'),
-    new ApiError('Credits missing', 402, [], 'LLM_CREDITS_REQUIRED'),
+    new ApiError('Plan missing', 402, [], 'VM_SEAT_REQUIRED'),
+    new ApiError('Plan ended', 402, [], 'LLM_CREDITS_REQUIRED'),
+    new ApiError('Weekly limit', 402, [], 'WEEKLY_LIMIT_REACHED'),
+    new ApiError('Plan expired', 402, [], 'AI_PLAN_EXPIRED'),
     new ApiError('Unauthorized', 401),
     new ApiError('Forbidden', 403),
     new ApiError('Conflict', 409),
@@ -902,7 +915,8 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
   assert.equal(isTenantInactiveError(inactiveApiErr), true);
   assert.equal(isRenewalRequiredError(inactiveErr), false);
   assert.equal(isRenewalRequiredError(inactiveApiErr), false);
-  assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Credits & Storage/i);
+  assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Enbox Wallet/i);
+  assert.doesNotMatch(errorText(inactiveErr), /\$\d|credits/i);
   assert.match(errorText(suspendedErr), /Enbox Node isn’t active/i);
 
   const renewErr = new Error('Renew your wallet access to enable workspace controls.');
