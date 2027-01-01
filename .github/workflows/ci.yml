@@ -283,7 +283,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Run shared confidential protocol, attestation, and channel tests
+      - name: Run shared confidential protocol, attestation, channel, and media tests
         run: >-
           node --import tsx --test
           packages/shared/src/briand-private-protocol.test.ts
@@ -292,6 +292,8 @@ jobs:
           packages/shared/src/confidential-mcp.test.ts
           packages/shared/src/rekor-proof.test.ts
           packages/shared/src/key-locker-scope.test.ts
+          packages/shared/src/external-media.test.ts
+          packages/shared/src/attachments.test.ts
 
       - name: Run TDX verifier WASM tests
         run: node --import tsx --test packages/tdx-verifier/src/wasm.test.ts
@@ -306,6 +308,9 @@ jobs:
 
       - name: Run confidential and PWA web tests
         run: bun test apps/web/tests/confidential.test.ts apps/web/tests/pwa.test.ts
+
+      - name: Run external media web UI tests
+        run: node --import tsx --test apps/web/tests/external-media-ui.test.ts
 
       - name: Build confidential web bundle with pinned cosigning manifest keys
         env:

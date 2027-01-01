@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, type Page, type Route } from '@playwright/test';
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { sanitizeAssistantAttachmentRefs, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
@@ -9,6 +9,9 @@ import { sanitizeWebSources } from '@briand/shared/web-sources';
 export const DEFAULT_TEST_DATE = '2026-11-15T00:00:00Z';
 export const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+// 16x16 1-frame VP9-in-MP4 (open-source codec playable in headless Chromium without proprietary H.264).
+export const TINY_MP4_BASE64 =
+  'AAAAJGZ0eXBpc29tAAACAGlzb21pc282aXNvMnZwMDltcDQxAAACt21vb3YAAAB4bXZoZAEAAAAAAAAA51ygIQAAAADnXKAhAAAD6AAAAAAAAAAhAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAIPdHJhawAAAGh0a2hkAQAAAwAAAADnXKAhAAAAAOdcoCEAAAABAAAAAAAAAAAAAAAhAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAQAAAAEAAAAAABn21kaWEAAAAsbWRoZAEAAAAAAAAA51ygIQAAAADnXKAhAAB1MAAAAAAAAAAhVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAAT5taW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAlZGluZgAAAB1kcmVmAAAAAAAAAAEAAAANdXJsIAAAAAEAAAAA/XN0YmwAAAAQc3RzYwAAAAAAAAAAAAAAEHN0dHMAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAALFzdHNkAAAAAAAAAAEAAAChdnAwOQAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAQABAASAAAAEgAAAAAAAAAAQpWUEMgQ29kaW5nAAAAAAAAAAAAAAAAAAAAAAAAAAAAABj//wAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAAAAAAAAAAAAABR2cGNDAQAAAAAAgQENAQAAAAAAE2NvbHJuY2x4AAEADQABgAAAAChtdmV4AAAAIHRyZXgAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAAAAAABobW9vZgAAABBtZmhkAAAAAAAAAAEAAABQdHJhZgAAABR0ZmhkAAIAIAAAAAEBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAgdHJ1bgEAAwUAAAABAAAAcAIAAAAAAAPnAAAAPAAAAERtZGF0gkmDQlAA8AD2BjgkHBg6AAAgQAAim//+IdYMw0/YQb9o3UchKVl4x0XA57TQyzkcW+///+zx////p5AAAAAATG1mcmEAAAA0dGZyYQEAAAAAAAABAAAAPwAAAAEAAAAAAAAAAAAAAAAAAALbAAAAAQAAAAEAAAABAAAAEG1mcm8AAAAAAAAATA==';
 
 export function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -228,8 +231,20 @@ export interface MockBackgroundDefaults {
   receipts?: any[];
   policies?: any[];
   apps?: any[];
+  mediaOrders?: any[];
   dream?: Record<string, unknown>;
   onForget?: (body: any) => void;
+  onMediaApproval?: (
+    jobId: string,
+    body: any,
+  ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+  onStopWaitingMediaOrder?: (
+    purchaseId: string,
+    body: any,
+  ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+  onReconcileMediaOrders?: (
+    body: any,
+  ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
 }
 
 /**
@@ -335,6 +350,43 @@ export async function mockStandardApiRoutes(
             forgottenCount: Array.isArray(body?.recordIds) ? body.recordIds.length : 0,
             forgottenJobIds: [],
           });
+        }
+        if (path === '/api/background/media-orders' && method === 'GET') {
+          const orders = bg.mediaOrders ?? [];
+          return json({ orders, activeCount: orders.length, externalMediaEnabled: true });
+        }
+        if (path === '/api/background/media-orders/reconcile' && method === 'POST') {
+          if (bg.onReconcileMediaOrders) {
+            const res = await bg.onReconcileMediaOrders(body);
+            return json(res.body, res.status ?? 200);
+          }
+          const orders = bg.mediaOrders ?? [];
+          return json({ orders, activeCount: orders.length, externalMediaEnabled: true });
+        }
+        const stopWaitingMatch = /^\/api\/background\/media-orders\/([^/]+)\/stop-waiting$/.exec(path);
+        if (stopWaitingMatch && method === 'POST') {
+          const purchaseId = decodeURIComponent(stopWaitingMatch[1]!);
+          if (bg.onStopWaitingMediaOrder) {
+            const res = await bg.onStopWaitingMediaOrder(purchaseId, body);
+            return json(res.body, res.status ?? 200);
+          }
+          return json({
+            purchaseId,
+            outcome: 'already_reserved',
+            billedMayApply: true,
+            message: 'Stopped waiting in chat.',
+          });
+        }
+        const mediaApprovalMatch = /^\/api\/background\/jobs\/([^/]+)\/media-approval$/.exec(path);
+        if (mediaApprovalMatch && method === 'POST') {
+          const jobId = decodeURIComponent(mediaApprovalMatch[1]!);
+          if (bg.onMediaApproval) {
+            const res = await bg.onMediaApproval(jobId, body);
+            return json(res.body, res.status ?? 202);
+          }
+          const job = (bg.jobs ?? []).find(item => item.id === jobId);
+          if (!job) return json({ error: 'Job not found.' }, 404);
+          return json({ job, replayed: false }, 202);
         }
       }
       if (path === '/__dwn-test/sync') return json({ remaining: options.pendingSync ?? 0 });
@@ -466,6 +518,18 @@ export async function mockBackgroundApi(
     assistantAttachments?: any[] | ((text: string, n: number) => any[]);
     holdJob?: boolean;
     steps?: Array<{ id: string; label: string; status: 'running' | 'completed' | 'failed' }>;
+    mediaOrders?: any[];
+    onMediaApproval?: (
+      jobId: string,
+      body: any,
+    ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+    onStopWaitingMediaOrder?: (
+      purchaseId: string,
+      body: any,
+    ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+    onReconcileMediaOrders?: (
+      body: any,
+    ) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
   } = {},
 ) {
   const jobs: any[] = [];
@@ -491,6 +555,43 @@ export async function mockBackgroundApi(
       if (path.endsWith('/receipts')) return json({ receipts: [] });
       if (path.endsWith('/policies')) return json({ policies: [] });
       if (path.endsWith('/apps')) return json({ apps: [] });
+      if (path === '/api/background/media-orders' && method === 'GET') {
+        const orders = options.mediaOrders ?? [];
+        return json({ orders, activeCount: orders.length, externalMediaEnabled: true });
+      }
+      if (path === '/api/background/media-orders/reconcile' && method === 'POST') {
+        if (options.onReconcileMediaOrders) {
+          const res = await options.onReconcileMediaOrders(body);
+          return json(res.body, res.status ?? 200);
+        }
+        const orders = options.mediaOrders ?? [];
+        return json({ orders, activeCount: orders.length, externalMediaEnabled: true });
+      }
+      const stopWaitingMatch = /^\/api\/background\/media-orders\/([^/]+)\/stop-waiting$/.exec(path);
+      if (stopWaitingMatch && method === 'POST') {
+        const purchaseId = decodeURIComponent(stopWaitingMatch[1]!);
+        if (options.onStopWaitingMediaOrder) {
+          const res = await options.onStopWaitingMediaOrder(purchaseId, body);
+          return json(res.body, res.status ?? 200);
+        }
+        return json({
+          purchaseId,
+          outcome: 'already_reserved',
+          billedMayApply: true,
+          message: 'Stopped waiting in chat.',
+        });
+      }
+      const mediaApprovalMatch = /^\/api\/background\/jobs\/([^/]+)\/media-approval$/.exec(path);
+      if (mediaApprovalMatch && method === 'POST') {
+        const jobId = decodeURIComponent(mediaApprovalMatch[1]!);
+        if (options.onMediaApproval) {
+          const res = await options.onMediaApproval(jobId, body);
+          return json(res.body, res.status ?? 202);
+        }
+        const target = jobs.find(job => job.id === jobId);
+        if (!target) return json({ error: 'Job not found.' }, 404);
+        return json({ job: target, replayed: false }, 202);
+      }
       if (path.endsWith('/jobs') && method === 'GET') return json({ jobs });
       if (path.endsWith('/jobs') && method === 'POST') {
         const id = `job-${jobs.length + 1}`,
@@ -533,7 +634,7 @@ export async function mockBackgroundApi(
           toolRuns: sources.length ? [{ id: 'search-1', name: 'web_search', status: 'completed', arguments: {} }] : [],
           usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140, cost: 0.0002 },
         };
-        const replyAttachments = sanitizeAttachmentRefs(
+        const replyAttachments = sanitizeAssistantAttachmentRefs(
           typeof options.assistantAttachments === 'function'
             ? options.assistantAttachments(input.text, jobs.length)
             : options.assistantAttachments,
