@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Check, Clock, Flag, LoaderCircle, RefreshCw, Square } from 'lucide-react';
+import type { AccountPlanOverview } from '@briand/shared/account-overview';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { recordFacts, recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
-import { ApiError, type Memory } from '../api';
+import { ApiError, extractEntitlementErrorDetails, type Memory } from '../api';
 import { backgroundApi, stopWaitingMediaOrder } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { useBackgroundJobs, type BackgroundWorkState } from '../use-background-jobs';
@@ -91,6 +92,7 @@ export default function BackgroundActivityPanel({
   jobId,
   receiptId,
   keyLockerReady,
+  plan,
 }: {
   initializing?: boolean;
   connected: boolean;
@@ -108,6 +110,7 @@ export default function BackgroundActivityPanel({
   jobId?: string;
   receiptId?: string;
   keyLockerReady?: boolean;
+  plan?: AccountPlanOverview | null;
 }) {
   const focusedWork = useBackgroundJobs(ownerDid, connected && Boolean(jobId), jobId);
   const { jobs, error: jobError, loading: loadingJobs, reload } = jobId ? focusedWork : backgroundWork;
@@ -247,7 +250,7 @@ export default function BackgroundActivityPanel({
     }
     if (waitsForWallet(job)) return <JobAccessPrompt key={job.id} job={job} onChange={reload} />;
     if (jobPlanPreview(job)) return <TurnPlanCard key={job.id} job={job} onChanged={reload} />;
-    if (jobPendingMedia(job)) return <MediaApprovalCard key={job.id} job={job} onChanged={reload} />;
+    if (jobPendingMedia(job)) return <MediaApprovalCard key={job.id} job={job} plan={plan} onChanged={reload} />;
     if (jobId && ['queued', 'running', 'succeeded', 'cancelled'].includes(job.status)) {
       const complete = job.status === 'succeeded';
       const cancelled = job.status === 'cancelled';
@@ -305,14 +308,18 @@ export default function BackgroundActivityPanel({
             · {new Date(job.createdAt).toLocaleString()}
           </p>
           {job.error && (
-            <p className="job-error">{errorText(new ApiError(job.error.message, 500, [], job.error.code))}</p>
+            <p className="job-error">
+              {errorText(
+                new ApiError(job.error.message, 500, [], job.error.code, extractEntitlementErrorDetails(job.error)),
+              )}
+            </p>
           )}
           {job.origin?.channel === 'mcp' && <small>Requested by a connected agent</small>}
         </div>
         <div className="job-actions">
           {job.error && isEntitlementErrorCode(job.error.code) && onOpenSettings && (
             <button className="button primary" onClick={onOpenSettings}>
-              Open Plan &amp; Credits
+              Open Plan &amp; Usage
             </button>
           )}
           {typeof conversationId === 'string' && (

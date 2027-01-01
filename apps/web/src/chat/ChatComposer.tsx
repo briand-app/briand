@@ -4,6 +4,7 @@ import { describeBackgroundStage } from '../background-client';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
+import { formatResetCountdown, formatShortDate } from '../shell/usage-copy';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { VoiceDictationBar, VoiceDictationButton, VoiceDictationNotice } from '../voice/VoiceDictation';
 import { ChatOutline } from './ChatOutline';
@@ -22,7 +23,7 @@ export function ChatComposer({
   app: WorkspaceAppState;
   hasMessageAttachments: boolean;
 }) {
-  const { data, nav, session, attachments, chat, voice: chatVoice } = app;
+  const { data, nav, session, usage, attachments, chat, voice: chatVoice } = app;
   const voice = chatVoice.voice;
   const ownerDid = session.browser.did;
   const status = session.status!;
@@ -30,6 +31,22 @@ export function ChatComposer({
   const hasShownMessages = chat.shownMessages.length > 0;
   const canSteer = Boolean(chat.activeJobIdRef.current || chat.conversationWork[0]?.id);
   const canEditLastUser = Boolean(chat.canManageChatTurns && chat.lastUserMessageId);
+
+  const plan = usage.plan;
+  const privateAi = plan?.buckets.privateAi ?? null;
+  const accountSuspended = Boolean(usage.overview?.suspended);
+  const privateAiState = accountSuspended
+    ? 'suspended'
+    : plan && !plan.aiActive
+      ? 'plan_expired'
+      : (privateAi?.admissionState ?? null);
+  const privateAiPaused =
+    privateAiState === 'suspended' ||
+    privateAiState === 'plan_expired' ||
+    privateAiState === 'weekly_limit' ||
+    privateAiState === 'buffer_exhausted' ||
+    privateAiState === 'pending_hold';
+  const showNearLimit = !privateAiPaused && privateAiState === 'near_limit' && privateAi !== null;
 
   const [expanded, setExpanded] = useState(false);
   const [offerIdeas, setOfferIdeas] = useState(false);
@@ -121,7 +138,7 @@ export function ChatComposer({
               <button onClick={() => void session.renewBrowser()}>Renew access</button>
             )}
             {isEntitlementErrorCode(session.errorCode) && (
-              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Usage</button>
             )}
             {ownerDid && (
               <button
@@ -181,6 +198,52 @@ export function ChatComposer({
             </button>
           </div>
         )}
+      {showNearLimit && privateAi && (
+        <div className="composer-usage-banner is-warn" role="status" data-testid="composer-near-limit-banner">
+          <span>
+            You&apos;ve used {privateAi.percentUsed}% of this week&apos;s Private AI allowance. We&apos;ve set aside a
+            little extra for work already in progress.
+          </span>
+        </div>
+      )}
+      {privateAiPaused && (
+        <div
+          className={`composer-usage-banner ${privateAiState === 'pending_hold' ? 'is-warn' : 'is-paused'}`}
+          role="status"
+          data-testid="composer-usage-paused-banner"
+          data-usage-state={privateAiState ?? undefined}
+        >
+          <span>
+            {privateAiState === 'suspended'
+              ? 'This account is currently paused. Check Settings for your Support ID if you think this is a mistake.'
+              : privateAiState === 'pending_hold'
+                ? 'Remaining Private AI allowance is temporarily held by work in progress. Once active tasks finish, unused allowance becomes available again.'
+                : privateAiState === 'plan_expired'
+                  ? 'Your Private AI plan has ended. Chats, Library, Files, and built Apps stay usable — redeem an invite code in Plan & Usage to renew.'
+                  : privateAi?.isFinalWeek && plan
+                    ? `You've reached this week's Private AI allowance during your final week (Week ${plan.currentWeek}/${plan.totalWeeks}${plan.aiExpiresAt ? `, ends ${formatShortDate(plan.aiExpiresAt)}` : ''}). Chats, Library, Files, and Apps remain usable.`
+                    : `You've reached this week's Private AI allowance${privateAi?.resetsAt ? ` (${formatResetCountdown(privateAi.resetsAt)})` : ''}. Your draft stays safe here, and Chats, Library, Files, and Apps remain usable.`}
+          </span>
+          <div className="composer-usage-actions">
+            {(privateAiState === 'pending_hold' ||
+              privateAiState === 'weekly_limit' ||
+              privateAiState === 'buffer_exhausted') && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={usage.loading}
+                onClick={() => void usage.retry()}
+              >
+                {usage.loading ? <LoaderCircle size={12} className="spin" /> : null}
+                {privateAiState === 'pending_hold' ? 'Refresh' : 'Retry'}
+              </button>
+            )}
+            <button type="button" className="button secondary small" onClick={() => nav.navigate('settings')}>
+              Open Plan &amp; Usage
+            </button>
+          </div>
+        </div>
+      )}
       {attachments.shareBanner && (
         <div className="notice-banner share-banner" role="status">
           <span>{attachments.shareBanner}</span>
@@ -199,6 +262,10 @@ export function ChatComposer({
           if (isRunning) {
             e.preventDefault();
             void chat.sendSteering();
+            return;
+          }
+          if (privateAiPaused) {
+            e.preventDefault();
             return;
           }
           void chat.send(e);
@@ -272,7 +339,7 @@ export function ChatComposer({
             if (e.key === 'Enter' && !e.shiftKey && (!writing || e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               if (isRunning) void chat.sendSteering();
-              else void chat.send();
+              else if (!privateAiPaused) void chat.send();
             } else if (e.key === 'ArrowUp' && !chat.draft && canEditLastUser) {
               e.preventDefault();
               editLastUser();
@@ -340,7 +407,12 @@ export function ChatComposer({
                 )}
                 {voice.available && !isRunning && (
                   <VoiceDictationButton
-                    disabled={chat.loadingChat || attachments.enablingAttachments || !!attachments.removingAttachment}
+                    disabled={
+                      privateAiPaused ||
+                      chat.loadingChat ||
+                      attachments.enablingAttachments ||
+                      !!attachments.removingAttachment
+                    }
                     onStart={() => void voice.start()}
                   />
                 )}
@@ -373,6 +445,7 @@ export function ChatComposer({
                     className="send-button"
                     type="submit"
                     disabled={
+                      privateAiPaused ||
                       (!chat.draft.trim() && !attachments.draftAttachments.length) ||
                       chat.loadingChat ||
                       attachments.enablingAttachments ||
@@ -381,7 +454,13 @@ export function ChatComposer({
                         !!attachments.draftAttachments.length &&
                         !attachments.attachmentsAllowed)
                     }
-                    aria-label={session.needsRenewal ? 'Renew wallet access to send' : 'Send message'}
+                    aria-label={
+                      privateAiPaused
+                        ? 'Private AI paused'
+                        : session.needsRenewal
+                          ? 'Renew wallet access to send'
+                          : 'Send message'
+                    }
                   >
                     <ArrowUp size={19} />
                   </button>

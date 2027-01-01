@@ -1,20 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
-import { ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
-import { gatewayApi } from '../approval-service';
+import type { ModelRouting, SpeechVoiceOption } from '../api';
 import { browserBackground } from '../background-client';
 import { KeyLockerSettingsSection } from '../confidential/KeyLockerSettingsSection';
-import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
-import { CopyButton, PageHeader, errorText } from '../shared/ui';
+import { CopyButton, PageHeader } from '../shared/ui';
+import type { AccountUsageController } from '../shell/useAccountUsage';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { AssistantSettingsSection } from './AssistantSettingsSection';
 import { MemoryDreamingSection } from './MemoryDreamingSection';
 import { NotificationsSection } from './NotificationsSection';
-import { PlanAndCreditsSection } from './PlanAndCreditsSection';
+import { PlanAndUsageSection } from './PlanAndUsageSection';
 import { NodeStorageSection, WorkspaceSection } from './WorkspaceAndStorageSections';
 
 export default function SettingsPage({
@@ -30,6 +29,7 @@ export default function SettingsPage({
   profile,
   avatarUrl,
   heroUrl,
+  usage,
   onEditProfile,
   ttsReady,
   ttsVoices,
@@ -53,6 +53,7 @@ export default function SettingsPage({
   profile?: UserProfile | null;
   avatarUrl?: string;
   heroUrl?: string;
+  usage: AccountUsageController;
   onEditProfile?(): void;
   ttsReady?: boolean;
   ttsVoices?: readonly SpeechVoiceOption[];
@@ -64,48 +65,16 @@ export default function SettingsPage({
   onRenew(): void;
   onDisconnect(): void;
 }) {
-  const [overview, setOverview] = useState<AccountOverviewResponse | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState(false);
-  const [overviewError, setOverviewError] = useState('');
-  const [overviewRev, setOverviewRev] = useState(0);
-  const reloadOverview = () => setOverviewRev(n => n + 1);
+  const { overview, loading: loadingOverview, error: overviewError, storageEstimate, walletStorageHref } = usage;
+  const reloadOverview = () => {
+    void usage.refresh({ force: true, includeStorage: true });
+  };
 
   useEffect(() => {
-    if (!connected || !ownerDid || needsRenewal || tenantInactive) {
-      setOverview(null);
-      setOverviewError('');
-      setLoadingOverview(false);
-      return;
-    }
-    let active = true;
-    const isCurrent = () => active && browserData.getSnapshot().did === ownerDid;
-    setLoadingOverview(true);
-    setOverviewError('');
-    void (async () => {
-      try {
-        const res = await gatewayApi<AccountOverviewResponse>(
-          '/account/overview',
-          {},
-          { expectedOwner: ownerDid, requireConnectedPhase: false },
-        );
-        if (!res?.accountId) throw new ApiError('Overview unavailable.', 404);
-        if (isCurrent()) {
-          setOverview(res);
-          setOverviewError('');
-        }
-      } catch (err) {
-        if (isCurrent()) setOverviewError(errorText(err));
-      } finally {
-        if (isCurrent()) setLoadingOverview(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [connected, ownerDid, needsRenewal, tenantInactive, overviewRev]);
+    if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
+    void usage.refresh({ includeStorage: true });
+  }, [connected, ownerDid, needsRenewal, tenantInactive, usage.refresh]);
 
-  const entitlements = null;
-  const walletCreditsHref = overview?.walletUrl || `${DEFAULT_WALLET_URL}/settings/storage`;
   const safeWebsite = safeWebSourceUrl(profile?.data.website?.trim());
 
   const account = useRef<HTMLDivElement>(null);
@@ -211,7 +180,7 @@ export default function SettingsPage({
             </span>
             <p className="settings-note">
               {tenantInactive
-                ? 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Credits & Storage) or disconnect and sign in with an active identity.'
+                ? 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet or disconnect and sign in with an active identity.'
                 : 'Your Briand workspace and connected tools can read and update the collections you approve, including while this tab is closed.'}
             </p>
             {grantExpiresAt && !tenantInactive && (
@@ -321,24 +290,25 @@ export default function SettingsPage({
       {hasPlan && (
         <div className="settings-group" ref={plan} tabIndex={-1} role="group" aria-label="Plan and storage">
           {connected && ownerDid && !needsRenewal && !tenantInactive && (
-            <PlanAndCreditsSection
+            <PlanAndUsageSection
               ownerDid={ownerDid}
               overview={overview}
-              entitlements={entitlements}
               loadingOverview={loadingOverview}
               overviewError={overviewError}
               onReloadOverview={reloadOverview}
-              onRedeemedStatus={() => {
+              onRedeemedOverview={next => {
                 retrySignInNow();
+                if (next) usage.applyOverview(next);
+                else reloadOverview();
                 void browserBackground.ensureReady().catch(() => {});
-                reloadOverview();
               }}
             />
           )}
 
           {connected && !needsRenewal && (
             <NodeStorageSection
-              walletCreditsHref={walletCreditsHref}
+              walletStorageHref={walletStorageHref}
+              storageEstimate={storageEstimate}
               loadingOverview={loadingOverview}
               onReloadOverview={reloadOverview}
             />

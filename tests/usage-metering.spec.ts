@@ -1,0 +1,638 @@
+import { constants, createPrivateKey, privateEncrypt, type KeyObject } from 'node:crypto';
+import { test, expect, type Page } from '@playwright/test';
+import { MEDIA_GENERATION_APPROVAL_WAIT_CODE, quoteExternalMedia } from '@briand/shared/external-media';
+import { mockBrowserData } from './browser-data-mock';
+import { makeAccountOverview, makeJob, mockStandardApiRoutes } from './background-api-mock';
+
+function toBase64Url(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('base64url');
+}
+
+function fromBase64Url(input: string): Uint8Array {
+  return new Uint8Array(Buffer.from(input, 'base64url'));
+}
+
+function blindSign(privateKey: KeyObject, blindedMsgB64u: string): string {
+  const bytes = Buffer.from(fromBase64Url(blindedMsgB64u));
+  const sig = privateEncrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, bytes);
+  return toBase64Url(new Uint8Array(sig));
+}
+
+/**
+ * Extracts all visible product-owned chrome text (excluding user/assistant chat message contents)
+ * and asserts ZERO matches for `/\$\d|credits/i`.
+ */
+async function assertZeroDollarsOrCreditsInChrome(page: Page) {
+  const chromeText = await page.evaluate(() => {
+    const clone = document.body.cloneNode(true) as HTMLElement;
+    for (const el of clone.querySelectorAll('.message-user .markdown, .message-assistant .markdown, textarea')) {
+      el.remove();
+    }
+    return clone.innerText || '';
+  });
+  const match = chromeText.match(/\$\d|credits/i);
+  expect(
+    match,
+    `Unexpected dollar/credit text in product chrome: ${match?.[0]} (context: ${chromeText.slice(0, 600)})`,
+  ).toBeNull();
+}
+
+async function setupUsageFixture(
+  page: Page,
+  options: {
+    overview: unknown | (() => unknown);
+    storageRecordSizes?: number[];
+    jobs?: Array<Record<string, unknown>>;
+    routines?: Array<Record<string, unknown>>;
+    conversations?: Array<Record<string, unknown>>;
+    messages?: Array<Record<string, unknown>>;
+  },
+) {
+  await mockBrowserData(page, { connected: true });
+  const records: Record<string, any[]> = {
+    conversation: options.conversations ?? [],
+    message: options.messages ?? [],
+    run: [],
+    memory: [],
+  };
+  await mockStandardApiRoutes(page, records, {
+    overview: options.overview,
+    background: {
+      jobs: options.jobs ?? [],
+    },
+    onRoute: async ({ path, json }) => {
+      if (path === '/__dwn-test/storage-records') {
+        const list = (options.storageRecordSizes ?? [12 * 1024 * 1024]).map((size, idx) => ({
+          id: `rec-${idx}`,
+          descriptor: { dataSize: size },
+        }));
+        await json({ records: list });
+        return true;
+      }
+      if (path === '/api/background/routines') {
+        await json({ routines: options.routines ?? [], briefings: [], unreadCount: 0 });
+        return true;
+      }
+      if (path === '/api/background/push/config') {
+        await json({
+          vapidPublicKey: '',
+          subscriptions: [],
+          preferences: {
+            pushEnabled: true,
+            notifyRoutineBriefing: true,
+            notifyWatchAlert: true,
+            notifyJobNeedsYou: true,
+            notifyAppReady: true,
+          },
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+  return { records };
+}
+
+test('Sidebar UsageWidget (expanded + compact) & UsagePopover display 3 AI buckets, Cloud Storage estimate, and omit Dreaming', async ({
+  page,
+}) => {
+  await setupUsageFixture(page, {
+    storageRecordSizes: [15 * 1024 * 1024, 9 * 1024 * 1024], // ~24 MB
+    overview: makeAccountOverview({
+      accountId: 'ac_widget_01',
+      plan: {
+        label: 'Early Access',
+        currentWeek: 4,
+        totalWeeks: 13,
+        buckets: {
+          privateAi: {
+            percentUsed: 78,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+            isFinalWeek: false,
+          },
+          imageGen: {
+            percentUsed: 30,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+            isFinalWeek: false,
+          },
+          videoGen: {
+            percentUsed: 80,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+            isFinalWeek: false,
+          },
+        },
+      },
+    }),
+  });
+
+  await page.goto('/');
+  const widget = page.getByTestId('sidebar-usage-widget');
+  await expect(widget).toBeVisible();
+  await expect(widget).toHaveClass(/is-warn/); // amber at >= 75%!
+  await expect(widget).toContainText('78%');
+  await expect(widget).toContainText('Videos 80%');
+
+  // Open UsagePopover in expanded mode
+  await widget.click();
+  const popover = page.getByTestId('usage-popover');
+  await expect(popover).toBeVisible();
+  await expect(popover.getByTestId('usage-bucket-private_ai')).toContainText('78%');
+  await expect(popover.getByTestId('usage-bucket-image_gen')).toContainText('30%');
+  await expect(popover.getByTestId('usage-bucket-video_gen')).toContainText('80%');
+  await expect(popover).not.toContainText(/dream/i); // Free Dreaming omitted!
+  await expect(popover.getByTestId('usage-popover-storage')).toContainText('~24 MB / 1 GB');
+  await expect(popover.getByRole('link', { name: /Manage in Enbox Wallet/ })).toHaveAttribute(
+    'href',
+    'https://wallet.enbox.id/settings/storage',
+  );
+  await assertZeroDollarsOrCreditsInChrome(page);
+
+  // Close popover, collapse sidebar into compact mode, and verify compact ring widget opens popover cleanly
+  await popover.getByRole('button', { name: 'Close usage' }).click();
+  await expect(popover).toHaveCount(0);
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+
+  const compactWidget = page.getByTestId('sidebar-usage-widget-compact');
+  await expect(compactWidget).toBeVisible();
+  await expect(compactWidget).toHaveClass(/is-warn/);
+  await compactWidget.click();
+  await expect(page.getByTestId('usage-popover')).toBeVisible();
+  await expect(page.getByTestId('usage-popover')).toContainText('~24 MB / 1 GB');
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('focused tab automatically recovers across resetsAt while keeping composer draft text intact', async ({
+  page,
+}) => {
+  let resetsAtMs: number | null = null;
+  let overviewCalls = 0;
+
+  await setupUsageFixture(page, {
+    overview: () => {
+      overviewCalls += 1;
+      if (resetsAtMs === null) {
+        resetsAtMs = Date.now() + 2_000;
+      }
+      const pastReset = overviewCalls > 1 && Date.now() >= resetsAtMs;
+      return makeAccountOverview({
+        plan: {
+          currentWeek: pastReset ? 3 : 2,
+          totalWeeks: 13,
+          cycleResetsAt: pastReset
+            ? new Date(resetsAtMs + 7 * 86_400_000).toISOString()
+            : new Date(resetsAtMs).toISOString(),
+          buckets: {
+            privateAi: {
+              percentUsed: pastReset ? 0 : 100,
+              admissionState: pastReset ? 'available' : 'weekly_limit',
+              hasPendingHold: false,
+              resetsAt: pastReset
+                ? new Date(resetsAtMs + 7 * 86_400_000).toISOString()
+                : new Date(resetsAtMs).toISOString(),
+              isFinalWeek: false,
+            },
+          },
+        },
+      });
+    },
+  });
+
+  await page.goto('/');
+  const pausedBanner = page.getByTestId('composer-usage-paused-banner');
+  await expect(pausedBanner).toBeVisible();
+  await expect(pausedBanner).toHaveAttribute('data-usage-state', 'weekly_limit');
+
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  await composer.fill('Draft that must survive automatic weekly reset');
+  await expect(page.getByRole('button', { name: 'Private AI paused' })).toBeDisabled();
+
+  // Wait for single setTimeout at resetsAt + 1_500 ms to fire automatically on the open tab!
+  await expect(pausedBanner).toHaveCount(0, { timeout: 7_000 });
+  await expect(composer).toHaveValue('Draft that must survive automatic weekly reset');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  expect(overviewCalls).toBeGreaterThanOrEqual(2);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('shows distinct pending_hold banner and unlocks composer cleanly once work settles', async ({ page }) => {
+  let held = true;
+  await setupUsageFixture(page, {
+    overview: () =>
+      makeAccountOverview({
+        plan: {
+          buckets: {
+            privateAi: {
+              percentUsed: 88,
+              admissionState: held ? 'pending_hold' : 'available',
+              hasPendingHold: held,
+              resetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+              isFinalWeek: false,
+            },
+          },
+        },
+      }),
+  });
+
+  await page.goto('/');
+  const banner = page.getByTestId('composer-usage-paused-banner');
+  await expect(banner).toBeVisible();
+  await expect(banner).toHaveAttribute('data-usage-state', 'pending_hold');
+  await expect(banner).toContainText('temporarily held by work in progress');
+
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  await composer.fill('My held draft');
+  await expect(page.getByRole('button', { name: 'Private AI paused' })).toBeDisabled();
+
+  held = false;
+  await banner.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(banner).toHaveCount(0);
+  await expect(composer).toHaveValue('My held draft');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('final-week 13/13 expiry preserves draft text and keeps Library, Apps, and Settings interactive', async ({
+  page,
+}) => {
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({
+      vmSeatActive: true,
+      plan: {
+        label: 'Early Access',
+        aiActive: false,
+        aiExpiresAt: '2026-12-31T00:00:00.000Z',
+        weeksRemaining: 0,
+        totalWeeks: 13,
+        currentWeek: 13,
+        cycleResetsAt: null,
+        isFinalWeek: true,
+        buckets: {
+          privateAi: {
+            percentUsed: 100,
+            admissionState: 'plan_expired',
+            hasPendingHold: false,
+            resetsAt: '2026-12-31T00:00:00.000Z',
+            isFinalWeek: true,
+          },
+          imageGen: {
+            percentUsed: 20,
+            admissionState: 'plan_expired',
+            hasPendingHold: false,
+            resetsAt: '2026-12-31T00:00:00.000Z',
+            isFinalWeek: true,
+          },
+          videoGen: {
+            percentUsed: 10,
+            admissionState: 'plan_expired',
+            hasPendingHold: false,
+            resetsAt: '2026-12-31T00:00:00.000Z',
+            isFinalWeek: true,
+          },
+        },
+      },
+    }),
+  });
+
+  await page.goto('/');
+  const banner = page.getByTestId('composer-usage-paused-banner');
+  await expect(banner).toBeVisible();
+  await expect(banner).toHaveAttribute('data-usage-state', 'plan_expired');
+  await expect(banner).toContainText('Your Private AI plan has ended.');
+
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  await composer.fill('Keep my draft safe after expiry');
+  await expect(page.getByRole('button', { name: 'Private AI paused' })).toBeDisabled();
+
+  // Library & Apps remain interactive!
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Library' }).click();
+  await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
+  await assertZeroDollarsOrCreditsInChrome(page);
+
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Apps' }).click();
+  await expect(page.getByRole('heading', { name: 'Your apps' })).toBeVisible();
+  await assertZeroDollarsOrCreditsInChrome(page);
+
+  // Return to Chat -> draft is still intact!
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Chat' }).click();
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toHaveValue('Keep my draft safe after expiry');
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('exhausted Video leaves Private AI chat open, near-limit 92% banner & MediaApprovalCard show percentages, and routines show paused_limit / paused_expired badges', async ({
+  page,
+}) => {
+  const quote = quoteExternalMedia({
+    kind: 'video',
+    model: 'google/veo-3.1-lite',
+    aspectRatio: '16:9',
+    resolution: '720p',
+    durationSeconds: 6,
+    generateAudio: true,
+  });
+  const convId = 'conv-media-pct';
+  const waitingJob = makeJob({
+    id: 'job-media-pct-1',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    stage: 'waiting_review',
+    error: { code: MEDIA_GENERATION_APPROVAL_WAIT_CODE, message: 'Approval required' },
+    progress: {
+      conversation: { id: convId, title: 'Video clip' },
+      pendingMedia: {
+        requestId: 'req-pct-1',
+        revision: 1,
+        status: 'pending',
+        draft: {
+          kind: 'video',
+          prompt: 'Golden hour waves crashing against sea cliffs',
+          model: quote.model,
+          filename: 'waves.mp4',
+          aspectRatio: quote.aspectRatio,
+          resolution: quote.resolution,
+          durationSeconds: quote.durationSeconds,
+          generateAudio: quote.generateAudio,
+          quote,
+        },
+      },
+    },
+  });
+
+  await setupUsageFixture(page, {
+    conversations: [
+      { id: convId, title: 'Video clip', createdAt: '2026-11-15T00:00:00Z', updatedAt: '2026-11-15T00:00:00Z' },
+    ],
+    messages: [
+      {
+        id: 'm-user-1',
+        conversationId: convId,
+        role: 'user',
+        // Intentionally include "$99 credits" inside user chat text to prove our chrome audit excludes chat content!
+        content: 'Make a video for my $99 credits ad campaign',
+        createdAt: '2026-11-15T00:00:01Z',
+      },
+    ],
+    jobs: [waitingJob],
+    routines: [
+      {
+        id: 'rt-1',
+        name: 'Morning briefing',
+        kind: 'briefing',
+        prompt: 'Summarize my day',
+        cadence: 'daily',
+        allowWebSearch: false,
+        stageReviews: false,
+        notifyPush: false,
+        enabled: true,
+        lastStatus: 'paused_limit',
+        nextRunAt: '2027-01-09T08:00:00.000Z',
+        createdAt: '2026-11-15T00:00:00Z',
+        updatedAt: '2026-11-15T00:00:00Z',
+      },
+      {
+        id: 'rt-2',
+        name: 'Portfolio watch',
+        kind: 'watch',
+        prompt: 'Check price changes',
+        cadence: 'weekdays',
+        allowWebSearch: true,
+        stageReviews: false,
+        notifyPush: false,
+        enabled: true,
+        lastStatus: 'paused_expired',
+        createdAt: '2026-11-15T00:00:00Z',
+        updatedAt: '2026-11-15T00:00:00Z',
+      },
+    ],
+    overview: makeAccountOverview({
+      plan: {
+        buckets: {
+          privateAi: {
+            percentUsed: 92,
+            admissionState: 'near_limit',
+            hasPendingHold: false,
+            resetsAt: '2027-01-08T12:00:00.000Z',
+            isFinalWeek: false,
+          },
+          imageGen: {
+            percentUsed: 10,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: '2027-01-08T12:00:00.000Z',
+            isFinalWeek: false,
+          },
+          videoGen: {
+            percentUsed: 96,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: '2027-01-08T12:00:00.000Z',
+            isFinalWeek: false,
+          },
+        },
+      },
+    }),
+  });
+
+  await page.goto(`/?conversation=${convId}`);
+  // 90-99% near-limit calm notice while Private AI composer stays enabled!
+  const nearLimit = page.getByTestId('composer-near-limit-banner');
+  await expect(nearLimit).toBeVisible();
+  await expect(nearLimit).toContainText("You've used 92% of this week's Private AI allowance.");
+  await expect(page.getByTestId('composer-usage-paused-banner')).toHaveCount(0);
+
+  // MediaApprovalCard displays percentage impact & "may use the rest" copy with zero dollars
+  const impact = page.getByTestId('media-approval-impact');
+  await expect(impact).toBeVisible();
+  await expect(impact).toContainText('Uses ~4% — may use the rest of this week’s Video allowance');
+  await assertZeroDollarsOrCreditsInChrome(page);
+
+  // Check Routines paused_limit & paused_expired badges in Inbox
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Inbox' }).click();
+  await page.getByRole('tab', { name: /Routines/ }).click();
+  await expect(page.getByTestId('routine-status-rt-1')).toContainText('Paused — weekly limit');
+  await expect(page.getByTestId('routine-status-rt-2')).toContainText('Paused — plan ended');
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('exhausted Video bucket keeps Private AI chat open and functional', async ({ page }) => {
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({
+      plan: {
+        buckets: {
+          privateAi: {
+            percentUsed: 35,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: '2027-01-08T12:00:00.000Z',
+            isFinalWeek: false,
+          },
+          videoGen: {
+            percentUsed: 100,
+            admissionState: 'weekly_limit',
+            hasPendingHold: false,
+            resetsAt: '2027-01-08T12:00:00.000Z',
+            isFinalWeek: false,
+          },
+        },
+      },
+    }),
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('composer-usage-paused-banner')).toHaveCount(0);
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  await composer.fill('Chat still works when Video is at 100%');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  await assertZeroDollarsOrCreditsInChrome(page);
+});
+
+test('Settings redeems briand-ai-13w directly without Wallet handoff and redeems dwn-storage-1gb-1yr with Wallet claim link', async ({
+  page,
+}) => {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+    true,
+    ['sign', 'verify'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const privateKey = createPrivateKey({ key: privJwk as never, format: 'jwk' });
+  const future = new Date(Date.now() + 90 * 86_400_000).toISOString();
+  const specs = [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr' },
+    { aud: 'briand', unit: 'plan-13w' },
+  ];
+  const keys = specs.map(s => ({
+    kty: 'RSA',
+    n: pubJwk.n,
+    e: pubJwk.e,
+    alg: 'PS384',
+    use: 'sig',
+    kid: `${s.aud}:${s.unit}:2027-Q1`,
+    aud: s.aud,
+    unit: s.unit,
+    epoch: '2027-Q1',
+    notAfter: future,
+    redeemBefore: future,
+    active: true,
+  }));
+
+  let handoffCalls = 0;
+  let redeemCalls = 0;
+  const overviewAfterRedeem = makeAccountOverview({
+    accountId: 'ac_settings_redeem',
+    plan: { currentWeek: 1, totalWeeks: 26, weeksRemaining: 26 },
+  });
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_settings_redeem', plan: { currentWeek: 1, totalWeeks: 13 } }),
+  });
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
+    route.fulfill({
+      json: {
+        version: 2,
+        issuer: 'https://mint.enbox.id',
+        suite: 'RSABSSA-SHA384-PSS-Randomized',
+        units: specs,
+        templates: {},
+        currentEpoch: '2027-Q1',
+        keys,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/info', route => {
+    const body = route.request().postDataJSON() as { inviteCode: string };
+    if (body.inviteCode === 'ENBOX-AI-ONLY') {
+      return route.fulfill({
+        json: {
+          valid: true,
+          template: 'briand-ai-13w',
+          label: '13-Week Private AI',
+          grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+          remainingUses: 1,
+          expiresAt: null,
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        valid: true,
+        template: 'dwn-storage-1gb-1yr',
+        label: '1 GB Cloud Storage',
+        grants: specs.filter(s => s.aud.startsWith('dwn-')).map(s => ({ ...s, count: 1 })),
+        remainingUses: 1,
+        expiresAt: null,
+      },
+    });
+  });
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: {
+        signatures: body.outputs.map(o => ({ kid: o.kid, blindSig: blindSign(privateKey, o.blindedMsg) })),
+      },
+    });
+  });
+  await page.route('**/api/entitlements/redeem', route => {
+    redeemCalls += 1;
+    const body = route.request().postDataJSON() as { blindTokens: unknown[]; intentId?: string };
+    expect(body.blindTokens).toHaveLength(1);
+    expect(typeof body.intentId).toBe('string');
+    return route.fulfill({
+      json: {
+        redeemed: {
+          addedWeeks: 13,
+          totalWeeks: 26,
+          aiExpiresAt: overviewAfterRedeem.plan?.aiExpiresAt ?? null,
+          vmSeatExpiresAt: overviewAfterRedeem.vmSeatExpiresAt,
+        },
+        overview: overviewAfterRedeem,
+      },
+    });
+  });
+  await page.route('**/api/onboarding/storage-handoff', route => {
+    handoffCalls += 1;
+    const body = route.request().postDataJSON() as { mintUrl: string; tokens: unknown[] };
+    expect(body.tokens).toHaveLength(4);
+    return route.fulfill({
+      status: 201,
+      json: {
+        handoffId: 'handoff_settings_1234',
+        reclaimSecret: 'sec_s',
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      },
+    });
+  });
+
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+  await expect(planSection).toBeVisible();
+
+  // 1. briand-ai-13w bypasses Wallet handoff completely
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-AI-ONLY');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(planSection).toContainText('Added 13 weeks of Private AI (26 weeks total)');
+  expect(redeemCalls).toBe(1);
+  expect(handoffCalls).toBe(0);
+
+  // 2. dwn-storage-1gb-1yr prepares Wallet storage handoff and shows Claim in Enbox Wallet link
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DWN-1GB');
+  await planSection.getByRole('button', { name: 'Apply invite' }).click();
+  await expect(page.getByTestId('pending-storage-handoff-box')).toBeVisible();
+  await expect(
+    page.getByTestId('pending-storage-handoff-box').getByRole('link', { name: /Claim in Enbox Wallet/ }),
+  ).toHaveAttribute('href', /\/settings\/storage\?st=handoff_settings_1234/);
+  expect(handoffCalls).toBe(1);
+  expect(redeemCalls).toBe(1);
+
+  await assertZeroDollarsOrCreditsInChrome(page);
+});

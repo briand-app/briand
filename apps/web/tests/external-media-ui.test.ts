@@ -39,7 +39,7 @@ import {
   detectPromptPiiHints,
   extractMessageMediaOrder,
   extractVisiblePendingMediaCandidates,
-  formatMediaEstimateSummary,
+  formatMediaImpactSummary,
   formatMediaRecipientDisclosure,
   formatPromptPiiWarning,
   hasPendingMediaOrder,
@@ -411,9 +411,9 @@ describe('external media approval helpers', () => {
     assert.match(videoDisclosure, /video is stored temporarily by OpenRouter and the provider/);
     assert.doesNotMatch(videoDisclosure, /zero identity|anonymous/i);
 
-    const seedanceSummary = formatMediaEstimateSummary(seedanceQuote);
-    assert.match(seedanceSummary, /token-billed est\./);
-    assert.match(seedanceSummary, /max charge \$/);
+    const seedanceSummary = formatMediaImpactSummary(seedanceQuote);
+    assert.match(seedanceSummary, /Uses ~\d+% \(est\.\) of weekly Video allowance \(up to \d+% max\)\./);
+    assert.doesNotMatch(seedanceSummary, /\$\d|credits/i);
   });
 });
 
@@ -465,7 +465,8 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
     assert.match(seedanceHtml, /role="switch"/);
     assert.match(seedanceHtml, /aria-checked="false"/);
     assert.match(seedanceHtml, /Muted/);
-    assert.match(seedanceHtml, /token-billed est\./);
+    assert.match(seedanceHtml, /Uses ~\d+% \(est\.\) of weekly Video allowance/);
+    assert.doesNotMatch(seedanceHtml, /\$\d|credits/i);
     assert.match(seedanceHtml, /Heads up: prompt appears to contain an email address/);
 
     // FLUX 3.1 Video shows pinned quality (low) in Details drawer, Black Forest Labs disclosure, and no audio toggle.
@@ -529,7 +530,8 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
     assert.match(html, /Rendering video…/);
     assert.match(html, /Veo 3\.1 Lite · forest-stream\.mp4/);
     assert.match(html, /Stop waiting/);
-    assert.match(html, /billing may still apply/);
+    assert.match(html, /count against your weekly allowance/);
+    assert.doesNotMatch(html, /billing may still apply|\$\d|credits/i);
 
     // Falls back to activeOrder (from GET /api/background/media-orders) when jobs slice has no matching job,
     // and shows Grant access CTA if waiting_permission.
@@ -728,12 +730,12 @@ describe('PR B3 review regression coverage', () => {
     });
     assert.deepEqual(cancelCalls, ['job-normal-1']);
 
-    // SSR: JobAccessPrompt renders "Stop waiting" + billing disclosure for media.generate (both renewal & permissionRequest paths).
+    // SSR: JobAccessPrompt renders "Stop waiting" + allowance disclosure for media.generate (both renewal & permissionRequest paths).
     const mediaRenewHtml = renderToStaticMarkup(
       createElement(JobAccessPrompt, { job: mediaWaitingJob, onChange: () => {} }),
     );
     assert.match(mediaRenewHtml, />Stop waiting</);
-    assert.match(mediaRenewHtml, /billing may still apply/);
+    assert.match(mediaRenewHtml, /count against your weekly allowance/);
     assert.doesNotMatch(mediaRenewHtml, />Cancel request</);
 
     const mediaPermissionJob: BackgroundJob = {
@@ -745,13 +747,13 @@ describe('PR B3 review regression coverage', () => {
       createElement(JobAccessPrompt, { job: mediaPermissionJob, onChange: () => {} }),
     );
     assert.match(mediaPermHtml, />Stop waiting</);
-    assert.match(mediaPermHtml, /billing may still apply/);
+    assert.match(mediaPermHtml, /count against your weekly allowance/);
 
     const normalPromptHtml = renderToStaticMarkup(
       createElement(JobAccessPrompt, { job: normalTurnJob, onChange: () => {} }),
     );
     assert.match(normalPromptHtml, />Cancel request</);
-    assert.doesNotMatch(normalPromptHtml, /billing may still apply/);
+    assert.doesNotMatch(normalPromptHtml, /count against your weekly allowance/);
   });
 
   it('keeps MediaGenerationCard visible on pending placeholder messages that already carry earlier turn attachments', () => {

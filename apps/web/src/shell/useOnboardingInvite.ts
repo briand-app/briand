@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { AccountOverviewResponse } from '@briand/shared/account-overview';
-import { API_BASE, type RedeemEntitlementsResponse } from '../api';
+import type { AccountEntitlementRedeemResponse, AccountOverviewResponse } from '@briand/shared/account-overview';
+import { API_BASE } from '../api';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
@@ -9,20 +9,17 @@ import { retrySignInNow } from '../inference-auth';
 import {
   type BlindToken,
   createStarterStorageMessageListener,
-  getOnboardingMintCredits,
-  getOnboardingMintTokens,
-  getPendingBriandTokens,
+  getPendingAiRedeem,
   getPendingInviteCode,
-  getSavedMintChangeCredits,
-  hasUnboundOnboardingStorageSplit,
+  hasUnboundOnboardingStorageHandoff,
+  hasUnboundPendingAiRedeem,
   hasUnresolvedOnboardingHandoff,
+  inspectInvite,
   type InvitePreview,
-  planBriandAllocation,
   prepareOnboardingStorageHandoff,
-  previewMintInvite,
-  reconcileAndMigrateOnboardingTokens,
-  redeemInviteForBriand,
-  retryPendingBriandTokens,
+  reconcileOnboardingStorageHandoff,
+  redeemInviteForAccount,
+  retryPendingAiRedeem,
   setPendingInviteCode,
 } from '../mint';
 import { setStarterHandoffToken } from '../wallet-approval';
@@ -33,10 +30,11 @@ const INVALID_INVITE_MESSAGE = 'That invite code is invalid, already used, or ex
 export async function redeemBlindTokensOnGateway(
   ownerDid: string,
   blindTokens: readonly BlindToken[],
-): Promise<RedeemEntitlementsResponse> {
-  return gatewayApi<RedeemEntitlementsResponse>(
+  intentId?: string,
+): Promise<AccountEntitlementRedeemResponse> {
+  return gatewayApi<AccountEntitlementRedeemResponse>(
     '/entitlements/redeem',
-    { method: 'POST', body: JSON.stringify({ blindTokens }) },
+    { method: 'POST', body: JSON.stringify({ blindTokens, ...(intentId ? { intentId } : {}) }) },
     { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
   );
 }
@@ -48,7 +46,7 @@ export async function verifyMintInviteCode(
   const trimmed = code.trim();
   if (!trimmed) return { ok: false, error: 'Enter an invite code first.' };
   try {
-    const preview = await previewMintInvite(trimmed, options);
+    const preview = await inspectInvite(trimmed, options);
     if (!preview.valid || preview.remainingUses <= 0) return { ok: false, error: INVALID_INVITE_MESSAGE };
     return { ok: true, code: trimmed, preview };
   } catch (err) {
@@ -174,11 +172,12 @@ export function useInviteCodePreview({
   };
 }
 
-export function formatBriandPackSummary(vmDays: number, llmUsd: number, separator = ' + '): string {
-  const parts: string[] = [];
-  if (vmDays > 0) parts.push(`${vmDays}-day Workspace Pass`);
-  if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
-  return parts.join(separator);
+export function formatPlanRedemptionNote(addedWeeks: number, totalWeeks?: number): string {
+  const weeks = addedWeeks > 0 ? addedWeeks : 13;
+  if (totalWeeks && totalWeeks > weeks) {
+    return `Added ${weeks} weeks of Private AI (${totalWeeks} weeks total) and extended workspace access.`;
+  }
+  return `Your ${weeks}-week Private AI plan and 1-year workspace access are active.`;
 }
 
 function readInitialPendingInviteCode(): string | null {
@@ -194,26 +193,24 @@ function readInitialPendingInviteCode(): string | null {
   return getPendingInviteCode();
 }
 
-function formatInviteAppliedNote(days: number, llmUsd: number): string {
-  const summary = formatBriandPackSummary(days, llmUsd);
-  return summary ? `Starter pack active — ${summary} applied.` : 'Starter pack credits applied.';
-}
-
-function hasSpendableSavedMintChange(ownerDid: string): boolean {
-  return planBriandAllocation(getSavedMintChangeCredits(ownerDid), 'starter').creditsUsed > 0;
+export interface UseOnboardingInviteOptions {
+  onOverviewUpdated?: (overview: AccountOverviewResponse) => void;
 }
 
 export type OnboardingInviteController = ReturnType<typeof useOnboardingInvite>;
 
-export function useOnboardingInvite() {
+export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
   const browser = useSyncExternalStore(browserData.subscribe, browserData.getSnapshot, browserData.getSnapshot);
   const dataConnected = !!browser.did && (browser.phase === 'connected' || browser.phase === 'connecting');
   const needsRenewal = browser.connection === 'expired' || browser.connection === 'revoked';
 
+  const onOverviewUpdatedRef = useRef(options?.onOverviewUpdated);
+  onOverviewUpdatedRef.current = options?.onOverviewUpdated;
+
   const [pendingInviteCode, setPendingInviteState] = useState<string | null>(readInitialPendingInviteCode);
   const [pendingInvitePreview, setPendingInvitePreviewState] = useState<InvitePreview | null>(null);
-  const [onboardingCreditsReady, setOnboardingCreditsReady] = useState<number>(() => getOnboardingMintCredits());
-  const [storageAlreadySplit, setStorageAlreadySplit] = useState<boolean>(() => hasUnboundOnboardingStorageSplit());
+  const [storageHandoffReady, setStorageHandoffReady] = useState<boolean>(() => hasUnboundOnboardingStorageHandoff());
+  const [aiRedeemReady, setAiRedeemReady] = useState<boolean>(() => hasUnboundPendingAiRedeem());
   const [preparingStorage, setPreparingStorage] = useState(false);
   const [applyingInvite, setApplyingInvite] = useState(false);
   const [inviteAppliedNote, setInviteAppliedNote] = useState('');
@@ -226,6 +223,11 @@ export function useOnboardingInvite() {
   const applyingInvitePromiseRef = useRef<{ did: string; promise: Promise<boolean> } | null>(null);
   const connectedSetupRef = useRef<{ did: string; promise: Promise<void> } | null>(null);
   const sessionFenceRef = useRef(0);
+
+  const syncLocalReadyFlags = useCallback(() => {
+    setStorageHandoffReady(hasUnboundOnboardingStorageHandoff());
+    setAiRedeemReady(hasUnboundPendingAiRedeem());
+  }, []);
 
   const setPendingInvite = useCallback((code: string | null) => {
     pendingInviteCodeRef.current = code;
@@ -242,162 +244,123 @@ export function useOnboardingInvite() {
     if (dataConnected && browser.phase !== 'connecting') return;
     return createStarterStorageMessageListener({
       getInviteCode: () => pendingInviteCodeRef.current,
-      getInviteCredits: () => pendingInvitePreviewRef.current?.credits ?? null,
-      onInviteClaimed: result => {
+      getInviteInfo: () => pendingInvitePreviewRef.current,
+      onStorageClaimed: () => {
         pendingInviteCodeRef.current = null;
         pendingInvitePreviewRef.current = null;
         setPendingInviteCode(null);
         setPendingInviteState(null);
         setPendingInvitePreviewState(null);
-        setOnboardingCreditsReady(result.remainingCredits);
-        setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
+        syncLocalReadyFlags();
       },
     });
-  }, [dataConnected, browser.phase]);
+  }, [dataConnected, browser.phase, syncLocalReadyFlags]);
 
-  const applyOnboardingInvite = useCallback(async (ownerDid: string): Promise<boolean> => {
-    if (!ownerDid) return true;
-    if (applyingInvitePromiseRef.current?.did === ownerDid) {
-      return applyingInvitePromiseRef.current.promise;
-    }
-
-    const fence = sessionFenceRef.current;
-    const isStale = () => sessionFenceRef.current !== fence || browserData.getSnapshot().did !== ownerDid;
-
-    let task!: Promise<boolean>;
-    task = (async (): Promise<boolean> => {
-      try {
-        const { migratedCount, reclaim } = await reconcileAndMigrateOnboardingTokens({ ownerDid }).catch(() => ({
-          migratedCount: 0,
-          reclaim: {
-            found: false,
-            reclaimed: false,
-            claimed: false,
-            unresolved: hasUnresolvedOnboardingHandoff(undefined, ownerDid),
-            ownerMismatch: false,
-            restoredCredits: 0,
-          },
-        }));
-        if (isStale()) return false;
-
-        const ownUnresolvedHandoff = Boolean(reclaim.unresolved && !reclaim.ownerMismatch);
-        const code = pendingInviteCodeRef.current?.trim() || undefined;
-        const pendingBriand = getPendingBriandTokens(ownerDid).length;
-        const hasSavedChange = hasSpendableSavedMintChange(ownerDid);
-        if (migratedCount === 0 && !code && pendingBriand === 0 && !hasSavedChange) {
-          setOnboardingCreditsReady(getOnboardingMintCredits());
-          setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
-          if (ownUnresolvedHandoff) {
-            setInviteApplyError(
-              'Your cloud storage credit handoff could not be confirmed yet. Retry when your connection is back so unused storage credits are not lost.',
-            );
-            return false;
-          }
-          setInviteApplyError('');
-          return true;
-        }
-
-        setApplyingInvite(true);
-        setInviteApplyError('');
-        const redeemOnGateway = (blindTokens: readonly BlindToken[]) =>
-          redeemBlindTokensOnGateway(ownerDid, blindTokens);
-
-        const retried = await retryPendingBriandTokens({ ownerDid, redeemOnGateway });
-        if (isStale()) return false;
-
-        // If pending Briand credits just finished applying and there is no separate invite code
-        // or spendable saved change left, return immediately without contacting Mint config.
-        const stillHasWork = Boolean(code) || hasSpendableSavedMintChange(ownerDid);
-        if (!stillHasWork) {
-          pendingInviteCodeRef.current = null;
-          pendingInvitePreviewRef.current = null;
-          setPendingInviteCode(null);
-          setPendingInviteState(null);
-          setPendingInvitePreviewState(null);
-          setOnboardingCreditsReady(getOnboardingMintCredits());
-          if (retried) {
-            const days = retried.redeemed?.addedVmDays ?? 0;
-            const llmUsd = (retried.redeemed?.addedLlmMicros ?? 0) / 1_000_000;
-            setInviteAppliedNote(formatInviteAppliedNote(days, llmUsd));
-          }
-          if (ownUnresolvedHandoff) {
-            setInviteApplyError(
-              'Your cloud storage credit handoff could not be confirmed yet. Retry when your connection is back so unused storage credits are not lost.',
-            );
-            return false;
-          }
-          return true;
-        }
-
-        let vmSeatActive = Boolean(retried?.status?.vmSeatActive);
-        if (!retried) {
-          try {
-            const overview = await gatewayApi<AccountOverviewResponse>(
-              '/account/overview',
-              {},
-              { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
-            );
-            vmSeatActive = Boolean(overview.vmSeatActive);
-          } catch {
-            vmSeatActive = false;
-          }
-        }
-        if (isStale()) return false;
-
-        const mode = vmSeatActive ? 'llm_only' : 'starter';
-        const result = await redeemInviteForBriand({
-          ownerDid,
-          inviteCode: code,
-          mode,
-          redeemOnGateway,
-        });
-        if (isStale()) return false;
-
-        if (result.pendingExisting) {
-          setInviteApplyError(
-            'A previous credit batch is still waiting to finish applying. Retry applying your credits before redeeming another invite.',
-          );
-          return false;
-        }
-
-        pendingInviteCodeRef.current = null;
-        pendingInvitePreviewRef.current = null;
-        setPendingInviteCode(null);
-        setPendingInviteState(null);
-        setPendingInvitePreviewState(null);
-        setOnboardingCreditsReady(getOnboardingMintCredits());
-
-        if (result.applied || retried) {
-          const days = result.vmDaysAdded || (retried?.redeemed?.addedVmDays ?? 0);
-          const llmUsd = result.llmUsdAdded || (retried?.redeemed?.addedLlmMicros ?? 0) / 1_000_000;
-          setInviteAppliedNote(formatInviteAppliedNote(days, llmUsd));
-        }
-        if (ownUnresolvedHandoff) {
-          setInviteApplyError(
-            'Your Briand credits were applied, but your cloud storage credit handoff could not be confirmed yet. Retry when online so unused storage credits are not lost.',
-          );
-          return false;
-        }
-        return true;
-      } catch (err) {
-        if (!isStale()) {
-          setInviteApplyError(errorText(err));
-        }
-        return false;
-      } finally {
-        if (applyingInvitePromiseRef.current?.promise === task) {
-          applyingInvitePromiseRef.current = null;
-        }
-        if (!isStale()) {
-          setApplyingInvite(false);
-          setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
-        }
+  const applyOnboardingInvite = useCallback(
+    async (ownerDid: string): Promise<boolean> => {
+      if (!ownerDid) return true;
+      if (applyingInvitePromiseRef.current?.did === ownerDid) {
+        return applyingInvitePromiseRef.current.promise;
       }
-    })();
 
-    applyingInvitePromiseRef.current = { did: ownerDid, promise: task };
-    return task;
-  }, []);
+      const fence = sessionFenceRef.current;
+      const isStale = () => sessionFenceRef.current !== fence || browserData.getSnapshot().did !== ownerDid;
+
+      let task!: Promise<boolean>;
+      task = (async (): Promise<boolean> => {
+        try {
+          await reconcileOnboardingStorageHandoff({ ownerDid }).catch(() => ({
+            found: false,
+            claimed: false,
+            pending: hasUnresolvedOnboardingHandoff(undefined, ownerDid),
+          }));
+          if (isStale()) return false;
+
+          const code = pendingInviteCodeRef.current?.trim() || undefined;
+          const pendingAi = getPendingAiRedeem(ownerDid);
+          if (!code && !pendingAi) {
+            syncLocalReadyFlags();
+            setInviteApplyError('');
+            return true;
+          }
+
+          setApplyingInvite(true);
+          setInviteApplyError('');
+          const redeemOnGateway = (blindTokens: readonly BlindToken[], intentId: string) =>
+            redeemBlindTokensOnGateway(ownerDid, blindTokens, intentId);
+
+          if (pendingAi) {
+            const retried = await retryPendingAiRedeem({ ownerDid, redeemOnGateway });
+            if (isStale()) return false;
+            if (retried) {
+              onOverviewUpdatedRef.current?.(retried.overview);
+              setInviteAppliedNote(formatPlanRedemptionNote(retried.redeemed.addedWeeks, retried.redeemed.totalWeeks));
+            }
+            if (!code) {
+              pendingInviteCodeRef.current = null;
+              pendingInvitePreviewRef.current = null;
+              setPendingInviteCode(null);
+              setPendingInviteState(null);
+              setPendingInvitePreviewState(null);
+              syncLocalReadyFlags();
+              return true;
+            }
+          }
+
+          if (code) {
+            const result = await redeemInviteForAccount({
+              ownerDid,
+              inviteCode: code,
+              inviteInfo: pendingInvitePreviewRef.current,
+              apiBase: API_BASE || window.location.origin,
+              redeemOnGateway,
+            });
+            if (isStale()) return false;
+            if (result.pendingExisting) {
+              setInviteApplyError(
+                'A previous Private AI plan activation is still waiting. Retry applying it before redeeming another invite.',
+              );
+              return false;
+            }
+            pendingInviteCodeRef.current = null;
+            pendingInvitePreviewRef.current = null;
+            setPendingInviteCode(null);
+            setPendingInviteState(null);
+            setPendingInvitePreviewState(null);
+            syncLocalReadyFlags();
+            if (result.overview) {
+              onOverviewUpdatedRef.current?.(result.overview);
+            }
+            if (result.appliedAi && result.redeemed) {
+              setInviteAppliedNote(formatPlanRedemptionNote(result.redeemed.addedWeeks, result.redeemed.totalWeeks));
+            } else if (result.storageHandoff) {
+              setInviteAppliedNote(
+                'Cloud storage invite ready — open Settings → Plan & Usage to claim in Enbox Wallet.',
+              );
+            }
+          }
+          return true;
+        } catch (err) {
+          if (!isStale()) {
+            setInviteApplyError(errorText(err));
+          }
+          return false;
+        } finally {
+          if (applyingInvitePromiseRef.current?.promise === task) {
+            applyingInvitePromiseRef.current = null;
+          }
+          if (!isStale()) {
+            setApplyingInvite(false);
+            syncLocalReadyFlags();
+          }
+        }
+      })();
+
+      applyingInvitePromiseRef.current = { did: ownerDid, promise: task };
+      return task;
+    },
+    [syncLocalReadyFlags],
+  );
 
   const ensureConnectedSetup = useCallback(
     (ownerDid: string): Promise<void> => {
@@ -432,10 +395,8 @@ export function useOnboardingInvite() {
     if (!dataConnected || needsRenewal || !owner) return;
     if (
       pendingInviteCodeRef.current?.trim() ||
-      getOnboardingMintTokens().length > 0 ||
       hasUnresolvedOnboardingHandoff(undefined, owner) ||
-      getPendingBriandTokens(owner).length > 0 ||
-      hasSpendableSavedMintChange(owner)
+      Boolean(getPendingAiRedeem(owner))
     ) {
       void ensureConnectedSetup(owner);
     }
@@ -466,33 +427,35 @@ export function useOnboardingInvite() {
     ): Promise<string | undefined> => {
       const inviteForAttempt =
         explicitInviteCode !== undefined ? explicitInviteCode : pendingInviteCodeRef.current?.trim() || null;
-      const hasInviteOrStarter =
-        Boolean(inviteForAttempt) || getOnboardingMintCredits() > 0 || hasUnboundOnboardingStorageSplit();
-      if (!hasInviteOrStarter) return undefined;
+      const hasInviteOrHandoff = Boolean(inviteForAttempt) || hasUnboundOnboardingStorageHandoff();
+      if (!hasInviteOrHandoff) return undefined;
       setPreparingStorage(true);
       try {
         const handoff = await prepareOnboardingStorageHandoff({
           inviteCode: inviteForAttempt,
+          inviteInfo: pendingInvitePreviewRef.current,
           apiBase: API_BASE || window.location.origin,
         });
         if (isAttemptStale()) return undefined;
-        if (handoff) {
-          setStarterHandoffToken(handoff.token);
+        // Clear the entered invite code once Mint redemption succeeded (either storage handoff or AI-only pending token saved).
+        if (handoff || hasUnboundPendingAiRedeem()) {
           pendingInviteCodeRef.current = null;
           pendingInvitePreviewRef.current = null;
           setPendingInviteCode(null);
           setPendingInviteState(null);
           setPendingInvitePreviewState(null);
-          setOnboardingCreditsReady(getOnboardingMintCredits());
-          setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
-          return handoff.token;
+          syncLocalReadyFlags();
+        }
+        if (handoff?.handoffToken) {
+          setStarterHandoffToken(handoff.handoffToken);
+          return handoff.handoffToken;
         }
         return undefined;
       } finally {
         setPreparingStorage(false);
       }
     },
-    [],
+    [syncLocalReadyFlags],
   );
 
   const clearForSignInOnly = useCallback(() => {
@@ -506,8 +469,8 @@ export function useOnboardingInvite() {
     setPendingInvite(null);
     setPendingInvitePreview(null);
     setInviteApplyError('');
-    setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
-  }, [setPendingInvite, setPendingInvitePreview]);
+    syncLocalReadyFlags();
+  }, [setPendingInvite, setPendingInvitePreview, syncLocalReadyFlags]);
 
   const clearInviteAppliedNote = useCallback(() => {
     setInviteAppliedNote('');
@@ -528,17 +491,17 @@ export function useOnboardingInvite() {
       setApplyingInvite(false);
       setInviteApplyError('');
       if (options?.clearNote) setInviteAppliedNote('');
-      if (options?.refreshStorageSplit) setStorageAlreadySplit(hasUnboundOnboardingStorageSplit());
+      if (options?.refreshStorageSplit) syncLocalReadyFlags();
     },
-    [],
+    [syncLocalReadyFlags],
   );
 
   return {
     sessionFenceRef,
     pendingInviteCode,
     pendingInvitePreview,
-    onboardingCreditsReady,
-    storageAlreadySplit,
+    storageHandoffReady,
+    aiRedeemReady,
     preparingStorage,
     applyingInvite,
     inviteAppliedNote,

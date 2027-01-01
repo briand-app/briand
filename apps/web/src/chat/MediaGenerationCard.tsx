@@ -107,8 +107,8 @@ export default function MediaGenerationCard({
       {!stopResult && (
         <p className="media-generation-hint">
           {stopping
-            ? 'Stopping in chat. If the request was already sent to the provider, billing may still apply.'
-            : 'You can keep chatting while this finishes. Stop waiting cancels locally if unsent; if already sent, billing may still apply.'}
+            ? 'Stopping in chat. If the request was already sent to the provider, it may still count against your weekly allowance.'
+            : 'You can keep chatting while this finishes. Stop waiting cancels locally if unsent; if already sent, it may still count against your weekly allowance.'}
         </p>
       )}
       {error && (

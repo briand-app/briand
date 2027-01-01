@@ -1,4 +1,4 @@
-import { api, ApiError, authHeaders, clearInferenceSessionToken } from './api';
+import { api, ApiError, authHeaders, clearInferenceSessionToken, extractEntitlementErrorDetails } from './api';
 import { isPrivateRelayHttpPath } from './confidential/config';
 import { confidentialTransport } from './confidential/transport';
 import { browserData } from './enbox';
@@ -204,6 +204,7 @@ export async function gatewayApi<T>(
               )
             : [],
           typeof body.code === 'string' ? body.code : undefined,
+          extractEntitlementErrorDetails(body),
         );
       }
       return body as T;

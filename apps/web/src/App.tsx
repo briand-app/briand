@@ -80,6 +80,8 @@ export default function App() {
             warning: session.walletWarning,
             avatarUrl: session.profileAvatarUrl,
           }}
+          usage={app.usage}
+          onOpenSettings={() => nav.navigate('settings')}
           onWallet={() => (session.status?.connected ? nav.navigate('settings') : void session.startConnection())}
         />
       )}

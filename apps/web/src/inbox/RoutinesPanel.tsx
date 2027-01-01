@@ -446,10 +446,32 @@ export function RoutinesPanel({
                 <div className="job-description">
                   <h3>
                     {rt.name} <span className="pill">{rt.kind === 'watch' ? 'Watch' : 'Briefing'}</span>
+                    {rt.lastStatus === 'paused_limit' && (
+                      <span className="pill warn" data-testid={`routine-status-${rt.id}`}>
+                        Paused — weekly limit
+                        {rt.nextRunAt ? ` · Resumes ${new Date(rt.nextRunAt).toLocaleString()}` : ''}
+                      </span>
+                    )}
+                    {rt.lastStatus === 'paused_expired' && (
+                      <span className="pill warn" data-testid={`routine-status-${rt.id}`}>
+                        Paused — plan ended
+                      </span>
+                    )}
                   </h3>
                   <p>
-                    <span>{rt.enabled ? 'Active' : 'Paused'}</span> · {formatCadence(rt)}
-                    {rt.nextRunAt && rt.enabled ? ` · Next: ${new Date(rt.nextRunAt).toLocaleString()}` : ''}
+                    <span>
+                      {!rt.enabled
+                        ? 'Paused'
+                        : rt.lastStatus === 'paused_limit'
+                          ? 'Paused until reset'
+                          : rt.lastStatus === 'paused_expired'
+                            ? 'Paused (plan ended)'
+                            : 'Active'}
+                    </span>{' '}
+                    · {formatCadence(rt)}
+                    {rt.nextRunAt && rt.enabled && rt.lastStatus !== 'paused_expired'
+                      ? ` · Next: ${new Date(rt.nextRunAt).toLocaleString()}`
+                      : ''}
                   </p>
                   <p className="muted">{rt.prompt}</p>
                   {rt.lastSummary && (

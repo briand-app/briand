@@ -50,44 +50,81 @@ export function makeProtocolFixture(id: string, overrides: Record<string, unknow
 export function makeAccountOverview(
   overrides: {
     accountId?: string;
-    entitlements?: Record<string, unknown> | null;
-    llmUsage?: Record<string, unknown>;
+    mintUrl?: string;
+    walletUrl?: string;
+    suspended?: boolean;
+    vmSeatActive?: boolean;
+    vmSeatExpiresAt?: string | null;
+    plan?: Record<string, unknown> | null;
     workspace?: Record<string, unknown>;
-    storage?: Record<string, unknown>;
   } = {},
 ) {
-  return {
-    accountId: overrides.accountId ?? 'did:jwk:user',
-    mintUrl: 'https://mint.enbox.id',
-    walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-    entitlements: overrides.entitlements === undefined ? null : overrides.entitlements,
-    llmUsage: {
-      totalSpentMicros: 0,
-      periodSpentMicros: 0,
-      periodInputTokens: 0,
-      periodOutputTokens: 0,
-      periodCalls: 0,
-      from: '2026-11-01T00:00:00.000Z',
-      to: '2026-12-16T00:00:00.000Z',
-      byPurpose: [],
-      ...overrides.llmUsage,
+  const defaultResetsAt = new Date(Date.now() + 5 * 86_400_000).toISOString();
+  const defaultAiExpiresAt = new Date(Date.now() + 84 * 86_400_000).toISOString();
+  const defaultSeatExpiresAt = new Date(Date.now() + 365 * 86_400_000).toISOString();
+  const defaultBucket = {
+    percentUsed: 0,
+    admissionState: 'available',
+    hasPendingHold: false,
+    resetsAt: defaultResetsAt,
+    isFinalWeek: false,
+  };
+  const defaultPlan = {
+    label: 'Early Access',
+    aiActive: true,
+    aiExpiresAt: defaultAiExpiresAt,
+    weeksRemaining: 12,
+    totalWeeks: 13,
+    currentWeek: 2,
+    cycleResetsAt: defaultResetsAt,
+    isFinalWeek: false,
+    buckets: {
+      privateAi: { ...defaultBucket },
+      imageGen: { ...defaultBucket },
+      videoGen: { ...defaultBucket },
     },
+    mediaImpactPct: {
+      'image:google/gemini-nano-banana-3': { estPct: 2, maxPct: 2 },
+      'video:google/veo-3.1-lite:720p:6:audio': { estPct: 4, maxPct: 6 },
+      'video:google/veo-3.1-lite:720p:6:mute': { estPct: 4, maxPct: 6 },
+      'video:google/veo-3.1-lite:1080p:8:audio': { estPct: 11, maxPct: 15 },
+      'video:black-forest-labs/flux-3-1-video:720p:5:audio': { estPct: 5, maxPct: 8 },
+      'video:bytedance/seedance-2.6-flash:720p:4:audio': { estPct: 3, maxPct: 5 },
+    },
+  };
+  const resolvedPlan =
+    overrides.plan === null
+      ? null
+      : overrides.plan
+        ? {
+            ...defaultPlan,
+            ...overrides.plan,
+            buckets: {
+              ...defaultPlan.buckets,
+              ...((overrides.plan.buckets as Record<string, unknown> | undefined) ?? {}),
+            },
+            mediaImpactPct: {
+              ...defaultPlan.mediaImpactPct,
+              ...((overrides.plan.mediaImpactPct as Record<string, unknown> | undefined) ?? {}),
+            },
+          }
+        : defaultPlan;
+  return {
+    accountId: overrides.accountId ?? 'ac_test_account_01',
+    mintUrl: overrides.mintUrl ?? 'https://mint.enbox.id',
+    walletUrl: overrides.walletUrl ?? 'https://wallet.enbox.id/settings/storage',
+    suspended: overrides.suspended ?? false,
+    vmSeatActive: overrides.vmSeatActive ?? true,
+    vmSeatExpiresAt: overrides.vmSeatExpiresAt !== undefined ? overrides.vmSeatExpiresAt : defaultSeatExpiresAt,
+    plan: resolvedPlan,
     workspace: {
       provisioned: false,
-      provider: 'cloudflare',
-      status: 'none',
+      status: 'not_provisioned',
       region: null,
-      tier: null,
-      vcpus: null,
-      memoryMb: null,
-      volumeGb: null,
       activeComputeSeconds: 0,
-      activeHours: 0,
-      activeStartedAt: null,
       updatedAt: null,
       ...overrides.workspace,
     },
-    storage: { dwnNodes: [], ...overrides.storage },
   };
 }
 

@@ -17,12 +17,14 @@ import {
   syncAppBadge,
 } from '../pwa';
 import { useChatVoice } from '../voice/useChatVoice';
+import type { AccountOverviewResponse } from '@briand/shared/account-overview';
+import { useAccountUsage } from './useAccountUsage';
 import { useOnboardingInvite } from './useOnboardingInvite';
 import { useWorkspaceData, type WorkspaceDataBridge } from './useWorkspaceData';
 import { useWorkspaceNavigation, type WorkspaceNavigationBridge } from './useWorkspaceNavigation';
 import { useWorkspaceSession, type WorkspaceSessionBridge } from './useWorkspaceSession';
 
-/** Composes the 7 workspace/chat/voice hooks and connects their cross-slice event bridges. */
+/** Composes the workspace/chat/usage/voice hooks and connects their cross-slice event bridges. */
 export function useWorkspaceApp() {
   const [pendingOAuthConsent, setPendingOAuthConsent] = useState<PendingConfidentialOAuthConsent | null>(() =>
     parseConfidentialOAuthConsentParams(),
@@ -31,7 +33,10 @@ export function useWorkspaceApp() {
     clearPendingConfidentialOAuthConsent();
     setPendingOAuthConsent(null);
   }, []);
-  const invite = useOnboardingInvite();
+  const applyOverviewRef = useRef<((overview: AccountOverviewResponse) => void) | null>(null);
+  const invite = useOnboardingInvite({
+    onOverviewUpdated: overview => applyOverviewRef.current?.(overview),
+  });
   const dataBridgeRef = useRef<WorkspaceDataBridge | null>(null);
   const data = useWorkspaceData(dataBridgeRef);
   const navBridgeRef = useRef<WorkspaceNavigationBridge | null>(null);
@@ -44,6 +49,14 @@ export function useWorkspaceApp() {
     bridgeRef: sessionBridgeRef,
     hasPendingOAuthConsent: Boolean(pendingOAuthConsent),
   });
+  const usage = useAccountUsage({
+    connected: !!session.status?.connected,
+    ownerDid: session.browser.did,
+    needsRenewal: session.needsRenewal,
+    tenantInactive: session.tenantInactive,
+    jobs: data.backgroundWork.jobs,
+  });
+  applyOverviewRef.current = usage.applyOverview;
   const attachmentsBridgeRef = useRef<ChatAttachmentsBridge | null>(null);
   const attachments = useChatAttachments({ session, onRefreshData: data.refreshData, bridgeRef: attachmentsBridgeRef });
   const chatBridgeRef = useRef<ChatTurnBridge | null>(null);
@@ -283,11 +296,21 @@ export function useWorkspaceApp() {
     attachments.enablingAttachments ||
     !!attachments.removingAttachment;
 
+  const prevChatBusyRef = useRef(chat.busy);
+  useEffect(() => {
+    const wasBusy = prevChatBusyRef.current;
+    prevChatBusyRef.current = chat.busy;
+    if (wasBusy && !chat.busy && session.status?.connected && session.browser.did) {
+      void usage.refresh({ force: true });
+    }
+  }, [chat.busy, session.status?.connected, session.browser.did, usage.refresh]);
+
   return {
     invite,
     data,
     nav,
     session,
+    usage,
     attachments,
     chat,
     voice,

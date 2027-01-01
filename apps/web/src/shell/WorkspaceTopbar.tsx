@@ -260,7 +260,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
               <button onClick={() => void session.renewBrowser()}>Renew access</button>
             )}
             {isEntitlementErrorCode(session.errorCode) && (
-              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Usage</button>
             )}
             {!connected && <button onClick={() => void session.startConnection()}>Connect</button>}
             <button aria-label="Dismiss error" onClick={session.clearAppError}>

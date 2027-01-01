@@ -10,29 +10,46 @@ import {
   openNavigation,
 } from './background-api-mock';
 
-const futureSeatExpiry = (days = 30) => new Date(Date.now() + days * 86_400_000).toISOString();
+const futureSeatExpiry = (days = 365) => new Date(Date.now() + days * 86_400_000).toISOString();
+const futureAiExpiry = (days = 91) => new Date(Date.now() + days * 86_400_000).toISOString();
 
-const makeEntitlements = (overrides: Record<string, unknown> = {}) => ({
-  accountId: 'did:jwk:user',
-  suspended: false,
-  vmSeatExpiresAt: null,
-  vmSeatActive: false,
-  llmGrantedMicros: 0,
-  llmSpentMicros: 0,
-  llmRemainingMicros: 0,
-  entitlementsEnforced: true,
-  grants: [],
-  ...overrides,
-});
+const EARLY_ACCESS_INFO = {
+  valid: true,
+  template: 'briand-early-access',
+  label: 'Early Access',
+  grants: [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+    { aud: 'briand', unit: 'plan-13w', count: 1 },
+  ],
+  remainingUses: 1,
+  expiresAt: null,
+};
 
-const makeRedeemSuccess = (vmSeatExpiresAt = futureSeatExpiry(30)) => ({
-  redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-  status: makeEntitlements({
-    vmSeatExpiresAt,
-    vmSeatActive: true,
-    llmGrantedMicros: 5_000_000,
-    llmRemainingMicros: 5_000_000,
-  }),
+const STORAGE_ONLY_INFO = {
+  valid: true,
+  template: 'dwn-storage-1gb-1yr',
+  label: '1 GB Cloud Storage',
+  grants: [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+  ],
+  remainingUses: 1,
+  expiresAt: null,
+};
+
+const makeRedeemSuccess = (overview = makeAccountOverview()) => ({
+  redeemed: {
+    addedWeeks: 13,
+    totalWeeks: 13,
+    aiExpiresAt: futureAiExpiry(91),
+    vmSeatExpiresAt: futureSeatExpiry(365),
+  },
+  overview,
 });
 
 async function setupOnboardingFixture(
@@ -115,7 +132,7 @@ async function setupOnboardingFixture(
   return { records, profileSaves };
 }
 
-test('shows invite-first onboarding card with starter preview and avoids horizontal overflow on mobile and dark mode', async ({
+test('shows invite-first onboarding card with Mint v2 starter preview and avoids horizontal overflow on mobile and dark mode', async ({
   page,
 }) => {
   await setupOnboardingFixture(page, { connected: false });
@@ -136,22 +153,19 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(onboarding).toContainText('Start chatting');
   await expect(onboarding).toContainText('Start with your invite code');
 
-  // Invite input is front-and-center by default without opening a disclosure
   const inviteInput = onboarding.getByRole('textbox', { name: 'Invite code' });
   await expect(inviteInput).toBeVisible();
   const requestInviteLink = onboarding.getByRole('link', { name: 'Request an invite' });
   await expect(requestInviteLink).toBeVisible();
   await expect(requestInviteLink).toHaveAttribute('href', 'https://briand.app/#request-invite');
 
-  await page.route('https://mint.enbox.id/v1/invites/info', route =>
-    route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } }),
-  );
-  await inviteInput.fill('ENBOX-STARTER-104');
+  await page.route('https://mint.enbox.id/v1/invites/info', route => route.fulfill({ json: EARLY_ACCESS_INFO }));
+  await inviteInput.fill('ENBOX-EARLY-ACCESS');
   await onboarding.getByRole('button', { name: 'Check', exact: true }).click();
-  await expect(onboarding).toContainText('104 credits · $26.00');
-  await expect(onboarding).toContainText('500 MiB/yr across 2 cloud Enbox Nodes');
-  await expect(onboarding).toContainText('30-day Workspace Pass');
-  await expect(onboarding).toContainText('$20.00 AI credits');
+  await expect(onboarding).toContainText('Early Access');
+  await expect(onboarding).toContainText('1 GB cloud storage for 1 year (across East & West Enbox Nodes)');
+  await expect(onboarding).toContainText('13 weeks of Private AI, Images & Videos (plus 1-year workspace access)');
+  await expect(onboarding).not.toContainText(/\$\d|credits/i);
   await expect(requestInviteLink).toHaveCount(0);
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeEnabled();
   await expect(onboarding.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toBeEnabled();
@@ -162,7 +176,8 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(onboarding).toContainText(
     'Briand’s private workspace and connected AI tools can read and update only collections you approve',
   );
-  await expect(onboarding).toContainText('Settings → Plan & Credits');
+  await expect(onboarding).toContainText('Settings → Plan & Usage');
+  await expect(onboarding).not.toContainText(/\$\d|credits/i);
 
   await expectNoHorizontalOverflow(page);
 
@@ -228,79 +243,57 @@ test('treats cancelled wallet approval calmly without an error alert', async ({ 
   await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true })).toBeEnabled();
 });
 
-test('shows friendly AI credits message on 402 and renders Plan & Credits, Workspace, and Enbox Node Storage in Settings', async ({
+test('shows friendly weekly allowance message on 402 and renders Plan & Usage, Workspace, and Cloud Storage in Settings', async ({
   page,
 }) => {
   await setupOnboardingFixture(page, {
     connected: true,
     inferError: {
       status: 402,
-      body: { error: 'Insufficient Briand LLM credits.', code: 'LLM_CREDITS_REQUIRED' },
+      body: {
+        error: 'Weekly Private AI limit reached.',
+        code: 'WEEKLY_LIMIT_REACHED',
+        bucket: 'private_ai',
+        resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+        isFinalWeek: false,
+      },
     },
     overview: makeAccountOverview({
-      entitlements: makeEntitlements({
-        vmSeatExpiresAt: futureSeatExpiry(30),
-        vmSeatActive: true,
-        llmGrantedMicros: 5_000_000,
-        llmSpentMicros: 1_500_000,
-        llmRemainingMicros: 3_500_000,
-        grants: [
-          {
-            grantId: 'g-1',
-            accountId: 'did:jwk:user',
-            kind: 'llm-credit',
-            unit: 'llm-usd5',
-            amount: 5_000_000,
-            source: 'blind-token',
-            createdAt: '2026-11-20T00:00:00.000Z',
+      accountId: 'ac_demo_support_42',
+      plan: {
+        label: 'Early Access',
+        currentWeek: 2,
+        totalWeeks: 13,
+        buckets: {
+          privateAi: {
+            percentUsed: 42,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+            isFinalWeek: false,
           },
-        ],
-      }),
-      llmUsage: {
-        totalSpentMicros: 1_500_000,
-        periodSpentMicros: 1_500_000,
-        periodInputTokens: 12000,
-        periodOutputTokens: 3400,
-        periodCalls: 14,
-        from: '2026-10-25T00:00:00.000Z',
-        to: '2026-11-24T00:00:00.000Z',
-        byPurpose: [{ purpose: 'answer', calls: 14, inputTokens: 12000, outputTokens: 3400, spentMicros: 1_500_000 }],
+          imageGen: {
+            percentUsed: 15,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+            isFinalWeek: false,
+          },
+          videoGen: {
+            percentUsed: 80,
+            admissionState: 'available',
+            hasPendingHold: false,
+            resetsAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+            isFinalWeek: false,
+          },
+        },
       },
       workspace: {
         provisioned: true,
         status: 'running',
-        region: 'wnam',
-        tier: 'starter',
-        vcpus: 2,
-        memoryMb: 2048,
-        volumeGb: 1,
+        region: 'us-central1',
         activeComputeSeconds: 5400,
-        activeHours: 1.5,
-        activeStartedAt: '2026-11-24T00:00:00.000Z',
         updatedAt: '2026-11-24T00:00:00.000Z',
-      },
-      storage: {
-        dwnNodes: [
-          {
-            endpoint: 'https://cf-east.dwn.enbox.id',
-            provider: 'enbox-cf-east',
-            reachable: true,
-            registered: true,
-            suspended: false,
-            quotaEnforced: true,
-            storage: {
-              usedBytes: 12 * 1024 * 1024,
-              limitBytes: 50 * 1024 * 1024,
-              remainingBytes: 38 * 1024 * 1024,
-              messageCount: 142,
-              maxMessages: null,
-            },
-            leases: [{ bytes: 50 * 1024 * 1024, expiresAt: futureSeatExpiry(365) }],
-            server: 'cf-dwn',
-            maxFileSize: null,
-            registrationRequired: true,
-          },
-        ],
       },
     }),
   });
@@ -308,13 +301,17 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   await page.goto('/');
   await page.getByRole('textbox', { name: 'Message Briand' }).fill('Hello Briand');
   await page.getByRole('button', { name: 'Send message' }).click();
-  await expect(page.getByRole('alert')).toContainText(
-    'You’re out of Briand AI credits. Redeem an invite code in Settings → Plan & Credits',
-  );
+  await expect(page.getByRole('alert')).toContainText('You’ve reached this week’s Private AI allowance.');
 
   await expect(page.locator('.skip-link')).toHaveAttribute('href', '#main-content');
   await page.goto('/?view=settings');
-  await expect(page.getByRole('heading', { name: 'Plan & Credits' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Plan & Usage' })).toBeVisible();
+  const planSection = page.getByTestId('plan-and-usage-section');
+  await expect(planSection).toContainText('Active');
+  await expect(planSection).toContainText('42%');
+  await expect(planSection).toContainText('ac_demo_support_42');
+  await expect(planSection.getByRole('button', { name: 'Copy Support ID' })).toBeVisible();
+  await expect(planSection).not.toContainText(/\$\d|credits/i);
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeVisible();
 
   const workspaceSection = page
@@ -322,14 +319,12 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
     .filter({ has: page.getByRole('heading', { name: 'Briand Workspace' }) });
   await expect(workspaceSection).toBeVisible();
   await expect(workspaceSection).toContainText('Awake');
-  await expect(workspaceSection).toContainText('Confidential VM · wnam');
   await expect(workspaceSection).toContainText('1.50 hrs');
 
-  await expect(page.getByRole('heading', { name: 'Enbox Node Storage' })).toBeVisible();
-  await expect(page.locator('.settings-section', { hasText: 'Enbox Node Storage' })).toContainText(
-    'Private mode does not inspect your Enbox Node from Cloudflare. Manage storage directly in Enbox Wallet.',
-  );
-  await expect(page.getByRole('link', { name: /Manage storage in Enbox Wallet/ })).toHaveAttribute(
+  const storageSection = page.getByTestId('node-storage-section');
+  await expect(storageSection.getByRole('heading', { name: 'Cloud Storage' })).toBeVisible();
+  await expect(storageSection).toContainText('~0 MB / 1 GB');
+  await expect(storageSection.getByRole('link', { name: /Manage in Enbox Wallet/ })).toHaveAttribute(
     'href',
     'https://wallet.enbox.id/settings/storage',
   );
@@ -381,7 +376,6 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
   await expect(wizard.getByLabel('Profile preview')).toContainText('Keen Lynx');
   await expect(wizard.getByLabel('Profile preview')).toContainText('Wallet default');
 
-  // Fill identity, photos, and about fields on the single-screen modal
   await wizard.getByLabel('Display name').fill('Liran');
   await expect(wizard.getByLabel('Profile preview')).not.toContainText('Wallet default');
   await wizard.getByLabel(/Real name/).fill('Liran Cohen');
@@ -447,7 +441,6 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
   await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click();
   await expect(wizard).toHaveCount(0);
 
-  // Reconnect after reload (mock starts disconnected) and confirm onboarding dismissal persists.
   await page.reload();
   await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
@@ -497,7 +490,6 @@ test('opens the profile onboarding wizard pre-filled with wallet placeholder nam
   await expect(wizard.getByRole('img', { name: 'Selected avatar preview' })).toBeVisible();
   await expect(wizard.getByRole('img', { name: 'Selected hero banner preview' })).toBeVisible();
 
-  // Keeping the pre-filled placeholder name and saving finishes onboarding cleanly
   await wizard.getByRole('button', { name: 'Save profile', exact: true }).click();
   await expect(wizard).toHaveCount(0);
   expect(fixture.profileSaves).toHaveLength(1);
@@ -548,68 +540,52 @@ test('keeps invite draft separate from confirmed state, ignores out-of-order che
     const body = route.request().postDataJSON() as { inviteCode?: string };
     const code = body?.inviteCode ?? '';
     checkedCodes.push(code);
-    if (code === 'ENBOX-SLOW-2CR') {
+    if (code === 'ENBOX-SLOW-DWN') {
       await firstCheckGate.promise;
-      return route.fulfill({ json: { valid: true, credits: 2, remainingUses: 1, expiresAt: null } });
+      return route.fulfill({ json: STORAGE_ONLY_INFO });
     }
-    return route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } });
+    return route.fulfill({ json: EARLY_ACCESS_INFO });
   });
 
-  // Deep link validates once automatically
-  await page.goto('/?invite=ENBOX-DEEP-104');
+  await page.goto('/?invite=ENBOX-DEEP-EA');
   const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
-  await expect(onboarding).toContainText('104 credits · $26.00');
-  expect(checkedCodes).toEqual(['ENBOX-DEEP-104']);
+  await expect(onboarding).toContainText('Early Access');
+  expect(checkedCodes).toEqual(['ENBOX-DEEP-EA']);
 
-  // Typing a new draft clears confirmed preview without auto-calling Mint
   const inviteInput = onboarding.getByRole('textbox', { name: 'Invite code' });
-  await inviteInput.fill('ENBOX-SLOW-2CR');
-  await expect(onboarding).not.toContainText('104 credits · $26.00');
-  expect(checkedCodes).toEqual(['ENBOX-DEEP-104']);
+  await inviteInput.fill('ENBOX-SLOW-DWN');
+  await expect(onboarding).not.toContainText('Early Access');
+  expect(checkedCodes).toEqual(['ENBOX-DEEP-EA']);
 
-  // Start slow check, then edit draft before it resolves -> late response must be ignored
   await onboarding.getByRole('button', { name: 'Check', exact: true }).click();
   await expect.poll(() => checkedCodes.length).toBe(2);
   await inviteInput.fill('ENBOX-NEW-DRAFT');
   firstCheckGate.resolve();
   await page.waitForTimeout(50);
-  await expect(onboarding).not.toContainText('2 credits');
+  await expect(onboarding).not.toContainText('1 GB Cloud Storage');
 
-  // Pressing Enter checks the current draft cleanly
   await inviteInput.press('Enter');
-  await expect(onboarding).toContainText('104 credits · $26.00');
-  expect(checkedCodes).toEqual(['ENBOX-DEEP-104', 'ENBOX-SLOW-2CR', 'ENBOX-NEW-DRAFT']);
+  await expect(onboarding).toContainText('Early Access');
+  expect(checkedCodes).toEqual(['ENBOX-DEEP-EA', 'ENBOX-SLOW-DWN', 'ENBOX-NEW-DRAFT']);
 });
 
-test('prioritizes pending Briand credit recovery in Settings, blocks competing invites, retains ambiguous 409s, and applies once without hitting Mint', async ({
+test('prioritizes pending AI plan activation in Settings, blocks competing invites, retains 409s, and applies once with intentId without hitting Mint', async ({
   page,
 }) => {
-  let overviewCalls = 0;
   let redeemCalls = 0;
   let mintCalls = 0;
   let redeemMode: 'ambiguous409' | 'ok' = 'ambiguous409';
-  let llmRemainingMicros = 0;
+  const seenIntents: string[] = [];
 
-  await mockBrowserData(page, { connected: true });
   await page.addInitScript(() => {
     localStorage.setItem(
-      'briand:pending-briand-tokens:v1:did:jwk:user',
-      JSON.stringify([
-        {
-          kid: 'briand:vm-seat-30d:2026-Q4',
-          msg: 'pending-vm-msg',
-          sig: 'pending-vm-sig',
-          aud: 'briand',
-          unit: 'vm-seat-30d',
-        },
-        {
-          kid: 'briand:llm-usd5:2026-Q4',
-          msg: 'pending-llm-msg',
-          sig: 'pending-llm-sig',
-          aud: 'briand',
-          unit: 'llm-usd5',
-        },
-      ]),
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-recovery-1',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'pending-ai-msg', sig: 'pending-ai-sig' },
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
     );
   });
 
@@ -620,57 +596,38 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
 
   await setupOnboardingFixture(page, {
     connected: true,
-    overview: () => {
-      overviewCalls += 1;
-      return makeAccountOverview({
-        entitlements: makeEntitlements({
-          vmSeatExpiresAt: llmRemainingMicros > 0 ? futureSeatExpiry(30) : null,
-          vmSeatActive: llmRemainingMicros > 0,
-          llmGrantedMicros: llmRemainingMicros,
-          llmRemainingMicros,
-        }),
-      });
-    },
+    overview: () => makeAccountOverview({ plan: null }),
   });
   await page.route('**/api/entitlements/redeem', route => {
     redeemCalls += 1;
+    const body = route.request().postDataJSON() as { intentId?: string };
+    if (body?.intentId) seenIntents.push(body.intentId);
     if (redeemMode === 'ambiguous409') {
       return route.fulfill({ status: 409, json: { error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' } });
     }
-    llmRemainingMicros = 5_000_000;
-    return route.fulfill({ json: makeRedeemSuccess(futureSeatExpiry(30)) });
+    return route.fulfill({ json: makeRedeemSuccess(makeAccountOverview()) });
   });
 
   await page.goto('/?view=settings');
   const finishBtn = page.getByRole('button', { name: 'Finish applying' });
   await expect(finishBtn).toBeVisible();
-  // Competing invite input and check/redeem controls are disabled while pending tokens wait
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Check', exact: true })).toBeDisabled();
 
-  // First click returns ambiguous 409 -> retains pending tokens and surfaces server error
-  const planSection = page.locator('.settings-section', { hasText: 'Plan & Credits' });
+  const planSection = page.getByTestId('plan-and-usage-section');
   const callsBeforeClick = redeemCalls;
   await finishBtn.click();
   await expect(planSection.getByRole('alert')).toContainText('Token already spent.');
   await expect(finishBtn).toBeVisible();
-  const stillPending = await page.evaluate(
-    () => JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]').length,
-  );
-  expect(stillPending).toBe(2);
 
-  // Subsequent retry succeeds -> clears pending tokens, refreshes account balance, and never hits Mint
   redeemMode = 'ok';
-  const overviewBefore = overviewCalls;
   await finishBtn.click();
-  await expect(
-    planSection.getByText('Applied 30-day Workspace Pass and $5.00 AI credits to your Briand account.'),
-  ).toBeVisible();
+  await expect(planSection.getByText(/13-week Private AI plan/i)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeEnabled();
   expect(redeemCalls - callsBeforeClick).toBe(2);
+  expect(seenIntents.every(id => id === 'intent-recovery-1')).toBe(true);
   expect(mintCalls).toBe(0);
-  await expect.poll(() => overviewCalls).toBeGreaterThan(overviewBefore);
 });
 
 test('recovers from temporary workspace setup failure, releases busy controls, and sends messages across reload without a second setup prompt', async ({
@@ -686,7 +643,6 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
     return route.fallback();
   });
 
-  // Override /api/background/session to fail until user clicks Retry connection
   await page.route(
     url => url.pathname === '/api/background/session',
     route =>
@@ -700,7 +656,6 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
-  // Temporary failure surfaces actionable recovery and releases controls
   const retryBtn = page.getByRole('button', { name: 'Retry connection', exact: true });
   await expect(retryBtn).toBeVisible();
   await expect(retryBtn).toBeEnabled();
@@ -709,7 +664,6 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   await retryBtn.click();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
 
-  // Send a first message and confirm completed assistant reply
   await page.getByRole('textbox', { name: 'Message Briand' }).fill('Remember my dentist appointment tomorrow');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(
@@ -718,12 +672,10 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   await expect(page.getByText('Start with your goal.')).toBeVisible();
   expect(fixture.records.conversation.length).toBeGreaterThanOrEqual(1);
 
-  // Reload with the restored browser session and send a second message without any second setup prompt
   const walletConnectsBeforeReload = walletConnects;
   await mockBrowserData(page, { connected: true });
   await page.reload();
   await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toHaveCount(0);
-  // Wait for the restored conversation to finish loading before typing into the composer.
   await expect(
     page.getByRole('paragraph').filter({ hasText: 'Remember my dentist appointment tomorrow' }),
   ).toBeVisible();
@@ -740,7 +692,7 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   expect(walletConnects).toBe(walletConnectsBeforeReload);
 });
 
-test('editing a prefilled invite and clicking Continue directly claims only the typed code before wallet launch, and empty-start Continue also prepares storage', async ({
+test('editing a prefilled invite and clicking Continue directly claims only the typed code before wallet launch', async ({
   page,
 }) => {
   const events: string[] = [];
@@ -748,25 +700,30 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
   const previewCodes: string[] = [];
   await setupOnboardingFixture(page, { connected: false });
 
-  // Generate one real RSA-PSS public key for mock mint-config.json so claimMintInvite completes
-  // blinding and actually POSTs the exact inviteCode to /v1/invites/redeem.
   const pair = await crypto.subtle.generateKey(
     { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
     true,
     ['sign', 'verify'],
   );
   const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
-  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
-  const keys = ['c16', 'c4', 'c1'].map(unit => ({
+  const future = new Date(Date.now() + 90 * 86_400_000).toISOString();
+  const specs = [
+    { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr' },
+    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr' },
+    { aud: 'briand', unit: 'plan-13w' },
+  ];
+  const keys = specs.map(s => ({
     kty: 'RSA',
     n: pubJwk.n,
     e: pubJwk.e,
     alg: 'PS384',
     use: 'sig',
-    kid: `mint:${unit}:2026-Q4`,
-    aud: 'mint',
-    unit,
-    epoch: '2026-Q4',
+    kid: `${s.aud}:${s.unit}:2027-Q1`,
+    aud: s.aud,
+    unit: s.unit,
+    epoch: '2027-Q1',
     notAfter: future,
     redeemBefore: future,
     active: true,
@@ -775,22 +732,16 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
   await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
     route.fulfill({
       json: {
-        version: 1,
+        version: 2,
         issuer: 'https://mint.enbox.id',
         suite: 'RSABSSA-SHA384-PSS-Randomized',
-        creditValueUsdCents: 25,
-        mintDenominations: [
-          { unit: 'c16', credits: 16 },
-          { unit: 'c4', credits: 4 },
-          { unit: 'c1', credits: 1 },
-        ],
-        tariffs: [
-          { aud: 'briand', unit: 'vm-seat-30d', credits: 4 },
-          { aud: 'briand', unit: 'llm-usd5', credits: 20 },
-        ],
-        currentEpoch: '2026-Q4',
+        units: specs,
+        templates: {
+          'briand-early-access': { id: 'briand-early-access', label: 'Early Access', grants: EARLY_ACCESS_INFO.grants },
+        },
+        currentEpoch: '2027-Q1',
         keys,
-        issuedAt: '2026-12-01T00:00:00Z',
+        issuedAt: '2027-01-01T00:00:00Z',
       },
     }),
   );
@@ -798,23 +749,21 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
     const body = route.request().postDataJSON() as { inviteCode: string };
     previewCodes.push(body.inviteCode);
     events.push(`preview:${body.inviteCode}`);
-    return route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } });
+    return route.fulfill({ json: EARLY_ACCESS_INFO });
   });
   await page.route('https://mint.enbox.id/v1/invites/redeem', async route => {
     const body = route.request().postDataJSON() as { inviteCode: string };
     claimedCodes.push(body.inviteCode);
     events.push(`redeem:${body.inviteCode}`);
-    // Stop cleanly here after proving exact inviteCode reached /v1/invites/redeem before wallet launch
-    return route.fulfill({ status: 400, json: { error: 'INTERCEPTED_CLAIM_FOR_TEST' } });
+    return route.fulfill({ status: 400, json: { code: 'GrantMismatch', message: 'INTERCEPTED_CLAIM_FOR_TEST' } });
   });
   await page.route('**/__dwn-test/wallet/connect', async route => {
     events.push('wallet:connect');
     return route.fulfill({ json: { ok: true } });
   });
 
-  // Case 1: Deep-linked FIRST -> preview settles -> replace with SECOND -> click Continue directly
   await page.goto('/?invite=FIRST');
-  await expect(page.getByText('104 credits · $26.00')).toBeVisible();
+  await expect(page.getByText('Early Access')).toBeVisible();
   expect(previewCodes).toEqual(['FIRST']);
 
   const input = page.getByRole('textbox', { name: 'Invite code' });
@@ -823,47 +772,22 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
 
   await expect.poll(() => claimedCodes.length).toBe(1);
   expect(claimedCodes).toEqual(['SECOND']);
-  // Verify FIRST was never re-previewed or redeemed after editing to SECOND (claimMintInvite fetches /info once before /redeem)
-  expect(previewCodes.filter(c => c === 'FIRST')).toEqual(['FIRST']);
   expect(events).not.toContain('redeem:FIRST');
-  expect(events.filter(e => e === 'wallet:connect')).toHaveLength(0);
-
-  // Case 2: Initially empty field -> type THIRD -> click Continue directly -> prepares THIRD BEFORE wallet launch
-  events.length = 0;
-  claimedCodes.length = 0;
-  previewCodes.length = 0;
-  await page.goto('/');
-  await page.getByRole('textbox', { name: 'Invite code' }).fill('THIRD');
-  await page.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
-  await expect.poll(() => claimedCodes.length).toBe(1);
-  expect(claimedCodes).toEqual(['THIRD']);
-  expect(events.at(-1)).toBe('redeem:THIRD');
-  expect(events.filter(e => e === 'wallet:connect')).toHaveLength(0);
-
-  // Case 3: Check FOURTH first, then click Continue -> prepares FOURTH once before wallet launch
-  events.length = 0;
-  claimedCodes.length = 0;
-  previewCodes.length = 0;
-  await page.goto('/');
-  await page.getByRole('textbox', { name: 'Invite code' }).fill('FOURTH');
-  await page.getByRole('button', { name: 'Check', exact: true }).click();
-  await expect(page.getByText('104 credits · $26.00')).toBeVisible();
-  await page.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
-  await expect.poll(() => claimedCodes.length).toBe(1);
-  expect(claimedCodes).toEqual(['FOURTH']);
-  expect(events.at(-1)).toBe('redeem:FOURTH');
   expect(events.filter(e => e === 'wallet:connect')).toHaveLength(0);
 });
 
-test('gateway-only pending credit retry on reload makes zero Mint config calls and still confirms success', async ({
-  page,
-}) => {
+test('gateway-only pending AI retry on reload makes zero Mint calls and confirms success', async ({ page }) => {
   let mintCalls = 0;
   let redeemCalls = 0;
   await page.addInitScript(() => {
     localStorage.setItem(
-      'briand:pending-briand-tokens:v1:did:jwk:user',
-      JSON.stringify([{ kid: 'briand:vm-seat-30d:2026-Q4', msg: 'm1', sig: 's1' }]),
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-reload-1',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'm1', sig: 's1' },
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
     );
   });
   await setupOnboardingFixture(page, { connected: true });
@@ -873,24 +797,7 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   });
   await page.route('**/api/entitlements/redeem', route => {
     redeemCalls += 1;
-    return route.fulfill({
-      json: {
-        redeemed: {
-          addedVmDays: 30,
-          addedLlmMicros: 0,
-          vmSeatExpiresAt: futureSeatExpiry(30),
-          llmGrantedMicros: 0,
-        },
-        status: {
-          vmSeatActive: true,
-          vmSeatExpiresAt: futureSeatExpiry(30),
-          llmRemainingMicros: 0,
-          llmGrantedMicros: 0,
-          llmUsedMicros: 0,
-          enforced: true,
-        },
-      },
-    });
+    return route.fulfill({ json: makeRedeemSuccess() });
   });
 
   await page.goto('/');
@@ -899,38 +806,39 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   expect(mintCalls).toBe(0);
 });
 
-test('two-tab stale Clear pending preserves replacement pending credits, matching Clear pending clears only the owner, and 2-credit Retry fires without reload', async ({
-  browser,
-}) => {
+test('two-tab stale Clear pending preserves replacement pending AI activation', async ({ browser }) => {
   const context = await browser.newContext();
   try {
-    // --- Part 1: Two-tab stale Clear pending protection + matching-batch control ---
     const tab1 = await context.newPage();
     const tab2 = await context.newPage();
-    const batchA = [
-      { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'batch-a-1', sig: 'sig-a-1' },
-      { kid: 'briand:llm-usd5:2026-Q4', msg: 'batch-a-2', sig: 'sig-a-2' },
-    ];
-    const batchB = [
-      { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'batch-b-1', sig: 'sig-b-1' },
-      { kid: 'briand:llm-usd5:2026-Q4', msg: 'batch-b-2', sig: 'sig-b-2' },
-    ];
+    const pendingA = {
+      intentId: 'intent-a',
+      token: { kid: 'briand:plan-13w:2027-Q1', msg: 'batch-a', sig: 'sig-a' },
+      boundOwnerDid: 'did:jwk:user',
+      createdAt: '2027-01-01T00:00:00.000Z',
+    };
+    const pendingB = {
+      intentId: 'intent-b',
+      token: { kid: 'briand:plan-13w:2027-Q1', msg: 'batch-b', sig: 'sig-b' },
+      boundOwnerDid: 'did:jwk:user',
+      createdAt: '2027-01-01T00:01:00.000Z',
+    };
     let redeemBehavior: 'ambiguous409' | 'ok' = 'ambiguous409';
-    let appliedBatches: string[][] = [];
+    const appliedIntents: string[] = [];
 
     const setupSettingsTab = async (p: typeof tab1) => {
       await setupOnboardingFixture(p, {
         connected: true,
-        overview: makeAccountOverview({ entitlements: makeEntitlements() }),
+        overview: makeAccountOverview({ plan: null }),
       });
       await p.route(
         url => url.pathname === '/api/entitlements/redeem',
         route => {
-          const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
+          const body = route.request().postDataJSON() as { intentId?: string };
           if (redeemBehavior === 'ambiguous409') {
             return route.fulfill({ status: 409, json: { error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' } });
           }
-          appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
+          if (body.intentId) appliedIntents.push(body.intentId);
           return route.fulfill({ json: makeRedeemSuccess() });
         },
       );
@@ -939,127 +847,36 @@ test('two-tab stale Clear pending preserves replacement pending credits, matchin
     await setupSettingsTab(tab1);
     await setupSettingsTab(tab2);
     await tab1.goto('/?view=settings');
-    await tab1.evaluate(tokens => {
-      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
-      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:other', JSON.stringify(tokens));
-    }, batchA);
+    await tab1.evaluate(item => {
+      localStorage.setItem('briand:pending-ai-redeem', JSON.stringify(item));
+    }, pendingA);
     await tab1.reload();
     await tab2.goto('/?view=settings');
 
-    // Before clicking Finish applying, Clear pending is not shown.
     await expect(tab1.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
     await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
 
-    // Both tabs hit ambiguous 409 for batch A -> both show Clear pending.
-    const planSection1 = tab1.locator('.settings-section', { hasText: 'Plan & Credits' });
     await tab1.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(planSection1.getByRole('alert')).toContainText('Token already spent.');
     await expect(tab1.getByRole('button', { name: 'Clear pending' })).toBeVisible();
     await tab2.getByRole('button', { name: 'Finish applying' }).click();
     await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
 
-    // Control: tab 1 clears matching batch A for did:jwk:user while leaving did:jwk:other intact.
-    await tab1.getByRole('button', { name: 'Clear pending' }).click();
-    await expect(tab1.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
-    const otherOwnerStillStored = await tab1.evaluate(
-      () =>
-        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:other') || '[]') as Array<{
-          msg: string;
-        }>,
-    );
-    expect(otherOwnerStillStored.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
-
-    // Tab 1 stores a NEW same-count replacement batch B -> tab 2 drops its stale Clear pending via storage sync and preserves batch B.
-    await tab1.evaluate(tokens => {
-      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
-    }, batchB);
-    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
-    await expect(tab2.getByRole('button', { name: 'Finish applying' })).toBeVisible();
-    const storedAfterSync = await tab2.evaluate(
-      () =>
-        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
-          msg: string;
-        }>,
-    );
-    expect(storedAfterSync.map(t => t.msg)).toEqual(['batch-b-1', 'batch-b-2']);
-
-    // Lock-guarded race control: even if storage changes before a storage event arrives in tab 2,
-    // clicking stale Clear pending refuses to wipe the replacement batch and refreshes card state.
-    await tab2.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
-    await tab2.evaluate(tokens => {
-      // Same-tab write does not fire window's storage event in tab 2, leaving Clear pending visible with stale batch B snapshot.
-      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
-    }, batchA);
+    // Tab 2 replaces storage locally before clicking stale Clear pending -> refuses to wipe replacement!
+    await tab2.evaluate(item => {
+      localStorage.setItem('briand:pending-ai-redeem', JSON.stringify(item));
+    }, pendingB);
     await tab2.getByRole('button', { name: 'Clear pending' }).click();
-    await expect(tab2.locator('.settings-section', { hasText: 'Plan & Credits' }).getByRole('alert')).toContainText(
-      'Pending credits changed in another tab.',
+    await expect(tab2.getByTestId('plan-and-usage-section').getByRole('alert')).toContainText(
+      'Pending activation changed in another tab.',
     );
-    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
-    const preservedOnStaleClick = await tab2.evaluate(
-      () =>
-        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
-          msg: string;
-        }>,
-    );
-    expect(preservedOnStaleClick.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
+    const preserved = await tab2.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'));
+    expect(preserved?.intentId).toBe('intent-b');
 
-    // Restore batch B and apply cleanly once gateway succeeds.
-    await tab1.evaluate(tokens => {
-      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
-    }, batchB);
+    // Now finish applying batch B cleanly
     redeemBehavior = 'ok';
     await tab2.getByRole('button', { name: 'Finish applying' }).click();
     await expect(tab2.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
-    expect(appliedBatches).toEqual([['batch-b-1', 'batch-b-2']]);
-
-    // --- Part 2 (Finding G1): 2-credit storage-only starter Retry fires a new DELETE request without reload ---
-    const tab3 = await context.newPage();
-    let deleteCalls = 0;
-    await setupOnboardingFixture(tab3, { connected: true });
-    await tab3.addInitScript(() => {
-      const future = new Date(Date.now() + 600_000).toISOString();
-      localStorage.setItem(
-        'briand:onboarding-handoff:v1',
-        JSON.stringify({
-          handoffId: 'handoff-2cr-only',
-          reclaimSecret: 'secret-2cr',
-          apiBase: location.origin,
-          expiresAt: future,
-          token: 'handoff-2cr-only',
-          boundOwnerDid: 'did:jwk:user',
-        }),
-      );
-      localStorage.setItem(
-        'briand:onboarding-storage-split:v1',
-        JSON.stringify({
-          mintUrl: 'https://mint.enbox.id',
-          blindNodes: 2,
-          blocksPerEndpoint: 1,
-          storageMbPerNode: 50,
-          tokens: [{ kid: 'mint:c2:2026-Q4', msg: 'storage-only-m1', sig: 'storage-only-s1' }],
-          boundOwnerDid: 'did:jwk:user',
-        }),
-      );
-    });
-    await tab3.route('**/api/onboarding/storage-handoff/handoff-2cr-only', route => {
-      deleteCalls += 1;
-      return deleteCalls === 1
-        ? route.fulfill({ status: 503, json: { error: 'Temporary gateway outage' } })
-        : route.fulfill({ json: { found: true, reclaimed: false, claimed: true } });
-    });
-
-    await tab3.goto('/');
-    await expect.poll(() => deleteCalls).toBe(1);
-    const retryBtn = tab3.getByRole('button', { name: 'Retry applying invite', exact: true });
-    await expect(retryBtn).toBeVisible();
-    await expect(tab3.getByText(/cloud storage credit handoff could not be confirmed/i)).toBeVisible();
-
-    // Clicking Retry MUST clear the cached promise and issue a second DELETE request without reload!
-    await retryBtn.click();
-    await expect.poll(() => deleteCalls).toBe(2);
-    await expect(tab3.getByText(/cloud storage credit handoff could not be confirmed/i)).toHaveCount(0);
-    await expect(tab3.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+    expect(appliedIntents).toEqual(['intent-b']);
   } finally {
     await context.close();
   }

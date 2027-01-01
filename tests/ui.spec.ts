@@ -1022,7 +1022,7 @@ test('small phones show both sign-in paths and let people jump directly to prefe
   await expect(page.getByRole('group', { name: 'Preferences', exact: true })).toBeFocused();
   await expect(page.getByRole('radio', { name: 'Match device' })).toBeInViewport({ ratio: 1 });
   await links.getByRole('button', { name: 'Plan & storage' }).click();
-  await expect(page.getByRole('heading', { name: 'Plan & Credits' })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('heading', { name: 'Plan & Usage' })).toBeInViewport({ ratio: 1 });
   await expectNoHorizontalOverflow(page);
 });
 

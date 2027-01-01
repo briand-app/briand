@@ -2,7 +2,7 @@ import { Fragment } from 'react';
 import { ArrowRight, Flag, Inbox, LoaderCircle, Pencil, RotateCcw, Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
-import { ApiError } from '../api';
+import { ApiError, extractEntitlementErrorDetails } from '../api';
 import { backgroundApi } from '../background-client';
 import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
 import { ReviewRequest } from '../inbox/ReviewRequest';
@@ -43,7 +43,15 @@ function FailedTurnBanner({
   const isError = Boolean(job || failedTurn?.reason === 'failed');
   const errorCode = job ? job.error?.code : failedTurn?.errorCode;
   const failureText = job
-    ? errorText(new ApiError(job.error?.message || 'Briand could not finish this reply.', 500, [], job.error?.code))
+    ? errorText(
+        new ApiError(
+          job.error?.message || 'Briand could not finish this reply.',
+          500,
+          [],
+          job.error?.code,
+          extractEntitlementErrorDetails(job.error),
+        ),
+      )
     : failedTurn?.error || 'Briand could not finish this reply.';
   const canEdit = job ? chat.canManageChatTurns && Boolean(target) : true;
 
@@ -53,7 +61,7 @@ function FailedTurnBanner({
       <div className="turn-feedback-actions">
         {isError && isEntitlementErrorCode(errorCode) && (
           <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
-            Open Plan &amp; Credits
+            Open Plan &amp; Usage
           </button>
         )}
         <button
@@ -197,9 +205,11 @@ function WaitingTurnItem({
     waitCard = (
       <MediaApprovalCard
         job={job}
+        plan={app.usage.plan}
         onChanged={() => {
           data.backgroundWork.reload();
           void chat.refreshConversation();
+          void app.usage.refresh({ force: true });
         }}
       />
     );

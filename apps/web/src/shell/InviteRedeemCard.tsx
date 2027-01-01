@@ -1,63 +1,67 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Check, ExternalLink, LoaderCircle, Lock, Ticket, X } from 'lucide-react';
-import type { AccountEntitlementOverview } from '../api';
+import type { AccountOverviewResponse } from '@briand/shared/account-overview';
+import { API_BASE } from '../api';
 import {
   DEFAULT_MINT_URL,
-  PENDING_BRIAND_PREFIX,
-  clearPendingBriandTokens,
-  getPendingBriandTokens,
+  PENDING_AI_REDEEM_KEY,
+  PENDING_STORAGE_HANDOFF_KEY,
+  buildWalletStorageClaimUrl,
+  clearPendingAiRedeem,
+  clearPendingStorageHandoff,
+  ensureFreshStorageHandoffLink,
+  getPendingAiRedeem,
   getPendingInviteCode,
-  getSavedMintChangeCredits,
-  planBriandAllocation,
-  redeemInviteForBriand,
-  retryPendingBriandTokens,
-  sameTokenBatch,
+  getPendingStorageHandoff,
+  reconcileOnboardingStorageHandoff,
+  redeemInviteForAccount,
+  retryPendingAiRedeem,
+  samePendingAiRedeem,
   setPendingInviteCode,
+  summarizeInviteGrants,
   type BlindToken,
-  type BriandAllocationMode,
-  type RedeemInviteResult,
+  type PendingAiRedeem,
+  type PendingStorageHandoff,
 } from '../mint';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { errorText } from '../shared/ui';
-import { formatBriandPackSummary, redeemBlindTokensOnGateway, useInviteCodePreview } from './useOnboardingInvite';
+import { formatPlanRedemptionNote, redeemBlindTokensOnGateway, useInviteCodePreview } from './useOnboardingInvite';
 
 export interface InviteRedeemCardProps {
   ownerDid: string;
-  vmSeatActive: boolean;
   mintUrl?: string;
+  walletUrl?: string;
   initialInviteCode?: string | null;
   compact?: boolean;
-  onRedeemed(result: RedeemInviteResult | { status: AccountEntitlementOverview }): void;
+  onRedeemed(overview?: AccountOverviewResponse): void;
   onDismissPending?: () => void;
-}
-
-function formatAllocationSummary(plan: ReturnType<typeof planBriandAllocation>): string {
-  return formatBriandPackSummary(plan.vmDaysAdded, plan.llmUsdAdded) || 'No Briand pack selected';
 }
 
 export function InviteRedeemCard({
   ownerDid,
-  vmSeatActive,
   mintUrl,
+  walletUrl,
   initialInviteCode,
   compact = false,
   onRedeemed,
   onDismissPending,
 }: InviteRedeemCardProps) {
   const activeMintUrl = (mintUrl || DEFAULT_MINT_URL).trim().replace(/\/+$/, '');
+  const activeWalletUrl = (walletUrl || DEFAULT_WALLET_URL).trim().replace(/\/+$/, '');
   const [applying, setApplying] = useState(false);
+  const [openingStorageLink, setOpeningStorageLink] = useState(false);
   const [successNote, setSuccessNote] = useState('');
-  const [mode, setMode] = useState<BriandAllocationMode>(() => (vmSeatActive ? 'llm_only' : 'starter'));
-  const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
-  const [pendingTokens, setPendingTokens] = useState<BlindToken[]>(() => getPendingBriandTokens(ownerDid));
-  const [clearableBatch, setClearableBatch] = useState<BlindToken[] | null>(null);
-  const pendingTokensCount = pendingTokens.length;
-  const canClearPending = Boolean(clearableBatch && sameTokenBatch(clearableBatch, pendingTokens));
+  const [pendingAi, setPendingAi] = useState<PendingAiRedeem | null>(() => getPendingAiRedeem(ownerDid));
+  const [pendingStorage, setPendingStorage] = useState<PendingStorageHandoff | null>(() =>
+    getPendingStorageHandoff(ownerDid),
+  );
+  const [clearablePending, setClearablePending] = useState<PendingAiRedeem | null>(null);
+  const canClearPending = Boolean(clearablePending && samePendingAiRedeem(clearablePending, pendingAi));
   const inFlightRef = useRef(false);
   const ownerDidRef = useRef(ownerDid);
   ownerDidRef.current = ownerDid;
-  const clearableBatchRef = useRef(clearableBatch);
-  clearableBatchRef.current = clearableBatch;
+  const clearableRef = useRef(clearablePending);
+  clearableRef.current = clearablePending;
 
   const invite = useInviteCodePreview({
     initialDraft: (initialInviteCode ?? getPendingInviteCode() ?? '').trim(),
@@ -66,42 +70,41 @@ export function InviteRedeemCard({
   });
   const { setError } = invite;
 
-  const syncLocalTokenState = useCallback((did: string) => {
-    const nextPending = getPendingBriandTokens(did);
-    setSavedChangeCredits(getSavedMintChangeCredits(did));
-    setPendingTokens(nextPending);
-    setClearableBatch(current => (current && sameTokenBatch(current, nextPending) ? current : null));
-    return nextPending;
+  const syncLocalPending = useCallback((did: string) => {
+    const nextAi = getPendingAiRedeem(did);
+    const nextStorage = getPendingStorageHandoff(did);
+    setPendingAi(nextAi);
+    setPendingStorage(nextStorage && !nextStorage.openerClaimed ? nextStorage : null);
+    setClearablePending(current => (current && samePendingAiRedeem(current, nextAi) ? current : null));
+    return { nextAi, nextStorage };
   }, []);
 
   useEffect(() => {
-    setMode(vmSeatActive ? 'llm_only' : 'starter');
-  }, [vmSeatActive]);
-
-  useEffect(() => {
-    syncLocalTokenState(ownerDid);
-    setClearableBatch(null);
+    syncLocalPending(ownerDid);
+    setClearablePending(null);
     setError('');
     setSuccessNote('');
-  }, [ownerDid, syncLocalTokenState, setError]);
+  }, [ownerDid, syncLocalPending, setError]);
 
   useEffect(() => {
     if (!ownerDid || typeof window === 'undefined') return;
-    const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== pendingKey) return;
-      const nextPending = syncLocalTokenState(ownerDid);
-      if (clearableBatchRef.current && !sameTokenBatch(clearableBatchRef.current, nextPending)) {
-        setClearableBatch(null);
+      if (event.key !== null && event.key !== PENDING_AI_REDEEM_KEY && event.key !== PENDING_STORAGE_HANDOFF_KEY) {
+        return;
+      }
+      const { nextAi } = syncLocalPending(ownerDid);
+      if (clearableRef.current && !samePendingAiRedeem(clearableRef.current, nextAi)) {
+        setClearablePending(null);
         setError('');
       }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [ownerDid, syncLocalTokenState, setError]);
+  }, [ownerDid, syncLocalPending, setError]);
 
   const redeemOnGateway = useCallback(
-    (blindTokens: readonly BlindToken[]) => redeemBlindTokensOnGateway(ownerDid, blindTokens),
+    (blindTokens: readonly BlindToken[], intentId: string) =>
+      redeemBlindTokensOnGateway(ownerDid, blindTokens, intentId),
     [ownerDid],
   );
 
@@ -113,27 +116,29 @@ export function InviteRedeemCard({
     void invite.check(prefilled);
   }, [initialInviteCode, invite.check, invite.syncDraft]);
 
-  const effectivePreviewCredits = invite.preview?.valid ? invite.preview.credits : 0;
-  const totalAvailableCredits = effectivePreviewCredits + savedChangeCredits;
-
-  const starterPlan = useMemo(
-    () => planBriandAllocation(totalAvailableCredits, vmSeatActive ? 'extend_vm' : 'starter'),
-    [totalAvailableCredits, vmSeatActive],
+  const grantSummary = useMemo(
+    () => (invite.preview?.valid ? summarizeInviteGrants(invite.preview.grants) : null),
+    [invite.preview],
   );
-  const llmOnlyPlan = useMemo(() => planBriandAllocation(totalAvailableCredits, 'llm_only'), [totalAvailableCredits]);
-  const activePlan = mode === 'llm_only' ? llmOnlyPlan : starterPlan;
+
+  const storageClaimHref = useMemo(() => {
+    if (!pendingStorage?.handoffToken) return null;
+    const expMs = pendingStorage.expiresAt ? Date.parse(pendingStorage.expiresAt) : NaN;
+    if (Number.isFinite(expMs) && expMs - Date.now() <= 60_000) return null;
+    return buildWalletStorageClaimUrl(pendingStorage.handoffToken, activeWalletUrl);
+  }, [pendingStorage, activeWalletUrl]);
 
   async function applyInvite(event: FormEvent) {
     event.preventDefault();
     if (inFlightRef.current || applying) return;
-    const currentPending = getPendingBriandTokens(ownerDid);
-    if (currentPending.length > 0) {
-      setPendingTokens(currentPending);
-      setError('Finish applying your pending credits above before redeeming another invite.');
+    const currentPending = getPendingAiRedeem(ownerDid);
+    if (currentPending) {
+      setPendingAi(currentPending);
+      setError('Finish activating your pending plan above before redeeming another invite.');
       return;
     }
     const trimmed = invite.trimmed;
-    if (!trimmed && savedChangeCredits < 4) {
+    if (!trimmed) {
       setError('Enter an invite code first.');
       return;
     }
@@ -144,52 +149,47 @@ export function InviteRedeemCard({
     setError('');
     setSuccessNote('');
     try {
-      // If user typed a code without clicking "Check" first, preview it cleanly so
-      // invalid/small codes surface clear feedback before exchanging.
-      const claimedCode = trimmed;
-      if (trimmed && !invite.preview) {
+      let verifiedInfo = invite.preview;
+      if (!verifiedInfo) {
         const checked = await invite.check(trimmed);
         if (ownerDidRef.current !== activeOwner || !checked) return;
+        verifiedInfo = checked.preview;
       }
 
-      const selectedMode: BriandAllocationMode =
-        mode === 'llm_only' ? 'llm_only' : vmSeatActive ? 'extend_vm' : 'starter';
-
-      const result = await redeemInviteForBriand({
+      const result = await redeemInviteForAccount({
         ownerDid: activeOwner,
-        inviteCode: claimedCode || undefined,
-        mode: selectedMode,
+        inviteCode: trimmed,
+        inviteInfo: verifiedInfo,
+        apiBase: API_BASE || window.location.origin,
         mintUrl: activeMintUrl,
+        walletUrl: activeWalletUrl,
         redeemOnGateway,
       });
 
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
-      setSavedChangeCredits(result.changeCredits);
+      syncLocalPending(activeOwner);
 
       if (result.pendingExisting) {
-        setError('Finish applying your pending credits above before redeeming another invite.');
+        setError('Finish activating your pending plan above before redeeming another invite.');
         return;
       }
 
-      if (claimedCode) {
-        invite.reset('');
-        setPendingInviteCode(null);
-      }
+      invite.reset('');
+      setPendingInviteCode(null);
 
-      if (result.applied) {
+      if (result.appliedAi && result.redeemed) {
+        const aiNote = formatPlanRedemptionNote(result.redeemed.addedWeeks, result.redeemed.totalWeeks);
         setSuccessNote(
-          `Added ${formatBriandPackSummary(result.vmDaysAdded, result.llmUsdAdded, ' and ')} to your Briand account.${result.changeCredits > 0 ? ` ${result.changeCredits} credit(s) saved for later.` : ''}`,
+          result.storageHandoff ? `${aiNote} Claim your 1 GB cloud storage in Enbox Wallet below.` : aiNote,
         );
-        onRedeemed(result);
-      } else {
-        setSuccessNote(
-          `Saved ${result.changeCredits} credit(s) ($${(result.changeCredits * 0.25).toFixed(2)}). Briand packs start at 4 credits ($1.00).`,
-        );
+        onRedeemed(result.overview);
+      } else if (result.storageHandoff) {
+        setSuccessNote('Cloud storage tokens are ready — open Enbox Wallet below to add 1 GB to your nodes.');
+        onRedeemed(result.overview);
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
+      syncLocalPending(activeOwner);
       setError(errorText(err));
     } finally {
       inFlightRef.current = false;
@@ -197,34 +197,27 @@ export function InviteRedeemCard({
     }
   }
 
-  async function finishPending() {
+  async function finishPendingAi() {
     if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
-    const attemptedBatch = getPendingBriandTokens(activeOwner);
+    const attempted = getPendingAiRedeem(activeOwner);
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
     try {
-      const response = await retryPendingBriandTokens({ ownerDid: activeOwner, redeemOnGateway });
+      const response = await retryPendingAiRedeem({ ownerDid: activeOwner, redeemOnGateway });
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
-      setClearableBatch(null);
+      syncLocalPending(activeOwner);
+      setClearablePending(null);
       if (response) {
-        const summary = formatBriandPackSummary(
-          response.redeemed.addedVmDays,
-          response.redeemed.addedLlmMicros / 1_000_000,
-          ' and ',
-        );
-        setSuccessNote(`Applied ${summary || 'pending credits'} to your Briand account.`);
-        onRedeemed({ status: response.status });
+        setSuccessNote(formatPlanRedemptionNote(response.redeemed.addedWeeks, response.redeemed.totalWeeks));
+        onRedeemed(response.overview);
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      const latestPending = syncLocalTokenState(activeOwner);
-      setClearableBatch(
-        latestPending.length > 0 && sameTokenBatch(attemptedBatch, latestPending) ? latestPending : null,
-      );
+      const { nextAi } = syncLocalPending(activeOwner);
+      setClearablePending(nextAi && samePendingAiRedeem(attempted, nextAi) ? nextAi : null);
       setError(errorText(err));
     } finally {
       inFlightRef.current = false;
@@ -235,29 +228,63 @@ export function InviteRedeemCard({
   async function clearPending() {
     if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
-    const expected = clearableBatch ?? pendingTokens;
+    const expected = clearablePending ?? pendingAi;
+    if (!expected) return;
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
     try {
-      const cleared = await clearPendingBriandTokens(activeOwner, expected);
+      const cleared = await clearPendingAiRedeem(activeOwner, expected);
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
-      setClearableBatch(null);
+      syncLocalPending(activeOwner);
+      setClearablePending(null);
       if (!cleared) {
-        setError('Pending credits changed in another tab. Review the current batch before clearing.');
+        setError('Pending activation changed in another tab. Review the current state before clearing.');
         return;
       }
-      setSuccessNote('Cleared pending batch. You can redeem another invite now.');
+      setSuccessNote('Cleared pending activation. You can redeem another invite now.');
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
+      syncLocalPending(activeOwner);
       setError(errorText(err));
     } finally {
       inFlightRef.current = false;
       setApplying(false);
     }
+  }
+
+  async function openWalletStorageClaim() {
+    if (openingStorageLink) return;
+    setOpeningStorageLink(true);
+    setError('');
+    try {
+      const fresh = await ensureFreshStorageHandoffLink({
+        ownerDid,
+        apiBase: API_BASE || window.location.origin,
+        walletUrl: activeWalletUrl,
+      });
+      syncLocalPending(ownerDid);
+      if (fresh?.walletClaimUrl) {
+        window.open(fresh.walletClaimUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setOpeningStorageLink(false);
+    }
+  }
+
+  async function checkOrDismissStorageHandoff() {
+    const res = await reconcileOnboardingStorageHandoff({ ownerDid }).catch(() => ({
+      found: false,
+      claimed: false,
+      pending: false,
+    }));
+    if (!res.claimed) {
+      clearPendingStorageHandoff(ownerDid);
+    }
+    syncLocalPending(ownerDid);
   }
 
   return (
@@ -282,30 +309,62 @@ export function InviteRedeemCard({
         )}
       </div>
 
-      {pendingTokensCount > 0 && (
-        <div className="invite-recovery-box" role="status">
+      {pendingAi && (
+        <div className="invite-recovery-box" role="status" data-testid="pending-ai-redeem-box">
           <span>
-            {pendingTokensCount} Briand credit {pendingTokensCount === 1 ? 'token is' : 'tokens are'} waiting to be
-            applied. Finish this batch before adding another invite.
+            Your 13-week Private AI plan token is waiting to finish activating. Finish applying before redeeming another
+            invite.
           </span>
-          <button
-            type="button"
-            className="button primary small"
-            disabled={applying}
-            onClick={() => void finishPending()}
-          >
-            {applying && <LoaderCircle size={13} className="spin" />} Finish applying
-          </button>
-          {canClearPending && (
+          <div className="invite-recovery-actions">
+            <button
+              type="button"
+              className="button primary small"
+              disabled={applying}
+              onClick={() => void finishPendingAi()}
+            >
+              {applying && <LoaderCircle size={13} className="spin" />} Finish applying
+            </button>
+            {canClearPending && (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={applying}
+                onClick={() => void clearPending()}
+              >
+                Clear pending
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {pendingStorage && (
+        <div className="invite-recovery-box" role="status" data-testid="pending-storage-handoff-box">
+          <span>Your 1 GB cloud storage tokens are ready to claim in Enbox Wallet.</span>
+          <div className="invite-recovery-actions">
+            {storageClaimHref ? (
+              <a className="button primary small" href={storageClaimHref} target="_blank" rel="noopener noreferrer">
+                Claim in Enbox Wallet <ExternalLink size={12} />
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="button primary small"
+                disabled={openingStorageLink}
+                onClick={() => void openWalletStorageClaim()}
+              >
+                {openingStorageLink && <LoaderCircle size={13} className="spin" />} Claim in Enbox Wallet{' '}
+                <ExternalLink size={12} />
+              </button>
+            )}
             <button
               type="button"
               className="button secondary small"
-              disabled={applying}
-              onClick={() => void clearPending()}
+              onClick={() => void checkOrDismissStorageHandoff()}
             >
-              Clear pending
+              Dismiss
             </button>
-          )}
+          </div>
         </div>
       )}
 
@@ -315,7 +374,7 @@ export function InviteRedeemCard({
             aria-label="Invite code"
             type="text"
             value={invite.draft}
-            disabled={applying || pendingTokensCount > 0}
+            disabled={applying || Boolean(pendingAi)}
             onChange={e => invite.setDraft(e.target.value)}
             placeholder="ENBOX-XXXX-XXXX"
             autoComplete="off"
@@ -324,7 +383,7 @@ export function InviteRedeemCard({
           <button
             type="button"
             className="button secondary small"
-            disabled={invite.checking || applying || pendingTokensCount > 0 || !invite.trimmed}
+            disabled={invite.checking || applying || Boolean(pendingAi) || !invite.trimmed}
             onClick={() => {
               setSuccessNote('');
               void invite.check();
@@ -334,61 +393,21 @@ export function InviteRedeemCard({
           </button>
         </div>
 
-        {(effectivePreviewCredits > 0 || savedChangeCredits > 0) && (
-          <div className="invite-preview-box">
+        {invite.preview?.valid && grantSummary && (
+          <div className="invite-preview-box" data-testid="invite-preview-box">
             <div className="invite-preview-badges">
-              {effectivePreviewCredits > 0 && (
-                <span className="pill success">
-                  {effectivePreviewCredits} {effectivePreviewCredits === 1 ? 'credit' : 'credits'} ($
-                  {(effectivePreviewCredits * 0.25).toFixed(2)})
-                </span>
-              )}
-              {savedChangeCredits > 0 && (
-                <span className="pill muted">
-                  +{savedChangeCredits} saved change (${(savedChangeCredits * 0.25).toFixed(2)})
-                </span>
-              )}
+              <span className="pill success">{invite.preview.label || 'Valid invite'}</span>
             </div>
-
-            {totalAvailableCredits >= 4 ? (
-              <div className="invite-allocation-options" role="radiogroup" aria-label="How to apply credits">
-                <label className={`invite-choice${mode !== 'llm_only' ? ' is-selected' : ''}`}>
-                  <input
-                    type="radio"
-                    name={`invite-mode-${ownerDid}`}
-                    checked={mode !== 'llm_only'}
-                    onChange={() => setMode(vmSeatActive ? 'extend_vm' : 'starter')}
-                  />
-                  <span>
-                    <strong>
-                      {vmSeatActive
-                        ? 'Extend Workspace Pass (+30d) + AI credits'
-                        : '30-day Workspace Pass + AI credits'}
-                    </strong>
-                    <small>{formatAllocationSummary(starterPlan)}</small>
-                  </span>
-                </label>
-                <label className={`invite-choice${mode === 'llm_only' ? ' is-selected' : ''}`}>
-                  <input
-                    type="radio"
-                    name={`invite-mode-${ownerDid}`}
-                    checked={mode === 'llm_only'}
-                    onChange={() => setMode('llm_only')}
-                  />
-                  <span>
-                    <strong>All as AI credits</strong>
-                    <small>{formatAllocationSummary(llmOnlyPlan)}</small>
-                  </span>
-                </label>
-              </div>
-            ) : (
+            <ul className="onboarding-included-list">
+              {grantSummary.items.map(item => (
+                <li key={item}>
+                  <Check size={14} aria-hidden="true" /> {item}
+                </li>
+              ))}
+            </ul>
+            {grantSummary.hasDwnStorage && !grantSummary.hasAiPlan && (
               <p className="field-hint">
-                Briand packs start at 4 credits ($1.00). Save these credits toward your next invite, or spend 1 credit
-                per 50 MiB/yr of storage in{' '}
-                <a href={`${DEFAULT_WALLET_URL}/settings/credits`} target="_blank" rel="noopener noreferrer">
-                  Enbox Wallet <ExternalLink size={12} />
-                </a>
-                .
+                This invite adds cloud storage in Enbox Wallet. Applying it prepares a one-click handoff to your wallet.
               </p>
             )}
           </div>
@@ -398,16 +417,10 @@ export function InviteRedeemCard({
           <button
             type="submit"
             className="button primary small"
-            disabled={
-              applying || invite.checking || pendingTokensCount > 0 || (!invite.trimmed && savedChangeCredits < 4)
-            }
+            disabled={applying || invite.checking || Boolean(pendingAi) || !invite.trimmed}
           >
             {applying && <LoaderCircle size={13} className="spin" />}
-            {!invite.trimmed && savedChangeCredits >= 4
-              ? `Apply saved credits ($${(activePlan.creditsUsed * 0.25).toFixed(2)})`
-              : totalAvailableCredits > 0 && totalAvailableCredits < 4
-                ? 'Save credits'
-                : 'Apply invite'}
+            Apply invite
           </button>
           <span className="invite-privacy-note">
             <Lock size={12} aria-hidden="true" /> Private redemption — your invite code is never linked to your

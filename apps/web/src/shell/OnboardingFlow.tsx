@@ -3,7 +3,7 @@ import { ArrowRight, Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X }
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
 import { InviteRedeemCard } from './InviteRedeemCard';
-import { planStarterPack, setPendingInviteCode, type InvitePreview } from '../mint';
+import { setPendingInviteCode, summarizeInviteGrants, type InvitePreview } from '../mint';
 import { useInviteCodePreview } from './useOnboardingInvite';
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
@@ -26,8 +26,8 @@ export interface OnboardingFlowProps {
   justConnected: boolean;
   pendingInviteCode?: string | null;
   pendingInvitePreview?: InvitePreview | null;
-  onboardingCreditsReady?: number;
-  storageAlreadySplit?: boolean;
+  storageHandoffReady?: boolean;
+  aiRedeemReady?: boolean;
   applyingInvite?: boolean;
   inviteAppliedNote?: string;
   inviteApplyError?: string;
@@ -59,8 +59,8 @@ export function OnboardingFlow({
   justConnected,
   pendingInviteCode,
   pendingInvitePreview,
-  onboardingCreditsReady = 0,
-  storageAlreadySplit = false,
+  storageHandoffReady = false,
+  aiRedeemReady = false,
   applyingInvite = false,
   inviteAppliedNote = '',
   inviteApplyError = '',
@@ -157,7 +157,7 @@ export function OnboardingFlow({
   async function handleStarterContinue() {
     if (preConnectBusy || invite.checking) return;
     const currentDraft = invite.draftRef.current.trim();
-    if (!currentDraft && (onboardingCreditsReady > 0 || storageAlreadySplit)) {
+    if (!currentDraft && (storageHandoffReady || aiRedeemReady)) {
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
@@ -184,10 +184,10 @@ export function OnboardingFlow({
   }
 
   if (!connected) {
-    const starterPlan = invitePreview?.valid ? planStarterPack(invitePreview.credits, 2) : null;
-    const creditsPrepared = onboardingCreditsReady > 0 || storageAlreadySplit;
-    const showPrepared = creditsPrepared && !pendingInviteCode;
-    const hasStarterReady = creditsPrepared || Boolean(invite.trimmed);
+    const grantSummary = invitePreview?.valid ? summarizeInviteGrants(invitePreview.grants) : null;
+    const starterPrepared = storageHandoffReady || aiRedeemReady;
+    const showPrepared = starterPrepared && !pendingInviteCode;
+    const hasStarterReady = starterPrepared || Boolean(invite.trimmed);
 
     return (
       <section className="onboarding-card onboarding-start" aria-label="Get started with Briand">
@@ -197,8 +197,7 @@ export function OnboardingFlow({
           </h2>
           {showPrepared ? (
             <p className="inline-notice" role="status">
-              <Check size={14} aria-hidden="true" /> Your storage credits are ready. Connect your wallet to finish
-              setup.
+              <Check size={14} aria-hidden="true" /> Your starter invite is ready. Connect your wallet to finish setup.
             </p>
           ) : (
             <>
@@ -236,31 +235,18 @@ export function OnboardingFlow({
                 </button>
               </div>
 
-              {starterPlan && (
+              {grantSummary && invitePreview && (
                 <div className="onboarding-included" role="status">
                   <div className="onboarding-included-title">
                     <span>What&apos;s included</span>
-                    <span>
-                      {invitePreview!.credits} credits · ${(invitePreview!.credits * 0.25).toFixed(2)}
-                    </span>
+                    <span>{invitePreview.label || 'Early Access'}</span>
                   </div>
                   <ul className="onboarding-included-list">
-                    {starterPlan.storageMbPerNode > 0 && (
-                      <li>
-                        <Check size={14} aria-hidden="true" /> {starterPlan.storageMbPerNode} MiB/yr across 2 cloud
-                        Enbox Nodes
+                    {grantSummary.items.map(item => (
+                      <li key={item}>
+                        <Check size={14} aria-hidden="true" /> {item}
                       </li>
-                    )}
-                    {starterPlan.briand.vmDaysAdded > 0 && (
-                      <li>
-                        <Check size={14} aria-hidden="true" /> {starterPlan.briand.vmDaysAdded}-day Workspace Pass
-                      </li>
-                    )}
-                    {starterPlan.briand.llmUsdAdded > 0 && (
-                      <li>
-                        <Check size={14} aria-hidden="true" /> ${starterPlan.briand.llmUsdAdded.toFixed(2)} AI credits
-                      </li>
-                    )}
+                    ))}
                   </ul>
                 </div>
               )}
@@ -276,7 +262,7 @@ export function OnboardingFlow({
           {preparingStorage && (
             <p className="onboarding-status" role="status">
               <LoaderCircle size={15} className="spin" aria-hidden="true" />
-              <span>Preparing cloud storage credits for your wallet…</span>
+              <span>Preparing cloud storage for your wallet…</span>
             </p>
           )}
 
@@ -304,7 +290,7 @@ export function OnboardingFlow({
             >
               {preparingStorage ? (
                 <>
-                  <LoaderCircle size={16} className="spin" /> Preparing storage credits…
+                  <LoaderCircle size={16} className="spin" /> Preparing cloud storage…
                 </>
               ) : walletConnecting ? (
                 <>
@@ -350,8 +336,8 @@ export function OnboardingFlow({
           </summary>
           <ol>
             <li>
-              <strong>Enter invite code.</strong> Check your code to see the storage, workspace time, and AI credits it
-              covers. Already have a wallet? You can sign in without a code.
+              <strong>Enter invite code.</strong> Check your code to see the cloud storage and Private AI plan it
+              includes. Already have a wallet? You can sign in without a code.
             </li>
             <li>
               <strong>Create or connect wallet.</strong> Open Enbox Wallet in this browser or scan the QR code with your
@@ -363,7 +349,7 @@ export function OnboardingFlow({
             </li>
           </ol>
           <p>
-            Need more credits? Visit <em>Settings → Plan &amp; Credits</em> or open Enbox Wallet.
+            Need to renew your plan or add storage? Visit <em>Settings → Plan &amp; Usage</em> or open Enbox Wallet.
           </p>
         </details>
         <p className="onboarding-assurance">
@@ -392,8 +378,10 @@ export function OnboardingFlow({
                 {applyingInvite ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}
               </span>
               <div>
-                <strong>{applyingInvite ? 'Activating your starter pack…' : 'Starter pack active'}</strong>
-                <p>{applyingInvite ? 'Applying your Workspace Pass and AI credits.' : inviteAppliedNote}</p>
+                <strong>{applyingInvite ? 'Activating your plan…' : 'Plan active'}</strong>
+                <p>
+                  {applyingInvite ? 'Activating your 13-week Private AI plan and workspace access.' : inviteAppliedNote}
+                </p>
               </div>
             </li>
           )}
@@ -408,11 +396,7 @@ export function OnboardingFlow({
                   <span className="onboarding-elapsed"> · {elapsedSec}s</span>
                 )}
               </strong>
-              <p>
-                {workspacePhase === 'connecting'
-                  ? stageInfo.detail
-                  : 'Waiting for starter pack activation to complete.'}
-              </p>
+              <p>{workspacePhase === 'connecting' ? stageInfo.detail : 'Waiting for plan activation to complete.'}</p>
             </div>
           </li>
           <li className={loadingData ? 'is-active' : 'is-pending'}>
@@ -492,7 +476,7 @@ export function OnboardingFlow({
           )}
           {showPlanCta && (
             <button type="button" className="button primary" onClick={onOpenSettings}>
-              Open Plan &amp; Credits
+              Open Plan &amp; Usage
             </button>
           )}
           <button type="button" className="button secondary" onClick={() => onRetryWorkspace(imageTooOld)}>
@@ -533,7 +517,6 @@ export function OnboardingFlow({
           <InviteRedeemCard
             compact
             ownerDid={ownerDid}
-            vmSeatActive={false}
             initialInviteCode={pendingInviteCode}
             onRedeemed={() => {
               setPendingInviteCode(null);

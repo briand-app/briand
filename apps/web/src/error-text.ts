@@ -1,4 +1,4 @@
-import { ApiError } from './api';
+import { ApiError, extractEntitlementErrorDetails, type EntitlementErrorDetails } from './api';
 
 export function isConnectCancelledError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -26,8 +26,27 @@ export function errorStatusOf(error: unknown): number | undefined {
   return undefined;
 }
 
+export function errorDetailsOf(error: unknown): EntitlementErrorDetails | undefined {
+  if (error instanceof ApiError && error.details) return error.details;
+  if (!error || typeof error !== 'object') return undefined;
+  const nested = (error as { details?: unknown }).details;
+  return extractEntitlementErrorDetails(nested) ?? extractEntitlementErrorDetails(error);
+}
+
+const ENTITLEMENT_ERROR_CODES = new Set([
+  'WEEKLY_LIMIT_REACHED',
+  'AI_PLAN_EXPIRED',
+  'COMPLETION_BUFFER_EXHAUSTED',
+  'BACKGROUND_RESERVE_REACHED',
+  'DREAM_SAFETY_CAP_REACHED',
+  'ACCOUNT_SUSPENDED',
+  'VM_SEAT_REQUIRED',
+  'AI_PLAN_REQUIRED',
+  'LLM_CREDITS_REQUIRED',
+]);
+
 export function isEntitlementErrorCode(code?: string): boolean {
-  return code === 'LLM_CREDITS_REQUIRED' || code === 'VM_SEAT_REQUIRED';
+  return Boolean(code && ENTITLEMENT_ERROR_CODES.has(code));
 }
 
 const TENANT_INACTIVE_PATTERN =
@@ -35,6 +54,8 @@ const TENANT_INACTIVE_PATTERN =
 
 const RENEWAL_REQUIRED_PATTERN =
   /\b(?:renew your wallet access|renew this browser|renew the browser wallet|wallet authorization needs renewing|wallet access was revoked|workspace permission (?:was revoked|expired)|reconnect your enbox wallet|browser session expired|wallet access isn['’]t active)\b/i;
+
+const STORAGE_QUOTA_PATTERN = /\bTenantStorageQuotaExceeded\b|storage quota exceeded/i;
 
 function errorMessageOf(errorOrMessage: unknown): string {
   if (typeof errorOrMessage === 'string') return errorOrMessage;
@@ -91,37 +112,92 @@ export function isTransientWorkspaceConnectError(error: unknown): boolean {
   return false;
 }
 
+function formatBucketLabel(bucket?: EntitlementErrorDetails['bucket']): string {
+  if (bucket === 'image_gen') return 'Image';
+  if (bucket === 'video_gen') return 'Video';
+  return 'Private AI';
+}
+
+function formatShortResetDate(iso?: string): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
 export function errorText(error: unknown): string {
   const code = errorCodeOf(error);
   const status = errorStatusOf(error);
+  const details = errorDetailsOf(error);
   const message = error instanceof Error ? error.message : '';
 
-  if (code === 'LLM_CREDITS_REQUIRED') {
-    return 'You’re out of Briand AI credits. Redeem an invite code in Settings → Plan & Credits to keep chatting.';
+  // Structured usage metering & entitlement codes MUST map BEFORE generic HTTP status checks.
+  if (code === 'WEEKLY_LIMIT_REACHED') {
+    const bucketLabel = formatBucketLabel(details?.bucket);
+    if (details?.isFinalWeek) {
+      return `You’ve reached this week’s ${bucketLabel} allowance during your final week. Redeem an invite code in Settings → Plan & Usage to extend.`;
+    }
+    const resetLabel = formatShortResetDate(details?.resetsAt);
+    return resetLabel
+      ? `You’ve reached this week’s ${bucketLabel} allowance. It resets ${resetLabel}.`
+      : `You’ve reached this week’s ${bucketLabel} allowance. Check Settings → Plan & Usage for your reset time.`;
+  }
+  if (code === 'COMPLETION_BUFFER_EXHAUSTED') {
+    const bucketLabel = formatBucketLabel(details?.bucket);
+    if (details?.isFinalWeek) {
+      return `This week’s ${bucketLabel} completion buffer is full during your final week. Redeem an invite code in Settings → Plan & Usage to extend.`;
+    }
+    const resetLabel = formatShortResetDate(details?.resetsAt);
+    return resetLabel
+      ? `This week’s ${bucketLabel} completion buffer is full. Your allowance resets ${resetLabel}.`
+      : `This week’s ${bucketLabel} completion buffer is full. Check Settings → Plan & Usage for your reset time.`;
+  }
+  if (code === 'BACKGROUND_RESERVE_REACHED') {
+    const resetLabel = formatShortResetDate(details?.resetsAt);
+    return resetLabel
+      ? `Scheduled routines pause once 90% of this week’s Private AI allowance is used (resets ${resetLabel}). You can still run routines manually or chat normally.`
+      : 'Scheduled routines pause once 90% of this week’s Private AI allowance is used. You can still run routines manually or chat normally.';
+  }
+  if (code === 'DREAM_SAFETY_CAP_REACHED') {
+    const resetLabel = formatShortResetDate(details?.resetsAt);
+    return resetLabel
+      ? `Background memory dreaming is paused until next week’s reset (${resetLabel}).`
+      : 'Background memory dreaming is paused until next week’s reset.';
+  }
+  if (code === 'AI_PLAN_EXPIRED' || code === 'AI_PLAN_REQUIRED' || code === 'LLM_CREDITS_REQUIRED') {
+    return 'Your Private AI plan has ended. Your Chats, Library, Files, and Apps stay usable — redeem an invite code in Settings → Plan & Usage to continue.';
   }
   if (code === 'VM_SEAT_REQUIRED') {
-    return 'A Briand Workspace Pass is required to run your workspace. Redeem an invite code in Settings → Plan & Credits.';
+    return 'An active workspace plan is required to run your workspace. Redeem an invite code in Settings → Plan & Usage.';
   }
   if (code === 'ACCOUNT_SUSPENDED') {
-    return 'This account is currently paused. Contact support if you think this is a mistake.';
+    return 'This account is currently paused. Contact support with your Support ID in Settings if you think this is a mistake.';
   }
   if (isTenantInactiveError(error, code)) {
-    return 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Credits & Storage) or disconnect and sign in with an active identity.';
+    return 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet or disconnect and sign in with an active identity.';
   }
   if (code === 'WORKSPACE_MANAGEMENT_REVOKED') {
     return 'Your wallet access was revoked or expired. Renew wallet access to continue.';
   }
   if (code === 'QUOTA_EXCEEDED') {
-    return 'You’ve reached your current Briand AI limit. Try again later or redeem an invite code in Settings → Plan & Credits.';
+    return 'You’ve reached your current Briand AI limit. Try again later or check Settings → Plan & Usage.';
   }
   if (code === 'RESPONSE_TOO_LARGE' || code === 'RPC_TOO_LARGE') {
     return 'That request or response was too large for the private channel. Try a shorter prompt or message.';
   }
-  if (code === 'DWN_STORAGE_FULL' || status === 507 || status === 402) {
-    return 'Your Enbox Node storage is full. Add more storage in Enbox Wallet and try again.';
+  if (
+    code === 'DWN_STORAGE_FULL' ||
+    code === 'TenantStorageQuotaExceeded' ||
+    status === 507 ||
+    STORAGE_QUOTA_PATTERN.test(message)
+  ) {
+    return 'Your 1 GB cloud storage is full — read/delete items or manage storage in Enbox Wallet.';
   }
   if (code === 'DWN_PAYLOAD_TOO_LARGE' || status === 413) {
     return 'That item is too large to save to your Enbox Node.';
+  }
+  if (status === 402) {
+    return 'Your Private AI allowance is currently paused. Check Settings → Plan & Usage for details.';
   }
   if (code === 'SERVICE_WAKING' || (status === 503 && /waking|container|starting/i.test(message))) {
     return 'Briand is waking up. Please try again in a few seconds.';
@@ -138,6 +214,9 @@ export function errorText(error: unknown): string {
     return 'Couldn’t reach Briand. Check your connection and try again.';
   }
   if (error instanceof Error) {
+    if (code === 'InviteReceiptExpired') {
+      return error.message;
+    }
     if (/invite exhausted|invite.*invalid|invalid.*invite|invite.*expired/i.test(error.message)) {
       return 'That invite code is invalid, already used, or expired.';
     }

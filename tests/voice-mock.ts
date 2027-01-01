@@ -231,8 +231,7 @@ export async function setupVoiceFixture(
     ...(ttsReady !== undefined
       ? {
           overview: makeAccountOverview({
-            llmUsage: { from: null, to: null },
-            workspace: { provisioned: true, provider: 'local', status: 'running', region: 'local' },
+            workspace: { provisioned: true, status: 'running', region: 'local' },
           }),
         }
       : {}),

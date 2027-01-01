@@ -123,7 +123,7 @@ export function RenewAccessCard({
 }
 
 const MEDIA_STOP_WAITING_HINT =
-  'Stop waiting stops waiting in chat; if the request was already sent to the provider, billing may still apply.';
+  'Stop waiting stops waiting in chat; if the request was already sent to the provider, it may still count against your weekly allowance.';
 
 /**
  * Routes cancel for `media.generate` jobs through `stop-waiting` (so upstream cancellation,

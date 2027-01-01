@@ -23,6 +23,8 @@ import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
 import type { WorkspaceView } from './types';
+import type { AccountUsageController } from './useAccountUsage';
+import { UsageWidget } from './UsageWidget';
 
 export type { WorkspaceView };
 
@@ -115,6 +117,8 @@ export function Sidebar({
   onDelete,
   onImport,
   wallet,
+  usage,
+  onOpenSettings,
   onWallet,
 }: {
   /** Whether the sidebar is open as a drawer (small screens). */
@@ -144,6 +148,8 @@ export function Sidebar({
     warning: boolean;
     avatarUrl?: string;
   };
+  usage?: AccountUsageController;
+  onOpenSettings?: () => void;
   onWallet(): void;
 }) {
   const [compact, setCompact] = useState(() => readBoolPreference(compactKey));
@@ -270,6 +276,17 @@ export function Sidebar({
             <X size={14} aria-hidden="true" />
           </button>
         </div>
+      )}
+      {wallet.connected && usage && (
+        <UsageWidget
+          usage={usage}
+          compact={compact}
+          onOpenSettings={() => {
+            onClose();
+            if (onOpenSettings) onOpenSettings();
+            else onNavigate('settings');
+          }}
+        />
       )}
       <button
         type="button"

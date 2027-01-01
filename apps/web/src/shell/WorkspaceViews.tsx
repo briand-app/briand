@@ -101,6 +101,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             onConfirmMemory={memory => data.confirmMemory(memory, { rethrow: true })}
             onDismissMemory={memory => data.hideMemory(memory, { rethrow: true })}
             keyLockerReady={session.status?.keyLockerReady}
+            plan={app.usage.plan}
           />
         </Suspense>
       )}
@@ -205,6 +206,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             profile={session.userProfile}
             avatarUrl={session.profileAvatarUrl}
             heroUrl={session.profileHeroUrl}
+            usage={app.usage}
             ttsReady={session.status?.ttsReady}
             ttsVoices={session.status?.ttsVoices}
             ttsVoice={voice.activeTtsVoice}

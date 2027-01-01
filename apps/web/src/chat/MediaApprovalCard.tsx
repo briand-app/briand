@@ -9,6 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { AccountPlanOverview } from '@briand/shared/account-overview';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
   EXTERNAL_MEDIA_CATALOG,
@@ -23,7 +24,7 @@ import {
   applyStaleQuoteRefresh,
   buildMediaApprovalSubmitPayload,
   detectPromptPiiHints,
-  formatMediaEstimateSummary,
+  formatMediaImpactSummary,
   formatMediaRecipientDisclosure,
   formatPromptPiiWarning,
   initMediaApprovalCardState,
@@ -32,11 +33,20 @@ import {
   videoModelPickerLabel,
   type MediaApprovalCardState,
 } from './media-helpers';
+import { formatBucketSubtitle, isBucketPaused } from '../shell/usage-copy';
 import './chat-workspace.css';
 
 export { jobPendingMedia };
 
-export default function MediaApprovalCard({ job, onChanged }: { job: BackgroundJob; onChanged(): void }) {
+export default function MediaApprovalCard({
+  job,
+  plan,
+  onChanged,
+}: {
+  job: BackgroundJob;
+  plan?: AccountPlanOverview | null;
+  onChanged(): void;
+}) {
   const pending = jobPendingMedia(job);
   const [state, setState] = useState<MediaApprovalCardState | undefined>(() =>
     pending ? initMediaApprovalCardState(pending) : undefined,
@@ -63,10 +73,15 @@ export default function MediaApprovalCard({ job, onChanged }: { job: BackgroundJ
   const isVideo = state.kind === 'video';
   const imageSpec = !isVideo ? (getExternalImageModel(state.model) ?? EXTERNAL_MEDIA_CATALOG.images[0]!) : undefined;
   const videoSpec = isVideo ? (getExternalVideoModel(state.model) ?? EXTERNAL_MEDIA_CATALOG.videos[0]!) : undefined;
+  const mediaBucket = plan ? (isVideo ? plan.buckets.videoGen : plan.buckets.imageGen) : null;
+  const mediaBucketPaused = Boolean((plan && !plan.aiActive) || isBucketPaused(mediaBucket));
   const piiWarning = formatPromptPiiWarning(detectPromptPiiHints(state.prompt));
   const promptTrimmed = state.prompt.trim();
   const canApprove =
-    busy === null && promptTrimmed.length > 0 && promptTrimmed.length <= EXTERNAL_MEDIA_MAX_PROMPT_CHARS;
+    busy === null &&
+    !mediaBucketPaused &&
+    promptTrimmed.length > 0 &&
+    promptTrimmed.length <= EXTERNAL_MEDIA_MAX_PROMPT_CHARS;
 
   const handleSelectChange = (patch: Parameters<typeof updateMediaApprovalSelection>[1]) => {
     setError('');
@@ -87,7 +102,8 @@ export default function MediaApprovalCard({ job, onChanged }: { job: BackgroundJ
           prev ? applyStaleQuoteRefresh(prev, result.pendingMedia) : initMediaApprovalCardState(result.pendingMedia),
         );
         setStaleNotice(
-          result.error || 'Pricing or provider terms updated. Review the refreshed terms below before approving.',
+          result.error ||
+            'Allowance impact or provider terms updated. Review the refreshed terms below before approving.',
         );
         onChanged();
         return;
@@ -318,8 +334,20 @@ export default function MediaApprovalCard({ job, onChanged }: { job: BackgroundJ
 
       <div className="media-approval-disclosure">
         <p>{formatMediaRecipientDisclosure(state.quote)}</p>
-        <p className="media-approval-cost">{formatMediaEstimateSummary(state.quote)}</p>
+        <p className="media-approval-cost" data-testid="media-approval-impact">
+          {formatMediaImpactSummary(state.quote, { plan })}
+        </p>
       </div>
+
+      {mediaBucketPaused && mediaBucket && plan && (
+        <div className="media-approval-warning" role="status" data-testid="media-approval-bucket-paused">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span>
+            {isVideo ? 'Video' : 'Image'} generation is paused ({formatBucketSubtitle(mediaBucket, plan)}). Private AI
+            chat remains available.
+          </span>
+        </div>
+      )}
 
       <details className="media-approval-details">
         <summary>

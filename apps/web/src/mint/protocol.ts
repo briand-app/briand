@@ -1,43 +1,81 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
-import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
-import {
-  decomposeCredits,
-  formatKeyId,
-  parseKeyId,
-  resolveUnitCredits,
-  selectExactTokenSubset,
-  tokenCreditValue,
-} from './planning';
-import { normalizeBaseUrl } from './storage';
+import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import {
   CONFIG_CACHE_TTL_MS,
   DEFAULT_MINT_URL,
-  MAX_EXCHANGE_INPUTS,
+  PREPARED_BLIND_STATE_KEY,
   RAW_TOKEN_BYTES,
   RSA_MODULUS_BYTES,
+  formatKeyId,
+  isBriandPlanToken,
+  isDwnStorageToken,
   type BlindIssuerJwk,
   type BlindToken,
-  type InvitePreview,
+  type InviteInfo,
   type MintConfigDocument,
+  type MintGrantSpec,
+  type PreparedBlindState,
+  type StorageLike,
+  type StoredPreparedBlindBatch,
 } from './types';
 
-interface PreparedSlot {
-  kid: string;
-  preparedMsg: Uint8Array;
-  inv: Uint8Array;
-  blindedMsgB64u: string;
-  publicKey: CryptoKey;
+export class MintProtocolError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'MintProtocolError';
+  }
 }
 
 const cachedConfigs = new Map<string, { config: MintConfigDocument; fetchedAt: number }>();
 
-async function readErrorDetail(res: Response): Promise<string> {
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: key => {
+      map.delete(key);
+    },
+  };
+}
+
+const fallbackStorage = createMemoryStorage();
+
+export function resolveStorage(
+  override?: StorageLike,
+  kind: 'localStorage' | 'sessionStorage' = 'localStorage',
+): StorageLike {
+  if (override) return override;
+  try {
+    if (typeof globalThis !== 'undefined' && kind in globalThis && globalThis[kind]) {
+      return globalThis[kind];
+    }
+  } catch {
+    /* Restricted storage context */
+  }
+  return fallbackStorage;
+}
+
+export function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+async function parseErrorBody(res: Response): Promise<{ code?: string; detail: string }> {
   const text = await res.text();
   try {
     const parsed = JSON.parse(text) as { detail?: string; message?: string; error?: string; code?: string };
-    return parsed.detail || parsed.message || parsed.error || parsed.code || text || `HTTP ${res.status}`;
+    return {
+      code: typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : undefined,
+      detail: parsed.detail || parsed.message || parsed.error || parsed.code || text || `HTTP ${res.status}`,
+    };
   } catch {
-    return text || `HTTP ${res.status}`;
+    return { detail: text || `HTTP ${res.status}` };
   }
 }
 
@@ -45,33 +83,65 @@ export function clearMintConfigCache(): void {
   cachedConfigs.clear();
 }
 
+export interface FetchMintConfigOptions {
+  forceRefresh?: boolean;
+  cache?: RequestCache;
+}
+
 export async function fetchMintConfig(
   mintUrl: string = DEFAULT_MINT_URL,
   fetchFn: typeof fetch = fetch,
-  forceRefresh = false,
+  options: FetchMintConfigOptions | boolean = {},
 ): Promise<MintConfigDocument> {
+  const normalizedOpts: FetchMintConfigOptions = typeof options === 'boolean' ? { forceRefresh: options } : options;
+  const forceRefresh = Boolean(normalizedOpts.forceRefresh || normalizedOpts.cache === 'no-store');
   const base = normalizeBaseUrl(mintUrl);
   const now = Date.now();
   const cached = cachedConfigs.get(base);
   if (!forceRefresh && cached && now - cached.fetchedAt < CONFIG_CACHE_TTL_MS) {
     return cached.config;
   }
-  const res = await fetchFn(`${base}/.well-known/mint-config.json`);
+
+  const init: RequestInit | undefined =
+    normalizedOpts.cache !== undefined || forceRefresh ? { cache: normalizedOpts.cache ?? 'no-store' } : undefined;
+
+  const res = init
+    ? await fetchFn(`${base}/.well-known/mint-config.json`, init)
+    : await fetchFn(`${base}/.well-known/mint-config.json`);
   if (!res.ok) {
-    throw new Error(`Could not load credit configuration (${res.status}): ${await readErrorDetail(res)}`);
+    const err = await parseErrorBody(res);
+    throw new MintProtocolError(
+      `Could not load invite configuration (${res.status}): ${err.detail}`,
+      res.status,
+      err.code,
+    );
   }
   const config = (await res.json()) as MintConfigDocument;
+  if (!config || config.version !== 2 || !Array.isArray(config.keys)) {
+    throw new MintProtocolError('Unsupported invite issuer configuration version.', 502, 'UnsupportedMintConfig');
+  }
   cachedConfigs.set(base, { config, fetchedAt: now });
   return config;
 }
 
-export async function previewMintInvite(
+async function fetchJwksFallback(mintUrl: string, fetchFn: typeof fetch): Promise<BlindIssuerJwk[]> {
+  try {
+    const res = await fetchFn(`${normalizeBaseUrl(mintUrl)}/.well-known/jwks.json`, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const body = (await res.json()) as { keys?: BlindIssuerJwk[] };
+    return Array.isArray(body?.keys) ? body.keys : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function inspectInvite(
   inviteCode: string,
   options: { mintUrl?: string; fetchFn?: typeof fetch } = {},
-): Promise<InvitePreview> {
+): Promise<InviteInfo> {
   const code = inviteCode.trim();
   if (!code) {
-    throw new Error('Enter an invite code first.');
+    throw new MintProtocolError('Enter an invite code first.', 400, 'InviteCodeRequired');
   }
   const base = normalizeBaseUrl(options.mintUrl || DEFAULT_MINT_URL);
   const fetchFn = options.fetchFn ?? fetch;
@@ -81,18 +151,82 @@ export async function previewMintInvite(
     body: JSON.stringify({ inviteCode: code }),
   });
   if (!res.ok) {
-    throw new Error(`Could not check invite (${res.status}): ${await readErrorDetail(res)}`);
+    const err = await parseErrorBody(res);
+    if (res.status === 404 || err.code === 'InviteNotFound') {
+      throw new MintProtocolError('That invite code is invalid, already used, or expired.', 404, 'InviteNotFound');
+    }
+    throw new MintProtocolError(`Could not check invite (${res.status}): ${err.detail}`, res.status, err.code);
   }
-  return (await res.json()) as InvitePreview;
+  const data = (await res.json()) as Partial<InviteInfo>;
+  const grants = Array.isArray(data.grants)
+    ? data.grants.filter((g): g is MintGrantSpec =>
+        Boolean(
+          g &&
+            typeof g === 'object' &&
+            typeof g.aud === 'string' &&
+            g.aud.trim().length > 0 &&
+            typeof g.unit === 'string' &&
+            g.unit.trim().length > 0 &&
+            typeof g.count === 'number' &&
+            Number.isInteger(g.count) &&
+            g.count > 0,
+        ),
+      )
+    : [];
+  return {
+    valid: Boolean(data.valid),
+    template: typeof data.template === 'string' ? data.template : '',
+    label: typeof data.label === 'string' ? data.label : '',
+    grants,
+    remainingUses: typeof data.remainingUses === 'number' ? data.remainingUses : 0,
+    expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : null,
+  };
 }
 
-function findActiveKey(config: MintConfigDocument, aud: string, unit: string, epoch: string): BlindIssuerJwk {
-  const kid = formatKeyId(aud, unit, epoch);
-  const jwk = config.keys.find(entry => entry.kid === kid && entry.active);
-  if (!jwk) {
-    throw new Error(`Credit issuer has no active signing key for ${kid}.`);
+export const previewMintInvite = inspectInvite;
+
+export function expandGrantSpecs(grants: readonly MintGrantSpec[]): Array<{ aud: string; unit: string }> {
+  const expanded: Array<{ aud: string; unit: string }> = [];
+  for (const grant of grants) {
+    const count = Number.isInteger(grant.count) && grant.count > 0 ? grant.count : 0;
+    for (let i = 0; i < count; i += 1) {
+      expanded.push({ aud: grant.aud, unit: grant.unit });
+    }
   }
-  return jwk;
+  return expanded;
+}
+
+function findActiveKey(config: MintConfigDocument, aud: string, unit: string): BlindIssuerJwk | undefined {
+  const expectedKid = formatKeyId(aud, unit, config.currentEpoch);
+  return (
+    config.keys.find(entry => entry.kid === expectedKid && entry.active) ??
+    config.keys.find(entry => entry.aud === aud && entry.unit === unit && entry.active)
+  );
+}
+
+/**
+ * Pre-consumption check: verify ALL grants have active signing keys in `mint-config.json`
+ * BEFORE blinding or touching `POST /v1/invites/redeem`.
+ */
+export function verifyGrantsHaveActiveKeys(grants: readonly MintGrantSpec[], config: MintConfigDocument): void {
+  const expanded = expandGrantSpecs(grants);
+  if (expanded.length === 0) {
+    throw new MintProtocolError('This invite does not contain any valid grants.', 400, 'EmptyInviteGrants');
+  }
+  const missing: string[] = [];
+  for (const spec of expanded) {
+    if (!findActiveKey(config, spec.aud, spec.unit)) {
+      const label = `${spec.aud}:${spec.unit}`;
+      if (!missing.includes(label)) missing.push(label);
+    }
+  }
+  if (missing.length > 0) {
+    throw new MintProtocolError(
+      `Invite issuer has no active signing key for ${missing.join(', ')}. Please try again shortly.`,
+      503,
+      'MissingActiveKey',
+    );
+  }
 }
 
 async function importPublicKey(jwk: BlindIssuerJwk): Promise<CryptoKey> {
@@ -105,234 +239,336 @@ async function importPublicKey(jwk: BlindIssuerJwk): Promise<CryptoKey> {
   );
 }
 
-async function prepareOutputs(
-  specs: ReadonlyArray<{ aud: string; unit: string }>,
-  config: MintConfigDocument,
-): Promise<PreparedSlot[]> {
-  const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
-  const keyCache = new Map<string, CryptoKey>();
-  const slots: PreparedSlot[] = [];
+function isValidPreparedState(item: unknown): item is PreparedBlindState {
+  const s = item as Partial<PreparedBlindState> | null;
+  return Boolean(
+    s &&
+      typeof s === 'object' &&
+      typeof s.inviteCodeHash === 'string' &&
+      s.inviteCodeHash.length > 0 &&
+      typeof s.kid === 'string' &&
+      s.kid.length > 0 &&
+      typeof s.aud === 'string' &&
+      typeof s.unit === 'string' &&
+      typeof s.preparedMsg === 'string' &&
+      s.preparedMsg.length > 0 &&
+      typeof s.blindedMsg === 'string' &&
+      s.blindedMsg.length > 0 &&
+      typeof s.inv === 'string' &&
+      s.inv.length > 0,
+  );
+}
 
-  for (const spec of specs) {
-    const kid = formatKeyId(spec.aud, spec.unit, config.currentEpoch);
-    let publicKey = keyCache.get(kid);
+export function readPreparedBlindBatch(storage?: StorageLike): StoredPreparedBlindBatch | null {
+  const resolved = resolveStorage(storage);
+  try {
+    const raw = resolved.getItem(PREPARED_BLIND_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredPreparedBlindBatch>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.inviteCodeHash !== 'string' ||
+      typeof parsed.mintUrl !== 'string' ||
+      typeof parsed.createdAtMs !== 'number' ||
+      !Array.isArray(parsed.states) ||
+      parsed.states.length === 0 ||
+      !parsed.states.every(isValidPreparedState)
+    ) {
+      return null;
+    }
+    return parsed as StoredPreparedBlindBatch;
+  } catch {
+    return null;
+  }
+}
+
+export function writePreparedBlindBatch(batch: StoredPreparedBlindBatch | null, storage?: StorageLike): void {
+  const resolved = resolveStorage(storage);
+  if (!batch) resolved.removeItem(PREPARED_BLIND_STATE_KEY);
+  else resolved.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify(batch));
+}
+
+function multisetSignature(items: ReadonlyArray<{ aud: string; unit: string }>): string {
+  return items
+    .map(item => `${item.aud}:${item.unit}`)
+    .sort()
+    .join('|');
+}
+
+async function createPreparedStates(
+  inviteCodeHash: string,
+  grants: readonly MintGrantSpec[],
+  config: MintConfigDocument,
+): Promise<PreparedBlindState[]> {
+  verifyGrantsHaveActiveKeys(grants, config);
+  const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+  const expanded = expandGrantSpecs(grants);
+  const keyCache = new Map<string, CryptoKey>();
+  const states: PreparedBlindState[] = [];
+
+  for (const spec of expanded) {
+    const jwk = findActiveKey(config, spec.aud, spec.unit);
+    if (!jwk) {
+      throw new MintProtocolError(
+        `Invite issuer has no active signing key for ${spec.aud}:${spec.unit}.`,
+        503,
+        'MissingActiveKey',
+      );
+    }
+    let publicKey = keyCache.get(jwk.kid);
     if (!publicKey) {
-      const jwk = findActiveKey(config, spec.aud, spec.unit, config.currentEpoch);
       publicKey = await importPublicKey(jwk);
-      keyCache.set(kid, publicKey);
+      keyCache.set(jwk.kid, publicKey);
     }
     const raw = crypto.getRandomValues(new Uint8Array(RAW_TOKEN_BYTES));
     const preparedMsg = suite.prepare(raw);
     const { blindedMsg, inv } = await suite.blind(publicKey, preparedMsg);
-    slots.push({
-      kid,
-      preparedMsg,
-      inv,
-      blindedMsgB64u: toBase64Url(blindedMsg),
-      publicKey,
+    states.push({
+      inviteCodeHash,
+      kid: jwk.kid,
+      aud: spec.aud,
+      unit: spec.unit,
+      preparedMsg: toBase64Url(preparedMsg),
+      blindedMsg: toBase64Url(blindedMsg),
+      inv: toBase64Url(inv),
     });
   }
-  return slots;
+  return states;
 }
 
-async function finalizeSlots(
-  slots: readonly PreparedSlot[],
-  signatures: ReadonlyArray<{ kid: string; blindSig: string }>,
-): Promise<BlindToken[]> {
-  if (!Array.isArray(signatures) || signatures.length !== slots.length) {
-    throw new Error(`Expected ${slots.length} blind signature(s), received ${signatures?.length ?? 0}.`);
+async function finalizePreparedStates(params: {
+  states: readonly PreparedBlindState[];
+  signatures: ReadonlyArray<{ kid: string; blindSig: string }>;
+  config: MintConfigDocument;
+  mintUrl: string;
+  fetchFn: typeof fetch;
+}): Promise<BlindToken[]> {
+  const { states, signatures, config, mintUrl, fetchFn } = params;
+  if (!Array.isArray(signatures) || signatures.length !== states.length) {
+    throw new MintProtocolError(
+      `Expected ${states.length} blind signature(s), received ${signatures?.length ?? 0}.`,
+      502,
+      'SignatureCountMismatch',
+    );
   }
   const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+  const keyByKid = new Map<string, BlindIssuerJwk>(config.keys.map(k => [k.kid, k]));
+  let jwksLoaded = false;
+  const importedKeys = new Map<string, CryptoKey>();
   const tokens: BlindToken[] = [];
-  for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i]!;
+
+  for (let i = 0; i < states.length; i += 1) {
+    const slot = states[i]!;
     const sigItem = signatures[i]!;
     if (sigItem.kid !== slot.kid) {
-      throw new Error(`Signature key mismatch at slot ${i}: expected ${slot.kid}, got ${sigItem.kid}.`);
+      throw new MintProtocolError(
+        `Signature key mismatch at slot ${i}: expected ${slot.kid}, got ${sigItem.kid}.`,
+        502,
+        'SignatureKeyMismatch',
+      );
+    }
+    let jwk = keyByKid.get(slot.kid);
+    if (!jwk && !jwksLoaded) {
+      jwksLoaded = true;
+      for (const extra of await fetchJwksFallback(mintUrl, fetchFn)) {
+        keyByKid.set(extra.kid, extra);
+      }
+      jwk = keyByKid.get(slot.kid);
+    }
+    if (!jwk) {
+      throw new MintProtocolError(`Missing public verification key for ${slot.kid}.`, 502, 'MissingPublicKey');
+    }
+    let publicKey = importedKeys.get(slot.kid);
+    if (!publicKey) {
+      publicKey = await importPublicKey(jwk);
+      importedKeys.set(slot.kid, publicKey);
     }
     const blindSig = fromBase64Url(sigItem.blindSig);
     if (blindSig.byteLength !== RSA_MODULUS_BYTES) {
-      throw new Error(`Invalid blind signature length (${blindSig.byteLength} bytes).`);
+      throw new MintProtocolError(
+        `Invalid blind signature length (${blindSig.byteLength} bytes).`,
+        502,
+        'InvalidBlindSignatureLength',
+      );
     }
-    const sig = await suite.finalize(slot.publicKey, slot.preparedMsg, blindSig, slot.inv);
+    const preparedMsg = fromBase64Url(slot.preparedMsg);
+    const inv = fromBase64Url(slot.inv);
+    const sig = await suite.finalize(publicKey, preparedMsg, blindSig, inv);
     tokens.push({
       kid: slot.kid,
-      msg: toBase64Url(slot.preparedMsg),
+      msg: slot.preparedMsg,
       sig: toBase64Url(sig),
     });
   }
   return tokens;
 }
 
-export async function claimMintInvite(params: {
+export interface RedeemTypedInviteResult {
+  mintUrl: string;
+  template: string;
+  label: string;
+  tokens: BlindToken[];
+  dwnTokens: BlindToken[];
+  aiTokens: BlindToken[];
+}
+
+const PERMANENT_INVITE_ERROR_CODES = new Set(['GrantMismatch', 'InviteDisabled', 'InviteNotFound', 'InviteExpired']);
+
+/**
+ * 1-RT Mint v2 typed blind invite redemption with:
+ * - pre-consumption active-key verification for every grant,
+ * - local `PreparedBlindState[]` persistence BEFORE `POST /v1/invites/redeem` so retries resend
+ *   identical `outputs` to hit Mint's 5-minute `redeemIdempotency` receipt,
+ * - clear reissue/support error if retry happens after the 5-minute receipt expires,
+ * - automatic single `no-store` `mint-config.json` refetch + re-blind retry on `400 InvalidOutputKey`
+ *   at quarter rollover, and
+ * - wiping `inv` ONLY after `onTokensUnblinded` persists the unblinded tokens.
+ */
+export async function redeemTypedInvite(params: {
   inviteCode: string;
-  credits?: number;
+  inviteInfo?: InviteInfo;
   mintUrl?: string;
   config?: MintConfigDocument;
   fetchFn?: typeof fetch;
-}): Promise<{ tokens: BlindToken[]; credits: number }> {
+  storage?: StorageLike;
+  onTokensUnblinded?: (result: RedeemTypedInviteResult) => void;
+}): Promise<RedeemTypedInviteResult> {
   const code = params.inviteCode.trim();
-  if (!code) throw new Error('Enter an invite code first.');
+  if (!code) {
+    throw new MintProtocolError('Enter an invite code first.', 400, 'InviteCodeRequired');
+  }
   const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
   const fetchFn = params.fetchFn ?? fetch;
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
+  const storage = resolveStorage(params.storage);
+  const inviteCodeHash = await sha256Hex(code);
 
-  let credits = params.credits;
-  if (credits === undefined) {
-    const preview = await previewMintInvite(code, { mintUrl, fetchFn });
-    if (!preview.valid || preview.remainingUses <= 0) {
-      throw new Error('This invite code is invalid, already used, or expired.');
-    }
-    credits = preview.credits;
-  }
-
-  const denominations = decomposeCredits(credits, config.mintDenominations);
-  const slots = await prepareOutputs(
-    denominations.map(denom => ({ aud: 'mint', unit: denom.unit })),
-    config,
+  let config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
+  const savedBatch = readPreparedBlindBatch(storage);
+  const hasMatchingSavedBatch = Boolean(
+    savedBatch && savedBatch.inviteCodeHash === inviteCodeHash && savedBatch.mintUrl === mintUrl,
   );
 
-  const res = await fetchFn(`${mintUrl}/v1/invites/redeem`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      inviteCode: code,
-      outputs: slots.map(slot => ({ kid: slot.kid, blindedMsg: slot.blindedMsgB64u })),
-    }),
-  });
+  let info = params.inviteInfo;
+  if (!info) {
+    try {
+      info = await inspectInvite(code, { mintUrl, fetchFn });
+    } catch (err) {
+      // If we have a matching saved PreparedBlindState[] for a prior interrupted attempt,
+      // proceed straight to /v1/invites/redeem so Mint's 5m redeemIdempotency can replay
+      // even when remainingUses already reached 0 or /info failed transiently.
+      if (!hasMatchingSavedBatch) throw err;
+    }
+  }
+
+  let states: PreparedBlindState[];
+  let reusedState = false;
+
+  if (
+    hasMatchingSavedBatch &&
+    savedBatch &&
+    (!info ||
+      info.grants.length === 0 ||
+      multisetSignature(savedBatch.states) === multisetSignature(expandGrantSpecs(info.grants)))
+  ) {
+    states = savedBatch.states;
+    reusedState = true;
+  } else {
+    if (!info || !info.valid || info.remainingUses <= 0) {
+      throw new MintProtocolError('That invite code is invalid, already used, or expired.', 409, 'InviteExhausted');
+    }
+    states = await createPreparedStates(inviteCodeHash, info.grants, config);
+    writePreparedBlindBatch({ inviteCodeHash, mintUrl, createdAtMs: Date.now(), states }, storage);
+  }
+
+  const sendRedeem = async (currentStates: readonly PreparedBlindState[]) =>
+    fetchFn(`${mintUrl}/v1/invites/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        inviteCode: code,
+        outputs: currentStates.map(slot => ({ kid: slot.kid, blindedMsg: slot.blindedMsg })),
+      }),
+    });
+
+  let res = await sendRedeem(states);
+
+  // Quarter rollover handling: Mint checks redeemIdempotency FIRST and rejects InvalidOutputKey
+  // pre-consumption. Refetch mint-config.json with cache: 'no-store', re-blind once, and retry!
+  if (res.status === 400) {
+    const err = await parseErrorBody(res);
+    if (err.code === 'InvalidOutputKey') {
+      writePreparedBlindBatch(null, storage);
+      config = await fetchMintConfig(mintUrl, fetchFn, { forceRefresh: true, cache: 'no-store' });
+      const grantsForRetry: MintGrantSpec[] =
+        info && info.grants.length > 0
+          ? info.grants
+          : Object.values(
+              states.reduce<Record<string, MintGrantSpec>>((acc, s) => {
+                const k = `${s.aud}:${s.unit}`;
+                const existing = acc[k];
+                if (existing) existing.count += 1;
+                else acc[k] = { aud: s.aud, unit: s.unit, count: 1 };
+                return acc;
+              }, {}),
+            );
+      states = await createPreparedStates(inviteCodeHash, grantsForRetry, config);
+      reusedState = false;
+      writePreparedBlindBatch({ inviteCodeHash, mintUrl, createdAtMs: Date.now(), states }, storage);
+      res = await sendRedeem(states);
+    } else {
+      if (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code)) {
+        writePreparedBlindBatch(null, storage);
+      }
+      throw new MintProtocolError(`Could not redeem invite (${res.status}): ${err.detail}`, res.status, err.code);
+    }
+  }
+
   if (!res.ok) {
-    throw new Error(`Could not claim invite (${res.status}): ${await readErrorDetail(res)}`);
+    const err = await parseErrorBody(res);
+    if (res.status === 409 && (err.code === 'InviteExhausted' || !err.code) && reusedState) {
+      writePreparedBlindBatch(null, storage);
+      throw new MintProtocolError(
+        'This invite code was already redeemed and its 5-minute recovery window has expired. Contact support with your Support ID to have a replacement invite issued.',
+        409,
+        'InviteReceiptExpired',
+      );
+    }
+    if (
+      res.status === 403 ||
+      res.status === 404 ||
+      res.status === 409 ||
+      res.status === 410 ||
+      (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code))
+    ) {
+      writePreparedBlindBatch(null, storage);
+    }
+    if (res.status === 404 || res.status === 409 || res.status === 410) {
+      throw new MintProtocolError('That invite code is invalid, already used, or expired.', res.status, err.code);
+    }
+    throw new MintProtocolError(`Could not redeem invite (${res.status}): ${err.detail}`, res.status, err.code);
   }
 
   const body = (await res.json()) as { signatures: Array<{ kid: string; blindSig: string }> };
-  const tokens = await finalizeSlots(slots, body.signatures);
-  return { tokens, credits };
-}
-
-export async function exchangeMintTokens(params: {
-  inputs: readonly BlindToken[];
-  targetOutputs: ReadonlyArray<{ aud: string; unit: string; count?: number }>;
-  mintUrl?: string;
-  config?: MintConfigDocument;
-  fetchFn?: typeof fetch;
-}): Promise<{ tokens: BlindToken[]; change: BlindToken[] }> {
-  if (params.inputs.length === 0) {
-    throw new Error('At least one Mint token is required for exchange.');
-  }
-  if (params.inputs.length > MAX_EXCHANGE_INPUTS) {
-    throw new Error(`Cannot exchange more than ${MAX_EXCHANGE_INPUTS} tokens at once.`);
-  }
-  const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
-  const fetchFn = params.fetchFn ?? fetch;
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
-
-  let inputCredits = 0;
-  for (const input of params.inputs) {
-    const parsed = parseKeyId(input.kid);
-    if (!parsed || parsed.aud !== 'mint') {
-      throw new Error(`Expected a Mint token, got ${input.kid}.`);
-    }
-    inputCredits += resolveUnitCredits(config, 'mint', parsed.unit);
-  }
-
-  const targetSpecs: Array<{ aud: string; unit: string }> = [];
-  let targetCredits = 0;
-  for (const target of params.targetOutputs) {
-    const count = target.count ?? 1;
-    if (!Number.isInteger(count) || count <= 0) continue;
-    targetCredits += resolveUnitCredits(config, target.aud, target.unit) * count;
-    for (let i = 0; i < count; i++) {
-      targetSpecs.push({ aud: target.aud, unit: target.unit });
-    }
-  }
-
-  const changeCredits = inputCredits - targetCredits;
-  if (changeCredits < 0) {
-    throw new Error(`Not enough credits (${inputCredits}) for selected pack (${targetCredits}).`);
-  }
-
-  const changeSpecs = decomposeCredits(changeCredits, config.mintDenominations).map(denom => ({
-    aud: 'mint',
-    unit: denom.unit,
-  }));
-
-  const targetSlots = await prepareOutputs(targetSpecs, config);
-  const changeSlots = await prepareOutputs(changeSpecs, config);
-  const allSlots = [...targetSlots, ...changeSlots];
-
-  if (allSlots.length === 0) {
-    throw new Error('Exchange must request at least one output token.');
-  }
-
-  const res = await fetchFn(`${mintUrl}/v1/exchange`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      inputs: params.inputs,
-      outputs: allSlots.map(slot => ({ kid: slot.kid, blindedMsg: slot.blindedMsgB64u })),
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`Credit exchange failed (${res.status}): ${await readErrorDetail(res)}`);
-  }
-
-  const body = (await res.json()) as { signatures: Array<{ kid: string; blindSig: string }> };
-  const allTokens = await finalizeSlots(allSlots, body.signatures);
-  return {
-    tokens: allTokens.slice(0, targetSlots.length),
-    change: allTokens.slice(targetSlots.length),
-  };
-}
-
-export async function splitMintTokensForAmount(params: {
-  tokens: readonly BlindToken[];
-  targetCredits: number;
-  config: MintConfigDocument;
-  mintUrl: string;
-  fetchFn?: typeof fetch;
-}): Promise<{ selected: BlindToken[]; remaining: BlindToken[] }> {
-  const { tokens, targetCredits, config, mintUrl, fetchFn } = params;
-  if (targetCredits <= 0) {
-    return { selected: [], remaining: [...tokens] };
-  }
-  const exact = selectExactTokenSubset(tokens, targetCredits, config);
-  if (exact) {
-    return exact;
-  }
-
-  // No exact subset exists: exchange a minimal covering set (<= MAX_EXCHANGE_INPUTS)
-  // into exact aud=mint tokens summing to targetCredits plus Mint change.
-  const ranked = tokens
-    .map((token, idx) => ({ token, idx, credits: tokenCreditValue(token, config) }))
-    .filter(item => item.credits > 0)
-    .sort((a, b) => b.credits - a.credits);
-
-  const pickedIndices = new Set<number>();
-  let sum = 0;
-  for (const item of ranked) {
-    if (sum >= targetCredits) break;
-    if (pickedIndices.size >= MAX_EXCHANGE_INPUTS) {
-      throw new Error(`Needs smaller or fewer Mint notes to peel ${targetCredits} storage credits.`);
-    }
-    pickedIndices.add(item.idx);
-    sum += item.credits;
-  }
-  if (sum < targetCredits) {
-    throw new Error(`Invite credits (${sum}) are below the ${targetCredits} needed.`);
-  }
-
-  const inputs = tokens.filter((_, idx) => pickedIndices.has(idx));
-  const rest = tokens.filter((_, idx) => !pickedIndices.has(idx));
-  const denoms = decomposeCredits(targetCredits, config.mintDenominations);
-  const exchanged = await exchangeMintTokens({
-    inputs,
-    targetOutputs: denoms.map(d => ({ aud: 'mint', unit: d.unit })),
-    mintUrl,
+  const tokens = await finalizePreparedStates({
+    states,
+    signatures: body.signatures,
     config,
+    mintUrl,
     fetchFn,
   });
-  return {
-    selected: exchanged.tokens,
-    remaining: [...rest, ...exchanged.change],
+
+  const result: RedeemTypedInviteResult = {
+    mintUrl,
+    template: info?.template ?? '',
+    label: info?.label ?? '',
+    tokens,
+    dwnTokens: tokens.filter(isDwnStorageToken),
+    aiTokens: tokens.filter(isBriandPlanToken),
   };
+
+  // Persist unblinded tokens via callback BEFORE wiping `inv`!
+  params.onTokensUnblinded?.(result);
+  writePreparedBlindBatch(null, storage);
+  return result;
 }

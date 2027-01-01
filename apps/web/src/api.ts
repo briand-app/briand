@@ -229,6 +229,7 @@ import type {
   UsageBucketAdmissionState,
   UsageBucketSnapshot,
 } from '@briand/shared/account-overview';
+import type { EntitlementErrorBucket } from '@briand/shared/background-jobs';
 export type {
   AccountEntitlementRedeemResponse,
   AccountOverviewResponse,
@@ -238,37 +239,38 @@ export type {
   UsageBucketSnapshot,
 };
 
-/** Temporary legacy type kept local to apps/web until PR 5 replaces the pre-metering UI. */
-export interface AccountEntitlementOverview {
-  accountId: string;
-  suspended: boolean;
-  vmSeatExpiresAt: string | null;
-  vmSeatActive: boolean;
-  llmGrantedMicros: number;
-  llmSpentMicros: number;
-  llmRemainingMicros: number;
-  entitlementsEnforced: boolean;
-  notes?: string | null;
-  updatedAt?: string;
-  grants?: Array<{
-    grantId: string;
-    accountId: string;
-    kind: 'vm-seat' | 'llm-credit' | 'admin-adjustment';
-    unit: string;
-    amount: number;
-    source: 'blind-token' | 'admin';
-    createdAt: string;
-  }>;
+export interface EntitlementErrorDetails {
+  bucket?: EntitlementErrorBucket;
+  resetsAt?: string;
+  isFinalWeek?: boolean;
+  aiExpiresAt?: string;
 }
 
-export interface RedeemEntitlementsResponse {
-  redeemed: {
-    addedVmDays: number;
-    addedLlmMicros: number;
-    vmSeatExpiresAt: string | null;
-    llmGrantedMicros: number;
-  };
-  status: AccountEntitlementOverview;
+const VALID_ENTITLEMENT_BUCKETS = new Set<EntitlementErrorBucket>([
+  'private_ai',
+  'image_gen',
+  'video_gen',
+  'dream',
+  'safety',
+]);
+
+export function extractEntitlementErrorDetails(raw: unknown): EntitlementErrorDetails | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const details: EntitlementErrorDetails = {};
+  if (typeof obj.bucket === 'string' && VALID_ENTITLEMENT_BUCKETS.has(obj.bucket as EntitlementErrorBucket)) {
+    details.bucket = obj.bucket as EntitlementErrorBucket;
+  }
+  if (typeof obj.resetsAt === 'string' && obj.resetsAt.trim()) {
+    details.resetsAt = obj.resetsAt.trim();
+  }
+  if (typeof obj.isFinalWeek === 'boolean') {
+    details.isFinalWeek = obj.isFinalWeek;
+  }
+  if (typeof obj.aiExpiresAt === 'string' && obj.aiExpiresAt.trim()) {
+    details.aiExpiresAt = obj.aiExpiresAt.trim();
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
 }
 
 export class ApiError extends Error {
@@ -277,6 +279,7 @@ export class ApiError extends Error {
     public status: number,
     public issues: { path: string; message: string }[] = [],
     public code?: string,
+    public details?: EntitlementErrorDetails,
   ) {
     super(message);
   }
@@ -327,6 +330,7 @@ export async function api<T>(
             )
           : [],
         typeof body.code === 'string' ? body.code : undefined,
+        extractEntitlementErrorDetails(body),
       );
     return body as T;
   } finally {

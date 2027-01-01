@@ -187,8 +187,8 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
           justConnected={session.justConnected}
           pendingInviteCode={invite.pendingInviteCode}
           pendingInvitePreview={invite.pendingInvitePreview}
-          onboardingCreditsReady={invite.onboardingCreditsReady}
-          storageAlreadySplit={invite.storageAlreadySplit}
+          storageHandoffReady={invite.storageHandoffReady}
+          aiRedeemReady={invite.aiRedeemReady}
           applyingInvite={invite.applyingInvite}
           inviteAppliedNote={invite.inviteAppliedNote}
           inviteApplyError={invite.inviteApplyError}

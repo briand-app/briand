@@ -4,6 +4,12 @@ import type { AccountOverviewResponse } from '../api';
 import { browserBackground } from '../background-client';
 import { retrySignInNow } from '../inference-auth';
 import { errorText } from '../shared/ui';
+import {
+  EMPTY_STORAGE_ESTIMATE,
+  formatStorageEstimate,
+  storagePercentUsed,
+  type ClientStorageEstimate,
+} from '../shell/usage-copy';
 
 export function WorkspaceSection({
   workspace,
@@ -99,30 +105,54 @@ export function WorkspaceSection({
 }
 
 export function NodeStorageSection({
-  walletCreditsHref,
+  walletStorageHref,
+  storageEstimate = EMPTY_STORAGE_ESTIMATE,
   loadingOverview,
   onReloadOverview,
 }: {
-  walletCreditsHref: string;
+  walletStorageHref: string;
+  storageEstimate?: ClientStorageEstimate;
   loadingOverview: boolean;
   onReloadOverview(): void;
 }) {
+  const usedPct = storagePercentUsed(storageEstimate.usedBytes, storageEstimate.limitBytes);
+  const progressClass = usedPct >= 95 ? ' is-full' : usedPct >= 75 ? ' is-warn' : '';
+
   return (
-    <div className="settings-section settings-section-grid">
+    <div className="settings-section settings-section-grid" data-testid="node-storage-section">
       <div className="settings-section-label">
         <h2>
-          <HardDrive size={17} /> Enbox Node Storage
+          <HardDrive size={17} /> Cloud Storage
         </h2>
-        <p>See how much space your chats, memories, and apps use. Manage storage in Enbox Wallet.</p>
+        <p>Estimated space used by your encrypted chats, memories, files, and apps on your Enbox Nodes.</p>
       </div>
       <div className="settings-body">
-        <p className="settings-note">
-          Private mode does not inspect your Enbox Node from Cloudflare. Manage storage directly in Enbox Wallet.
-        </p>
+        <div className="overview-metric-card" style={{ marginBottom: 12 }}>
+          <div className="overview-metric-head">
+            <span className="overview-metric-label">Enbox Node estimate</span>
+            <strong className="overview-metric-pct">
+              {formatStorageEstimate(storageEstimate.usedBytes, storageEstimate.limitBytes)}
+            </strong>
+          </div>
+          <div
+            className={`overview-progress${progressClass}`}
+            role="progressbar"
+            aria-label="Cloud Storage estimate"
+            aria-valuenow={usedPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <span style={{ width: `${usedPct}%` }} />
+          </div>
+          <small className="overview-metric-sub">
+            Estimated locally from your synced browser vault. Private mode never inspects your Enbox Node from
+            Cloudflare.
+          </small>
+        </div>
 
         <div className="settings-buttons">
-          <a className="button secondary" href={walletCreditsHref} target="_blank" rel="noopener noreferrer">
-            Manage storage in Enbox Wallet <ExternalLink size={14} />
+          <a className="button secondary" href={walletStorageHref} target="_blank" rel="noopener noreferrer">
+            Manage in Enbox Wallet <ExternalLink size={14} />
           </a>
           <button
             type="button"

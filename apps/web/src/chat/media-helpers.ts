@@ -1,12 +1,15 @@
 import { isImageAttachment, isVideoAttachment } from '@briand/shared/attachments';
+import type { AccountPlanOverview } from '@briand/shared/account-overview';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
   clampExternalMediaSelection,
+  computeMediaImpactPct,
   EXTERNAL_MEDIA_MAX_PROMPT_CHARS,
   getExternalVideoModel,
   isValidMediaPurchaseId,
   MAX_MEDIA_RECONCILE_CANDIDATES,
   MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  mediaQuoteImpactKey,
   quoteExternalMedia,
   type ExternalImageResolution,
   type ExternalMediaAspectRatio,
@@ -22,6 +25,7 @@ import {
 import { isRecord } from '@briand/shared/record-schema';
 import type { Message } from '../api';
 import type { MediaApprovalPayload } from '../background-client';
+import { formatShortDate } from '../shell/usage-copy';
 
 export interface MediaApprovalCardState {
   requestId: string;
@@ -212,20 +216,65 @@ export function formatPromptPiiWarning(hints: readonly string[]): string | undef
   return `Heads up: prompt appears to contain ${joined} — edit if unintended.`;
 }
 
-export function formatMediaDollars(microUsd: number): string {
-  const dollars = microUsd / 1_000_000;
-  if (dollars > 0 && dollars < 0.01) {
-    return `$${dollars.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+const DEFAULT_IMAGE_WEEKLY_LIMIT_MICRO_USD = 3_750_000;
+const DEFAULT_VIDEO_WEEKLY_LIMIT_MICRO_USD = 7_500_000;
+
+export function resolveMediaQuoteImpact(
+  quote: ExternalMediaQuote,
+  plan?: Pick<AccountPlanOverview, 'mediaImpactPct'> | null,
+): { estPct: number; maxPct: number } {
+  const key = mediaQuoteImpactKey(
+    quote.kind,
+    quote.model,
+    quote.resolution,
+    quote.durationSeconds,
+    quote.generateAudio,
+  );
+  const fromOverview = plan?.mediaImpactPct?.[key];
+  if (
+    fromOverview &&
+    Number.isFinite(fromOverview.estPct) &&
+    Number.isFinite(fromOverview.maxPct) &&
+    fromOverview.estPct >= 0 &&
+    fromOverview.maxPct >= 0
+  ) {
+    return fromOverview;
   }
-  return `$${dollars.toFixed(2)}`;
+  const fallbackLimit =
+    quote.kind === 'image' ? DEFAULT_IMAGE_WEEKLY_LIMIT_MICRO_USD : DEFAULT_VIDEO_WEEKLY_LIMIT_MICRO_USD;
+  return computeMediaImpactPct(quote.estimatedMicroUsd, quote.ceilingMicroUsd, fallbackLimit);
 }
 
-export function formatMediaEstimateSummary(quote: ExternalMediaQuote): string {
-  const est = formatMediaDollars(quote.estimatedMicroUsd);
-  const max = formatMediaDollars(quote.ceilingMicroUsd);
-  return quote.pricingIsEstimate
-    ? `Estimated ~${est} (token-billed est.) · max charge ${max}.`
-    : `Estimated ~${est} · max charge ${max}.`;
+/**
+ * Formats external media allowance impact strictly in percentages (zero `$` anywhere!).
+ * When `usedPct + maxPct >= 100`, keeps the estimate visible and clarifies that it may use
+ * the rest of this week's allowance with the reset or plan-end date.
+ */
+export function formatMediaImpactSummary(
+  quote: ExternalMediaQuote,
+  options?: { plan?: AccountPlanOverview | null },
+): string {
+  const plan = options?.plan ?? null;
+  const { estPct, maxPct } = resolveMediaQuoteImpact(quote, plan);
+  const bucketLabel = quote.kind === 'image' ? 'Image' : 'Video';
+  const bucket = plan ? (quote.kind === 'image' ? plan.buckets.imageGen : plan.buckets.videoGen) : null;
+  const usedPct = bucket?.percentUsed ?? 0;
+
+  if (bucket && usedPct + maxPct >= 100) {
+    const dateSuffix =
+      bucket.isFinalWeek && plan?.aiExpiresAt
+        ? `plan ends ${formatShortDate(plan.aiExpiresAt)}`
+        : bucket.resetsAt
+          ? `resets ${formatShortDate(bucket.resetsAt)}`
+          : 'resets next week';
+    return `Uses ~${estPct}% — may use the rest of this week’s ${bucketLabel} allowance (${dateSuffix}).`;
+  }
+
+  const estimateNote = quote.pricingIsEstimate ? ' (est.)' : '';
+  if (maxPct > estPct) {
+    return `Uses ~${estPct}%${estimateNote} of weekly ${bucketLabel} allowance (up to ${maxPct}% max).`;
+  }
+  return `Uses ~${estPct}%${estimateNote} of weekly ${bucketLabel} allowance.`;
 }
 
 export function formatMediaRecipientDisclosure(quote: ExternalMediaQuote): string {

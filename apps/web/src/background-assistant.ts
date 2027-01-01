@@ -5,7 +5,14 @@ import { browserAttachments, type PendingAttachment } from './attachment-store';
 import { cancelJob } from './job-access';
 import { isTerminalJob } from '@briand/shared/background-jobs';
 import { sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
-import { ApiError, type Conversation, type ConversationDraftIds, type Message, type Run } from './api';
+import {
+  ApiError,
+  extractEntitlementErrorDetails,
+  type Conversation,
+  type ConversationDraftIds,
+  type Message,
+  type Run,
+} from './api';
 import { errorText } from './error-text';
 import { retrySignInNow } from './inference-auth';
 import { turnStep } from './job-progress';
@@ -199,6 +206,7 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
           job.status === 'failed' ? 500 : 499,
           [],
           job.error?.code,
+          extractEntitlementErrorDetails(job.error),
         );
       }
       const current = job;
