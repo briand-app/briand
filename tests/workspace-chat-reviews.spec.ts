@@ -1423,3 +1423,201 @@ test('conversation feedback omits another chat’s build job, trace, and request
   }
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
 });
+
+test('failed app revision omits another chat’s stored app version and TSX source in sanitized and full feedback uploads', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const convId = 'conv-shared-failed-1';
+  const buildJobId = 'job-app-shared-failed-1';
+  const otherConvId = 'different-chat';
+  const otherBuildJobId = 'other-build-job';
+
+  seedConversation(mock.records, { id: convId, title: 'Calendar App Chat A' }, [
+    { id: 'msg-shared-u1', role: 'user', content: 'Build a calendar app for chat A' },
+    {
+      id: 'msg-shared-a1',
+      role: 'assistant',
+      content: 'Your calendar revision failed.',
+      runId: 'turn-shared-failed-1',
+      appBuildJobIds: [buildJobId],
+    },
+  ]);
+  seedConversation(mock.records, { id: otherConvId, title: 'Different chat' }, [
+    { id: 'other-message', role: 'user', content: 'Private other request' },
+  ]);
+
+  mock.jobs.push(
+    makeJob({
+      id: buildJobId,
+      kind: 'apps.build',
+      status: 'failed',
+      title: 'Calendar App Chat A build',
+      stage: 'writing_app',
+      appContext: { conversationId: convId, messageId: 'msg-shared-u1' },
+      error: { code: 'APP_BUILDER_UNAVAILABLE', message: 'try again' },
+    }),
+    makeJob({
+      id: otherBuildJobId,
+      kind: 'apps.build',
+      status: 'succeeded',
+      title: 'Different chat app revision',
+      stage: 'completed',
+      appContext: { conversationId: otherConvId, messageId: 'other-message' },
+      result: { app: { appId: mock.app.appId, currentVersion: 'ver-other-chat' }, versionId: 'ver-other-chat' },
+    }),
+  );
+
+  mock.records.trace.push(
+    {
+      id: 'trace-turn-shared-failed-1',
+      schemaVersion: 1,
+      traceId: 'turn-shared-failed-1',
+      kind: 'assistant.turn',
+      conversationId: convId,
+      userMessageId: 'msg-shared-u1',
+      assistantMessageId: 'msg-shared-a1',
+      status: 'completed',
+      model: 'deepseek/deepseek-v4.1-flash-1017',
+      durationMs: 1100,
+      rounds: [
+        {
+          round: 0,
+          phase: 'act',
+          model: 'deepseek/deepseek-v4.1-flash-1017',
+          finishReason: 'tool_calls',
+          durationMs: 600,
+          usage: { promptTokens: 80, completionTokens: 30, totalTokens: 110 },
+          reasoningDetails: [],
+          toolCalls: [{ id: 'tc-routines-failed-1', name: 'routines_list', arguments: '{}' }],
+          toolRuns: [
+            {
+              id: 'tc-routines-failed-1',
+              name: 'routines_list',
+              status: 'completed',
+              durationMs: 25,
+              arguments: {},
+              result: {
+                routines: [{ id: 'rt-1', name: 'Morning schedule', prompt: 'Synthetic routine instruction' }],
+                unreadCount: 1,
+                recentBriefings: [{ id: 'br-1', headline: 'Daily brief', summary: 'Synthetic briefing contents' }],
+              },
+            },
+          ],
+          subagents: [],
+        },
+      ],
+      createdAt: date,
+    },
+    {
+      id: 'trace-build-shared-failed-1',
+      schemaVersion: 1,
+      traceId: buildJobId,
+      kind: 'apps.build',
+      conversationId: convId,
+      messageId: 'msg-shared-u1',
+      appId: mock.app.appId,
+      status: 'failed',
+      request: 'Build a calendar app for chat A',
+      planningAttempts: [],
+      codeAttempts: [],
+      createdAt: date,
+    },
+    {
+      id: 'different-trace',
+      schemaVersion: 1,
+      traceId: otherBuildJobId,
+      kind: 'apps.build',
+      conversationId: otherConvId,
+      appId: mock.app.appId,
+      versionId: 'ver-other-chat',
+      messageId: 'other-message',
+      status: 'completed',
+      request: 'Private other request',
+      planningAttempts: [],
+      codeAttempts: [],
+      createdAt: date,
+    },
+  );
+  // Shared app record reflects chat B's latest completed version; chat A's failed revision has no versionId.
+  mock.records.app.push({
+    id: 'app-rec-shared-failed',
+    ...mock.app,
+    currentVersion: 'ver-other-chat',
+    buildJobId: otherBuildJobId,
+  });
+  mock.records.appVersion.push({
+    id: 'ver-rec-shared-b',
+    appId: mock.app.appId,
+    versionId: 'ver-other-chat',
+    source: { tsx: 'export default function App(){return "Private other request"}', css: 'main{}' },
+  });
+
+  await page.goto('/?conversation=' + encodeURIComponent(convId));
+  await expect(page.getByText('Your calendar revision failed.')).toBeVisible();
+  await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Send feedback' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toContainText('Measuring…');
+  await expect(dialog.getByTestId('feedback-full-categories')).not.toContainText('app version');
+
+  const otherChatForbidden = [
+    otherBuildJobId,
+    'different-trace',
+    otherConvId,
+    'Private other request',
+    'ver-other-chat',
+  ];
+
+  // 1. Default sanitized POST must omit the other conversation's job, trace, version, and routine payloads.
+  await dialog.getByLabel('Optional note').fill('Sanitized failed-revision check');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const sanitizedReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(sanitizedReq?.body?.diagnostics?.mode).toBe('sanitized');
+  expect(sanitizedReq?.body?.diagnostics?.summary?.jobs?.map((j: { id: string }) => j.id)).toEqual([buildJobId]);
+  expect(sanitizedReq?.body?.diagnostics?.summary?.traces?.map((t: { id: string }) => t.id).sort()).toEqual(
+    [buildJobId, 'turn-shared-failed-1'].sort(),
+  );
+  const sanitizedJson = JSON.stringify(sanitizedReq?.body);
+  for (const forbidden of [...otherChatForbidden, 'Synthetic routine instruction', 'Synthetic briefing contents']) {
+    expect(sanitizedJson).not.toContain(forbidden);
+  }
+
+  // 2. Full details WITHOUT extra-data opt-in must have ZERO ver-other-chat and ZERO "Private other request" anywhere.
+  await dialog.getByTestId('feedback-full-opt-in').check();
+  const extraDataCheckbox = dialog.getByTestId('feedback-memories-opt-in');
+  await expect(extraDataCheckbox).not.toBeChecked();
+  await expect(dialog.getByTestId('feedback-memories-counts')).toContainText('1 routine · 1 briefing');
+  await dialog.getByLabel('Optional note').fill('Full failed-revision check');
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullReq?.body?.diagnostics?.mode).toBe('full');
+  expect(fullReq?.body?.diagnostics?.fullBundle?.conversation?.id).toBe(convId);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.jobs?.map((j: { id: string }) => j.id)).toEqual([buildJobId]);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.traces?.map((t: { traceId: string }) => t.traceId).sort()).toEqual(
+    [buildJobId, 'turn-shared-failed-1'].sort(),
+  );
+  expect(fullReq?.body?.diagnostics?.fullBundle?.apps).toHaveLength(1);
+  expect(fullReq?.body?.diagnostics?.fullBundle?.appVersions).toEqual([]);
+  const fullJson = JSON.stringify(fullReq?.body);
+  expect(fullJson).toContain('Build a calendar app for chat A');
+  for (const forbidden of [...otherChatForbidden, 'Synthetic routine instruction', 'Synthetic briefing contents']) {
+    expect(fullJson).not.toContain(forbidden);
+  }
+
+  // 3. Even with extra-data opt-in enabled, chat B's app version and TSX source remain completely excluded.
+  await extraDataCheckbox.check();
+  await dialog.getByRole('button', { name: 'Send to Briand' }).click();
+  await expect(dialog.getByTestId('feedback-sent-receipt')).toBeVisible();
+  const fullExtraReq = mock.requests.filter(r => r.path === '/v1/feedback' && r.method === 'POST').at(-1);
+  expect(fullExtraReq?.body?.diagnostics?.fullBundle?.appVersions).toEqual([]);
+  const fullExtraJson = JSON.stringify(fullExtraReq?.body);
+  expect(fullExtraJson).toContain('Synthetic routine instruction');
+  expect(fullExtraJson).toContain('Synthetic briefing contents');
+  for (const forbidden of otherChatForbidden) {
+    expect(fullExtraJson).not.toContain(forbidden);
+  }
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+});

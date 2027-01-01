@@ -1522,6 +1522,7 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
       assert.equal(chatASources.linkedApps.length, 1);
       assert.equal(chatASources.linkedApps[0]?.appId, sharedAppId);
       assert.equal('buildJobId' in (chatASources.linkedApps[0] ?? {}), false);
+      assert.equal('currentVersion' in (chatASources.linkedApps[0] ?? {}), false);
       assert.deepEqual(
         chatASources.linkedAppVersions.map(v => v.versionId),
         ['ver-chatA'],
@@ -1530,6 +1531,7 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
       const forbiddenFromOtherChats = [
         chatB,
         jobB,
+        'ver-chatB',
         'Private other request from chatB',
         'Revise Shared Calendar in chatB',
         'Private B code',
@@ -1568,6 +1570,500 @@ describe('buildUploadFeedbackPayload sanitized vs full modes', () => {
           assert.equal(uploaded.payload.diagnostics?.fullBundle?.appVersions?.length, 1);
         }
       }
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
+  });
+
+  it('failed revision on a shared app (no versionId) omits another chat’s appVersions and TSX source across conversation and standalone job reports in all upload modes', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const sharedAppId = 'app-shared-failed-rev';
+    const chatA = 'conv-failed-chatA';
+    const chatB = 'conv-completed-chatB';
+    const failedJobA = 'job-failed-rev-chatA';
+    const completedJobB = 'job-completed-rev-chatB';
+    const standaloneFailedJob = 'job-standalone-failed-rev';
+
+    let appBuildJobIdOnRecord = completedJobB;
+
+    (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+      {
+        schemaVersion: 1,
+        traceId: 'turn-failed-chatA',
+        kind: 'assistant.turn',
+        conversationId: chatA,
+        userMessageId: 'msg-fa-1',
+        assistantMessageId: 'msg-fa-2',
+        status: 'completed',
+        model: 'deepseek-v4-1-flash',
+        queuedApps: [{ jobId: failedJobA, kind: 'apps.build' }],
+        createdAt: '2027-01-01T00:00:00.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: failedJobA,
+        kind: 'apps.build',
+        conversationId: chatA,
+        messageId: 'msg-fa-1',
+        appId: sharedAppId,
+        status: 'failed',
+        request: 'Revise shared calendar in chatA',
+        planningAttempts: [],
+        codeAttempts: [],
+        error: { code: 'APP_BUILDER_UNAVAILABLE', message: 'try again' },
+        createdAt: '2027-01-01T00:01:00.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: completedJobB,
+        kind: 'apps.build',
+        conversationId: chatB,
+        messageId: 'msg-fb-1',
+        appId: sharedAppId,
+        versionId: 'ver-other-chat',
+        status: 'completed',
+        request: 'Private other request',
+        planningAttempts: [],
+        codeAttempts: [],
+        createdAt: '2027-01-01T00:00:30.000Z',
+      },
+      {
+        schemaVersion: 1,
+        traceId: standaloneFailedJob,
+        kind: 'apps.build',
+        appId: sharedAppId,
+        status: 'failed',
+        request: 'Standalone failed revision',
+        planningAttempts: [],
+        codeAttempts: [],
+        error: { code: 'BUILD_SANDBOX_FAILED', message: 'Sandbox exited early' },
+        createdAt: '2027-01-01T00:02:00.000Z',
+      },
+    ];
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [];
+    (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+      async path => {
+        if (path === 'app') {
+          return [
+            {
+              id: 'app-row-shared-failed',
+              data: {
+                appId: sharedAppId,
+                name: 'Shared Calendar',
+                status: 'preview',
+                currentVersion: 'ver-other-chat',
+                buildJobId: appBuildJobIdOnRecord,
+              },
+            },
+          ];
+        }
+        if (path === 'appVersion') {
+          return [
+            {
+              id: 'ver-row-other',
+              data: {
+                appId: sharedAppId,
+                versionId: 'ver-other-chat',
+                source: { tsx: 'export default function App(){return "Private other request"}', css: 'main{}' },
+              },
+            },
+          ];
+        }
+        return [];
+      };
+
+    const allJobs: BackgroundJob[] = [
+      {
+        id: failedJobA,
+        kind: 'apps.build',
+        status: 'failed',
+        title: 'Revise shared calendar in chatA',
+        stage: 'writing_app',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:01:00.000Z',
+        updatedAt: '2027-01-01T00:01:05.000Z',
+        nextAttemptAt: '2027-01-01T00:01:05.000Z',
+        appContext: { conversationId: chatA, messageId: 'msg-fa-1' },
+        error: { code: 'APP_BUILDER_UNAVAILABLE', message: 'try again' },
+      },
+      {
+        id: completedJobB,
+        kind: 'apps.build',
+        status: 'succeeded',
+        title: 'Chat B revision',
+        stage: 'completed',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:00:30.000Z',
+        updatedAt: '2027-01-01T00:00:35.000Z',
+        nextAttemptAt: '2027-01-01T00:00:35.000Z',
+        appContext: { conversationId: chatB, messageId: 'msg-fb-1' },
+        result: { app: { appId: sharedAppId, currentVersion: 'ver-other-chat' }, versionId: 'ver-other-chat' },
+      },
+      {
+        id: standaloneFailedJob,
+        kind: 'apps.build',
+        status: 'failed',
+        title: 'Standalone failed revision',
+        stage: 'writing_app',
+        attempts: 1,
+        maxAttempts: 2,
+        createdAt: '2027-01-01T00:02:00.000Z',
+        updatedAt: '2027-01-01T00:02:05.000Z',
+        nextAttemptAt: '2027-01-01T00:02:05.000Z',
+        error: { code: 'BUILD_SANDBOX_FAILED', message: 'Sandbox exited early' },
+      },
+    ];
+
+    const forbidden = [completedJobB, chatB, 'ver-other-chat', 'Private other request'];
+
+    try {
+      // Case 1: app.buildJobId still points to chat B's completed build; Case 2: app.buildJobId was
+      // overwritten by chat A's own failed build (after ensureAppStartedRecord) while currentVersion is still chat B's.
+      for (const latestBuildJobId of [completedJobB, failedJobA]) {
+        appBuildJobIdOnRecord = latestBuildJobId;
+        const sources = await fetchConversationBundleData({
+          owner: OWNER_DID,
+          scope: { kind: 'conversation', conversationId: chatA },
+          conversation: {
+            id: chatA,
+            title: 'Chat A Failed Revision',
+            createdAt: '2027-01-01T00:00:00.000Z',
+            updatedAt: '2027-01-01T00:01:05.000Z',
+          },
+          messages: [
+            {
+              id: 'msg-fa-1',
+              conversationId: chatA,
+              role: 'user',
+              content: 'Revise shared calendar in chatA',
+              createdAt: '2027-01-01T00:00:00.000Z',
+            },
+            {
+              id: 'msg-fa-2',
+              conversationId: chatA,
+              role: 'assistant',
+              content: 'Revision failed.',
+              runId: 'turn-failed-chatA',
+              appBuildJobIds: [failedJobA],
+              createdAt: '2027-01-01T00:01:05.000Z',
+            },
+          ],
+          jobs: allJobs,
+        });
+
+        assert.deepEqual(
+          sources.linkedJobs.map(j => j.id),
+          [failedJobA],
+        );
+        assert.deepEqual(
+          sources.traces.map(t => t.traceId),
+          ['turn-failed-chatA', failedJobA],
+        );
+        assert.equal(sources.linkedApps.length, 1);
+        assert.deepEqual(sources.linkedAppVersions, []);
+
+        for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
+          const uploaded = buildUploadFeedbackPayload(sources, {
+            rating: 'down',
+            note: `Failed revision (${mode})`,
+            source: 'message_thumbs_down',
+            attachDiagnostics: true,
+            includeFullDiagnostics: mode !== 'sanitized',
+            includeMemoriesAndRecords: mode === 'full_with_extra',
+          });
+          for (const canary of forbidden) {
+            assert.equal(
+              uploaded.json.includes(canary),
+              false,
+              `failed revision (${latestBuildJobId}, ${mode}) must NOT leak "${canary}"`,
+            );
+          }
+          if (mode !== 'sanitized') {
+            assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.appVersions, []);
+          }
+        }
+      }
+
+      // Case 3: Standalone job report for a failed revision on the shared app must also omit other chats' versions.
+      for (const latestBuildJobId of [completedJobB, standaloneFailedJob]) {
+        appBuildJobIdOnRecord = latestBuildJobId;
+        const jobSources = await fetchConversationBundleData({
+          owner: OWNER_DID,
+          scope: { kind: 'job', jobId: standaloneFailedJob, conversationId: null },
+          jobs: allJobs,
+          targetTraceId: standaloneFailedJob,
+        });
+        assert.deepEqual(
+          jobSources.linkedJobs.map(j => j.id),
+          [standaloneFailedJob],
+        );
+        assert.deepEqual(
+          jobSources.traces.map(t => t.traceId),
+          [standaloneFailedJob],
+        );
+        assert.deepEqual(jobSources.linkedAppVersions, []);
+
+        for (const mode of ['sanitized', 'full', 'full_with_extra'] as const) {
+          const uploaded = buildUploadFeedbackPayload(jobSources, {
+            rating: 'down',
+            note: `Standalone failed revision (${mode})`,
+            source: 'background_job_error',
+            attachDiagnostics: true,
+            includeFullDiagnostics: mode !== 'sanitized',
+            includeMemoriesAndRecords: mode === 'full_with_extra',
+            targetTraceId: standaloneFailedJob,
+          });
+          for (const canary of forbidden) {
+            assert.equal(
+              uploaded.json.includes(canary),
+              false,
+              `standalone failed revision (${latestBuildJobId}, ${mode}) must NOT leak "${canary}"`,
+            );
+          }
+          if (mode !== 'sanitized') {
+            assert.deepEqual(uploaded.payload.diagnostics?.fullBundle?.appVersions, []);
+          }
+        }
+      }
+    } finally {
+      (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
+      (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;
+      (browserData as unknown as { listBriandPath: typeof origListBriandPath }).listBriandPath = origListBriandPath;
+    }
+  });
+
+  it('legacy completed build without explicit versionId includes only app.currentVersion when buildJobId and appId match in scope; explicit versionId includes only pinned version', async () => {
+    const origAllTraces = browserData.allTraces.bind(browserData);
+    const origMemories = browserData.memories.bind(browserData);
+    const origListBriandPath = browserData.listBriandPath.bind(browserData);
+
+    const appId = 'app-legacy-completed';
+    const convId = 'conv-legacy-completed';
+    const legacyBuildJobId = 'job-legacy-build-1';
+    const explicitBuildJobId = 'job-explicit-build-1';
+
+    const appVersionRows = [
+      {
+        id: 'ver-row-older',
+        data: {
+          appId,
+          versionId: 'ver-older-other-chat',
+          source: { tsx: 'export default () => "Older other chat source"' },
+        },
+      },
+      {
+        id: 'ver-row-current',
+        data: {
+          appId,
+          versionId: 'ver-legacy-current',
+          source: { tsx: 'export default () => "Current legacy build source"' },
+        },
+      },
+      {
+        id: 'ver-row-pinned',
+        data: {
+          appId,
+          versionId: 'ver-explicit-pinned',
+          source: { tsx: 'export default () => "Explicit pinned source"' },
+        },
+      },
+    ];
+
+    (browserData as unknown as { memories: () => Promise<unknown[]> }).memories = async () => [];
+
+    try {
+      // (a) Legacy completed apps.build TRACE (no versionId, no jobs array) matching app.buildJobId & appId -> ONLY app.currentVersion.
+      (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+        {
+          schemaVersion: 1,
+          traceId: legacyBuildJobId,
+          kind: 'apps.build',
+          conversationId: convId,
+          messageId: 'msg-leg-1',
+          appId,
+          status: 'completed',
+          request: 'Build my dashboard',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:00:05.000Z',
+        },
+      ];
+      (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+        async path => {
+          if (path === 'app') {
+            return [
+              {
+                id: 'app-row-legacy',
+                data: {
+                  appId,
+                  name: 'Legacy Dashboard',
+                  status: 'preview',
+                  currentVersion: 'ver-legacy-current',
+                  buildJobId: legacyBuildJobId,
+                },
+              },
+            ];
+          }
+          if (path === 'appVersion') return appVersionRows;
+          return [];
+        };
+
+      const legacyTraceSources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: convId },
+        conversation: {
+          id: convId,
+          title: 'Legacy Build Chat',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:10.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-leg-1',
+            conversationId: convId,
+            role: 'user',
+            content: 'Build my dashboard',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: [],
+      });
+
+      assert.deepEqual(
+        legacyTraceSources.linkedAppVersions.map(v => v.versionId),
+        ['ver-legacy-current'],
+      );
+      assert.equal(legacyTraceSources.linkedApps[0]?.currentVersion, 'ver-legacy-current');
+      const legacyTraceFull = buildUploadFeedbackPayload(legacyTraceSources, {
+        rating: 'down',
+        note: 'Legacy trace check',
+        attachDiagnostics: true,
+        includeFullDiagnostics: true,
+      });
+      assert.equal(legacyTraceFull.json.includes('Current legacy build source'), true);
+      assert.equal(legacyTraceFull.json.includes('Older other chat source'), false);
+      assert.equal(legacyTraceFull.json.includes('ver-older-other-chat'), false);
+
+      // (b) Legacy succeeded apps.build JOB (no trace row, no versionId in result) matching app.buildJobId & appId -> ONLY app.currentVersion.
+      (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [];
+      const legacyJobSources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: convId },
+        conversation: {
+          id: convId,
+          title: 'Legacy Job Chat',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:10.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-leg-1',
+            conversationId: convId,
+            role: 'user',
+            content: 'Build my dashboard',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: [
+          {
+            id: legacyBuildJobId,
+            kind: 'apps.build',
+            status: 'succeeded',
+            title: 'Build Legacy Dashboard',
+            stage: 'completed',
+            attempts: 1,
+            maxAttempts: 2,
+            createdAt: '2027-01-01T00:00:05.000Z',
+            updatedAt: '2027-01-01T00:00:10.000Z',
+            nextAttemptAt: '2027-01-01T00:00:10.000Z',
+            appContext: { conversationId: convId, messageId: 'msg-leg-1' },
+            result: { app: { appId } },
+          },
+        ],
+      });
+      assert.deepEqual(
+        legacyJobSources.linkedAppVersions.map(v => v.versionId),
+        ['ver-legacy-current'],
+      );
+
+      // (c) Completed build WITH explicit versionId includes ONLY the pinned version (never app.currentVersion if mismatched or older versions).
+      (browserData as unknown as { allTraces: () => Promise<AnyTraceRecord[]> }).allTraces = async () => [
+        {
+          schemaVersion: 1,
+          traceId: explicitBuildJobId,
+          kind: 'apps.build',
+          conversationId: convId,
+          messageId: 'msg-exp-1',
+          appId,
+          versionId: 'ver-explicit-pinned',
+          status: 'completed',
+          request: 'Build pinned dashboard',
+          planningAttempts: [],
+          codeAttempts: [],
+          createdAt: '2027-01-01T00:00:05.000Z',
+        },
+      ];
+      (browserData as unknown as { listBriandPath: (path: string) => Promise<unknown[]> }).listBriandPath =
+        async path => {
+          if (path === 'app') {
+            return [
+              {
+                id: 'app-row-explicit',
+                data: {
+                  appId,
+                  name: 'Legacy Dashboard',
+                  status: 'preview',
+                  currentVersion: 'ver-older-other-chat',
+                  buildJobId: explicitBuildJobId,
+                },
+              },
+            ];
+          }
+          if (path === 'appVersion') return appVersionRows;
+          return [];
+        };
+
+      const explicitSources = await fetchConversationBundleData({
+        owner: OWNER_DID,
+        scope: { kind: 'conversation', conversationId: convId },
+        conversation: {
+          id: convId,
+          title: 'Pinned Build Chat',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:10.000Z',
+        },
+        messages: [
+          {
+            id: 'msg-exp-1',
+            conversationId: convId,
+            role: 'user',
+            content: 'Build pinned dashboard',
+            createdAt: '2027-01-01T00:00:00.000Z',
+          },
+        ],
+        jobs: [],
+      });
+      assert.deepEqual(
+        explicitSources.linkedAppVersions.map(v => v.versionId),
+        ['ver-explicit-pinned'],
+      );
+      const explicitFull = buildUploadFeedbackPayload(explicitSources, {
+        rating: 'down',
+        note: 'Explicit pinned check',
+        attachDiagnostics: true,
+        includeFullDiagnostics: true,
+      });
+      assert.equal(explicitFull.json.includes('Explicit pinned source'), true);
+      assert.equal(explicitFull.json.includes('Older other chat source'), false);
+      assert.equal(explicitFull.json.includes('Current legacy build source'), false);
+      assert.equal(explicitFull.json.includes('ver-older-other-chat'), false);
     } finally {
       (browserData as unknown as { allTraces: typeof origAllTraces }).allTraces = origAllTraces;
       (browserData as unknown as { memories: typeof origMemories }).memories = origMemories;

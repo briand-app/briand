@@ -528,38 +528,94 @@ export async function fetchConversationBundleData(params: {
   ]);
   const { traces, messageIds, traceIds, linkedAppIds, linkedVersionsByApp, linkedJobs } = graph;
 
-  const linkedApps = appRows
+  const rawLinkedApps = appRows
     .map(row => ({ id: row.id, ...row.data }) as Record<string, unknown>)
     .filter(row => {
       const appId = str(row.appId);
       const buildJobId = str(row.buildJobId);
       return Boolean((appId && linkedAppIds.has(appId)) || (buildJobId && traceIds.has(buildJobId)));
-    })
-    .map(row => {
-      // Never leak another conversation's latest buildJobId through shared app metadata.
-      const buildJobId = str(row.buildJobId);
-      if (buildJobId && !traceIds.has(buildJobId)) {
-        const { buildJobId: _foreignBuildJobId, ...rest } = row;
-        return rest;
-      }
-      return row;
     });
-  for (const app of linkedApps) {
+  for (const app of rawLinkedApps) {
     const appId = str(app.appId);
     if (appId) linkedAppIds.add(appId);
   }
+
+  // Only include app versions attributable to this report: either explicitly pinned by a scoped
+  // trace/job, or (for legacy completed builds lacking a recorded versionId) the app's current
+  // version when a scoped completed apps.build trace/job matches both app.buildJobId and appId.
+  const allowedVersionsByApp = new Map<string, Set<string>>();
+  for (const [appId, versions] of linkedVersionsByApp) {
+    if (versions.size > 0) allowedVersionsByApp.set(appId, new Set(versions));
+  }
+  for (const app of rawLinkedApps) {
+    const appId = str(app.appId);
+    const buildJobId = str(app.buildJobId);
+    const currentVersion = str(app.currentVersion);
+    if (!appId || !buildJobId || !currentVersion || !traceIds.has(buildJobId)) continue;
+    const hasExplicitVersionForBuild =
+      traces.some(
+        t =>
+          t.kind === 'apps.build' &&
+          (str(t.traceId) ?? str(t.id)) === buildJobId &&
+          str(t.appId) === appId &&
+          Boolean(str(t.versionId)),
+      ) ||
+      linkedJobs.some(
+        j => j.kind === 'apps.build' && j.id === buildJobId && jobAppId(j) === appId && Boolean(jobAppVersionId(j)),
+      );
+    if (hasExplicitVersionForBuild) continue;
+    const hasNonCompletedTraceForBuild = traces.some(
+      t =>
+        t.kind === 'apps.build' &&
+        (str(t.traceId) ?? str(t.id)) === buildJobId &&
+        str(t.appId) === appId &&
+        t.status !== 'completed',
+    );
+    const hasCompletedBuildInScope =
+      traces.some(
+        t =>
+          t.kind === 'apps.build' &&
+          t.status === 'completed' &&
+          (str(t.traceId) ?? str(t.id)) === buildJobId &&
+          str(t.appId) === appId,
+      ) ||
+      (!hasNonCompletedTraceForBuild &&
+        linkedJobs.some(
+          j => j.kind === 'apps.build' && j.status === 'succeeded' && j.id === buildJobId && jobAppId(j) === appId,
+        ));
+    if (hasCompletedBuildInScope) {
+      let allowed = allowedVersionsByApp.get(appId);
+      if (!allowed) {
+        allowed = new Set<string>();
+        allowedVersionsByApp.set(appId, allowed);
+      }
+      allowed.add(currentVersion);
+    }
+  }
+
+  const linkedApps = rawLinkedApps.map(row => {
+    // Never leak another conversation's latest buildJobId or currentVersion through shared app metadata.
+    const appId = str(row.appId);
+    const buildJobId = str(row.buildJobId);
+    const currentVersion = str(row.currentVersion);
+    const stripBuildJobId = Boolean(buildJobId && !traceIds.has(buildJobId));
+    const stripCurrentVersion = Boolean(
+      currentVersion && (!appId || !allowedVersionsByApp.get(appId)?.has(currentVersion)),
+    );
+    if (!stripBuildJobId && !stripCurrentVersion) return row;
+    const copy: Record<string, unknown> = { ...row };
+    if (stripBuildJobId) delete copy.buildJobId;
+    if (stripCurrentVersion) delete copy.currentVersion;
+    return copy;
+  });
 
   const linkedAppVersions = appVersionRows
     .map(row => ({ id: row.id, ...row.data }) as Record<string, unknown>)
     .filter(row => {
       const appId = str(row.appId);
-      if (!appId || !linkedAppIds.has(appId)) return false;
-      const pinnedVersions = linkedVersionsByApp.get(appId);
-      if (pinnedVersions && pinnedVersions.size > 0) {
-        const versionId = str(row.versionId);
-        return Boolean(versionId && pinnedVersions.has(versionId));
-      }
-      return true;
+      const versionId = str(row.versionId);
+      if (!appId || !versionId || !linkedAppIds.has(appId)) return false;
+      return Boolean(allowedVersionsByApp.get(appId)?.has(versionId));
     });
 
   const recalledMemIds = new Set<string>();
