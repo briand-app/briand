@@ -81,11 +81,20 @@ function FailedTurnBanner({
           <button
             type="button"
             className="button secondary small"
-            onClick={() =>
+            onClick={() => {
+              const conv = chat.current;
+              if (!conv) return;
+              const conversationScope = {
+                scope: { kind: 'conversation' as const, conversationId: conv.id },
+                conversation: conv,
+                messages: [...chat.messages],
+              };
               chat.setFeedbackModal(
                 job
                   ? {
+                      ...conversationScope,
                       rating: 'down',
+                      source: 'turn_error',
                       targetMessageId: target?.id,
                       targetTraceId: job.id,
                       failure: buildJobFailureContext(job, {
@@ -95,7 +104,9 @@ function FailedTurnBanner({
                       }),
                     }
                   : {
+                      ...conversationScope,
                       rating: 'down',
+                      source: 'turn_error',
                       targetMessageId: target?.id ?? failedTurn?.messageId,
                       targetTraceId: failedTurn?.jobId,
                       failure: {
@@ -107,8 +118,8 @@ function FailedTurnBanner({
                         occurredAt: failedTurn?.createdAt ?? new Date().toISOString(),
                       },
                     },
-              )
-            }
+              );
+            }}
           >
             <Flag size={13} /> Report issue
           </button>

@@ -124,7 +124,7 @@ export function useChatMutations({
     const owner = browserData.getSnapshot().did;
     const linkedMessages =
       linkedConv && linkedConv.id === selected
-        ? messages
+        ? [...messages]
         : linkedConv && owner
           ? await browserData.messages(linkedConv.id, owner).catch(() => [])
           : [];
@@ -133,7 +133,11 @@ export function useChatMutations({
       ? errorText(new ApiError(job.error.message, 500, [], job.error.code))
       : 'The background operation could not finish.';
     setFeedbackModal({
+      scope: linkedConv
+        ? { kind: 'conversation', conversationId: linkedConv.id }
+        : { kind: 'job', jobId: job.id, conversationId: null },
       rating: 'down',
+      source: 'background_job_error',
       targetTraceId: job.id,
       ...(linkedConv ? { conversation: linkedConv, messages: linkedMessages } : {}),
       failure: buildJobFailureContext(job, { source: 'background-job', errorMessage }),

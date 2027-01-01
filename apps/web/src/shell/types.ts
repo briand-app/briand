@@ -3,6 +3,7 @@ import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { FeedbackFailureContext, FeedbackRating } from '@briand/shared/traces';
 import type { Conversation, Memory, Message } from '../api';
 import type { InvitePreview } from '../mint';
+import type { FeedbackScope } from '../trace-bundle';
 
 /** Canonical top-level workspace destinations. */
 export type WorkspaceView = 'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings';
@@ -51,7 +52,9 @@ export interface PurgePreviewState {
 
 /** Context passed into `FeedbackDialog` for ratings, chat failures, or job failures. */
 export interface FeedbackModalState {
+  scope: FeedbackScope;
   rating: FeedbackRating;
+  source?: string;
   targetMessageId?: string;
   targetTraceId?: string;
   failure?: FeedbackFailureContext;

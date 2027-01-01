@@ -62,6 +62,7 @@ import {
   getConfidentialMcpUrl,
   getExpectedReleaseChannel,
   isConfidentialRequestAllowed,
+  isPrivateRelayHttpPath,
   setConfidentialApiOriginForTesting,
   setConfidentialMcpOriginForTesting,
   setExpectedReleaseChannelForTesting,
@@ -467,9 +468,92 @@ describe('confidential egress allowlist & canary guard', () => {
       ['https://private-api.briand.app/v1/queue/jobs', 'POST'],
       ['https://private-api.briand.app/v1/queue/stream', 'GET'],
       ['https://private-api.briand.app/v1/account/key-locker-policy', 'PUT'],
+      ['https://private-api.briand.app/v1/feedback', 'POST'],
     ];
     for (const [url, method] of allowed) {
       expect(isConfidentialRequestAllowed(url, method)).toBe(true);
+    }
+    expect(isPrivateRelayHttpPath('/v1/feedback')).toBe(true);
+    expect(isPrivateRelayHttpPath('/feedback')).toBe(false);
+    expect(isConfidentialRequestAllowed('https://private-api.briand.app/v1/feedback/extra', 'POST')).toBe(false);
+    expect(isConfidentialRequestAllowed('https://private-api.briand.app/api/feedback', 'POST')).toBe(false);
+    expect(apiModule.apiUrl('/v1/feedback')).toBe(`${apiModule.API_BASE}/v1/feedback`);
+  });
+
+  it('routes gatewayApi POST /v1/feedback directly to private-api without waking TDX VM or leaking X-Enbox-Owner', async () => {
+    const owner = 'did:dht:owner-feedback-egress-test';
+    const fakeEnbox = { connectedDid: owner, delegateDid: 'did:jwk:delegate-feedback' } as any;
+    const origFetch = globalThis.fetch;
+    let seenUrl = '';
+    let seenMethod = '';
+    let seenHeaders: Headers | undefined;
+    let seenBody = '';
+
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({
+      phase: 'connected',
+      did: owner,
+      delegateDid: 'did:jwk:delegate-feedback',
+    } as any);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue(fakeEnbox);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-feedback',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const encSpy = spyOn(confidentialTransport, 'encryptedFetch').mockImplementation(async () => {
+      throw new Error('TDX VM should NOT be required for /v1/feedback');
+    });
+    apiModule.setInferenceSessionToken('jwt-feedback-test-token');
+    apiModule.setApiOwnerProvider(() => owner);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenMethod = init?.method ?? 'GET';
+      seenHeaders = new Headers(init?.headers);
+      seenBody = typeof init?.body === 'string' ? init.body : '';
+      return new Response(
+        JSON.stringify({ ok: true, id: 'fb_0123456789abcdef01234567', receivedAt: '2027-01-01T00:00:00.000Z' }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await gatewayApi<{ ok: true; id: string; receivedAt: string }>(
+        '/v1/feedback',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            rating: 'down',
+            note: 'VM failed to boot',
+            source: 'error_banner',
+            includeFullDiagnostics: false,
+          }),
+        },
+        owner,
+      );
+      expect(res.ok).toBe(true);
+      expect(res.id).toBe('fb_0123456789abcdef01234567');
+      expect(encSpy).toHaveBeenCalledTimes(0);
+      expect(seenUrl).toBe(`${apiModule.API_BASE}/v1/feedback`);
+      expect(seenMethod).toBe('POST');
+      expect(seenHeaders?.get('authorization')).toBe('Bearer jwt-feedback-test-token');
+      expect(seenHeaders?.get('x-enbox-owner')).toBeNull();
+      expect(JSON.parse(seenBody)).toMatchObject({
+        rating: 'down',
+        note: 'VM failed to boot',
+        source: 'error_banner',
+        includeFullDiagnostics: false,
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+      apiModule.clearInferenceSessionToken();
+      apiModule.setApiOwnerProvider(() => undefined);
+      encSpy.mockRestore();
+      authSpy.mockRestore();
+      localAccessSpy.mockRestore();
+      snapSpy.mockRestore();
     }
   });
 });

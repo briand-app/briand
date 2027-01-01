@@ -241,7 +241,7 @@ export function Modal({
   const panelClass = ['modal', wide && 'modal-wide', workspace && 'modal-workspace', className]
     .filter(Boolean)
     .join(' ');
-  return createPortal(
+  const content = (
     <div
       className="modal-backdrop"
       onMouseDown={e => {
@@ -266,9 +266,9 @@ export function Modal({
         </header>
         {children}
       </section>
-    </div>,
-    document.body,
+    </div>
   );
+  return typeof document === 'undefined' ? content : createPortal(content, document.body);
 }
 
 export function CopyButton({

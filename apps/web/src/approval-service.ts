@@ -208,14 +208,19 @@ export async function gatewayApi<T>(
       }
       return body as T;
     }
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const isV1 = normalizedPath.startsWith('/v1/');
+    const relayHeaders: Record<string, string> = {};
+    for (const [key, value] of new Headers(init.headers).entries()) {
+      if (isV1 && key.toLowerCase() === 'x-enbox-owner') continue;
+      relayHeaders[key] = value;
+    }
+    if (!isV1) relayHeaders['X-Enbox-Owner'] = owner;
     return api<T>(path, {
       ...init,
       ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.fallbackError ? { fallbackError: opts.fallbackError } : {}),
-      headers: {
-        ...Object.fromEntries(new Headers(init.headers).entries()),
-        'X-Enbox-Owner': owner,
-      },
+      headers: relayHeaders,
     });
   });
 }

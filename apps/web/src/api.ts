@@ -50,6 +50,9 @@ export function clearInferenceSessionToken(): void {
 }
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
+  if (normalized.startsWith('/v1/') || normalized === '/healthz' || normalized === '/robots.txt') {
+    return `${API_BASE}${normalized}`;
+  }
   return `${API_BASE}/api${normalized}`;
 }
 export function apiCredentials(): RequestCredentials {
@@ -62,20 +65,23 @@ export function authHeaders(): Record<string, string> {
     ...(owner ? { 'X-Enbox-Owner': owner } : {}),
   };
 }
-function mergeHeaders(extra?: HeadersInit): Record<string, string> {
+function mergeHeaders(extra?: HeadersInit, stripOwnerHeader = false): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...authHeaders() };
-  if (!extra) return headers;
   if (extra instanceof Headers) {
     extra.forEach((value, key) => {
       headers[key] = value;
     });
-    return headers;
-  }
-  if (Array.isArray(extra)) {
+  } else if (Array.isArray(extra)) {
     for (const [key, value] of extra) headers[key] = value;
-    return headers;
+  } else if (extra) {
+    Object.assign(headers, extra);
   }
-  return { ...headers, ...extra };
+  if (stripOwnerHeader) {
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === 'x-enbox-owner') delete headers[key];
+    }
+  }
+  return headers;
 }
 
 export interface ModelRouting {
@@ -249,13 +255,15 @@ export async function api<T>(
   try {
     let response: Response, body: any;
     try {
-      const targetUrl = apiUrl(path);
+      const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+      const isV1 = normalizedPath.startsWith('/v1/');
+      const targetUrl = apiUrl(normalizedPath);
       assertConfidentialUrlAllowed(targetUrl, init.method ?? 'GET');
       response = await fetch(targetUrl, {
         credentials: apiCredentials(),
         ...init,
         ...(signal ? { signal } : {}),
-        headers: mergeHeaders(init.headers),
+        headers: mergeHeaders(init.headers, isV1),
       });
       body = await response.json().catch(() => {
         if (deadline?.aborted) throw deadline.reason;

@@ -126,17 +126,23 @@ export function ChatComposer({
             {ownerDid && (
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const conv = chat.current;
                   chat.setFeedbackModal({
+                    scope: conv
+                      ? { kind: 'conversation', conversationId: conv.id }
+                      : { kind: 'general', conversationId: null },
+                    ...(conv ? { conversation: conv, messages: [...chat.messages] } : {}),
                     rating: 'down',
+                    source: 'error_banner',
                     failure: {
                       source: 'error-banner',
                       ...(session.errorCode ? { errorCode: session.errorCode } : {}),
                       errorMessage: session.error,
                       occurredAt: new Date().toISOString(),
                     },
-                  })
-                }
+                  });
+                }}
               >
                 Report issue
               </button>
