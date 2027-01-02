@@ -53,7 +53,7 @@ function FailedTurnBanner({
       <div className="turn-feedback-actions">
         {isError && isEntitlementErrorCode(errorCode) && (
           <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
-            Open Plan &amp; Credits
+            Open Plan &amp; Usage
           </button>
         )}
         <button

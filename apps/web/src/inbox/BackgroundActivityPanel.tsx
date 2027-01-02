@@ -312,7 +312,7 @@ export default function BackgroundActivityPanel({
         <div className="job-actions">
           {job.error && isEntitlementErrorCode(job.error.code) && onOpenSettings && (
             <button className="button primary" onClick={onOpenSettings}>
-              Open Plan &amp; Credits
+              Open Plan &amp; Usage
             </button>
           )}
           {typeof conversationId === 'string' && (

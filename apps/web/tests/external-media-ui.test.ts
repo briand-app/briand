@@ -412,8 +412,12 @@ describe('external media approval helpers', () => {
     assert.doesNotMatch(videoDisclosure, /zero identity|anonymous/i);
 
     const seedanceSummary = formatMediaEstimateSummary(seedanceQuote);
-    assert.match(seedanceSummary, /token-billed est\./);
-    assert.match(seedanceSummary, /max charge \$/);
+    assert.match(seedanceSummary, /of weekly video allowance \(estimate\)\./);
+    assert.doesNotMatch(seedanceSummary, /\$|usd|\bcents?\b|credit/i);
+
+    const imageSummary = formatMediaEstimateSummary(imageQuote);
+    assert.match(imageSummary, /of weekly image allowance\./);
+    assert.doesNotMatch(imageSummary, /\$|usd|\bcents?\b|credit/i);
   });
 });
 
@@ -465,7 +469,8 @@ describe('MediaApprovalCard & MediaGenerationCard SSR rendering', () => {
     assert.match(seedanceHtml, /role="switch"/);
     assert.match(seedanceHtml, /aria-checked="false"/);
     assert.match(seedanceHtml, /Muted/);
-    assert.match(seedanceHtml, /token-billed est\./);
+    assert.match(seedanceHtml, /of weekly video allowance \(estimate\)\./);
+    assert.doesNotMatch(seedanceHtml, /\$\d|usd|credit/i);
     assert.match(seedanceHtml, /Heads up: prompt appears to contain an email address/);
 
     // FLUX 3.1 Video shows pinned quality (low) in Details drawer, Black Forest Labs disclosure, and no audio toggle.

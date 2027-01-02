@@ -1,3 +1,4 @@
+import type { AccountOverviewResponse, MeteringBucket } from '@briand/shared/account-overview';
 import type { AttachmentRef } from '@briand/shared/attachments';
 import type { MessageMediaOrder } from '@briand/shared/external-media';
 import type { WebSource } from '@briand/shared/web-sources';
@@ -221,52 +222,17 @@ export interface Run {
   pendingSync?: boolean;
 }
 
-// Temporary pre-PR5 web view types; PR 5 deletes PlanAndCreditsSection and migrates web to @briand/shared/account-overview.
-export interface AccountEntitlementOverview {
-  accountId: string;
-  suspended: boolean;
-  vmSeatExpiresAt: string | null;
-  vmSeatActive: boolean;
-  llmGrantedMicros: number;
-  llmSpentMicros: number;
-  llmRemainingMicros: number;
-  entitlementsEnforced: boolean;
-  grants?: Array<{
-    grantId: string;
-    accountId: string;
-    kind: 'vm-seat' | 'llm-credit' | 'admin-adjustment';
-    unit: string;
-    amount: number;
-    source: 'blind-token' | 'admin';
-    createdAt: string;
-  }>;
-}
-export interface AccountOverviewResponse {
-  accountId: string;
-  mintUrl: string;
-  walletCreditsUrl: string;
-  entitlements: AccountEntitlementOverview | null;
-  llmUsage: { periodSpentMicros: number; periodCalls: number };
-  workspace: {
-    provisioned: boolean;
-    provider: 'cloudflare' | 'local';
-    status: 'running' | 'suspended' | 'not_provisioned';
-    region: string | null;
-    vcpus: number | null;
-    memoryMb: number | null;
-    volumeGb: number | null;
-    activeHours: number;
-  };
-  storage: { dwnNodes: unknown[]; resolutionError?: string };
-}
+export type {
+  AccountOverviewResponse,
+  AccountPlanOverview,
+  MeteringBucket,
+  MeteringErrorCode,
+  UsageBucketView,
+} from '@briand/shared/account-overview';
+
 export interface RedeemEntitlementsResponse {
-  redeemed: {
-    addedVmDays: number;
-    addedLlmMicros: number;
-    vmSeatExpiresAt: string | null;
-    llmGrantedMicros: number;
-  };
-  status: AccountEntitlementOverview;
+  redeemed: boolean;
+  overview: AccountOverviewResponse;
 }
 
 export class ApiError extends Error {
@@ -275,6 +241,8 @@ export class ApiError extends Error {
     public status: number,
     public issues: { path: string; message: string }[] = [],
     public code?: string,
+    public bucket?: MeteringBucket,
+    public resetsAt?: string,
   ) {
     super(message);
   }
@@ -313,7 +281,7 @@ export async function api<T>(
     if (response.status === 401) clearInferenceSessionToken();
     if (!response.ok)
       throw new ApiError(
-        body.error || fallbackError || `Request failed (${response.status}). Please try again.`,
+        body.error || body.message || fallbackError || `Request failed (${response.status}). Please try again.`,
         response.status,
         Array.isArray(body.issues)
           ? body.issues.filter(
@@ -325,6 +293,10 @@ export async function api<T>(
             )
           : [],
         typeof body.code === 'string' ? body.code : undefined,
+        body.bucket === 'private_ai' || body.bucket === 'image_gen' || body.bucket === 'video_gen'
+          ? body.bucket
+          : undefined,
+        typeof body.resetsAt === 'string' ? body.resetsAt : undefined,
       );
     return body as T;
   } finally {

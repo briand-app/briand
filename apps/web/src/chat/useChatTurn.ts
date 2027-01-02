@@ -41,6 +41,7 @@ import { type ConversationViewSnapshot, type OutgoingDraftState, useConversation
 
 export interface ChatTurnBridge {
   onStopReadAloud: () => void;
+  onTurnEnd?: () => void;
 }
 
 export interface UseChatTurnOptions {
@@ -691,6 +692,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       void refreshData().catch(err => {
         if (browserData.getSnapshot().did === turnOwner) setAppError(err);
       });
+      bridgeRef.current?.onTurnEnd?.();
       if (
         isCurrentTurn() &&
         conversationView.current.workspaceView === 'chat' &&

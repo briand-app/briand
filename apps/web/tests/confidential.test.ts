@@ -456,12 +456,10 @@ describe('confidential egress allowlist & canary guard', () => {
       ['https://private-api.briand.app/api/auth/challenge', 'POST'],
       ['https://private-api.briand.app/api/auth/session', 'POST'],
       ['https://private-api.briand.app/api/auth/logout', 'POST'],
-      ['https://private-api.briand.app/api/onboarding/storage-handoff', 'POST'],
-      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456', 'GET'],
-      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456', 'DELETE'],
-      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456/claim', 'POST'],
       ['https://private-api.briand.app/api/entitlements/redeem', 'POST'],
       ['https://private-api.briand.app/api/account/overview', 'GET'],
+      ['https://private-api.briand.app/v1/entitlements/redeem', 'POST'],
+      ['https://private-api.briand.app/v1/account/overview', 'GET'],
       ['https://private-api.briand.app/v1/sessions', 'POST'],
       ['https://private-api.briand.app/v1/sessions/sess-123/status', 'GET'],
       ['https://private-api.briand.app/v1/sessions/sess-123/browser', 'GET'],
@@ -4364,7 +4362,10 @@ describe('private static build headers & manifest', () => {
   it('maps RPC size and quota errors cleanly instead of DWN storage messages', () => {
     expect(errorText(new apiModule.ApiError('too big', 413, [], 'RESPONSE_TOO_LARGE'))).toMatch(/private channel/i);
     expect(errorText(new apiModule.ApiError('too big', 413, [], 'RPC_TOO_LARGE'))).toMatch(/private channel/i);
-    expect(errorText(new apiModule.ApiError('quota', 402, [], 'QUOTA_EXCEEDED'))).toMatch(/Briand AI limit/i);
+    expect(errorText(new apiModule.ApiError('quota', 402, [], 'QUOTA_EXCEEDED'))).toMatch(/weekly allowance/i);
+    expect(errorText(new apiModule.ApiError('limit', 402, [], 'WEEKLY_LIMIT_REACHED', 'private_ai'))).toMatch(
+      /weekly Private AI allowance/i,
+    );
     expect(errorText(new apiModule.ApiError('dwn', 413, [], 'DWN_PAYLOAD_TOO_LARGE'))).toMatch(/Enbox Node/i);
   });
 

@@ -191,6 +191,7 @@ export async function gatewayApi<T>(
       if (!response.ok) {
         throw new ApiError(
           (typeof body.error === 'string' && body.error) ||
+            (typeof body.message === 'string' && body.message) ||
             opts.fallbackError ||
             `Request failed (${response.status}). Please try again.`,
           response.status,
@@ -204,6 +205,10 @@ export async function gatewayApi<T>(
               )
             : [],
           typeof body.code === 'string' ? body.code : undefined,
+          body.bucket === 'private_ai' || body.bucket === 'image_gen' || body.bucket === 'video_gen'
+            ? body.bucket
+            : undefined,
+          typeof body.resetsAt === 'string' ? body.resetsAt : undefined,
         );
       }
       return body as T;

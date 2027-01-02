@@ -81,6 +81,8 @@ export default function App() {
             avatarUrl: session.profileAvatarUrl,
           }}
           onWallet={() => (session.status?.connected ? nav.navigate('settings') : void session.startConnection())}
+          usageOverview={app.usage.overview}
+          usageStorage={app.usage.storage}
         />
       )}
 

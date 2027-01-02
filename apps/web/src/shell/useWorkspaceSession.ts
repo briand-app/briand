@@ -8,7 +8,6 @@ import { browserData } from '../enbox';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
 import { resetReviewStoreState } from '../inbox/review-store';
 import { retrySignInNow } from '../inference-auth';
-import { hasUnresolvedOnboardingHandoff } from '../mint';
 import {
   browserProfile,
   hasSeenProfileOnboarding,
@@ -206,7 +205,6 @@ export function useWorkspaceSession({
       inviteApplyError ||
       loadingData ||
       backgroundConnection.phase !== 'ready' ||
-      hasUnresolvedOnboardingHandoff(undefined, owner) ||
       profileWizardMode
     ) {
       return;
@@ -330,7 +328,6 @@ export function useWorkspaceSession({
       clearInFlight: Boolean(previous),
       clearPreparing: Boolean(previous),
       clearNote: true,
-      refreshStorageSplit: true,
     });
     bridgeRef.current?.onOwnerChange(previous, browser.did);
     setDisconnectWarning(null);
@@ -388,22 +385,14 @@ export function useWorkspaceSession({
             preparedHandoffToken = await prepareStorageHandoff(explicitInviteCode, () => isAttemptStale());
             if (isAttemptStale()) return;
           }
-          let connected: { did?: string };
-          try {
-            const doConnect = () =>
-              !previousDid && bridgeRef.current?.hasDraftAttachments()
-                ? browserData.connect(
-                    [getActiveInternalWorkspaceBundle(getActiveBriandProtocolUri())!],
-                    false,
-                    'delete',
-                  )
-                : browserData.connect();
-            connected = previousDid
-              ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)
-              : await doConnect();
-          } finally {
-            if (preparedHandoffToken) setStarterHandoffToken(undefined);
-          }
+          const doConnect = () =>
+            !previousDid && bridgeRef.current?.hasDraftAttachments()
+              ? browserData.connect([getActiveInternalWorkspaceBundle(getActiveBriandProtocolUri())!], false, 'delete')
+              : browserData.connect();
+          const connected: { did?: string } = previousDid
+            ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)
+            : await doConnect();
+          if (preparedHandoffToken) setStarterHandoffToken(undefined);
           if (isAttemptStale()) return;
           if (connectionAttemptRef.current?.id === attemptId) {
             connectionAttemptRef.current.did = connected.did;

@@ -16,7 +16,9 @@ import {
   subscribeLaunchQueue,
   syncAppBadge,
 } from '../pwa';
+import type { AccountOverviewResponse } from '../api';
 import { useChatVoice } from '../voice/useChatVoice';
+import { useAccountUsage } from './useAccountUsage';
 import { useOnboardingInvite } from './useOnboardingInvite';
 import { useWorkspaceData, type WorkspaceDataBridge } from './useWorkspaceData';
 import { useWorkspaceNavigation, type WorkspaceNavigationBridge } from './useWorkspaceNavigation';
@@ -31,7 +33,8 @@ export function useWorkspaceApp() {
     clearPendingConfidentialOAuthConsent();
     setPendingOAuthConsent(null);
   }, []);
-  const invite = useOnboardingInvite();
+  const applyOverviewRef = useRef<((overview: AccountOverviewResponse) => void) | null>(null);
+  const invite = useOnboardingInvite(overview => applyOverviewRef.current?.(overview));
   const dataBridgeRef = useRef<WorkspaceDataBridge | null>(null);
   const data = useWorkspaceData(dataBridgeRef);
   const navBridgeRef = useRef<WorkspaceNavigationBridge | null>(null);
@@ -44,6 +47,13 @@ export function useWorkspaceApp() {
     bridgeRef: sessionBridgeRef,
     hasPendingOAuthConsent: Boolean(pendingOAuthConsent),
   });
+  const usage = useAccountUsage({
+    connected: !!session.status?.connected,
+    ownerDid: session.browser.did,
+    needsRenewal: session.needsRenewal,
+    tenantInactive: session.tenantInactive,
+  });
+  applyOverviewRef.current = usage.applyOverview;
   const attachmentsBridgeRef = useRef<ChatAttachmentsBridge | null>(null);
   const attachments = useChatAttachments({ session, onRefreshData: data.refreshData, bridgeRef: attachmentsBridgeRef });
   const chatBridgeRef = useRef<ChatTurnBridge | null>(null);
@@ -106,6 +116,9 @@ export function useWorkspaceApp() {
 
   chatBridgeRef.current = {
     onStopReadAloud: voice.stopReadAloud,
+    onTurnEnd: () => {
+      void usage.refresh();
+    },
   };
 
   useEffect(() => {
@@ -285,6 +298,7 @@ export function useWorkspaceApp() {
 
   return {
     invite,
+    usage,
     data,
     nav,
     session,

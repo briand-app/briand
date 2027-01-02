@@ -50,44 +50,45 @@ export function makeProtocolFixture(id: string, overrides: Record<string, unknow
 export function makeAccountOverview(
   overrides: {
     accountId?: string;
-    entitlements?: Record<string, unknown> | null;
-    llmUsage?: Record<string, unknown>;
-    workspace?: Record<string, unknown>;
-    storage?: Record<string, unknown>;
+    suspended?: boolean;
+    plan?: Partial<{
+      active: boolean;
+      vmSeatActive: boolean;
+      weekNumber: number;
+      totalWeeks: 13;
+      aiExpiresAt: string | null;
+      vmSeatExpiresAt: string | null;
+      weekResetsAt: string | null;
+    }>;
+    usage?: Partial<{
+      privateAi: { percent: number; inBuffer: boolean; exhausted: boolean; resetsAt: string | null };
+      imageGen: { percent: number; inBuffer: boolean; exhausted: boolean; resetsAt: string | null };
+      videoGen: { percent: number; inBuffer: boolean; exhausted: boolean; resetsAt: string | null };
+    }>;
   } = {},
 ) {
+  const resetsAt = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  const aiExpiresAt = new Date(Date.now() + 77 * 86_400_000).toISOString();
+  const vmSeatExpiresAt = new Date(Date.now() + 350 * 86_400_000).toISOString();
   return {
-    accountId: overrides.accountId ?? 'did:jwk:user',
-    mintUrl: 'https://mint.enbox.id',
-    walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-    entitlements: overrides.entitlements === undefined ? null : overrides.entitlements,
-    llmUsage: {
-      totalSpentMicros: 0,
-      periodSpentMicros: 0,
-      periodInputTokens: 0,
-      periodOutputTokens: 0,
-      periodCalls: 0,
-      from: '2026-11-01T00:00:00.000Z',
-      to: '2026-12-16T00:00:00.000Z',
-      byPurpose: [],
-      ...overrides.llmUsage,
+    accountId: overrides.accountId ?? 'ac_test_account_01',
+    suspended: overrides.suspended ?? false,
+    plan: {
+      active: true,
+      vmSeatActive: true,
+      weekNumber: 2,
+      totalWeeks: 13 as const,
+      aiExpiresAt,
+      vmSeatExpiresAt,
+      weekResetsAt: resetsAt,
+      ...overrides.plan,
     },
-    workspace: {
-      provisioned: false,
-      provider: 'cloudflare',
-      status: 'none',
-      region: null,
-      tier: null,
-      vcpus: null,
-      memoryMb: null,
-      volumeGb: null,
-      activeComputeSeconds: 0,
-      activeHours: 0,
-      activeStartedAt: null,
-      updatedAt: null,
-      ...overrides.workspace,
+    usage: {
+      privateAi: { percent: 24, inBuffer: false, exhausted: false, resetsAt },
+      imageGen: { percent: 10, inBuffer: false, exhausted: false, resetsAt },
+      videoGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt },
+      ...overrides.usage,
     },
-    storage: { dwnNodes: [], ...overrides.storage },
   };
 }
 

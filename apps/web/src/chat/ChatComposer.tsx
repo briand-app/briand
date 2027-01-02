@@ -4,6 +4,7 @@ import { describeBackgroundStage } from '../background-client';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
+import { formatResetCountdown } from '../shell/useAccountUsage';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { VoiceDictationBar, VoiceDictationButton, VoiceDictationNotice } from '../voice/VoiceDictation';
 import { ChatOutline } from './ChatOutline';
@@ -22,7 +23,12 @@ export function ChatComposer({
   app: WorkspaceAppState;
   hasMessageAttachments: boolean;
 }) {
-  const { data, nav, session, attachments, chat, voice: chatVoice } = app;
+  const { data, nav, session, attachments, chat, voice: chatVoice, usage } = app;
+  const overview = usage.overview;
+  const privateAi = overview?.usage.privateAi;
+  const resetCountdown = overview?.plan.active
+    ? formatResetCountdown(privateAi?.resetsAt ?? overview.plan.weekResetsAt)
+    : null;
   const voice = chatVoice.voice;
   const ownerDid = session.browser.did;
   const status = session.status!;
@@ -121,7 +127,7 @@ export function ChatComposer({
               <button onClick={() => void session.renewBrowser()}>Renew access</button>
             )}
             {isEntitlementErrorCode(session.errorCode) && (
-              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Usage</button>
             )}
             {ownerDid && (
               <button
@@ -156,6 +162,55 @@ export function ChatComposer({
           </div>
         </div>
       )}
+      {overview?.suspended ? (
+        <div className="error-banner" role="alert" data-testid="composer-suspended-banner">
+          <span>This account is currently paused. Contact support if you think this is a mistake.</span>
+          <div>
+            <button type="button" onClick={() => nav.navigate('settings')}>
+              Open Plan &amp; Usage
+            </button>
+          </div>
+        </div>
+      ) : overview && !overview.plan.active ? (
+        <div className="notice-banner usage-banner-warn" role="status" data-testid="composer-plan-expired-banner">
+          <span>
+            Your 13-week Briand AI plan has ended.
+            {overview.plan.vmSeatActive ? ' Your chats, Library, and Files remain available.' : ''}
+          </span>
+          <button type="button" onClick={() => nav.navigate('settings')}>
+            Renew plan
+          </button>
+        </div>
+      ) : overview && privateAi?.inBuffer ? (
+        <div className="notice-banner usage-banner-warn" role="status" data-testid="composer-buffer-banner">
+          <span>
+            Finishing active work using your completion buffer. New tasks resume after reset
+            {resetCountdown ? ` (${resetCountdown.toLowerCase()})` : ''}.
+          </span>
+          <button type="button" onClick={() => nav.navigate('settings')}>
+            View usage
+          </button>
+        </div>
+      ) : overview && privateAi?.exhausted ? (
+        <div className="notice-banner usage-banner-danger" role="status" data-testid="composer-limit-banner">
+          <span>
+            You’ve reached 100% of your weekly Private AI allowance.{resetCountdown ? ` ${resetCountdown}.` : ''}
+          </span>
+          <button type="button" onClick={() => nav.navigate('settings')}>
+            View usage
+          </button>
+        </div>
+      ) : overview && privateAi && privateAi.percent >= 90 ? (
+        <div className="notice-banner usage-banner-warn" role="status" data-testid="composer-near-limit-banner">
+          <span>
+            You’ve used {Math.round(privateAi.percent)}% of your weekly Private AI allowance. Scheduled routines pause
+            at 90%.{resetCountdown ? ` ${resetCountdown}.` : ''}
+          </span>
+          <button type="button" onClick={() => nav.navigate('settings')}>
+            View usage
+          </button>
+        </div>
+      ) : null}
       {session.backgroundConnection.phase === 'connecting' && hasShownMessages && (
         <div className="notice-banner workspace-status-banner" role="status">
           <LoaderCircle size={14} className="spin" aria-hidden="true" />

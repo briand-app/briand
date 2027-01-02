@@ -187,7 +187,8 @@ test('image approval card shows honest disclosure, non-blocking PII warning, sen
   await expect(card.locator('.media-approval-disclosure')).toContainText(
     'No chat history, memories, or Briand account ID are attached.',
   );
-  await expect(card.locator('.media-approval-disclosure')).toContainText('Estimated ~$0.05 · max charge $0.15.');
+  await expect(card.locator('.media-approval-disclosure')).toContainText('~1% of weekly image allowance.');
+  await expect(card).not.toContainText(/\$|\busd\b|credit/i);
   await expect(card).not.toContainText(/zero identity/i);
 
   // Details drawer starts collapsed and expands on toggle.
@@ -419,20 +420,20 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
     await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'true');
     await expect(veoAudioSwitch).toContainText('Audio on');
     await expect(card.locator('.media-approval-disclosure')).toContainText('Google (Google Vertex)');
-    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.20 · max charge $0.30.');
+    await expect(card.locator('.media-approval-cost')).toHaveText('~3% of weekly video allowance.');
 
-    // Toggle Veo 3.1 Lite audio off -> price updates cleanly to mute pricing ($0.12 / $0.20), then toggle back on.
+    // Toggle Veo 3.1 Lite audio off -> estimate updates cleanly to mute percentage, then toggle back on.
     await veoAudioSwitch.click();
     await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'false');
-    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.12 · max charge $0.20.');
+    await expect(card.locator('.media-approval-cost')).toHaveText('~2% of weekly video allowance.');
     await veoAudioSwitch.click();
     await expect(veoAudioSwitch).toHaveAttribute('aria-checked', 'true');
 
-    // 2) Switch to FLUX 3.1 Video: duration 4s clamps -> 5s, Black Forest Labs disclosure + ceiling update, no audio switch.
+    // 2) Switch to FLUX 3.1 Video: duration 4s clamps -> 5s, Black Forest Labs disclosure + estimate update, no audio switch.
     await modelSelect.selectOption('black-forest-labs/flux-3-1-video');
     await expect(durationSelect).toHaveValue('5');
     await expect(card.locator('.media-approval-disclosure')).toContainText('Black Forest Labs');
-    await expect(card.locator('.media-approval-cost')).toHaveText('Estimated ~$0.50 · max charge $0.65.');
+    await expect(card.locator('.media-approval-cost')).toHaveText('~7% of weekly video allowance.');
     await expect(card.locator('.media-audio-badge')).toContainText('Includes audio');
     await expect(card.getByRole('switch')).toHaveCount(0);
     const details = card.locator('details.media-approval-details');
@@ -456,15 +457,11 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
     await expect(audioSwitch).toBeVisible();
     await expect(audioSwitch).toHaveAttribute('aria-checked', 'true');
     await expect(audioSwitch).toContainText('Audio on');
-    await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$0.51 (token-billed est.) · max charge $0.85.',
-    );
+    await expect(card.locator('.media-approval-cost')).toHaveText('~7% of weekly video allowance (estimate).');
     await audioSwitch.click();
     await expect(audioSwitch).toHaveAttribute('aria-checked', 'false');
     await expect(audioSwitch).toContainText('Muted');
-    await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$0.51 (token-billed est.) · max charge $0.85.',
-    );
+    await expect(card.locator('.media-approval-cost')).toHaveText('~7% of weekly video allowance (estimate).');
 
     // 4) Edit prompt and trigger 409 STALE_MEDIA_QUOTE on first approval click.
     const customPrompt = 'Edited prompt: autumn leaves drifting slowly across clear stream';
@@ -490,9 +487,7 @@ test('video approval exercises 3-model picker, clamping, audio switch, 409 STALE
     await expect(card.locator('.media-approval-notice')).toContainText('Pricing or provider terms updated.');
     await expect(card.getByLabel('Video prompt')).toHaveValue(customPrompt);
     await expect(resolutionSelect).toHaveValue('1080p');
-    await expect(card.locator('.media-approval-cost')).toHaveText(
-      'Estimated ~$1.03 (token-billed est.) · max charge $1.50.',
-    );
+    await expect(card.locator('.media-approval-cost')).toHaveText('~14% of weekly video allowance (estimate).');
 
     // 5) Approve refreshed revision 2 -> MediaGenerationCard progress appears & reconcile fires with visible candidate.
     await card.getByRole('button', { name: 'Approve & create video' }).click();
