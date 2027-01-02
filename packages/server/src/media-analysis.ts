@@ -392,7 +392,7 @@ export interface TinfoilEhbpAttachmentAnalyzerOptions {
  * Confidential vision/media analyzer routed exclusively over verified Tinfoil EHBP.
  * Never enables OpenRouter's hosted `file-parser` plugin: PDFs are rendered to page images
  * locally inside the hardened `pdftoppm` sandbox before sending page images over EHBP.
- * Images and rendered PDF pages use `models.vision` (`deepseek-v4-1-flash`); video attachments
+ * Images and rendered PDF pages use `models.vision` (`kimi-k3-1-pro`); video attachments
  * (`video/mp4`, `video/webm`) route to `models.video` (`gemma4-31b`) unless overridden.
  */
 export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
@@ -498,14 +498,14 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
             })`
           : '';
       const userPrompt = `User request${pdfNote}: ${question}`;
-      const reasoningEffort = resolveReasoningEffort(activeModel, 'low');
+      const reasoningEffort = resolveReasoningEffort(activeModel, 'high');
       const response = await this.options.transport.postJson(
         '/v1/chat/completions',
         {
           model: activeModel,
           stream: false,
           temperature: 0,
-          max_tokens: 8192,
+          max_tokens: 16384,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
           messages: [
             { role: 'system', content: INSPECTION_POLICY },

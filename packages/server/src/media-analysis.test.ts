@@ -44,7 +44,7 @@ const verdict = {
 };
 const response = (value: unknown = verdict, changes: Record<string, unknown> = {}) =>
   Response.json({
-    model: 'deepseek-v4-1-flash',
+    model: 'kimi-k3-1-pro',
     choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
     usage: {
       prompt_tokens: 10,
@@ -59,7 +59,7 @@ const signal = () => new AbortController().signal;
 
 function mockTransport(postJson: (path: string, body: unknown, opts?: { signal?: AbortSignal }) => Promise<Response>) {
   return {
-    models: { vision: 'deepseek-v4-1-flash', video: 'gemma4-31b' },
+    models: { vision: 'kimi-k3-1-pro', video: 'gemma4-31b' },
     postJson,
   } as any;
 }
@@ -93,13 +93,13 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(result.status, 'ready');
     assert.equal(result.text, verdict.text);
     assert.ok(result.coverage.startsWith('Partial AI observations;'));
-    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'deepseek-v4-1-flash';
+    const expectedModel = mimeType.startsWith('video/') ? 'gemma4-31b' : 'kimi-k3-1-pro';
     assert.equal(result.model, expectedModel);
     assert.equal(result.usage.totalTokens, 19);
     assert.equal(sent.model, expectedModel);
     assert.equal(sent.stream, false);
-    assert.equal(sent.max_tokens, 8192);
-    assert.equal(sent.reasoning_effort, 'low');
+    assert.equal(sent.max_tokens, 16384);
+    assert.equal(sent.reasoning_effort, 'high');
     assert.equal(sent.tools, undefined);
     assert.equal(sent.plugins, undefined);
     assert.equal(sent.response_format.json_schema.strict, true);

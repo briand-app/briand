@@ -13,6 +13,7 @@ import {
   validateAttachmentBatch,
 } from '@briand/shared/attachments';
 import {
+  analyzeTurnAttachments,
   MAX_ASSISTANT_ATTACHMENTS as SERVER_MAX_ASSISTANT_ATTACHMENTS,
   sanitizeAssistantAttachmentRefs as serverSanitizeAssistantAttachmentRefs,
 } from './chat/attachments.js';
@@ -180,6 +181,46 @@ test('durable refs are bounded projections and blocked analyses never become rea
   assert.deepEqual(refs, [
     { recordId: 'record-1', filename: 'file.txt', mimeType: 'text/plain', size: 12, analysis: { status: 'blocked' } },
   ]);
+  const withUsage = sanitizeAttachmentRefs([
+    {
+      recordId: 'record-usage-1',
+      filename: 'id.jpg',
+      mimeType: 'image/jpeg',
+      size: 1024,
+      analysis: {
+        status: 'ready',
+        text: 'Visible text',
+        coverage: 'Readable.',
+        model: 'kimi-k3-1-pro',
+        usage: {
+          promptTokens: 3200,
+          completionTokens: 640,
+          totalTokens: 3840,
+          cachedPromptTokens: 4000,
+          cost: 0.025,
+          extra: 'ignored',
+        },
+      },
+    },
+    {
+      recordId: 'record-usage-bad',
+      filename: 'bad.jpg',
+      mimeType: 'image/jpeg',
+      size: 1024,
+      analysis: {
+        status: 'ready',
+        text: 'Visible text',
+        usage: { promptTokens: -1, completionTokens: 10, totalTokens: 9 },
+      },
+    },
+  ]);
+  assert.deepEqual(withUsage[0]?.analysis?.usage, {
+    promptTokens: 3200,
+    completionTokens: 640,
+    totalTokens: 3840,
+    cachedPromptTokens: 3200,
+  });
+  assert.equal(withUsage[1]?.analysis?.usage, undefined);
   assert.throws(() => validateAttachmentBatch(Array.from({ length: 5 }, () => ({ size: 1 }))), /at most 4/);
   assert.throws(() => validateAttachmentBatch([{ size: MAX_ATTACHMENT_BYTES + 1 }]), /25 MiB/);
   assert.throws(
@@ -398,6 +439,59 @@ test('conversation deletion retains files referenced by another message and retr
   assert.equal(f.remote.has(solo.recordId), false);
   assert.equal(f.local.has(conversation.id), false);
   assert.equal(f.remote.has(conversation.id), false);
+});
+
+test('analyzeTurnAttachments records sanitized vision token usage on attachment analysis without leaking cost or raw bytes', async () => {
+  const analyzed = await analyzeTurnAttachments({
+    workspace: {
+      data: async () => ({
+        attachment: {
+          filename: 'license.jpg',
+          mimeType: 'image/jpeg',
+          data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString('base64'),
+        },
+      }),
+    } as any,
+    attachmentAnalyzer: {
+      analyze: async () => ({
+        status: 'ready',
+        text: 'HEIGHT 5-10',
+        coverage: 'Readable text.',
+        model: 'kimi-k3-1-pro',
+        usage: {
+          promptTokens: 4120,
+          completionTokens: 890,
+          totalTokens: 5010,
+          cachedPromptTokens: 512,
+          cost: 0.034,
+        },
+      }),
+    },
+    input: {
+      conversationKey: 'conv-ocr-usage',
+      text: '',
+      quickCapture: true,
+      attachments: [{ recordId: 'att-ocr-1', filename: 'license.jpg', mimeType: 'image/jpeg', size: 6 }],
+    },
+    context: {
+      lease: { ownerDid: owner, job: { id: 'job-ocr-1' } },
+      signal: new AbortController().signal,
+    } as any,
+  });
+  assert.equal(analyzed.length, 1);
+  assert.deepEqual(analyzed[0]?.analysis, {
+    status: 'ready',
+    text: 'HEIGHT 5-10',
+    coverage: 'Readable text.',
+    model: 'kimi-k3-1-pro',
+    usage: {
+      promptTokens: 4120,
+      completionTokens: 890,
+      totalTokens: 5010,
+      cachedPromptTokens: 512,
+    },
+  });
+  assert.equal('cost' in (analyzed[0]?.analysis?.usage ?? {}), false);
 });
 
 test('the real SDK encrypts original file bytes and metadata and reopens the immutable envelope', async () => {
