@@ -164,7 +164,7 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
   assert.equal(DEFAULT_TINFOIL_MODELS.webSearch, 'deepseek-v4-1-flash');
   assert.equal(DEFAULT_TINFOIL_MODELS.safety, 'gpt-oss-safeguard-120b');
   assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'qwen-embed-text');
-  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'deepseek-v4-1-flash');
+  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'kimi-k3-1-pro');
   assert.equal(DEFAULT_TINFOIL_MODELS.video, 'gemma4-31b');
   assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'inkling-2-small');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechTranscription, 'whisper-large-v3-turbo');
@@ -597,8 +597,8 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
         }
         if (req.path === '/v1/chat/completions') {
           assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.vision);
-          assert.equal(req.json?.reasoning_effort, 'low');
-          assert.equal(req.json?.max_tokens, 8192);
+          assert.equal(req.json?.reasoning_effort, 'high');
+          assert.equal(req.json?.max_tokens, 16384);
           assert.equal(req.json?.plugins, undefined, 'no hosted PDF/web plugins');
           const userContent = (req.json?.messages as Array<{ content?: unknown[] }> | undefined)?.[1]?.content ?? [];
           assert.equal((userContent[0] as { type?: string })?.type, 'image_url');

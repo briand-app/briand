@@ -80,7 +80,7 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
   webSearch: 'deepseek-v4-1-flash',
   safety: 'gpt-oss-safeguard-120b',
   embeddings: 'qwen-embed-text',
-  vision: 'deepseek-v4-1-flash',
+  vision: 'kimi-k3-1-pro',
   video: 'gemma4-31b',
   coding: 'inkling-2-small',
   speechTranscription: 'whisper-large-v3-turbo',

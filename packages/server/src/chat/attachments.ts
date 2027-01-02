@@ -2,6 +2,7 @@ import {
   type AttachmentRef,
   MAX_ASSISTANT_ATTACHMENTS,
   sanitizeAssistantAttachmentRefs,
+  sanitizeAttachmentAnalysisUsage,
 } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
@@ -89,6 +90,7 @@ export async function analyzeTurnAttachments({
         }
         throw error;
       }
+      const usage = sanitizeAttachmentAnalysisUsage(result.usage);
       analyzed.push({
         ...ref,
         analysis: {
@@ -96,6 +98,7 @@ export async function analyzeTurnAttachments({
           ...(result.status === 'ready' ? { text: result.text } : {}),
           coverage: result.coverage,
           model: result.model,
+          ...(usage ? { usage } : {}),
         },
       });
     } else {

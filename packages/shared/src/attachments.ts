@@ -18,11 +18,18 @@ export const ALLOWED_BACKGROUND_TEXT_MIMES = [
 ] as const;
 export type SupportedImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
 export type SupportedVideoMimeType = 'video/mp4' | 'video/webm';
+export interface AttachmentAnalysisUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cachedPromptTokens?: number;
+}
 interface AttachmentAnalysis {
   status: 'ready' | 'blocked' | 'unsupported' | 'failed';
   text?: string;
   coverage?: string;
   model?: string;
+  usage?: AttachmentAnalysisUsage;
 }
 export interface AttachmentRef {
   recordId: string;
@@ -281,6 +288,25 @@ export function attachmentRecordIds(value: unknown): string[] {
       ]
     : [];
 }
+export function sanitizeAttachmentAnalysisUsage(value: unknown): AttachmentAnalysisUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const nonNegInt = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && Number.isSafeInteger(Math.floor(v))
+      ? Math.floor(v)
+      : undefined;
+  const promptTokens = nonNegInt(raw.promptTokens);
+  const completionTokens = nonNegInt(raw.completionTokens);
+  const totalTokens = nonNegInt(raw.totalTokens);
+  if (promptTokens === undefined || completionTokens === undefined || totalTokens === undefined) return undefined;
+  const cachedPromptTokens = nonNegInt(raw.cachedPromptTokens);
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens: Math.min(cachedPromptTokens, promptTokens) } : {}),
+  };
+}
 function sanitizeSingleAttachmentRef(item: unknown): AttachmentRef | undefined {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
   const entry = item as Record<string, unknown>;
@@ -311,6 +337,8 @@ function sanitizeSingleAttachmentRef(item: unknown): AttachmentRef | undefined {
         ref.analysis.text = analysis.text.slice(0, MAX_ATTACHMENT_TEXT_CHARS);
       if (typeof analysis.coverage === 'string') ref.analysis.coverage = analysis.coverage.slice(0, 500);
       if (typeof analysis.model === 'string') ref.analysis.model = analysis.model.slice(0, 200);
+      const usage = sanitizeAttachmentAnalysisUsage(analysis.usage);
+      if (usage) ref.analysis.usage = usage;
     }
   }
   return ref;
