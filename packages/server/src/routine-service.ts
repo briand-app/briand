@@ -52,23 +52,21 @@ export const BACKGROUND_HOLD_BUSY_TERMINAL_MANUAL_MESSAGE =
 export const BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE =
   'This background task could not start because other AI work kept your weekly allowance busy. Retry it when your other work finishes.';
 
-export function resolveBackgroundHoldBusyRetry(job: Pick<BackgroundJob, 'attempts' | 'maxAttempts'>): {
-  shouldRetry: boolean;
-  maxAttempts: number;
-  delayMs?: number;
-} {
-  const currentAttempts = Math.max(1, job.attempts ?? 1);
-  const baseMaxAttempts = job.maxAttempts ?? 3;
-  const maxAttempts =
-    baseMaxAttempts <= 1 ? baseMaxAttempts : Math.max(baseMaxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
-  if (currentAttempts >= maxAttempts) {
-    return { shouldRetry: false, maxAttempts };
+export function resolveBackgroundHoldBusyRetry(
+  job: Pick<BackgroundJob, 'maxAttempts'>,
+): { shouldRetry: true; maxAttempts: number; delayMs: number } | { shouldRetry: false } {
+  const currentMax = job.maxAttempts ?? 3;
+  if (currentMax <= 1) {
+    return { shouldRetry: false };
   }
-  const delayIndex = Math.min(currentAttempts - 1, BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length - 1);
+  const extraUsed = Math.max(0, currentMax - 3);
+  if (extraUsed >= BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length) {
+    return { shouldRetry: false };
+  }
   return {
     shouldRetry: true,
-    maxAttempts,
-    delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[delayIndex],
+    maxAttempts: currentMax + 1,
+    delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[extraUsed]!,
   };
 }
 
@@ -687,7 +685,6 @@ export class RoutineService {
           throw new JobExecutionError(error.code, terminalMessage, true, {
             autoRetry: false,
             status: error.status,
-            maxAttempts: retry.maxAttempts,
             entitlement: error.toEntitlementMeta(),
           });
         }

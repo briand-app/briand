@@ -1634,7 +1634,7 @@ test('RoutineService retries BACKGROUND_HOLD_BUSY progressively across the ~10-m
         j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
         `retry attempt ${attemptNum}`,
       );
-      assert.equal(retrying.maxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+      assert.equal(retrying.maxAttempts, 3 + attemptNum);
       assert.equal(retrying.error?.code, 'BACKGROUND_HOLD_BUSY');
       assert.equal(retrying.error?.retryable, true);
       assert.equal(Date.parse(retrying.nextAttemptAt), nowMs + expectedDelay);
@@ -1655,7 +1655,7 @@ test('RoutineService retries BACKGROUND_HOLD_BUSY progressively across the ~10-m
     const failedJob = await waitForJobState(exhaustedJob.id, j => j.status === 'failed', 'terminal exhaustion');
     assert.equal(failedJob.stage, 'failed');
     assert.equal(failedJob.attempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
-    assert.equal(failedJob.maxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+    assert.equal(failedJob.maxAttempts, 3 + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length);
     assert.equal(failedJob.error?.code, 'BACKGROUND_HOLD_BUSY');
     assert.equal(failedJob.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE);
     assert.doesNotMatch(failedJob.error?.message ?? '', /retry shortly/i);
@@ -1717,6 +1717,7 @@ test('RoutineService retries BACKGROUND_HOLD_BUSY progressively across the ~10-m
         j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
         `wrapped retry attempt ${attemptNum}`,
       );
+      assert.equal(retrying.maxAttempts, 3 + attemptNum);
       assert.equal(Date.parse(retrying.nextAttemptAt), nowMs + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!);
       nowMs += BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!;
       env.runner.tick();
@@ -1727,9 +1728,222 @@ test('RoutineService retries BACKGROUND_HOLD_BUSY progressively across the ~10-m
       'wrapped terminal exhaustion',
     );
     assert.equal(failedWrapped.attempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+    assert.equal(failedWrapped.maxAttempts, 3 + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length);
     assert.equal(failedWrapped.error?.code, 'BACKGROUND_HOLD_BUSY');
     assert.equal(failedWrapped.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE);
     assert.doesNotMatch(failedWrapped.error?.message ?? '', /retry shortly/i);
+  } finally {
+    env.workspace.dispose();
+    await env.cleanup();
+  }
+});
+
+test('BACKGROUND_HOLD_BUSY grants strictly +1 replacement attempt per refusal so mixed ordinary failures still exhaust after 3 ordinary attempts and maxAttempts=1 jobs never retry', async () => {
+  let nowMs = Date.parse('2027-01-06T13:00:00.000Z');
+  let routineCalls = 0;
+  let ordinaryRoutineCalls = 0;
+  let routineMode: 'hold_then_ordinary' | 'always_hold' = 'hold_then_ordinary';
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'hold-busy-mixed-budget',
+    now: () => nowMs,
+    workspace: { now: () => nowMs },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        routineCalls += 1;
+        if (routineMode === 'always_hold' || routineCalls === 1) {
+          throw new EntitlementError(
+            'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+            429,
+            'BACKGROUND_HOLD_BUSY',
+          );
+        }
+        ordinaryRoutineCalls += 1;
+        throw new InferenceError('Upstream provider error', 502, 'TINFOIL_PROVIDER_ERROR');
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const waitForJobState = async (
+    jobId: string,
+    predicate: (job: ReturnType<typeof env.ledger.get>) => boolean,
+    label: string,
+  ) => {
+    const deadline = Date.now() + 5_000;
+    let job = env.ledger.get(env.owner, jobId);
+    while (!predicate(job) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      job = env.ledger.get(env.owner, jobId);
+    }
+    assert.ok(predicate(job), `timed out waiting for ${label}: ${JSON.stringify(job)}`);
+    return job;
+  };
+
+  try {
+    env.workspace.start();
+    const routine = env.workspace.routines.create(env.owner, {
+      name: 'Mixed Error Budget Brief',
+      kind: 'briefing',
+      prompt: 'Summarize my open tasks.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+    });
+
+    // 1. 1 BACKGROUND_HOLD_BUSY followed by ordinary retryable failures:
+    //    attempt 1 bumps maxAttempts 3 -> 4 (NOT 7!), then 3 ordinary failures exhaust terminally on attempt 4.
+    const mixedJob = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'mixed-hold-then-ordinary',
+      { channel: 'system', actorId: env.owner },
+    );
+
+    const afterHold = await waitForJobState(
+      mixedJob.id,
+      j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === 1,
+      'mixed attempt 1 hold retry',
+    );
+    assert.equal(afterHold.maxAttempts, 4);
+    assert.equal(afterHold.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(Date.parse(afterHold.nextAttemptAt), nowMs + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[0]);
+    nowMs = Date.parse(afterHold.nextAttemptAt);
+    env.runner.tick();
+
+    for (const attemptNum of [2, 3]) {
+      const retrying = await waitForJobState(
+        mixedJob.id,
+        j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
+        `mixed ordinary retry attempt ${attemptNum}`,
+      );
+      assert.equal(retrying.maxAttempts, 4);
+      assert.equal(retrying.error?.code, 'EXECUTION_FAILED');
+      nowMs = Date.parse(retrying.nextAttemptAt);
+      env.runner.tick();
+    }
+
+    const failedMixed = await waitForJobState(mixedJob.id, j => j.status === 'failed', 'mixed terminal failure');
+    assert.equal(failedMixed.attempts, 4);
+    assert.equal(failedMixed.maxAttempts, 4);
+    assert.equal(failedMixed.error?.code, 'EXECUTION_FAILED');
+    assert.equal(routineCalls, 4);
+    assert.equal(ordinaryRoutineCalls, 3);
+
+    // 2. Interleaved mixed sequence (2 ordinary + 1 BACKGROUND_HOLD_BUSY + 1 ordinary) on wrapped handler:
+    //    ordinary budget remains strictly 3 and hold refusal grants exactly +1 replacement attempt with delay 15s.
+    let wrappedCalls = 0;
+    let wrappedOrdinaryCalls = 0;
+    env.workspace.register('memory.propose', async () => {
+      wrappedCalls += 1;
+      if (wrappedCalls === 3) {
+        throw new EntitlementError(
+          'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+          429,
+          'BACKGROUND_HOLD_BUSY',
+        );
+      }
+      wrappedOrdinaryCalls += 1;
+      throw new InferenceError('Transient provider error', 502, 'TINFOIL_PROVIDER_ERROR');
+    });
+
+    const interleavedJob = env.workspace.submit(
+      env.owner,
+      'memory.propose',
+      { source: 'site', text: 'Interleaved mixed failure budget' },
+      'mixed-2ord-1hold-1ord',
+      { channel: 'system', actorId: env.owner },
+    );
+
+    for (const attemptNum of [1, 2]) {
+      const retrying = await waitForJobState(
+        interleavedJob.id,
+        j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
+        `interleaved ordinary attempt ${attemptNum}`,
+      );
+      assert.equal(retrying.maxAttempts, 3);
+      nowMs = Date.parse(retrying.nextAttemptAt);
+      env.runner.tick();
+    }
+
+    const interleavedHold = await waitForJobState(
+      interleavedJob.id,
+      j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === 3,
+      'interleaved hold attempt 3',
+    );
+    assert.equal(interleavedHold.maxAttempts, 4);
+    assert.equal(interleavedHold.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(Date.parse(interleavedHold.nextAttemptAt), nowMs + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[0]);
+    nowMs = Date.parse(interleavedHold.nextAttemptAt);
+    env.runner.tick();
+
+    const failedInterleaved = await waitForJobState(
+      interleavedJob.id,
+      j => j.status === 'failed',
+      'interleaved terminal failure',
+    );
+    assert.equal(failedInterleaved.attempts, 4);
+    assert.equal(failedInterleaved.maxAttempts, 4);
+    assert.equal(wrappedCalls, 4);
+    assert.equal(wrappedOrdinaryCalls, 3);
+
+    // 3. Single-attempt (maxAttempts: 1) jobs never retry on BACKGROUND_HOLD_BUSY (both routine.run and wrapped handlers).
+    routineMode = 'always_hold';
+    routineCalls = 0;
+    const singleRoutineJob = env.ledger.enqueue({
+      ownerDid: env.owner,
+      kind: 'routine.run',
+      title: 'Single-attempt routine',
+      input: { trigger: 'schedule', routineId: routine.id },
+      idempotencyKey: 'single-attempt-routine-hold',
+      maxAttempts: 1,
+      origin: { channel: 'system', actorId: env.owner },
+    });
+    env.runner.tick();
+    const failedSingleRoutine = await waitForJobState(
+      singleRoutineJob.id,
+      j => j.status === 'failed',
+      'single-attempt routine terminal failure',
+    );
+    assert.equal(failedSingleRoutine.attempts, 1);
+    assert.equal(failedSingleRoutine.maxAttempts, 1);
+    assert.equal(failedSingleRoutine.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(failedSingleRoutine.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE);
+    assert.equal(routineCalls, 1);
+
+    let singleWrappedCalls = 0;
+    env.workspace.register('memory.propose', async () => {
+      singleWrappedCalls += 1;
+      throw new EntitlementError(
+        'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+        429,
+        'BACKGROUND_HOLD_BUSY',
+      );
+    });
+    const singleWrappedJob = env.ledger.enqueue({
+      ownerDid: env.owner,
+      kind: 'memory.propose',
+      title: 'Single-attempt wrapped task',
+      input: { source: 'site', text: 'No retry on maxAttempts=1' },
+      idempotencyKey: 'single-attempt-wrapped-hold',
+      maxAttempts: 1,
+      origin: { channel: 'system', actorId: env.owner },
+    });
+    env.runner.tick();
+    const failedSingleWrapped = await waitForJobState(
+      singleWrappedJob.id,
+      j => j.status === 'failed',
+      'single-attempt wrapped terminal failure',
+    );
+    assert.equal(failedSingleWrapped.attempts, 1);
+    assert.equal(failedSingleWrapped.maxAttempts, 1);
+    assert.equal(failedSingleWrapped.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(failedSingleWrapped.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE);
+    assert.equal(singleWrappedCalls, 1);
   } finally {
     env.workspace.dispose();
     await env.cleanup();

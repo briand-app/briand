@@ -89,8 +89,7 @@ export function registerWrappedJobHandler(
           throw new JobExecutionError(error.code, message, true, {
             status: error.status,
             autoRetry: retry.shouldRetry,
-            ...(retry.delayMs !== undefined ? { delayMs: retry.delayMs } : {}),
-            maxAttempts: retry.maxAttempts,
+            ...(retry.shouldRetry ? { delayMs: retry.delayMs, maxAttempts: retry.maxAttempts } : {}),
             entitlement: error.toEntitlementMeta(),
           });
         }
