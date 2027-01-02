@@ -385,22 +385,14 @@ export function useWorkspaceSession({
             preparedHandoffToken = await prepareStorageHandoff(explicitInviteCode, () => isAttemptStale());
             if (isAttemptStale()) return;
           }
-          let connected: { did?: string };
-          try {
-            const doConnect = () =>
-              !previousDid && bridgeRef.current?.hasDraftAttachments()
-                ? browserData.connect(
-                    [getActiveInternalWorkspaceBundle(getActiveBriandProtocolUri())!],
-                    false,
-                    'delete',
-                  )
-                : browserData.connect();
-            connected = previousDid
-              ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)
-              : await doConnect();
-          } finally {
-            if (preparedHandoffToken) setStarterHandoffToken(undefined);
-          }
+          const doConnect = () =>
+            !previousDid && bridgeRef.current?.hasDraftAttachments()
+              ? browserData.connect([getActiveInternalWorkspaceBundle(getActiveBriandProtocolUri())!], false, 'delete')
+              : browserData.connect();
+          const connected: { did?: string } = previousDid
+            ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)
+            : await doConnect();
+          if (preparedHandoffToken) setStarterHandoffToken(undefined);
           if (isAttemptStale()) return;
           if (connectionAttemptRef.current?.id === attemptId) {
             connectionAttemptRef.current.did = connected.did;

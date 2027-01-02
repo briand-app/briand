@@ -62,6 +62,11 @@ export function setStarterHandoffToken(token: string | undefined) {
   starterHandoffToken = token?.trim() || undefined;
 }
 
+/** Returns the active starter storage handoff token (if set for initial connect). */
+export function getStarterHandoffToken(): string | undefined {
+  return starterHandoffToken;
+}
+
 export function secondaryApprovals(initial: ConnectHandler, wallet: WalletSettings): ConnectHandler {
   return {
     async requestAccess(params) {

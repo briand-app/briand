@@ -285,12 +285,12 @@ export function PlanAndUsageSection({
                       <span style={{ width: `${pct}%` }} />
                     </div>
                     <small className="overview-metric-sub">
-                      {bucket.exhausted
-                        ? resetLabel
-                          ? `Weekly limit reached · ${resetLabel}`
-                          : 'Weekly limit reached'
-                        : bucket.inBuffer
-                          ? 'In completion buffer for active work'
+                      {bucket.inBuffer
+                        ? 'In completion buffer for active work'
+                        : bucket.exhausted
+                          ? resetLabel
+                            ? `Weekly limit reached · ${resetLabel}`
+                            : 'Weekly limit reached'
                           : (resetLabel ?? 'Resets weekly while plan is active')}
                     </small>
                   </div>

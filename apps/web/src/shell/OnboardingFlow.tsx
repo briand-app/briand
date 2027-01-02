@@ -140,6 +140,10 @@ export function OnboardingFlow({
 
   async function handleStarterContinue() {
     if (preConnectBusy || invite.checking) return;
+    if (planPrepared && !pendingInviteCode) {
+      onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
+      return;
+    }
     const currentDraft = invite.draftRef.current.trim();
     if (!currentDraft && planPrepared) {
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });

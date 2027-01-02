@@ -181,20 +181,20 @@ export function ChatComposer({
             Renew plan
           </button>
         </div>
-      ) : overview && privateAi?.exhausted ? (
-        <div className="notice-banner usage-banner-danger" role="status" data-testid="composer-limit-banner">
-          <span>
-            You’ve reached 100% of your weekly Private AI allowance.{resetCountdown ? ` ${resetCountdown}.` : ''}
-          </span>
-          <button type="button" onClick={() => nav.navigate('settings')}>
-            View usage
-          </button>
-        </div>
       ) : overview && privateAi?.inBuffer ? (
         <div className="notice-banner usage-banner-warn" role="status" data-testid="composer-buffer-banner">
           <span>
             Finishing active work using your completion buffer. New tasks resume after reset
             {resetCountdown ? ` (${resetCountdown.toLowerCase()})` : ''}.
+          </span>
+          <button type="button" onClick={() => nav.navigate('settings')}>
+            View usage
+          </button>
+        </div>
+      ) : overview && privateAi?.exhausted ? (
+        <div className="notice-banner usage-banner-danger" role="status" data-testid="composer-limit-banner">
+          <span>
+            You’ve reached 100% of your weekly Private AI allowance.{resetCountdown ? ` ${resetCountdown}.` : ''}
           </span>
           <button type="button" onClick={() => nav.navigate('settings')}>
             View usage

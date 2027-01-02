@@ -72,7 +72,7 @@ test('renders prominent sidebar UsageWidget + UsagePopover, storage estimate, an
     usage: {
       privateAi: { percent: 92, inBuffer: false, exhausted: false, resetsAt },
       imageGen: { percent: 40, inBuffer: false, exhausted: false, resetsAt },
-      videoGen: { percent: 100, inBuffer: true, exhausted: false, resetsAt },
+      videoGen: { percent: 100, inBuffer: true, exhausted: true, resetsAt },
     },
   });
 
@@ -113,7 +113,21 @@ test('renders prominent sidebar UsageWidget + UsagePopover, storage estimate, an
   const closeMenu = page.getByRole('button', { name: 'Close menu' });
   if (await closeMenu.isVisible()) await closeMenu.click();
 
-  // Switch overview to 100% exhausted and trigger focus refresh
+  // Switch overview to live private-api completion-buffer payload ({ percent: 100, inBuffer: true, exhausted: true })
+  currentOverview = makeAccountOverview({
+    accountId: 'ac_usage_demo_01',
+    plan: { active: true, weekNumber: 5, weekResetsAt: resetsAt },
+    usage: {
+      privateAi: { percent: 100, inBuffer: true, exhausted: true, resetsAt },
+      imageGen: { percent: 40, inBuffer: false, exhausted: false, resetsAt },
+      videoGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt },
+    },
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByTestId('composer-buffer-banner')).toBeVisible();
+  await expect(page.getByTestId('composer-buffer-banner')).toContainText('completion buffer');
+
+  // Switch overview to 100% exhausted (buffer spent) and trigger focus refresh
   currentOverview = makeAccountOverview({
     accountId: 'ac_usage_demo_01',
     plan: { active: true, weekNumber: 5, weekResetsAt: resetsAt },

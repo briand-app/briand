@@ -5,14 +5,15 @@ import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { formatResetCountdown, formatStorageUsage, type DwnStorageEstimate } from './useAccountUsage';
 
 export function bucketTone(bucket: UsageBucketView): 'is-full' | 'is-warn' | '' {
+  if (bucket.inBuffer) return 'is-warn';
   if (bucket.exhausted || bucket.percent >= 100) return 'is-full';
-  if (bucket.inBuffer || bucket.percent >= 90) return 'is-warn';
+  if (bucket.percent >= 90) return 'is-warn';
   return '';
 }
 
 export function bucketStatusLabel(bucket: UsageBucketView): string | null {
-  if (bucket.exhausted) return 'Limit reached';
   if (bucket.inBuffer) return 'Completion buffer';
+  if (bucket.exhausted) return 'Limit reached';
   if (bucket.percent >= 90) return 'Near limit';
   return null;
 }

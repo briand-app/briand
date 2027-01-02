@@ -489,19 +489,27 @@ test('keeps invite draft separate from confirmed state, ignores out-of-order che
   expect(checkedCodes).toEqual(['ENBOX-DEEP', 'ENBOX-SLOW', 'ENBOX-NEW-DRAFT']);
 });
 
-test('onboarding starter flow redeems briand:plan-13w and creates Mint storage handoff before wallet connect, then activates via /v1/entitlements/redeem', async ({
+test('onboarding starter flow redeems briand:plan-13w, preserves ?st= handoff across cancelled connect retry, then activates via /v1/entitlements/redeem', async ({
   page,
 }) => {
   const events: string[] = [];
   const signer = await createMockMintV2Signer();
   let redeemedTokens: any[] = [];
+  let cancelFirstConnect = true;
 
   await setupOnboardingFixture(page, {
     connected: false,
     overview: () => makeAccountOverview({ accountId: 'ac_new_user', plan: { weekNumber: 1 } }),
-    onWalletConnect: async () => {
-      events.push('wallet:connect');
-    },
+  });
+
+  await page.route('**/__dwn-test/wallet/connect', async route => {
+    if (cancelFirstConnect) {
+      cancelFirstConnect = false;
+      events.push('wallet:cancel');
+      return route.fulfill({ status: 400, json: { error: '[@enbox/browser] Connect cancelled.' } });
+    }
+    events.push('wallet:connect');
+    return route.fulfill({ json: { ok: true } });
   });
 
   await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
@@ -554,10 +562,22 @@ test('onboarding starter flow redeems briand:plan-13w and creates Mint storage h
   await page.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-FRESH-1');
   await page.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
 
+  // First connect cancels -> handoffId must remain set in wallet-approval for QR/mobile retry!
+  await expect(page.getByText('Connection cancelled — nothing was shared.')).toBeVisible();
+  const handoffAfterCancel = await page.evaluate(async () => {
+    const modPath = '/src/wallet-approval.ts';
+    const mod = (await import(modPath)) as { getStarterHandoffToken: () => string | undefined };
+    return mod.getStarterHandoffToken();
+  });
+  expect(handoffAfterCancel).toBe('hoff_0123456789abcdefghij');
+
+  // Retry connect -> zero duplicate Mint calls, connects with preserved handoff, then clears after connect!
+  await page.getByRole('button', { name: 'Create or connect Enbox Wallet' }).click();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   expect(events).toEqual([
     'handoff:ENBOX-FRESH-1:storage',
     'mint-redeem:ENBOX-FRESH-1:briand',
+    'wallet:cancel',
     'wallet:connect',
     'gateway:redeem',
   ]);
@@ -565,6 +585,12 @@ test('onboarding starter flow redeems briand:plan-13w and creates Mint storage h
   expect(redeemedTokens[0]?.kid).toBe(signer.kid);
   const remainingPending = await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'));
   expect(remainingPending).toBeNull();
+  const handoffAfterSuccess = await page.evaluate(async () => {
+    const modPath = '/src/wallet-approval.ts';
+    const mod = (await import(modPath)) as { getStarterHandoffToken: () => string | undefined };
+    return mod.getStarterHandoffToken();
+  });
+  expect(handoffAfterSuccess).toBeUndefined();
 });
 
 test('gateway-only pending AI token retry on boot makes zero Mint calls and never blocks workspace access on failure', async ({

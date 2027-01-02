@@ -351,7 +351,11 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
     ): Promise<string | undefined> => {
       const code =
         (explicitInviteCode !== undefined ? explicitInviteCode : pendingInviteCodeRef.current?.trim()) || null;
-      if (!code) return undefined;
+      if (!code) {
+        const existing = activeHandoffIdRef.current;
+        if (existing) setStarterHandoffToken(existing);
+        return existing ?? undefined;
+      }
       setPreparingStorage(true);
       try {
         const preview =
@@ -373,6 +377,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
             handoffId = handoff.handoffId;
             activeHandoffIdRef.current = handoff.handoffId;
             setStarterHandoffToken(handoff.handoffId);
+            setPlanPrepared(true);
           }
         }
         if (hasBriand && !getPendingAiRedeem()) {

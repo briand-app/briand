@@ -20,8 +20,9 @@ import {
   ONE_GIB_BYTES,
   type AccountUsageController,
 } from '../src/shell/useAccountUsage';
-import { UsagePopover } from '../src/shell/UsagePopover';
+import { bucketStatusLabel, bucketTone, UsagePopover } from '../src/shell/UsagePopover';
 import { UsageWidget } from '../src/shell/UsageWidget';
+import { getStarterHandoffToken, setStarterHandoffToken } from '../src/wallet-approval';
 
 const { createElement } = React;
 
@@ -183,10 +184,21 @@ describe('zero-dollar error-text and Usage UI rendering', () => {
     const active = makeOverview({
       usage: {
         privateAi: { percent: 94, inBuffer: false, exhausted: false, resetsAt: '2027-01-09T00:00:00.000Z' },
-        imageGen: { percent: 100, inBuffer: true, exhausted: false, resetsAt: '2027-01-09T00:00:00.000Z' },
+        imageGen: { percent: 100, inBuffer: true, exhausted: true, resetsAt: '2027-01-09T00:00:00.000Z' },
         videoGen: { percent: 100, inBuffer: false, exhausted: true, resetsAt: '2027-01-09T00:00:00.000Z' },
       },
     });
+    // Live private-api emits { percent: 100, inBuffer: true, exhausted: true } while inside completion buffer.
+    expect(bucketTone(active.usage.imageGen)).toBe('is-warn');
+    expect(bucketStatusLabel(active.usage.imageGen)).toBe('Completion buffer');
+    expect(bucketTone(active.usage.videoGen)).toBe('is-full');
+    expect(bucketStatusLabel(active.usage.videoGen)).toBe('Limit reached');
+
+    // Starter handoff token setter/getter used across QR retry.
+    setStarterHandoffToken('hoff_retry_check');
+    expect(getStarterHandoffToken()).toBe('hoff_retry_check');
+    setStarterHandoffToken(undefined);
+    expect(getStarterHandoffToken()).toBeUndefined();
     const storageReady = {
       status: 'ready' as const,
       usedBytes: 24 * 1024 * 1024,
@@ -226,6 +238,7 @@ describe('zero-dollar error-text and Usage UI rendering', () => {
 
     const expired = makeOverview({
       plan: { ...active.plan, active: false, weekResetsAt: null },
+      usage: active.usage,
     });
     const usageCtrl: AccountUsageController = {
       overview: expired,
@@ -241,6 +254,7 @@ describe('zero-dollar error-text and Usage UI rendering', () => {
     );
     expect(settingsHtml).toContain('Plan &amp; Usage');
     expect(settingsHtml).toContain('AI plan ended');
+    expect(settingsHtml).toContain('In completion buffer for active work');
     expect(settingsHtml).toContain('ac_0123456789abcdef');
     expect(settingsHtml).toContain('Copy Support ID');
     expect(settingsHtml).toContain('Renew / Enter invite code');
