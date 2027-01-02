@@ -262,6 +262,8 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     );
     const fbChild = childBuilds(j6.id)[0];
     assert.ok(fbChild);
+    env.ledger.confirmAppBuild(env.owner, fbChild.id);
+    env.runner.tick();
     await env.untilJob(fbChild.id, 'failed', 20_000);
     if (observedResumes[0]?.includes('App build status: failed')) {
       assert.doesNotMatch(observedResumes[0], /confirm the app preview is building/i);

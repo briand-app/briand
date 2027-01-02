@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
-import type { DirectoryModule } from '@briand/shared/module-directory';
-import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
+import { moduleTitle, type DirectoryModule } from '@briand/shared/module-directory';
+import {
+  APP_BUILD_CONFIRM_WAIT_CODE,
+  appModuleSelectionIssue,
+  MAX_APP_REQUEST_LENGTH,
+  type AppBuildConfirmation,
+} from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
-import { requestedAppChange, requiresSaveBeforeBuild } from '../intent.js';
+import { chatTurnUserText, negatedAppBuild, requiresSaveBeforeBuild } from '../intent.js';
 import {
   type ChatCheckpoint,
   type ChatSaveEntry,
@@ -80,10 +85,12 @@ function recordQueuedApp(state: ChatCheckpoint, entry: QueuedAppEntry & { kind: 
   if (!list.some(item => item.jobId === entry.jobId)) list.push(entry);
 }
 
-async function hasAppBuildContext(ctx: ChatTurnContext): Promise<boolean> {
-  if (summarizeSaves(ctx.state).committed.length > 0) return true;
-  return (await ctx.getRecentModules()).length > 0 || ctx.hasHistoryAppBuilds;
-}
+const APP_DECLINED_RESULT = {
+  status: 'app_declined',
+  message: 'The user asked not to build or update an app in this turn. Do not call app_build again.',
+} as const;
+
+const appTurnText = (ctx: ChatTurnContext): string => chatTurnUserText(ctx.input, ctx.state);
 
 function evaluateSettledSaves(
   summary: ReturnType<typeof summarizeSaves>,
@@ -124,8 +131,8 @@ async function submitAppBuild(
   dir: readonly DirectoryModule[],
   modulesOverride?: string[],
 ): Promise<{ status: string; jobId?: string; message?: string }> {
-  if (!requestedAppChange(ctx.input.text, Boolean(spec.appId), await hasAppBuildContext(ctx))) {
-    return { status: 'no_app_requested', message: 'Offer an app if useful and wait for a request to build it.' };
+  if (negatedAppBuild(appTurnText(ctx))) {
+    return APP_DECLINED_RESULT;
   }
   const modules = modulesOverride?.length
     ? [...new Set(modulesOverride)]
@@ -146,6 +153,19 @@ async function submitAppBuild(
   if (selectionIssue) return { status: 'blocked_missing_modules', message: selectionIssue };
 
   ctx.context.assertActive();
+  const moduleLabels = modules
+    .map(uri => {
+      const bundle = chosen.find(b => b.definition.module === uri);
+      return (bundle ? moduleTitle(bundle) : uri).slice(0, 60);
+    })
+    .slice(0, 12);
+  const confirmBuild: AppBuildConfirmation = {
+    request: spec.request ?? '',
+    modules,
+    moduleLabels,
+    ...(spec.writeModules !== undefined ? { writeModules: spec.writeModules } : {}),
+    ...(spec.appId ? { appId: spec.appId } : {}),
+  };
   try {
     const job = ctx.workspace.submit(
       ctx.owner,
@@ -155,6 +175,7 @@ async function submitAppBuild(
         modules,
         ...(spec.writeModules !== undefined ? { writeModules: spec.writeModules } : {}),
         ...(spec.appId ? { appId: spec.appId } : {}),
+        requireConfirmation: true,
         context: {
           conversationId: ctx.state.conversation!.id,
           messageId: ctx.state.userMessage!.id,
@@ -164,6 +185,16 @@ async function submitAppBuild(
       spec.idempotencyKey,
       ctx.context.lease.job.origin,
       ctx.context.lease.job.id,
+      {
+        status: 'waiting_review',
+        code: APP_BUILD_CONFIRM_WAIT_CODE,
+        stage: 'awaiting_build_confirmation',
+        message: spec.appId
+          ? 'Review the proposed app changes before updating.'
+          : 'Review the proposed app before building.',
+        result: { confirmBuild, ...(spec.appId ? { appId: spec.appId } : {}) },
+        checkpoint: { moduleLabels },
+      },
     );
     recordQueuedApp(ctx.state, {
       jobId: job.id,
@@ -172,7 +203,12 @@ async function submitAppBuild(
       modules,
     });
     ctx.persist('app_queued');
-    return { status: job.status, jobId: job.id };
+    return {
+      status: 'awaiting_confirmation',
+      jobId: job.id,
+      message:
+        'Staged an inline app confirmation card for the user to review, edit if needed, and start the build. Do not claim the build has already started; tell the user to review and click Build on the card.',
+    };
   } catch (error) {
     if (ctx.context.signal.aborted) throw error;
     const reason = error instanceof Error ? error.message.slice(0, 300) : 'App build could not be queued.';
@@ -217,7 +253,7 @@ export async function submitSettledAppBuilds(ctx: ChatTurnContext, opts: { endOf
       remaining.push(spec);
       continue;
     }
-    if (requiresSaveBeforeBuild(ctx.input.text, Boolean(spec.appId))) {
+    if (requiresSaveBeforeBuild(appTurnText(ctx), Boolean(spec.appId))) {
       (ctx.state.appBuildOutcomes ??= []).push({
         status: 'blocked_missing_modules',
         ...(spec.appId ? { appId: spec.appId } : {}),
@@ -238,14 +274,14 @@ async function executeAppBuild(
   priorQueuedCount: number,
 ): Promise<{ result: unknown }> {
   const appId = typeof args.appId === 'string' && args.appId.trim() ? args.appId.trim() : undefined;
-  if (!requestedAppChange(ctx.input.text, Boolean(appId), await hasAppBuildContext(ctx))) {
-    return {
-      result: { status: 'no_app_requested', message: 'Offer an app if useful and wait for a request to build it.' },
-    };
+  const turnText = appTurnText(ctx);
+  if (negatedAppBuild(turnText)) {
+    return { result: APP_DECLINED_RESULT };
   }
-  const explicitModules =
-    Array.isArray(args.modules) && args.modules.length ? nonEmptyUniqueStrings(args.modules) : undefined;
   const writeModules = Array.isArray(args.writeModules) ? nonEmptyUniqueStrings(args.writeModules) : undefined;
+  const rawModules =
+    Array.isArray(args.modules) && args.modules.length ? nonEmptyUniqueStrings(args.modules) : undefined;
+  const explicitModules = rawModules?.length ? rawModules : writeModules?.length ? writeModules : undefined;
   const reqText = typeof args.request === 'string' ? args.request.slice(0, MAX_APP_REQUEST_LENGTH) : undefined;
 
   const dir = await ctx.getDirectory();
@@ -276,7 +312,7 @@ async function executeAppBuild(
       result: {
         status: 'deferred_until_saved',
         intentId,
-        message: 'This app build will start automatically once the pending saves are approved.',
+        message: 'An app build confirmation card will appear once the pending saves are approved.',
       },
     };
   }
@@ -292,7 +328,7 @@ async function executeAppBuild(
           status: 'already_queued',
           jobId: priorQueued.jobId,
           job: ctx.workspace.coordinator.jobs.get(ctx.owner, priorQueued.jobId),
-          message: 'This app build is already queued.',
+          message: 'This app build is already staged or queued.',
         },
       };
     }
@@ -308,14 +344,14 @@ async function executeAppBuild(
   };
 
   const summary = summarizeSaves(ctx.state, explicitModules);
-  if (summary.hasPending || (summary.relevantCount === 0 && requiresSaveBeforeBuild(ctx.input.text, Boolean(appId)))) {
+  if (summary.hasPending || (summary.relevantCount === 0 && requiresSaveBeforeBuild(turnText, Boolean(appId)))) {
     (ctx.state.deferredAppBuilds ??= []).push(spec);
     ctx.persist('app_build_deferred');
     return {
       result: {
         status: 'deferred_until_saved',
         intentId: spec.id,
-        message: 'App build will start automatically once the requested records are saved.',
+        message: 'An app build confirmation card will appear once the requested records are saved.',
       },
     };
   }

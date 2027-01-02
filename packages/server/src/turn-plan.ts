@@ -1,15 +1,13 @@
 import type { TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
-import type { InferenceProvider } from './inference.js';
 import { parseGeneratedJson } from './capture/index.js';
+import { requestedAppChange, requiresSaveBeforeBuild } from './chat/intent.js';
+import type { InferenceProvider } from './inference.js';
 
 export const TURN_PLAN_WAIT_CODE = 'TURN_PLAN_PREVIEW';
 
 const EXPLICIT_PLAN_RE =
   /\b(?:make|draft|show|create|outline)\s+(?:me\s+)?a\s+plan\b|\bplan\s+out\s+and\b|\bstep[- ]by[- ]step\s+plan\b/i;
-const APP_BUILD_RE =
-  /\b(?:build|create|make|generate|update|revise)\b[^.!?\n]{0,80}\b(?:app|dashboard|planner|tracker|calendar\s+app|interactive\s+\w+|tool|widget)\b/i;
-const LOOKUP_OR_SAVE_RE = /\b(?:find|search|look\s+up|research|gather|collect|save|add|import|extract|track|record)\b/i;
 const RESEARCH_RE = /\b(?:find|search|look\s+up|research|gather|collect|scrape|compare)\b/i;
 const SAVE_VERB_RE = /\b(?:save|add|track|record|organize|store|put|import|capture|log)\b/i;
 
@@ -41,7 +39,11 @@ export function isCompoundMultiStepRequest(
   const trimmed = text.trim();
   if (trimmed.length < 24) return false;
   if (EXPLICIT_PLAN_RE.test(trimmed)) return true;
-  if (APP_BUILD_RE.test(trimmed) && LOOKUP_OR_SAVE_RE.test(trimmed)) return true;
+  if (
+    requestedAppChange(trimmed, false, false) &&
+    (RESEARCH_RE.test(trimmed) || requiresSaveBeforeBuild(trimmed, false))
+  )
+    return true;
   if (RESEARCH_RE.test(trimmed) && SAVE_VERB_RE.test(trimmed)) {
     const matchedCategories = DATA_CATEGORY_PATTERNS.reduce((count, re) => count + (re.test(trimmed) ? 1 : 0), 0);
     if (matchedCategories >= 2) return true;
@@ -65,7 +67,7 @@ function heuristicPlan(text: string, hasAttachments?: boolean): TurnPlanPreview 
       enabled: true,
     });
   }
-  if (APP_BUILD_RE.test(text)) {
+  if (requestedAppChange(text, false, false)) {
     steps.push({
       id: 'step-app',
       title: 'Build or update your personal app',

@@ -567,6 +567,92 @@ test('AppCreator prioritizes wallet collections, explains why Build app is disab
   await expectNoHorizontalOverflow(page);
 });
 
+test('AppBuildCard renders inline build confirmation card, submits edited request + permissions, and supports dismiss', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const confirmJob = makeJob({
+    id: 'job-confirm-dining',
+    kind: 'apps.build',
+    status: 'waiting_review',
+    stage: 'awaiting_build_confirmation',
+    error: { code: 'APP_BUILD_CONFIRM_REQUIRED', message: 'Review the proposed app before building.' },
+    appContext: { module: STOCKS_PROTOCOL_URI },
+    result: {
+      confirmBuild: {
+        request: 'Dining guide app to track and rank restaurants.',
+        modules: [STOCKS_PROTOCOL_URI],
+        moduleLabels: ['Stock Watchlists'],
+        writeModules: [STOCKS_PROTOCOL_URI],
+      },
+    },
+    progress: { moduleLabels: ['Stock Watchlists'] },
+  });
+  mock.jobs.push(confirmJob);
+  const confirmedPayloads: Array<Record<string, unknown>> = [];
+  await page.route('**/api/background/jobs/job-confirm-dining/confirm-build', route => {
+    confirmedPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+    confirmJob.status = 'running';
+    confirmJob.stage = 'planning_app';
+    confirmJob.error = undefined;
+    confirmJob.result = undefined;
+    return route.fulfill({ status: 202, json: { job: confirmJob } });
+  });
+
+  await page.goto(`/?view=data&module=${encodeURIComponent(STOCKS_PROTOCOL_URI)}`);
+  const card = page.getByRole('article', { name: 'App build' });
+  await expect(card.getByText('Ready to build')).toBeVisible();
+  await expect(card.getByRole('list', { name: 'App build progress' })).toHaveCount(0);
+
+  const textarea = card.getByRole('textbox', { name: 'App description' });
+  await expect(textarea).toHaveValue('Dining guide app to track and rank restaurants.');
+  await textarea.fill('Dining guide app with required exact street address and drag-to-rank list.');
+
+  const writeToggle = card.getByRole('checkbox');
+  await expect(writeToggle).toBeChecked();
+  await writeToggle.uncheck();
+  await expect(card.getByText('Read-only')).toBeVisible();
+
+  await card.getByRole('button', { name: 'Build app' }).click();
+  await expect.poll(() => confirmedPayloads.length).toBe(1);
+  expect(confirmedPayloads[0]).toEqual({
+    request: 'Dining guide app with required exact street address and drag-to-rank list.',
+    writeModules: [],
+  });
+  await expect(card.getByText('Planning your app…')).toBeVisible();
+
+  // Dismiss cancels an unsolicited/unwanted confirmation card cleanly.
+  const dismissJob = makeJob({
+    id: 'job-confirm-dismiss',
+    kind: 'apps.build',
+    status: 'waiting_review',
+    stage: 'awaiting_build_confirmation',
+    error: { code: 'APP_BUILD_CONFIRM_REQUIRED', message: 'Review the proposed app before building.' },
+    appContext: { module: STOCKS_PROTOCOL_URI },
+    result: {
+      confirmBuild: {
+        request: 'Unsolicited stock summary app.',
+        modules: [STOCKS_PROTOCOL_URI],
+        moduleLabels: ['Stock Watchlists'],
+        writeModules: [],
+      },
+    },
+    progress: { moduleLabels: ['Stock Watchlists'] },
+  });
+  mock.jobs.length = 0;
+  mock.jobs.push(dismissJob);
+  await page.reload();
+  const dismissCard = page.getByRole('article', { name: 'App build' });
+  await expect(dismissCard.getByText('Ready to build')).toBeVisible();
+  await dismissCard.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(dismissCard.getByRole('status')).toHaveText('Build cancelled');
+  expect(
+    mock.requests.some(
+      request => request.path === '/api/background/jobs/job-confirm-dismiss/cancel' && request.method === 'POST',
+    ),
+  ).toBe(true);
+});
+
 test('AppBuildCard presents structured post-analysis questions one at a time cleanly', async ({ page }) => {
   const mock = await mockWorkspace(page);
   const job = makeJob({

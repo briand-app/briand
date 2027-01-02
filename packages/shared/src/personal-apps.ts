@@ -132,6 +132,16 @@ export interface PersonalApp {
   buildJobId?: string;
 }
 export const MAX_APP_REQUEST_LENGTH = 4000;
+export const APP_BUILD_CONFIRM_WAIT_CODE = 'APP_BUILD_CONFIRM_REQUIRED';
+
+export interface AppBuildConfirmation {
+  request: string;
+  modules: string[];
+  moduleLabels: string[];
+  writeModules?: string[];
+  appId?: string;
+  appName?: string;
+}
 
 export interface AppBuildProposal {
   name?: string;
@@ -171,6 +181,8 @@ export interface AppBuildInput {
    */
   interactive?: boolean | 'auto';
   clarifications?: string[];
+  /** When true, pause for explicit owner confirmation on the app card before starting planning/codegen. */
+  requireConfirmation?: boolean;
   /** Set only by the authenticated app-clarification decision path. */
   approvedSourceBindings?: string[];
   context?: import('./background-jobs.js').AppJobContext;

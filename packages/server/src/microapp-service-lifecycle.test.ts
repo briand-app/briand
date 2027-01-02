@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { hasCompleteAppVerification } from '@briand/shared/app-artifacts';
 import { findModule } from '@briand/shared/module-directory';
-import type { PersonalApp } from '@briand/shared/personal-apps';
+import { APP_BUILD_CONFIRM_WAIT_CODE, type PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import express from 'express';
 import { AppDataSources } from './app-data-sources.js';
@@ -924,6 +924,58 @@ test('exportAppSourceZip resolves child and parent dependencies from the live mo
       (await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId))?.zip.toString('utf8') ?? '';
     assert.ok(content.includes(wUri), 'exported ZIP includes bound child module');
     assert.ok(content.includes(bUri), 'exported ZIP transitively includes live parent module dependency');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('apps.build worker defense-in-depth pauses requireConfirmation:true before inference until confirmed', async () => {
+  const env = await createMicroAppTestEnv({
+    prefix: 'confirm-defense',
+    approveModules: ['places'],
+    secret: 'c'.repeat(32),
+  });
+  let inferenceCalls = 0;
+  const PLACES = findModule('places')!.bundle.definition.module;
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'confirm-defense-model',
+      run: async () => {
+        inferenceCalls++;
+        return reply(
+          simplePlanJson({
+            name: 'Dining Guide',
+            uses: [{ module: PLACES, path: 'place', operation: 'read' }],
+          }),
+        );
+      },
+      generate: async () => {
+        inferenceCalls++;
+        return reply(JSON.stringify(minimalAppSource(PLACES, 'place', { heading: 'Dining Guide' })));
+      },
+    },
+  });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [PLACES], writeModules: [PLACES], request: 'Dining guide app.', requireConfirmation: true },
+      'confirm-defense-1',
+    );
+    await until(env.ledger, env.owner, job.id, 'waiting_review');
+    const paused = env.ledger.get(env.owner, job.id);
+    assert.equal(paused.error?.code, APP_BUILD_CONFIRM_WAIT_CODE);
+    assert.equal(inferenceCalls, 0, 'inference must not run while requireConfirmation is true');
+
+    const confirmed = env.ledger.confirmAppBuild(env.owner, job.id, {
+      request: 'Dining guide app with exact street address.',
+      writeModules: [],
+    });
+    assert.equal(confirmed.status, 'queued');
+    env.runner.tick();
+    await until(env.ledger, env.owner, job.id, 'succeeded');
+    assert.ok(inferenceCalls >= 2, 'inference runs after confirmation');
   } finally {
     await env.cleanup();
   }

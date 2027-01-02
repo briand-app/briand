@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { findModule } from '@briand/shared/module-directory';
+import { APP_BUILD_CONFIRM_WAIT_CODE } from '@briand/shared/personal-apps';
 import { requestedAppChange } from './chat/index.js';
 import { buildResumeContext } from './chat/resume.js';
 import { requiresSaveBeforeBuild } from './chat/tools/apps.js';
@@ -353,6 +354,11 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       0,
       'no publication job when preview requested',
     );
+    assert.equal(children1[0].job.status, 'waiting_review', 'chat app build waits for owner confirmation');
+    assert.equal(children1[0].job.error?.code, APP_BUILD_CONFIRM_WAIT_CODE);
+    assert.equal(children1[0].job.attempts, 0, 'zero build attempts before confirmation');
+    env.ledger.confirmAppBuild(env.owner, children1[0].id);
+    env.runner.tick();
     await env.untilJob(children1[0].id, 'succeeded', 20_000);
     assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, undefined);
     assert.equal(observedResumes[0].research, false);
@@ -372,7 +378,7 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     const retried = env.workspace.submit(
       env.owner,
       'apps.build',
-      capturedBuildInputs.get(existingBuild.id)!,
+      { ...capturedBuildInputs.get(existingBuild.id)!, requireConfirmation: true },
       existingBuild.idempotencyKey!.replace(/^apps\.build:/, ''),
       undefined,
       done1.id,
@@ -634,8 +640,8 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     );
     assert.equal(
       buildResults[0]?.status,
-      'queued',
-      `Expected revision build queued, got ${JSON.stringify(buildResults[0])}`,
+      'awaiting_confirmation',
+      `Expected revision build confirmation staged, got ${JSON.stringify(buildResults[0])}`,
     );
 
     mode = 'new_app';
@@ -647,10 +653,135 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     );
     assert.equal(
       buildResults[1]?.status,
-      'queued',
-      `Expected new-app build queued, got ${JSON.stringify(buildResults[1])}`,
+      'awaiting_confirmation',
+      `Expected new-app build confirmation staged, got ${JSON.stringify(buildResults[1])}`,
     );
     assert.equal(env.ledger.list(env.owner, { kind: 'apps.build' }).length, 2);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Option A inline app confirmation: any natural phrasing stages a zero-compute card, edits + permissions apply on confirm, dismiss cancels cleanly, and explicit negation declines', async () => {
+  const PLACES = findModule('places')!.bundle.definition.module;
+  const capturedInputs = new Map<string, Record<string, unknown>>();
+  const toolResults: Record<string, Record<string, unknown>> = {};
+  let activeCase = '';
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'app-confirm-card',
+    approveModules: ['places'],
+    inference: createStubInference({
+      model: 'app-confirm-model',
+      run: async input => {
+        const args =
+          activeCase === 'write-only-args'
+            ? { writeModules: [PLACES], request: 'Dining guide app with exact street address.' }
+            : activeCase === 'revise-cards'
+              ? { appId: 'app-dining-1', modules: [PLACES], request: 'Make the cards bigger and show exact address.' }
+              : {
+                  modules: [PLACES],
+                  writeModules: [PLACES],
+                  request: 'Dining guide app to track and rank restaurants.',
+                };
+        const res = await execTool(input, 'app_build', args, `call-${activeCase}`);
+        toolResults[activeCase] = res.result as Record<string, unknown>;
+        return inferenceResult('Review the app card below and click Build when ready.', {
+          model: 'app-confirm-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    env.workspace.start();
+    env.runner.register('apps.build', async (rawInput, ctx) => {
+      capturedInputs.set(ctx.lease.job.id, rawInput as Record<string, unknown>);
+      return { result: { ok: true } };
+    });
+
+    // 1. Exact diagnostic Turn 2 prompt with planPreview:'auto' skips TurnPlanCard and stages confirmation card directly.
+    activeCase = 'help-me-create';
+    await env.runTurn(
+      {
+        text: "Help me create a dining guide app where I can keep track of restaurants I'd like to visit and rank them.",
+        conversationKey: 'confirm-dining-guide-1',
+        planPreview: 'auto',
+      },
+      'confirm-t1',
+      'succeeded',
+      15_000,
+    );
+    assert.equal(toolResults['help-me-create']?.status, 'awaiting_confirmation');
+    const job1Id = String(toolResults['help-me-create']?.jobId);
+    const staged1 = env.ledger.get(env.owner, job1Id);
+    assert.equal(staged1.status, 'waiting_review');
+    assert.equal(staged1.error?.code, APP_BUILD_CONFIRM_WAIT_CODE);
+    assert.equal(staged1.attempts, 0, 'no build compute spent before owner confirms');
+    assert.equal(capturedInputs.has(job1Id), false);
+
+    // Owner edits spec to add exact address and toggles read-only before confirming -> builds with updated input.
+    assert.throws(
+      () =>
+        env.ledger.confirmAppBuild(env.owner, job1Id, {
+          request: 'Use sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456',
+        }),
+      /credentials/i,
+    );
+    assert.throws(
+      () => env.ledger.confirmAppBuild(env.owner, job1Id, { writeModules: ['https://enbox.id/modules/events/v1'] }),
+      /Editable modules/i,
+    );
+    const confirmed1 = env.ledger.confirmAppBuild(env.owner, job1Id, {
+      request: 'Dining guide app with a required exact street address field and drag-to-rank list.',
+      writeModules: [],
+    });
+    assert.equal(confirmed1.status, 'queued');
+    env.runner.tick();
+    await env.untilJob(job1Id, 'succeeded', 15_000);
+    assert.equal(
+      capturedInputs.get(job1Id)?.request,
+      'Dining guide app with a required exact street address field and drag-to-rank list.',
+    );
+    assert.deepEqual(capturedInputs.get(job1Id)?.writeModules, []);
+    assert.equal(capturedInputs.get(job1Id)?.requireConfirmation, undefined);
+
+    // 2. Natural follow-ups, revisions, and non-English prompts all stage confirmation cards (never blocked by regexes).
+    for (const [key, prompt] of [
+      ['natural-followup', 'Yeah, make sure to include exact address and tasting menu notes.'],
+      ['revise-cards', 'Make the cards bigger and put the address right under the name.'],
+      ['write-only-args', 'Turn this into a dining guide'],
+      ['non-english', 'Crea una app de restaurantes con menú degustación'],
+    ] as const) {
+      activeCase = key;
+      await env.runTurn(
+        { text: prompt, conversationKey: `confirm-case-${key}-conv` },
+        `case-${key}`,
+        'succeeded',
+        15_000,
+      );
+      assert.equal(toolResults[key]?.status, 'awaiting_confirmation', `expected confirmation card for: ${prompt}`);
+      const id = String(toolResults[key]?.jobId);
+      const job = env.ledger.get(env.owner, id);
+      assert.equal(job.status, 'waiting_review');
+      assert.equal(job.error?.code, APP_BUILD_CONFIRM_WAIT_CODE);
+      assert.equal(job.attempts, 0);
+      // Dismissing cancels cleanly without running the build handler.
+      const cancelled = env.ledger.cancel(env.owner, id);
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(capturedInputs.has(id), false);
+    }
+
+    // 3. Explicit negation declines immediately without even staging a card.
+    activeCase = 'negated';
+    await env.runTurn(
+      { text: "Save these restaurants, don't build an app yet.", conversationKey: 'confirm-negated-conv-1' },
+      'confirm-neg',
+      'succeeded',
+      15_000,
+    );
+    assert.equal(toolResults.negated?.status, 'app_declined');
   } finally {
     await env.cleanup();
   }

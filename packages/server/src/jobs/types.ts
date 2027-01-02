@@ -18,6 +18,15 @@ export class JobLeaseLostError extends BackgroundJobError {
   }
 }
 
+export interface EnqueueJobInitialWait {
+  status: 'waiting_review';
+  code: string;
+  message: string;
+  stage?: string;
+  result?: unknown;
+  checkpoint?: unknown;
+}
+
 export interface EnqueueJob {
   ownerDid: string;
   kind: BackgroundJobKind;
@@ -28,6 +37,7 @@ export interface EnqueueJob {
   availableAt?: number;
   origin?: BackgroundJob['origin'];
   parentId?: string;
+  initialWait?: EnqueueJobInitialWait;
 }
 
 export interface JobLease {

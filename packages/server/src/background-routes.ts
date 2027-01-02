@@ -166,6 +166,27 @@ export function createBackgroundRouter(options: {
     workspace.coordinator.jobRunner.tick();
     res.status(202).json({ job });
   });
+  router.post('/jobs/:id/confirm-build', (req, res) => {
+    if (req.body !== undefined) {
+      exact(req.body, ['request', 'writeModules']);
+    }
+    const body = isRecord(req.body) ? req.body : {};
+    if (body.request !== undefined && typeof body.request !== 'string') {
+      throw new TurnError(400, 'Invalid request.');
+    }
+    if (
+      body.writeModules !== undefined &&
+      (!Array.isArray(body.writeModules) || body.writeModules.some((m: unknown) => typeof m !== 'string'))
+    ) {
+      throw new TurnError(400, 'Invalid writeModules.');
+    }
+    const job = workspace.coordinator.jobs.confirmAppBuild(owner(req), string(req.params.id, 'job ID'), {
+      ...(body.request !== undefined ? { request: body.request } : {}),
+      ...(body.writeModules !== undefined ? { writeModules: body.writeModules } : {}),
+    });
+    workspace.coordinator.jobRunner.tick();
+    res.status(202).json({ job });
+  });
   router.post('/jobs/:id/steer', async (req, res) => {
     exact(req.body, ['text']);
     res.status(202).json(await workspace.steerJob(owner(req), string(req.params.id, 'job ID'), req.body.text));

@@ -1,6 +1,6 @@
 import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { PersonalApp } from '@briand/shared/personal-apps';
+import { APP_BUILD_CONFIRM_WAIT_CODE, type PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 
 /**
@@ -9,6 +9,7 @@ import { isRecord } from '@briand/shared/record-schema';
  * an entry here shows the caller's general label instead, so new stages never leak as identifiers.
  */
 const steps: Record<string, string> = {
+  awaiting_build_confirmation: 'Ready to build',
   planning_app: 'Planning your app',
   researching_sources: 'Checking data sources',
   checking_sources: 'Checking data sources',
@@ -186,7 +187,9 @@ export function appBuildSteps(
 export function appLibraryStatus(app: PersonalApp, job: BackgroundJob | undefined): string {
   if (job?.status === 'failed') return 'Build needs attention';
   if (job?.status === 'cancelled') return 'Build cancelled';
-  if (job?.status === 'waiting_review') return 'Needs your review';
+  if (job?.status === 'waiting_review') {
+    return job.error?.code === APP_BUILD_CONFIRM_WAIT_CODE ? 'Ready to update' : 'Needs your review';
+  }
   if (job?.status === 'waiting_permission') return 'Wallet access needed';
   if (job?.status === 'waiting_configuration') return 'Service setup needed';
   if (app.status === 'building' || (job && ['queued', 'running'].includes(job.status))) {

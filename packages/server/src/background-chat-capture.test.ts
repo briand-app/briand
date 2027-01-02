@@ -81,8 +81,8 @@ test('the requested six-symbol watchlist saves through records_save + parent, re
             { request: 'Show this saved collection as a small app.', publish: true },
             { signal: input.signal!, callId: 'build-from-context' },
           );
-          assert.equal((result as { status: string }).status, 'queued');
-          return inferenceResult('Your app is queued.', { model: 'watchlist-regression' });
+          assert.equal((result as { status: string }).status, 'awaiting_confirmation');
+          return inferenceResult('Review the app card below to start building.', { model: 'watchlist-regression' });
         }
         if (lastMessage === 'Show my saved watchlist.') {
           const lookup = input.tools!.find(tool => tool.definition.function.name === 'module_records')!;
@@ -148,7 +148,13 @@ test('the requested six-symbol watchlist saves through records_save + parent, re
             { request: 'Build and publish a stock dashboard.', modules: [WATCHLIST_MODULE], publish: true },
             { signal: input.signal!, callId: 'unsolicited-build' },
           );
-        assert.equal((unsolicited.result as { status: string }).status, 'no_app_requested');
+        const unsolicitedRes = unsolicited.result as { status: string; jobId?: string };
+        assert.equal(unsolicitedRes.status, 'awaiting_confirmation');
+        const stagedJob = env.ledger.get(env.owner, String(unsolicitedRes.jobId));
+        assert.equal(stagedJob.status, 'waiting_review');
+        assert.equal(stagedJob.error?.code, 'APP_BUILD_CONFIRM_REQUIRED');
+        assert.equal(stagedJob.attempts, 0, 'unconfirmed app proposal must not run build work');
+        env.ledger.cancel(env.owner, stagedJob.id);
         assert.equal(
           input.tools?.some(tool => tool.definition.function.name === 'records_save'),
           input.research !== false,
@@ -287,7 +293,7 @@ test('the requested six-symbol watchlist saves through records_save + parent, re
     );
     await waitFor(compound.id, 'succeeded');
     assert.equal(
-      env.ledger.list(env.owner, { kind: 'apps.build' }).length,
+      env.ledger.list(env.owner, { kind: 'apps.build' }).filter(j => j.status !== 'cancelled').length,
       0,
       'Confirmed saves cannot start an unsolicited app build.',
     );
@@ -301,7 +307,16 @@ test('the requested six-symbol watchlist saves through records_save + parent, re
       assistantMessage: { id: string; appBuildJobIds: string[] };
     };
     assert.equal(builtReply.assistantMessage.appBuildJobIds.length, 1);
-    const build = await waitFor(builtReply.assistantMessage.appBuildJobIds[0], 'waiting_review');
+    const buildId = builtReply.assistantMessage.appBuildJobIds[0]!;
+    const staged = await waitFor(buildId, 'waiting_review');
+    assert.equal(staged.error?.code, 'APP_BUILD_CONFIRM_REQUIRED');
+    assert.equal(staged.attempts, 0);
+    assert.equal(staged.appContext?.module, WATCHLIST_MODULE);
+    assert.ok(staged.appContext?.conversationId);
+    assert.ok(staged.appContext?.messageId);
+    env.ledger.confirmAppBuild(env.owner, buildId);
+    env.runner.tick();
+    const build = await waitFor(buildId, 'waiting_review');
     assert.equal(build.appContext?.module, WATCHLIST_MODULE);
     assert.ok(build.appContext?.conversationId);
     assert.ok(build.appContext?.messageId);

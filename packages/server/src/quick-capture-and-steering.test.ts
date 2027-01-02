@@ -9,6 +9,7 @@ import type {
 } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { findFileReferenceFields, FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { APP_BUILD_CONFIRM_WAIT_CODE } from '@briand/shared/personal-apps';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -344,6 +345,13 @@ test('#6: isCompoundMultiStepRequest stays silent on simple turns and pauses onl
     ['Save AAPL to my watchlist.', undefined, false],
     ['Find Art Basel events and save them to my calendar and add venues to Places.', undefined, true],
     ['Find top 5 coffee shops and build an interactive map app.', undefined, true],
+    ['Find top 5 Miami restaurants and help me create a dining guide app.', undefined, true],
+    [
+      "Help me create a dining guide app where I can keep track of restaurants I'd like to visit and rank them.",
+      undefined,
+      false,
+    ],
+    ["Find conferences and save them, don't build an app.", undefined, false],
     ['Make me a plan to organize my summer trip and tasks.', undefined, true],
     ['Find coffee shops and build an app', { quickCapture: true }, false],
     ['Find coffee shops and build an app', { voiceMode: true }, false],
@@ -823,6 +831,71 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
     const planBody = (await planRes.json()) as { job: { status: string; progress?: { plan?: { status: string } } } };
     assert.equal(planBody.job.status, 'queued');
     assert.equal(planBody.job.progress?.plan?.status, 'skipped');
+
+    // /jobs/:id/confirm-build validates body, credentials, writeModules subset, and waiting state
+    const appJob = ledger.enqueue({
+      ownerDid: OWNER,
+      kind: 'apps.build',
+      title: 'Confirm dining guide',
+      input: {
+        modules: [BOOKMARKS_URI],
+        writeModules: [BOOKMARKS_URI],
+        request: 'Initial dining guide app',
+        requireConfirmation: true,
+      },
+      idempotencyKey: 'http-confirm-build-1',
+      initialWait: {
+        status: 'waiting_review',
+        stage: 'awaiting_build_confirmation',
+        code: APP_BUILD_CONFIRM_WAIT_CODE,
+        message: 'Review before building.',
+        result: {
+          confirmBuild: {
+            request: 'Initial dining guide app',
+            modules: [BOOKMARKS_URI],
+            moduleLabels: ['Bookmarks'],
+            writeModules: [BOOKMARKS_URI],
+          },
+        },
+      },
+    });
+    const extraFieldRes = await fetch(`${base}/jobs/${appJob.id}/confirm-build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request: 'Updated', extra: true }),
+    });
+    assert.equal(extraFieldRes.status, 400);
+
+    const credRes = await fetch(`${base}/jobs/${appJob.id}/confirm-build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request: 'Use sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456' }),
+    });
+    assert.equal(credRes.status, 400);
+
+    const badModuleRes = await fetch(`${base}/jobs/${appJob.id}/confirm-build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writeModules: [BILLS_URI] }),
+    });
+    assert.equal(badModuleRes.status, 400);
+
+    const confirmRes = await fetch(`${base}/jobs/${appJob.id}/confirm-build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request: 'Dining guide with exact address.', writeModules: [] }),
+    });
+    assert.equal(confirmRes.status, 202);
+    const confirmBody = (await confirmRes.json()) as { job: { status: string; stage: string } };
+    assert.equal(confirmBody.job.status, 'queued');
+    assert.equal(confirmBody.job.stage, 'queued');
+
+    const conflictRes = await fetch(`${base}/jobs/${appJob.id}/confirm-build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(conflictRes.status, 409);
   } finally {
     server.close();
     await runner.close();

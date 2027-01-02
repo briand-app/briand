@@ -20,7 +20,7 @@ import { BackgroundChatService, validateBackgroundChat } from '../chat/index.js'
 import { MemoryDreamService } from '../dream/index.js';
 import { ExternalMediaService } from '../external-media/index.js';
 import type { InferenceProvider } from '../inference.js';
-import { BackgroundJobError, type MediaApprovalOutcome } from '../jobs/index.js';
+import { BackgroundJobError, type EnqueueJobInitialWait, type MediaApprovalOutcome } from '../jobs/index.js';
 import { validateSteeringText, validateTurnPlanDecision } from '../jobs/decisions.js';
 import { OpaqueCursorStore } from '../mcp/record-cursor.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
@@ -234,6 +234,7 @@ export class BackgroundWorkspace {
     requestId: string,
     origin?: BackgroundJob['origin'],
     parentId?: string,
+    initialWait?: EnqueueJobInitialWait,
   ) {
     if (kind === 'capture.records') validateCaptureInput(input);
     if (kind === 'assistant.turn') input = validateBackgroundChat(input);
@@ -267,8 +268,9 @@ export class BackgroundWorkspace {
       idempotencyKey: `${kind}:${requestId}`,
       origin,
       parentId,
+      ...(initialWait ? { initialWait } : {}),
     });
-    this.coordinator.jobRunner.tick();
+    if (!initialWait) this.coordinator.jobRunner.tick();
     return job;
   }
 
