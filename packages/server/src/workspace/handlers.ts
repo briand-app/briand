@@ -11,7 +11,11 @@ import {
 import { validateCaptureInput } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
 import { InferenceError, runWithMeteringContext, type MeteringTaskCategory } from '../inference.js';
-import { BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS } from '../routine-service.js';
+import {
+  BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE,
+  BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE,
+  resolveBackgroundHoldBusyRetry,
+} from '../routine-service.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
 import type { BackgroundWorkspace } from './service.js';
@@ -75,12 +79,24 @@ export function registerWrappedJobHandler(
     } catch (error) {
       if (error instanceof JobWaitError || error instanceof JobExecutionError) throw error;
       if (error instanceof EntitlementError) {
+        if (error.code === 'BACKGROUND_HOLD_BUSY') {
+          const retry = resolveBackgroundHoldBusyRetry(context.lease.job);
+          const message = retry.shouldRetry
+            ? error.message
+            : kind === 'routine.run'
+              ? BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE
+              : BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE;
+          throw new JobExecutionError(error.code, message, true, {
+            status: error.status,
+            autoRetry: retry.shouldRetry,
+            ...(retry.delayMs !== undefined ? { delayMs: retry.delayMs } : {}),
+            maxAttempts: retry.maxAttempts,
+            entitlement: error.toEntitlementMeta(),
+          });
+        }
         const retryable = RETRYABLE_ENTITLEMENT_CODES.has(error.code);
         throw new JobExecutionError(error.code, error.message, retryable, {
           status: error.status,
-          ...(error.code === 'BACKGROUND_HOLD_BUSY'
-            ? { autoRetry: true, delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS }
-            : {}),
           entitlement: error.toEntitlementMeta(),
         });
       }

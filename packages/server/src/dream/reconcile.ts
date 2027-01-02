@@ -270,26 +270,34 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
     );
     if (!updated) continue;
 
-    for (const dup of targets) {
-      await dream.archive(
-        dup,
-        { reason: 'merged', supersededById: keep.id },
-        `dream:${traceId}:merge-dup:${dup.id.slice(0, 24)}:${mergeHash}`,
-      );
+    const archivedIds: string[] = [];
+    try {
+      for (const dup of targets) {
+        if (
+          await dream.archive(
+            dup,
+            { reason: 'merged', supersededById: keep.id },
+            `dream:${traceId}:merge-dup:${dup.id.slice(0, 24)}:${mergeHash}`,
+          )
+        ) {
+          archivedIds.push(dup.id);
+        }
+      }
+    } finally {
+      dream.actions.push({
+        type: 'merged',
+        memoryId: keep.id,
+        ...(archivedIds.length ? { supersededMemoryIds: archivedIds } : {}),
+        content: mergedContent,
+        previousContent: keep.content,
+        slotKey: updated.slotKey,
+        reason:
+          typeof merge.reason === 'string'
+            ? merge.reason.slice(0, 240)
+            : `Merged ${targets.length} duplicate memory record(s).`,
+        applied: true,
+      });
     }
-    dream.actions.push({
-      type: 'merged',
-      memoryId: keep.id,
-      supersededMemoryIds: mergeIds,
-      content: mergedContent,
-      previousContent: keep.content,
-      slotKey: updated.slotKey,
-      reason:
-        typeof merge.reason === 'string'
-          ? merge.reason.slice(0, 240)
-          : `Merged ${targets.length} duplicate memory record(s).`,
-      applied: true,
-    });
   }
 }
 
@@ -384,23 +392,27 @@ async function applyReconciliations(
     const opKind = canAutoApply ? 'reconcile-new' : 'reconcile-review';
     const created = await dream.write(payload, `dream:${traceId}:${opKind}:${target.id.slice(0, 24)}:${recHash}`);
     if (!created) continue;
-    if (canAutoApply) {
-      await dream.archive(
-        target,
-        { reason: 'reconciled', supersededById: created.id },
-        `dream:${traceId}:reconcile-old:${target.id.slice(0, 24)}:${recHash}`,
-      );
+    let archivedTarget = false;
+    try {
+      if (canAutoApply) {
+        archivedTarget = await dream.archive(
+          target,
+          { reason: 'reconciled', supersededById: created.id },
+          `dream:${traceId}:reconcile-old:${target.id.slice(0, 24)}:${recHash}`,
+        );
+      }
+    } finally {
+      dream.actions.push({
+        type: canAutoApply ? 'reconciled' : 'staged_review',
+        memoryId: created.id,
+        ...(canAutoApply && archivedTarget ? { supersededMemoryIds: [target.id] } : {}),
+        content: newContent,
+        previousContent: target.content,
+        slotKey: payload.slotKey,
+        reason: canAutoApply ? reason : `${reason} (Needs review before replacing existing memory.)`,
+        applied: canAutoApply,
+      });
     }
-    dream.actions.push({
-      type: canAutoApply ? 'reconciled' : 'staged_review',
-      memoryId: created.id,
-      ...(canAutoApply ? { supersededMemoryIds: [target.id] } : {}),
-      content: newContent,
-      previousContent: target.content,
-      slotKey: payload.slotKey,
-      reason: canAutoApply ? reason : `${reason} (Needs review before replacing existing memory.)`,
-      applied: canAutoApply,
-    });
   }
 }
 

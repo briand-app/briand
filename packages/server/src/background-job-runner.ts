@@ -17,17 +17,25 @@ export class JobExecutionError extends Error {
   readonly autoRetry?: boolean;
   readonly status?: number;
   readonly delayMs?: number;
+  readonly maxAttempts?: number;
   readonly entitlement?: EntitlementErrorMeta;
   constructor(
     readonly code: string,
     message: string,
     readonly retryable = true,
-    options?: { autoRetry?: boolean; status?: number; delayMs?: number; entitlement?: EntitlementErrorMeta },
+    options?: {
+      autoRetry?: boolean;
+      status?: number;
+      delayMs?: number;
+      maxAttempts?: number;
+      entitlement?: EntitlementErrorMeta;
+    },
   ) {
     super(message);
     this.autoRetry = options?.autoRetry;
     this.status = options?.status;
     this.delayMs = options?.delayMs;
+    this.maxAttempts = options?.maxAttempts;
     this.entitlement = options?.entitlement;
   }
 }
@@ -321,6 +329,9 @@ export class BackgroundJobRunner {
               ? { autoRetry: error.autoRetry }
               : {}),
             ...(error instanceof JobExecutionError && error.delayMs !== undefined ? { delayMs: error.delayMs } : {}),
+            ...(error instanceof JobExecutionError && error.maxAttempts !== undefined
+              ? { maxAttempts: error.maxAttempts }
+              : {}),
           });
           if (timedOut) {
             for (const listener of this.timeoutListeners) {

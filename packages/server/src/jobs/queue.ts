@@ -639,21 +639,28 @@ export class BackgroundJobQueue {
       isFinalWeek?: boolean;
       aiExpiresAt?: string;
     },
-    options: { retryable?: boolean; autoRetry?: boolean; delayMs?: number } = {},
+    options: { retryable?: boolean; autoRetry?: boolean; delayMs?: number; maxAttempts?: number } = {},
   ): void {
     this.tx(() => {
       this.assertLease(lease);
       const row = this.row(lease.ownerDid, lease.job.id);
       const isRetryable = options.retryable !== false;
       const shouldAutoRetry = options.autoRetry ?? isRetryable;
-      const retry = isRetryable && shouldAutoRetry && row.attempts < row.max_attempts;
+      const nextMaxAttempts =
+        options.maxAttempts !== undefined &&
+        Number.isInteger(options.maxAttempts) &&
+        options.maxAttempts >= 1 &&
+        options.maxAttempts <= 10
+          ? Math.max(row.max_attempts, options.maxAttempts)
+          : row.max_attempts;
+      const retry = isRetryable && shouldAutoRetry && row.attempts < nextMaxAttempts;
       const status = retry ? 'queued' : 'failed';
       const stage = retry ? 'retrying' : 'failed';
       const now = this.now();
       const delay = Math.max(0, Math.min(300_000, options.delayMs ?? 1000 * 2 ** (row.attempts - 1)));
       this.db
         .prepare(
-          'UPDATE background_jobs SET status=?,stage=?,error=?,lease_token=NULL,lease_until=NULL,available_at=?,updated_at=?,completed_at=? WHERE id=?',
+          'UPDATE background_jobs SET status=?,stage=?,error=?,max_attempts=?,lease_token=NULL,lease_until=NULL,available_at=?,updated_at=?,completed_at=? WHERE id=?',
         )
         .run(
           status,
@@ -667,6 +674,7 @@ export class BackgroundJobQueue {
             ...(error.isFinalWeek !== undefined ? { isFinalWeek: error.isFinalWeek } : {}),
             ...(error.aiExpiresAt !== undefined ? { aiExpiresAt: error.aiExpiresAt } : {}),
           }),
+          nextMaxAttempts,
           now + delay,
           now,
           retry ? null : now,

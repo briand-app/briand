@@ -40,7 +40,13 @@ import { computeFirstRoutineRunAtOrAfterMs } from './jobs/schedules.js';
 import { MemoryMcpError, MemoryMcpServer } from './mcp/server/index.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from './protocols.js';
-import { BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS } from './routine-service.js';
+import {
+  BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS,
+  BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS,
+  BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS,
+  BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE,
+  BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE,
+} from './routine-service.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
 import { TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
@@ -928,6 +934,292 @@ test('MemoryDreamService writes journal trace and records partial state when DRE
   }
 });
 
+test('MemoryDreamService writes partial journal trace and rethrows when DAILY_SPEND_CAP_EXCEEDED, SESSION_SPEND_CAP_EXCEEDED, or a generic network error interrupts mid-run after a merge', async () => {
+  const owner = 'did:dht:dream-partial-error-owner';
+  let nowMs = Date.parse('2027-01-06T12:00:00.000Z');
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET, now: () => nowMs });
+  const writtenTraces: Array<Record<string, unknown>> = [];
+  let safetyCalls = 0;
+  let commitCalls = 0;
+  let scenario: 'daily_cap' | 'session_cap' | 'network_error' | 'retry_complete' | 'fail_before_mutation' = 'daily_cap';
+
+  const makeMemories = (): BackgroundDataRecord[] => [
+    {
+      id: 'mem-a1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-a1',
+      dataCid: 'cid-a1',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Likes dark roast coffee.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-a2',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-a2',
+      dataCid: 'cid-a2',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Prefers dark roast coffee in the morning.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-b1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-b1',
+      dataCid: 'cid-b1',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Lives in Seattle.',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-b2',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-b2',
+      dataCid: 'cid-b2',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Currently based in Seattle, WA.',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+  ];
+
+  const workspace = {
+    coordinator: { jobs: ledger },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        throw new Error('unused');
+      },
+      generate: async () => {
+        if (scenario === 'fail_before_mutation') {
+          throw new EntitlementError(
+            'Daily usage limit reached. Please try again later.',
+            429,
+            'DAILY_SPEND_CAP_EXCEEDED',
+          );
+        }
+        return {
+          content: JSON.stringify({
+            merges:
+              scenario === 'retry_complete'
+                ? [{ keepId: 'mem-b1', mergeIds: ['mem-b2'], mergedContent: 'Lives in Seattle, WA.', reason: 'dup-2' }]
+                : [
+                    {
+                      keepId: 'mem-a1',
+                      mergeIds: ['mem-a2'],
+                      mergedContent: 'Prefers dark roast coffee.',
+                      reason: 'dup-1',
+                    },
+                    {
+                      keepId: 'mem-b1',
+                      mergeIds: ['mem-b2'],
+                      mergedContent: 'Lives in Seattle, WA.',
+                      reason: 'dup-2',
+                    },
+                  ],
+            reconciliations: [],
+            archivals: [],
+            conflicts: [],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 120, completionTokens: 40, totalTokens: 160 },
+          finishReason: 'stop',
+          model: DEFAULT_TINFOIL_MODELS.chat,
+        };
+      },
+    },
+    capture: {
+      records: async (_o: string, _m: string, path: string) => (path === 'memory' ? makeMemories() : []),
+      directory: async () => [],
+      upsertModule: async (_o: string, _m: string, path: string, _recordId: string, data: Record<string, unknown>) => {
+        if (path === 'trace') writtenTraces.push(data);
+        return `trace-${writtenTraces.length}`;
+      },
+    },
+    data: async (
+      _o: string,
+      req: { operation: string; path?: string; recordId?: string; data?: Record<string, unknown> },
+    ) => {
+      if (req.operation === 'status') return { modules: [] };
+      commitCalls += 1;
+      // Merge #1 commits 2 writes (update keep + archive dup); fail on merge #2's first write in network_error scenario.
+      if (scenario === 'network_error' && commitCalls === 3) {
+        throw new Error('ECONNRESET upstream DWN socket closed');
+      }
+      return { committed: true, recordId: req.recordId ?? 'mem-new', dataCid: 'cid-updated' };
+    },
+  } as unknown as BackgroundWorkspace;
+
+  const dreamService = new MemoryDreamService(workspace, {
+    now: () => nowMs,
+    safety: {
+      check: async () => {
+        safetyCalls += 1;
+        if (scenario === 'daily_cap' && safetyCalls === 2) {
+          throw new EntitlementError(
+            'Daily usage limit reached. Please try again later.',
+            429,
+            'DAILY_SPEND_CAP_EXCEEDED',
+          );
+        }
+        if (scenario === 'session_cap' && safetyCalls === 2) {
+          throw new EntitlementError(
+            'Session usage limit reached. Start a new session to continue.',
+            429,
+            'SESSION_SPEND_CAP_EXCEEDED',
+          );
+        }
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          model: DEFAULT_TINFOIL_MODELS.safety,
+          version: 'test',
+          durationMs: 1,
+        };
+      },
+    },
+  });
+
+  const makeCtx = (jobId: string, attempts = 1): JobExecutionContext => ({
+    lease: {
+      ownerDid: owner,
+      job: { id: jobId, kind: 'memory.dream', attempts, maxAttempts: 3 } as JobExecutionContext['lease']['job'],
+      token: 'tok',
+      input: {},
+      generation: 1,
+      expiresAt: nowMs + 60_000,
+      checkpoint: undefined,
+    },
+    signal: new AbortController().signal,
+    assertActive() {},
+    checkpoint() {},
+  });
+
+  try {
+    // 1. DAILY_SPEND_CAP_EXCEEDED mid-run after merge #1 -> writes partial failed journal trace AND rethrows!
+    ledger.recordOwnerActivity(owner, nowMs - 60_000);
+    await assert.rejects(
+      () => dreamService.run({ trigger: 'schedule', mode: 'auto' }, makeCtx('dream-daily-cap')),
+      err => err instanceof EntitlementError && err.code === 'DAILY_SPEND_CAP_EXCEEDED',
+    );
+    assert.equal(writtenTraces.length, 1, 'DAILY_SPEND_CAP_EXCEEDED after merge #1 must write partial journal trace');
+    const dailyTrace = writtenTraces[0]!;
+    assert.equal(dailyTrace.traceId, 'dream-daily-cap');
+    assert.equal(dailyTrace.status, 'failed');
+    assert.equal((dailyTrace.error as { code?: string })?.code, 'DAILY_SPEND_CAP_EXCEEDED');
+    assert.match(String(dailyTrace.summary), /1 update applied before stopping/i);
+    assert.doesNotMatch(String(dailyTrace.summary), /\$\d|credits/i);
+    const dailyActions = dailyTrace.actions as Array<{
+      type: string;
+      memoryId?: string;
+      supersededMemoryIds?: string[];
+      applied: boolean;
+    }>;
+    assert.equal(dailyActions.length, 1);
+    assert.equal(dailyActions[0]!.type, 'merged');
+    assert.equal(dailyActions[0]!.applied, true);
+    assert.equal(dailyActions[0]!.memoryId, 'mem-a1');
+    assert.deepEqual(dailyActions[0]!.supersededMemoryIds, ['mem-a2']);
+    const afterDaily = ledger.getOwnerActivity(owner);
+    assert.equal(afterDaily.dreamMeta?.lastTraceId, 'dream-daily-cap');
+    assert.equal(afterDaily.dreamMeta?.lastStatus, 'failed');
+
+    // 2. SESSION_SPEND_CAP_EXCEEDED mid-run after merge #1 -> writes partial failed journal trace AND rethrows!
+    scenario = 'session_cap';
+    safetyCalls = 0;
+    commitCalls = 0;
+    nowMs += 60_000;
+    await assert.rejects(
+      () => dreamService.run({ trigger: 'manual', force: true, mode: 'auto' }, makeCtx('dream-session-cap')),
+      err => err instanceof EntitlementError && err.code === 'SESSION_SPEND_CAP_EXCEEDED',
+    );
+    assert.equal(writtenTraces.length, 2);
+    const sessionTrace = writtenTraces[1]!;
+    assert.equal(sessionTrace.traceId, 'dream-session-cap');
+    assert.equal(sessionTrace.status, 'failed');
+    assert.equal((sessionTrace.error as { code?: string })?.code, 'SESSION_SPEND_CAP_EXCEEDED');
+    assert.equal((sessionTrace.actions as Array<unknown>).length, 1);
+
+    // 3. Generic network error during merge #2 write after merge #1 succeeded -> writes partial journal trace
+    //    without leaking raw exception text, and rethrows original error; retry attempt 2 is NOT skipped and
+    //    uses an attempt-scoped traceId so attempt 1's partial trace is preserved!
+    scenario = 'network_error';
+    safetyCalls = 0;
+    commitCalls = 0;
+    nowMs += 60_000;
+    await assert.rejects(
+      () => dreamService.run({ trigger: 'schedule', mode: 'auto' }, makeCtx('dream-net-err', 1)),
+      err => err instanceof Error && err.message === 'ECONNRESET upstream DWN socket closed',
+    );
+    assert.equal(writtenTraces.length, 3, 'generic network error after merge #1 must write partial journal trace');
+    const netTrace = writtenTraces[2]!;
+    assert.equal(netTrace.traceId, 'dream-net-err');
+    assert.equal(netTrace.status, 'failed');
+    assert.equal((netTrace.actions as Array<{ type: string; applied: boolean }>).length, 1);
+    assert.equal((netTrace.actions as Array<{ type: string; applied: boolean }>)[0]!.type, 'merged');
+    assert.match(String(netTrace.summary), /1 update applied before stopping/i);
+    assert.doesNotMatch(String(netTrace.summary), /ECONNRESET|socket closed/i);
+    assert.doesNotMatch(String((netTrace.error as { message?: string })?.message ?? ''), /ECONNRESET|socket closed/i);
+    assert.equal(ledger.getOwnerActivity(owner).dreamMeta?.lastStatus, 'failed');
+
+    // Attempt 2 on the same scheduled job without new user activity must proceed and preserve attempt 1's trace!
+    scenario = 'retry_complete';
+    safetyCalls = 0;
+    commitCalls = 0;
+    nowMs += 5_000;
+    const retryOutcome = await dreamService.run({ trigger: 'schedule', mode: 'auto' }, makeCtx('dream-net-err', 2));
+    assert.equal((retryOutcome.result as { status: string }).status, 'completed');
+    assert.equal(writtenTraces.length, 4);
+    assert.equal(writtenTraces[3]!.traceId, 'dream-net-err:attempt-2');
+    assert.equal(writtenTraces[3]!.status, 'completed');
+    assert.equal(ledger.getOwnerActivity(owner).dreamMeta?.lastTraceId, 'dream-net-err:attempt-2');
+    assert.equal(ledger.getOwnerActivity(owner).dreamMeta?.lastStatus, 'completed');
+
+    // 4. Error BEFORE any memory mutation -> rethrows without writing an empty partial trace.
+    scenario = 'fail_before_mutation';
+    const traceCountBefore = writtenTraces.length;
+    await assert.rejects(
+      () => dreamService.run({ trigger: 'manual', force: true, mode: 'auto' }, makeCtx('dream-no-mutation')),
+      err => err instanceof EntitlementError && err.code === 'DAILY_SPEND_CAP_EXCEEDED',
+    );
+    assert.equal(
+      writtenTraces.length,
+      traceCountBefore,
+      'no journal trace should be written when zero mutations occurred',
+    );
+  } finally {
+    ledger.close();
+  }
+});
+
 test('RoutineService pauses at 90% reserve, reschedules nextRunAt >= resetsAt preserving cadence/tz/Dreaming wakes, tags scheduled capture followups as routine, and runs manual Run now as interactive', async () => {
   // Unit-check computeFirstRoutineRunAtOrAfterMs across daily, weekdays, weekly, and hourly.
   // Exact match at targetMs (Fri 08:00 America/New_York = 13:00 UTC in January EST)
@@ -1240,6 +1532,204 @@ test('RoutineService treats BACKGROUND_HOLD_BUSY (429) as a short retryable erro
     const pausedRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
     assert.equal(pausedRoutine.lastStatus, 'paused_limit');
     assert.equal(pausedRoutine.nextRunAt, expectedNextWeekIso);
+  } finally {
+    env.workspace.dispose();
+    await env.cleanup();
+  }
+});
+
+test('RoutineService retries BACKGROUND_HOLD_BUSY progressively across the ~10-minute hold window and records failed routine status with truthful terminal copy on exhaustion', async () => {
+  const totalRetryWindowMs = BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(
+    totalRetryWindowMs >= 10 * 60_000,
+    `expected BACKGROUND_HOLD_BUSY retry window >= 10m, got ${totalRetryWindowMs}ms`,
+  );
+
+  let nowMs = Date.parse('2027-01-06T13:00:00.000Z'); // Wed 08:00 EST
+  const expectedTomorrowIso = '2027-01-07T13:00:00.000Z'; // Thu 08:00 EST
+  let busyAttempts = 0;
+  let succeedOnAttempt = Number.POSITIVE_INFINITY;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'routine-hold-busy-window',
+    now: () => nowMs,
+    workspace: {
+      now: () => nowMs,
+    },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        busyAttempts += 1;
+        if (busyAttempts < succeedOnAttempt) {
+          throw new EntitlementError(
+            'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+            429,
+            'BACKGROUND_HOLD_BUSY',
+          );
+        }
+        return {
+          content: JSON.stringify({
+            triggered: true,
+            headline: 'Recovered after long hold',
+            summary: 'Hold cleared after several minutes.',
+            markdown: 'Routine succeeded after extended retry window.',
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 },
+          model: DEFAULT_TINFOIL_MODELS.chat,
+          durationMs: 5,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          sources: [],
+        };
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const waitForJobState = async (
+    jobId: string,
+    predicate: (job: ReturnType<typeof env.ledger.get>) => boolean,
+    label: string,
+  ) => {
+    const deadline = Date.now() + 5_000;
+    let job = env.ledger.get(env.owner, jobId);
+    while (!predicate(job) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      job = env.ledger.get(env.owner, jobId);
+    }
+    assert.ok(predicate(job), `timed out waiting for ${label}: ${JSON.stringify(job)}`);
+    return job;
+  };
+
+  try {
+    env.workspace.start();
+    const routine = env.workspace.routines.create(env.owner, {
+      name: 'Extended Hold Busy Brief',
+      kind: 'briefing',
+      prompt: 'Summarize my open tasks.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+    });
+
+    // 1. Persistently busy across all 7 attempts (6 progressive retries spanning 10m 45s) ->
+    //    verifies each progressive delay AND terminal failure updates routine status + truthful copy!
+    const exhaustedJob = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-hold-busy-exhausted',
+      { channel: 'system', actorId: env.owner },
+    );
+
+    for (let i = 0; i < BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length; i += 1) {
+      const attemptNum = i + 1;
+      const expectedDelay = BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!;
+      const retrying = await waitForJobState(
+        exhaustedJob.id,
+        j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
+        `retry attempt ${attemptNum}`,
+      );
+      assert.equal(retrying.maxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+      assert.equal(retrying.error?.code, 'BACKGROUND_HOLD_BUSY');
+      assert.equal(retrying.error?.retryable, true);
+      assert.equal(Date.parse(retrying.nextAttemptAt), nowMs + expectedDelay);
+
+      const midRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+      assert.equal(
+        midRoutine.lastStatus,
+        undefined,
+        `attempt ${attemptNum} should not mark routine failed prematurely`,
+      );
+      assert.equal(midRoutine.nextRunAt, expectedTomorrowIso);
+
+      nowMs += expectedDelay;
+      env.runner.tick();
+    }
+
+    // Attempt 7 exhausts the retry budget -> fails terminally, records routine status, and replaces "retry shortly"!
+    const failedJob = await waitForJobState(exhaustedJob.id, j => j.status === 'failed', 'terminal exhaustion');
+    assert.equal(failedJob.stage, 'failed');
+    assert.equal(failedJob.attempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+    assert.equal(failedJob.maxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+    assert.equal(failedJob.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(failedJob.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE);
+    assert.doesNotMatch(failedJob.error?.message ?? '', /retry shortly/i);
+    assert.equal(busyAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+
+    const exhaustedRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.equal(exhaustedRoutine.lastStatus, 'failed');
+    assert.equal(exhaustedRoutine.lastSummary, BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE);
+    assert.equal(exhaustedRoutine.lastRunAt, new Date(nowMs).toISOString());
+    assert.doesNotMatch(exhaustedRoutine.lastSummary ?? '', /retry shortly/i);
+    assert.equal(exhaustedRoutine.nextRunAt, expectedTomorrowIso);
+
+    // 2. Routine whose busy hold clears on attempt 5 (~3m 45s in) succeeds instead of being dropped after 30s!
+    busyAttempts = 0;
+    succeedOnAttempt = 5;
+    const recoveredJob = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-hold-busy-recovered-5',
+      { channel: 'system', actorId: env.owner },
+    );
+    for (let i = 0; i < 4; i += 1) {
+      const attemptNum = i + 1;
+      await waitForJobState(
+        recoveredJob.id,
+        j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
+        `recovery retry attempt ${attemptNum}`,
+      );
+      nowMs += BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!;
+      env.runner.tick();
+    }
+    const recoveredDone = await env.untilJob(recoveredJob.id, 'succeeded');
+    assert.equal((recoveredDone.result as { routineId?: string }).routineId, routine.id);
+    assert.equal(busyAttempts, 5);
+    const recoveredRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.equal(recoveredRoutine.lastStatus, 'succeeded');
+
+    // 3. Generic wrapped handler (`registerWrappedJobHandler` in workspace/handlers.ts) also retries progressively
+    //    and replaces "retry shortly" with truthful task copy on terminal exhaustion!
+    env.workspace.register('memory.propose', async () => {
+      throw new EntitlementError(
+        'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+        429,
+        'BACKGROUND_HOLD_BUSY',
+      );
+    });
+    const wrappedJob = env.workspace.submit(
+      env.owner,
+      'memory.propose',
+      { source: 'site', text: 'Hold busy wrapped task' },
+      'wrapped-hold-busy-exhausted',
+      { channel: 'system', actorId: env.owner },
+    );
+    for (let i = 0; i < BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length; i += 1) {
+      const attemptNum = i + 1;
+      const retrying = await waitForJobState(
+        wrappedJob.id,
+        j => j.status === 'queued' && j.stage === 'retrying' && j.attempts === attemptNum,
+        `wrapped retry attempt ${attemptNum}`,
+      );
+      assert.equal(Date.parse(retrying.nextAttemptAt), nowMs + BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!);
+      nowMs += BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[i]!;
+      env.runner.tick();
+    }
+    const failedWrapped = await waitForJobState(
+      wrappedJob.id,
+      j => j.status === 'failed',
+      'wrapped terminal exhaustion',
+    );
+    assert.equal(failedWrapped.attempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+    assert.equal(failedWrapped.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(failedWrapped.error?.message, BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE);
+    assert.doesNotMatch(failedWrapped.error?.message ?? '', /retry shortly/i);
   } finally {
     env.workspace.dispose();
     await env.cleanup();

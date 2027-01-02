@@ -41,7 +41,36 @@ const MAX_ROUTINE_MODULES = 6;
 const MAX_RECORDS_PER_MODULE = 25;
 const MAX_ROUTINE_COLLECTIONS_CHARS = 31_000;
 const MAX_PROPOSED_RECORDS = 5;
-export const BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS = 15_000;
+/** Progressive retry delays covering the ~10-minute provisional hold window (645s total across 6 retries / 7 attempts). */
+export const BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 180_000, 240_000] as const;
+export const BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS = BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[0];
+export const BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS = BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length + 1;
+export const BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE =
+  'This routine could not start because other AI work kept your weekly allowance busy. It will run at its next scheduled time.';
+export const BACKGROUND_HOLD_BUSY_TERMINAL_MANUAL_MESSAGE =
+  'This routine could not start because other AI work kept your weekly allowance busy. Try running it again shortly.';
+export const BACKGROUND_HOLD_BUSY_TERMINAL_TASK_MESSAGE =
+  'This background task could not start because other AI work kept your weekly allowance busy. Retry it when your other work finishes.';
+
+export function resolveBackgroundHoldBusyRetry(job: Pick<BackgroundJob, 'attempts' | 'maxAttempts'>): {
+  shouldRetry: boolean;
+  maxAttempts: number;
+  delayMs?: number;
+} {
+  const currentAttempts = Math.max(1, job.attempts ?? 1);
+  const baseMaxAttempts = job.maxAttempts ?? 3;
+  const maxAttempts =
+    baseMaxAttempts <= 1 ? baseMaxAttempts : Math.max(baseMaxAttempts, BACKGROUND_HOLD_BUSY_MAX_ATTEMPTS);
+  if (currentAttempts >= maxAttempts) {
+    return { shouldRetry: false, maxAttempts };
+  }
+  const delayIndex = Math.min(currentAttempts - 1, BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS.length - 1);
+  return {
+    shouldRetry: true,
+    maxAttempts,
+    delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAYS_MS[delayIndex],
+  };
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const routineScheduleId = (ownerDid: string, routineId: string) =>
@@ -633,12 +662,32 @@ export class RoutineService {
       if (error instanceof EntitlementError) {
         const nowIso = new Date(this.now()).toISOString();
         if (error.code === 'BACKGROUND_HOLD_BUSY') {
-          // Transient in-flight hold pushed effective usage over 90% while settled usage is still
-          // below 90%. Treat as a short retryable error instead of pausing until weekly reset.
-          throw new JobExecutionError(error.code, error.message, true, {
-            autoRetry: true,
+          const retry = resolveBackgroundHoldBusyRetry(context.lease.job);
+          if (retry.shouldRetry) {
+            // Transient in-flight hold pushed effective usage over 90% while settled usage is still
+            // below 90%. Retry with progressive backoff spanning the ~10-minute provisional hold window.
+            throw new JobExecutionError(error.code, error.message, true, {
+              autoRetry: true,
+              status: error.status,
+              delayMs: retry.delayMs,
+              maxAttempts: retry.maxAttempts,
+              entitlement: error.toEntitlementMeta(),
+            });
+          }
+          const terminalMessage =
+            trigger === 'schedule'
+              ? BACKGROUND_HOLD_BUSY_TERMINAL_SCHEDULED_MESSAGE
+              : BACKGROUND_HOLD_BUSY_TERMINAL_MANUAL_MESSAGE;
+          const patched = this.patchRoutineRunStatus(owner, routine.id, {
+            lastRunAt: nowIso,
+            lastStatus: 'failed',
+            lastSummary: terminalMessage,
+          });
+          if (patched) this.emitChanged(owner);
+          throw new JobExecutionError(error.code, terminalMessage, true, {
+            autoRetry: false,
             status: error.status,
-            delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS,
+            maxAttempts: retry.maxAttempts,
             entitlement: error.toEntitlementMeta(),
           });
         }

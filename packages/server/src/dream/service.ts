@@ -13,7 +13,12 @@ import {
 } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
-import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
+import {
+  describeFailure,
+  JobExecutionError,
+  type JobExecutionContext,
+  type JobOutcome,
+} from '../background-job-runner.js';
 import {
   BackgroundJobError,
   MANUAL_DREAM_MAX_RUNS_PER_24H,
@@ -362,23 +367,24 @@ export class MemoryDreamService {
     return restored;
   }
 
-  private checkGate(owner: string, traceId: string, startedMs: number, force: boolean): JobOutcome | null {
+  private checkGate(owner: string, jobId: string, startedMs: number, force: boolean): JobOutcome | null {
     if (!this.workspace.inference) return skipOutcome('inference_unavailable', 'Inference is not configured.');
     if (force) return null;
     const otherWaiting = this.workspace.coordinator.jobs
       .list(owner, { kind: 'memory.dream', activeOnly: true, limit: 10 })
-      .some(job => job.id !== traceId && job.status === 'waiting_permission');
+      .some(job => job.id !== jobId && job.status === 'waiting_permission');
     if (otherWaiting) {
       return skipOutcome('awaiting_permission', 'Waiting for wallet access on a previous consolidation.');
     }
     const activity = this.workspace.coordinator.jobs.getOwnerActivity(owner);
     const quietSweepDue = activity.lastDreamAt > 0 && startedMs - activity.lastDreamAt >= QUIET_SWEEP_INTERVAL_MS;
-    const previousRunDeferred = activity.dreamMeta?.lastStatus === 'skipped';
+    const previousRunIncomplete =
+      activity.dreamMeta?.lastStatus === 'skipped' || activity.dreamMeta?.lastStatus === 'failed';
     if (
       activity.lastDreamAt > 0 &&
       activity.lastActivityAt <= activity.lastDreamAt &&
       !quietSweepDue &&
-      !previousRunDeferred
+      !previousRunIncomplete
     ) {
       return skipOutcome('no_new_activity', 'No new conversations or memory changes since the last consolidation.');
     }
@@ -406,11 +412,18 @@ export class MemoryDreamService {
     const scheduleCfg = this.getScheduleConfig(owner).config;
     const effectiveMode: MemoryDreamMode =
       input.mode === 'review' || input.mode === 'auto' ? input.mode : scheduleCfg.mode;
-    const traceId = context.lease.job.id;
+    const jobId = context.lease.job.id;
 
     // Phase 0: $0 Gateway-Side Idle & Credit Gate (ZERO worker wakeups!)
-    const skipped = this.checkGate(owner, traceId, startedMs, force);
+    const skipped = this.checkGate(owner, jobId, startedMs, force);
     if (skipped) return skipped;
+
+    const priorTraceId = this.workspace.coordinator.jobs.getOwnerActivity(owner).dreamMeta?.lastTraceId;
+    const attempt = Math.max(1, context.lease.job.attempts ?? 1);
+    const journalTraceId =
+      attempt > 1 && (priorTraceId === jobId || priorTraceId?.startsWith(`${jobId}:attempt-`))
+        ? `${jobId}:attempt-${attempt}`
+        : jobId;
 
     context.checkpoint('gathering', { trigger, mode: effectiveMode });
 
@@ -478,7 +491,7 @@ export class MemoryDreamService {
     };
     const dream: DreamContext = {
       owner,
-      traceId,
+      traceId: jobId,
       nowIso,
       effectiveMode,
       jobContext: context,
@@ -498,7 +511,7 @@ export class MemoryDreamService {
               ...(opts.supersededById ? { supersededById: opts.supersededById } : {}),
               effectiveUntil: opts.effectiveUntil ?? nowIso,
               archiveReason: opts.reason,
-              consolidationId: traceId,
+              consolidationId: jobId,
               lastConsolidatedAt: nowIso,
               updatedAt: nowIso,
             },
@@ -509,29 +522,17 @@ export class MemoryDreamService {
       },
     };
 
-    // Deterministic Pre-Pass: Archive explicitly expired time-bounded facts
-    for (const mem of [...activeById.values()]) {
-      const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
-      if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
-      const expDay = mem.expiresAt!.slice(0, 10);
-      await archiveOrStage(dream, mem, {
-        opId: `dream:${traceId}:expire:${mem.id}`,
-        reason: `Time-bounded fact expired on ${expDay}.`,
-        reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
-        effectiveUntil: mem.expiresAt,
-      });
-    }
-
     const formatActionParts = (applied: number, review: number): string[] => [
       ...(applied ? [`${applied} update${applied === 1 ? '' : 's'} applied`] : []),
       ...(review ? [`${review} item${review === 1 ? '' : 's'} ready for review`] : []),
     ];
     const finishWithTrace = async (opts: {
-      status: 'completed' | 'skipped';
+      status: 'completed' | 'skipped' | 'failed';
       skipReason?: string;
       summary: string;
       model?: string;
       usage?: MemoryDreamTrace['usage'];
+      error?: MemoryDreamTrace['error'];
       applied: number;
       review: number;
     }): Promise<JobOutcome> => {
@@ -539,7 +540,7 @@ export class MemoryDreamService {
       const base = {
         status: opts.status,
         ...(opts.skipReason ? { skipReason: opts.skipReason } : {}),
-        traceId,
+        traceId: journalTraceId,
         mode: effectiveMode,
         trigger,
         conversationsScanned: 0,
@@ -554,25 +555,50 @@ export class MemoryDreamService {
         actions: dream.actions,
         ...(opts.model ? { model: opts.model } : {}),
         ...(opts.usage ? { usage: opts.usage } : {}),
+        ...(opts.error ? { error: opts.error } : {}),
         durationMs: Math.max(0, finishedMs - startedMs),
         createdAt: nowIso,
         updatedAt: new Date(finishedMs).toISOString(),
       };
-      await writeTraceBestEffort(this.workspace, owner, dreamTrace, context);
+      const traceContext: JobExecutionContext =
+        context.deadlineExceeded?.() && context.cleanupSignal && context.assertLeaseActive
+          ? {
+              ...context,
+              signal: context.cleanupSignal,
+              assertActive: context.assertLeaseActive,
+            }
+          : context;
+      await writeTraceBestEffort(this.workspace, owner, dreamTrace, traceContext);
       this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
         lastDreamAt: nowIso,
-        lastTraceId: traceId,
+        lastTraceId: journalTraceId,
         lastStatus: opts.status,
         lastSummary: opts.summary,
       });
       return { result: { ...base, appliedCount: opts.applied, reviewCount: opts.review } };
     };
 
-    // Reconciliation Pass
     let passB: Awaited<ReturnType<typeof runReconciliation>>;
     try {
+      // Deterministic Pre-Pass: Archive explicitly expired time-bounded facts
+      for (const mem of [...activeById.values()]) {
+        const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
+        if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
+        const expDay = mem.expiresAt!.slice(0, 10);
+        await archiveOrStage(dream, mem, {
+          opId: `dream:${jobId}:expire:${mem.id}`,
+          reason: `Time-bounded fact expired on ${expDay}.`,
+          reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
+          effectiveUntil: mem.expiresAt,
+        });
+      }
+
+      // Reconciliation Pass
       passB = await runReconciliation(dream, structuredSummaries);
     } catch (error) {
+      const appliedCount = dream.actions.filter(a => a.applied).length;
+      const reviewCount = dream.actions.length - appliedCount;
+      const hasMutations = appliedCount > 0 || didMutateMemory;
       if (
         error instanceof EntitlementError &&
         (error.code === 'DREAM_SAFETY_CAP_REACHED' || error.code === 'AI_PLAN_EXPIRED')
@@ -581,9 +607,7 @@ export class MemoryDreamService {
           error.code === 'AI_PLAN_EXPIRED'
             ? 'Memory consolidation paused because your Private AI plan has expired.'
             : 'Memory consolidation paused for this run; it will continue on the next scheduled run.';
-        const appliedCount = dream.actions.filter(a => a.applied).length;
-        const reviewCount = dream.actions.length - appliedCount;
-        if (appliedCount > 0 || didMutateMemory) {
+        if (hasMutations) {
           const parts = formatActionParts(appliedCount, reviewCount);
           const partialSummary = parts.length ? `${parts.join(', ')} before pausing. ${pauseSummary}` : pauseSummary;
           return finishWithTrace({
@@ -597,6 +621,31 @@ export class MemoryDreamService {
           });
         }
         return skipOutcome('deferred', pauseSummary);
+      }
+      if (hasMutations) {
+        const isAppOwnedError = error instanceof EntitlementError || error instanceof JobExecutionError;
+        const failureCode = isAppOwnedError ? error.code : describeFailure(error).code;
+        const failureReason =
+          isAppOwnedError && error.message.trim()
+            ? error.message.trim()
+            : 'Memory consolidation was interrupted by an error.';
+        const parts = formatActionParts(appliedCount, reviewCount);
+        const partialSummary = parts.length
+          ? `${parts.join(', ')} before stopping. ${failureReason}`
+          : `Memory changes were partially applied before stopping. ${failureReason}`;
+        try {
+          await finishWithTrace({
+            status: 'failed',
+            summary: partialSummary,
+            model: dream.modelUsed,
+            usage: dream.usage,
+            error: { code: failureCode, message: failureReason },
+            applied: appliedCount,
+            review: reviewCount,
+          });
+        } catch {
+          /* Best-effort partial trace recording must never mask the original failure. */
+        }
       }
       throw error;
     }
