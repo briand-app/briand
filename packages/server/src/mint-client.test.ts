@@ -11,9 +11,11 @@ import {
   createStorageHandoff,
   fetchMintConfig,
   getPendingAiRedeem,
+  hasPendingBriandReplay,
   PENDING_AI_REDEEM_KEY,
   REDEEM_REPLAY_TTL_MS,
   redeemBriandPlan,
+  setPendingAiRedeem,
   type BlindIssuerJwk,
   type MintConfigDocument,
   type StorageLike,
@@ -259,5 +261,116 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
     } finally {
       (globalThis as { window?: unknown }).window = origWindow;
     }
+  });
+
+  it('keeps replay slot on localStorage save failure and InvalidOutputKey, and exposes hasPendingBriandReplay', async () => {
+    clearMintConfigCache();
+    const issuer = await createTestIssuer();
+    const baseStorage = makeMemoryStorage();
+    let failPendingSave = true;
+    const storage: StorageLike = {
+      getItem: key => baseStorage.getItem(key),
+      removeItem: key => baseStorage.removeItem(key),
+      setItem: (key, value) => {
+        if (key === PENDING_AI_REDEEM_KEY && failPendingSave) {
+          throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+        }
+        baseStorage.setItem(key, value);
+      },
+    };
+    let nowMs = Date.parse('2027-01-02T00:00:00.000Z');
+    let phase: 'invalid-key' | 'ok' | 'exhausted' = 'invalid-key';
+    const requestIds: string[] = [];
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(issuer.config), { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body)) as {
+        requestId: string;
+        outputs: Array<{ kid: string; blindedMsg: string }>;
+      };
+      requestIds.push(body.requestId);
+      if (phase === 'invalid-key') {
+        return new Response(JSON.stringify({ code: 'InvalidOutputKey' }), { status: 400 });
+      }
+      if (phase === 'exhausted') {
+        return new Response(JSON.stringify({ code: 'ScopeExhausted' }), { status: 409 });
+      }
+      const out = body.outputs[0]!;
+      return new Response(
+        JSON.stringify({
+          epoch: '2027-Q1',
+          scope: 'briand',
+          signatures: [{ kid: out.kid, blindSig: issuer.blindSign(out.blindedMsg) }],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const opts = { mintUrl: 'https://mint.test', fetchFn, storage, now: () => nowMs };
+    assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), false);
+
+    // 400 InvalidOutputKey MUST keep the replay slot (quarter-rollover replay safety).
+    await assert.rejects(redeemBriandPlan('ENBOX-ROLL', opts), /InvalidOutputKey/);
+    assert.equal(await hasPendingBriandReplay(' ENBOX-ROLL ', opts), true);
+
+    // Succeeding Mint response when localStorage.setItem throws on PENDING_AI_REDEEM_KEY MUST keep replay slot!
+    phase = 'ok';
+    const token = await redeemBriandPlan('ENBOX-ROLL', opts);
+    assert.equal(requestIds[1], requestIds[0]);
+    assert.equal(getPendingAiRedeem(storage), null);
+    assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), true);
+
+    // Once storage is writable again, replay succeeds, saves pending token, and clears replay slot.
+    failPendingSave = false;
+    const replayed = await redeemBriandPlan('ENBOX-ROLL', opts);
+    assert.equal(requestIds[2], requestIds[0]);
+    assert.deepEqual(replayed, token);
+    assert.deepEqual(getPendingAiRedeem(storage), token);
+    assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), false);
+
+    // Regular 4xx (ScopeExhausted) still clears the replay slot.
+    phase = 'exhausted';
+    await assert.rejects(redeemBriandPlan('ENBOX-USED', opts), /ScopeExhausted/);
+    assert.equal(await hasPendingBriandReplay('ENBOX-USED', opts), false);
+  });
+
+  it('binds ownerDid on briand:pending-ai-redeem and isolates reads and clears across profiles', async () => {
+    clearMintConfigCache();
+    const issuer = await createTestIssuer();
+    const storage = makeMemoryStorage();
+    const fetchFn: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(issuer.config), { status: 200 });
+      }
+      const out = JSON.parse(String(init?.body)).outputs[0] as { kid: string; blindedMsg: string };
+      return new Response(
+        JSON.stringify({ signatures: [{ kid: out.kid, blindSig: issuer.blindSign(out.blindedMsg) }] }),
+        { status: 200 },
+      );
+    };
+
+    const token = await redeemBriandPlan('ENBOX-ALICE', {
+      mintUrl: 'https://mint.test',
+      fetchFn,
+      storage,
+      ownerDid: 'did:dht:alice',
+    });
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...token, ownerDid: 'did:dht:alice' });
+    assert.equal(getPendingAiRedeem(storage, 'did:dht:bob'), null);
+
+    // Clearing as Bob must NOT remove Alice's pending token.
+    clearPendingAiRedeem(storage, 'did:dht:bob');
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...token, ownerDid: 'did:dht:alice' });
+
+    // Clearing as Alice removes it.
+    clearPendingAiRedeem(storage, 'did:dht:alice');
+    assert.equal(getPendingAiRedeem(storage), null);
+
+    // Unbound pre-sign-in tokens remain visible to whichever owner signs in first.
+    assert.equal(setPendingAiRedeem(token, storage), true);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:bob'), token);
   });
 });

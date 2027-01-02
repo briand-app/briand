@@ -12,7 +12,9 @@ import {
   createStorageHandoff,
   getPendingAiRedeem,
   getPendingInviteCode,
+  hasPendingBriandReplay,
   redeemBriandPlan,
+  setPendingAiRedeem,
   setPendingInviteCode,
   type BlindToken,
   type InviteCheckResponse,
@@ -44,7 +46,7 @@ export async function redeemPlanTokenOnGateway(
 ): Promise<RedeemEntitlementsResponse> {
   return gatewayApi<RedeemEntitlementsResponse>(
     '/v1/entitlements/redeem',
-    { method: 'POST', body: JSON.stringify({ tokens: [token] }) },
+    { method: 'POST', body: JSON.stringify({ tokens: [{ kid: token.kid, msg: token.msg, sig: token.sig }] }) },
     { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
   );
 }
@@ -57,9 +59,13 @@ export async function verifyMintInviteCode(
   if (!trimmed) return { ok: false, error: 'Enter an invite code first.' };
   try {
     const preview = await checkInviteCode(trimmed, options);
-    const hasUses = (preview.scopes.briand?.remainingUses ?? 0) > 0 || (preview.scopes.storage?.remainingUses ?? 0) > 0;
-    if (!preview.valid || !hasUses) return { ok: false, error: INVALID_INVITE_MESSAGE };
-    return { ok: true, code: trimmed, preview };
+    const hasBriand = (preview.scopes.briand?.remainingUses ?? 0) > 0;
+    const hasStorage = (preview.scopes.storage?.remainingUses ?? 0) > 0;
+    const hasReplay = !hasBriand && (await hasPendingBriandReplay(trimmed, options));
+    if ((!preview.valid || (!hasBriand && !hasStorage)) && !hasReplay) {
+      return { ok: false, error: INVALID_INVITE_MESSAGE };
+    }
+    return { ok: true, code: trimmed, preview: hasReplay ? { ...preview, valid: true } : preview };
   } catch (err) {
     return { ok: false, error: errorText(err) };
   }
@@ -196,6 +202,11 @@ function readInitialPendingInviteCode(): string | null {
   return getPendingInviteCode();
 }
 
+const hasPendingForOwner = (ownerDid?: string): boolean => {
+  const pending = getPendingAiRedeem(undefined, ownerDid);
+  return Boolean(pending && (ownerDid || !pending.ownerDid));
+};
+
 export type OnboardingInviteController = ReturnType<typeof useOnboardingInvite>;
 
 export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOverviewResponse) => void) {
@@ -205,7 +216,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
 
   const [pendingInviteCode, setPendingInviteState] = useState<string | null>(readInitialPendingInviteCode);
   const [pendingInvitePreview, setPendingInvitePreviewState] = useState<InviteCheckResponse | null>(null);
-  const [planPrepared, setPlanPrepared] = useState<boolean>(() => Boolean(getPendingAiRedeem()));
+  const [planPrepared, setPlanPrepared] = useState<boolean>(() => hasPendingForOwner(browser.did));
   const [preparingStorage, setPreparingStorage] = useState(false);
   const [applyingInvite, setApplyingInvite] = useState(false);
   const [inviteAppliedNote, setInviteAppliedNote] = useState('');
@@ -249,7 +260,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
     let task!: Promise<boolean>;
     task = (async (): Promise<boolean> => {
       try {
-        let token = getPendingAiRedeem();
+        let token = getPendingAiRedeem(undefined, ownerDid);
         const code = pendingInviteCodeRef.current?.trim() || '';
         if (!token && !code) {
           setPlanPrepared(false);
@@ -258,20 +269,29 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
         }
         setApplyingInvite(true);
         setInviteApplyError('');
-        if (!token && code) {
-          token = await redeemBriandPlan(code);
-          if (isStale()) return false;
-          setPlanPrepared(true);
+        const clearCode = () => {
           pendingInviteCodeRef.current = null;
           pendingInvitePreviewRef.current = null;
           setPendingInviteCode(null);
           setPendingInviteState(null);
           setPendingInvitePreviewState(null);
+        };
+        if (!token && code) {
+          token = { ...(await redeemBriandPlan(code, { ownerDid })), ownerDid };
+          if (isStale()) return false;
+          const persisted = hasPendingForOwner(ownerDid);
+          setPlanPrepared(persisted);
+          if (persisted) clearCode();
         }
         if (!token) return true;
+        if (!token.ownerDid) {
+          token = { ...token, ownerDid };
+          setPendingAiRedeem(token);
+        }
         const res = await redeemPlanTokenOnGateway(ownerDid, token);
         if (isStale()) return false;
-        clearPendingAiRedeem();
+        clearPendingAiRedeem(undefined, ownerDid);
+        if (code && pendingInviteCodeRef.current?.trim() === code) clearCode();
         setPlanPrepared(false);
         if (res?.overview) onOverviewAppliedRef.current?.(res.overview);
         setInviteAppliedNote('Your 13-week Briand AI plan is active.');
@@ -279,7 +299,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
         return true;
       } catch (err) {
         if (!isStale()) {
-          setPlanPrepared(Boolean(getPendingAiRedeem()));
+          setPlanPrepared(hasPendingForOwner(ownerDid));
           setInviteApplyError(errorText(err));
         }
         return false;
@@ -321,7 +341,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
   useEffect(() => {
     const owner = browser.did;
     if (!dataConnected || needsRenewal || !owner) return;
-    if (pendingInviteCodeRef.current?.trim() || getPendingAiRedeem()) {
+    if (pendingInviteCodeRef.current?.trim() || getPendingAiRedeem(undefined, owner)) {
       void ensureConnectedSetup(owner);
     }
   }, [dataConnected, needsRenewal, browser.did, ensureConnectedSetup]);
@@ -363,9 +383,11 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
             ? pendingInvitePreviewRef.current
             : await checkInviteCode(code);
         if (isAttemptStale()) return undefined;
-        const hasBriand = (preview.scopes.briand?.remainingUses ?? 0) > 0;
+        const hasReplay = await hasPendingBriandReplay(code);
+        if (isAttemptStale()) return undefined;
+        const hasBriand = (preview.scopes.briand?.remainingUses ?? 0) > 0 || hasReplay;
         const hasStorage = (preview.scopes.storage?.remainingUses ?? 0) > 0;
-        if (!preview.valid || (!hasBriand && !hasStorage)) {
+        if ((!preview.valid || (!hasBriand && !hasStorage)) && !hasReplay) {
           throw new Error(INVALID_INVITE_MESSAGE);
         }
 
@@ -380,16 +402,20 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
             setPlanPrepared(true);
           }
         }
-        if (hasBriand && !getPendingAiRedeem()) {
+        let briandPersisted = true;
+        if (hasBriand && !hasPendingForOwner()) {
           await redeemBriandPlan(code);
           if (isAttemptStale()) return undefined;
-          setPlanPrepared(true);
+          briandPersisted = hasPendingForOwner();
+          if (briandPersisted) setPlanPrepared(true);
         }
-        pendingInviteCodeRef.current = null;
-        pendingInvitePreviewRef.current = null;
-        setPendingInviteCode(null);
-        setPendingInviteState(null);
-        setPendingInvitePreviewState(null);
+        if (briandPersisted) {
+          pendingInviteCodeRef.current = null;
+          pendingInvitePreviewRef.current = null;
+          setPendingInviteCode(null);
+          setPendingInviteState(null);
+          setPendingInvitePreviewState(null);
+        }
         return handoffId;
       } finally {
         setPreparingStorage(false);
@@ -425,7 +451,7 @@ export function useOnboardingInvite(onOverviewApplied?: (overview: AccountOvervi
       setStarterHandoffToken(undefined);
       setApplyingInvite(false);
       setInviteApplyError('');
-      setPlanPrepared(Boolean(getPendingAiRedeem()));
+      setPlanPrepared(hasPendingForOwner(browserData.getSnapshot().did));
       if (options?.clearNote) setInviteAppliedNote('');
     },
     [],

@@ -22,6 +22,9 @@ export interface BlindToken {
   msg: string;
   sig: string;
 }
+export interface PendingAiRedeem extends BlindToken {
+  ownerDid?: string;
+}
 export interface BlindIssuerJwk {
   kty: 'RSA';
   n: string;
@@ -88,11 +91,14 @@ const defaultStorage = (): StorageLike | null => {
     return null;
   }
 };
+type MintError = Error & { status: number; code?: string };
 const baseOf = (mintUrl?: string) => (mintUrl || DEFAULT_MINT_URL).trim().replace(/\/+$/, '');
-const mintErr = (message: string, status: number, code?: string) =>
+const mintErr = (message: string, status: number, code?: string): MintError =>
   Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
+const replayKeyFor = async (code: string, mintUrl?: string) =>
+  `${REPLAY_PREFIX}${await sha256Hex(`${baseOf(mintUrl)}\0${code.trim()}`)}`;
 
-async function readMintError(res: Response, fallback: string): Promise<Error> {
+async function readMintError(res: Response, fallback: string): Promise<MintError> {
   const text = await res.text().catch(() => '');
   try {
     const p = JSON.parse(text) as { detail?: string; message?: string; error?: string; code?: string };
@@ -154,24 +160,49 @@ export function setPendingInviteCode(code: string | null, storage: StorageLike |
     else storage?.removeItem(PENDING_INVITE_CODE_KEY);
   } catch {}
 }
-export function getPendingAiRedeem(storage: StorageLike | null = defaultStorage()): BlindToken | null {
+export function getPendingAiRedeem(
+  storage: StorageLike | null = defaultStorage(),
+  ownerDid?: string,
+): PendingAiRedeem | null {
   try {
-    const parsed = JSON.parse(storage?.getItem(PENDING_AI_REDEEM_KEY) ?? 'null') as Partial<BlindToken> | null;
-    if (typeof parsed?.kid === 'string' && typeof parsed?.msg === 'string' && typeof parsed?.sig === 'string') {
-      return { kid: parsed.kid, msg: parsed.msg, sig: parsed.sig };
+    const parsed = JSON.parse(storage?.getItem(PENDING_AI_REDEEM_KEY) ?? 'null') as Partial<PendingAiRedeem> | null;
+    if (typeof parsed?.kid !== 'string' || typeof parsed?.msg !== 'string' || typeof parsed?.sig !== 'string') {
+      return null;
     }
-  } catch {}
-  return null;
+    const savedOwner =
+      typeof parsed.ownerDid === 'string' && parsed.ownerDid.trim() ? parsed.ownerDid.trim() : undefined;
+    if (ownerDid && savedOwner && savedOwner !== ownerDid) return null;
+    return savedOwner
+      ? { kid: parsed.kid, msg: parsed.msg, sig: parsed.sig, ownerDid: savedOwner }
+      : { kid: parsed.kid, msg: parsed.msg, sig: parsed.sig };
+  } catch {
+    return null;
+  }
 }
-export function setPendingAiRedeem(token: BlindToken, storage: StorageLike | null = defaultStorage()): void {
+export function setPendingAiRedeem(token: PendingAiRedeem, storage: StorageLike | null = defaultStorage()): boolean {
+  if (!storage) return false;
   try {
-    storage?.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify(token));
-  } catch {}
+    storage.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify(token));
+    return true;
+  } catch {
+    return false;
+  }
 }
-export function clearPendingAiRedeem(storage: StorageLike | null = defaultStorage()): void {
+export function clearPendingAiRedeem(storage: StorageLike | null = defaultStorage(), ownerDid?: string): void {
   try {
+    if (ownerDid) {
+      const saved = getPendingAiRedeem(storage);
+      if (saved?.ownerDid && saved.ownerDid !== ownerDid) return;
+    }
     storage?.removeItem(PENDING_AI_REDEEM_KEY);
   } catch {}
+}
+
+export async function hasPendingBriandReplay(code: string, options: MintCallOptions = {}): Promise<boolean> {
+  const trimmed = code.trim();
+  if (!trimmed) return false;
+  const storage = options.storage === undefined ? defaultStorage() : options.storage;
+  return readReplaySlot(storage, await replayKeyFor(trimmed, options.mintUrl), (options.now ?? Date.now)()) !== null;
 }
 
 function readReplaySlot(storage: StorageLike | null, key: string, now: number): ReplaySlot | null {
@@ -204,7 +235,10 @@ const importPublicKey = (jwk: BlindIssuerJwk) =>
   );
 
 /** Blinds ONE `briand:plan-13w` output, redeems `scope: 'briand'` with a fixed 10m replay `requestId`, unblinds, and saves to `briand:pending-ai-redeem`. */
-export async function redeemBriandPlan(code: string, options: MintCallOptions = {}): Promise<BlindToken> {
+export async function redeemBriandPlan(
+  code: string,
+  options: MintCallOptions & { ownerDid?: string } = {},
+): Promise<BlindToken> {
   const trimmed = code.trim();
   if (!trimmed) throw new Error('Enter an invite code first.');
   const base = baseOf(options.mintUrl);
@@ -213,7 +247,7 @@ export async function redeemBriandPlan(code: string, options: MintCallOptions = 
   const now = (options.now ?? Date.now)();
   const config = await fetchMintConfig({ mintUrl: base, fetchFn, now: options.now });
   const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
-  const replayKey = `${REPLAY_PREFIX}${await sha256Hex(`${base}\0${trimmed}`)}`;
+  const replayKey = await replayKeyFor(trimmed, base);
 
   let slot = readReplaySlot(storage, replayKey, now);
   let jwk = slot ? config.keys.find(k => k.kid === slot!.kid) : undefined;
@@ -251,12 +285,13 @@ export async function redeemBriandPlan(code: string, options: MintCallOptions = 
     }),
   });
   if (!res.ok) {
-    if (res.status >= 400 && res.status < 500) {
+    const err = await readMintError(res, `Could not redeem invite (${res.status}).`);
+    if (res.status >= 400 && res.status < 500 && err.code !== 'InvalidOutputKey') {
       try {
         storage?.removeItem(replayKey);
       } catch {}
     }
-    throw await readMintError(res, `Could not redeem invite (${res.status}).`);
+    throw err;
   }
 
   const body = (await res.json()) as { signatures?: Array<{ kid: string; blindSig: string }> };
@@ -269,10 +304,12 @@ export async function redeemBriandPlan(code: string, options: MintCallOptions = 
     throw mintErr('Mint returned an invalid blind signature length.', 502, 'INVALID_SIGNATURE');
   const sig = await suite.finalize(publicKey, fromBase64Url(slot.preparedMsg), blindSig, fromBase64Url(slot.inv));
   const token: BlindToken = { kid: slot.kid, msg: slot.preparedMsg, sig: toBase64Url(sig) };
-  setPendingAiRedeem(token, storage);
-  try {
-    storage?.removeItem(replayKey);
-  } catch {}
+  const ownerDid = options.ownerDid?.trim();
+  if (setPendingAiRedeem(ownerDid ? { ...token, ownerDid } : token, storage)) {
+    try {
+      storage?.removeItem(replayKey);
+    } catch {}
+  }
   return token;
 }
 

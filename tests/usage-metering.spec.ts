@@ -352,3 +352,152 @@ test('MediaApprovalCard shows percentage of weekly allowance with zero dollars',
   await expect(card).toContainText(/of weekly image allowance/i);
   await expect(card).not.toContainText(/\$|\busd\b|\bcents?\b|credit/i);
 });
+
+for (const storage of [false, true]) {
+  test(`Settings recovers dropped Mint AI redeem response across reload (storage=${storage})`, async ({ page }) => {
+    const signer = await createMockMintV2();
+    const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
+    const expired = makeAccountOverview({
+      plan: { active: false, vmSeatActive: true, weekNumber: 13, weekResetsAt: null },
+    });
+    await mockBrowserData(page, { connected: true });
+    await mockStandardApiRoutes(page, records, {
+      onRoute: async ({ path, json }) => {
+        if (path === '/api/account/overview') {
+          await json(expired);
+          return true;
+        }
+        return false;
+      },
+    });
+    await mockBackgroundApi(page, records);
+
+    let originalBody = '';
+    let uses = 0;
+    let posts = 0;
+    let grants = 0;
+    await page.route('https://mint.enbox.id/.well-known/mint-config.json', r => r.fulfill({ json: signer.config }));
+    await page.route('https://mint.enbox.id/v1/invites/check', r =>
+      r.fulfill({
+        json: {
+          valid: storage || !uses,
+          template: storage ? 'briand-early-access' : 'briand-ai-13w',
+          scopes: {
+            ...(storage
+              ? { storage: { remainingUses: 1, grants: [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }] } }
+              : {}),
+            briand: { remainingUses: 1 - uses, grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }] },
+          },
+        },
+      }),
+    );
+    await page.route('https://mint.enbox.id/v1/handoff', r =>
+      r.fulfill({
+        json: {
+          handoffId: 'hoff_settings_storage_24c',
+          expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          grants: [],
+        },
+      }),
+    );
+    await page.route('https://mint.enbox.id/v1/invites/redeem', r => {
+      posts += 1;
+      if (!uses) {
+        originalBody = r.request().postData() ?? '';
+        uses += 1;
+        return r.abort('failed');
+      }
+      if (r.request().postData() !== originalBody) return r.fulfill({ status: 409, json: { code: 'ScopeExhausted' } });
+      const out = r.request().postDataJSON().outputs[0] as { kid: string; blindedMsg: string };
+      return r.fulfill({ json: { signatures: [{ kid: out.kid, blindSig: signer.blindSign(out.blindedMsg) }] } });
+    });
+    await page.route('**/v1/entitlements/redeem', r => {
+      grants += 1;
+      return r.fulfill({ json: { redeemed: true, overview: makeAccountOverview({ plan: { weekNumber: 1 } }) } });
+    });
+
+    await page.goto('/?view=settings');
+    const section = page.locator('.settings-section', { hasText: 'Plan & Usage' });
+    await section.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DROP');
+    await section.getByRole('button', { name: 'Redeem', exact: true }).click();
+    await expect.poll(() => uses).toBe(1);
+    await expect(section.getByRole('button', { name: 'Redeem', exact: true })).toBeEnabled();
+
+    await page.reload();
+    await section.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-DROP');
+    await section.getByRole('button', { name: 'Redeem', exact: true }).click();
+    await expect.poll(() => grants).toBe(1);
+    await expect(section).toContainText('Week 1 of 13');
+    expect(posts).toBe(2);
+    expect(await page.evaluate(() => Object.keys(localStorage).some(k => k.includes('redeem-replay')))).toBe(false);
+  });
+}
+
+test('pending AI token stays isolated to Alice across Alice -> Bob profile switch and completes when Alice returns', async ({
+  page,
+}) => {
+  const signer = await createMockMintV2();
+  const posts: string[] = [];
+
+  for (const step of [
+    { name: 'alice', failGateway: true },
+    { name: 'bob', failGateway: false },
+    { name: 'alice', failGateway: false },
+  ] as const) {
+    await page.unrouteAll({ behavior: 'wait' });
+    const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
+    await mockBrowserData(page, { connected: true, did: `did:dht:${step.name}` });
+    await mockStandardApiRoutes(page, records, {
+      overview: makeAccountOverview({ accountId: `ac_${step.name}` }),
+    });
+    await mockBackgroundApi(page, records);
+    await page.route('https://mint.enbox.id/.well-known/mint-config.json', r => r.fulfill({ json: signer.config }));
+    await page.route('https://mint.enbox.id/v1/invites/check', r =>
+      r.fulfill({
+        json: {
+          valid: true,
+          template: 'briand-ai-13w',
+          scopes: { briand: { remainingUses: 1, grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }] } },
+        },
+      }),
+    );
+    await page.route('https://mint.enbox.id/v1/invites/redeem', r => {
+      const output = r.request().postDataJSON().outputs[0] as { kid: string; blindedMsg: string };
+      return r.fulfill({
+        json: { signatures: [{ kid: output.kid, blindSig: signer.blindSign(output.blindedMsg) }] },
+      });
+    });
+    await page.route('**/v1/entitlements/redeem', r => {
+      const wireToken = r.request().postDataJSON().tokens?.[0];
+      expect(wireToken).not.toHaveProperty('ownerDid');
+      posts.push(step.name);
+      return step.failGateway
+        ? r.fulfill({ status: 503, json: { error: 'offline' } })
+        : r.fulfill({ json: { redeemed: true, overview: makeAccountOverview({ accountId: `ac_${step.name}` }) } });
+    });
+
+    await page.goto('/?view=settings');
+    const section = page.locator('.settings-section', { hasText: 'Plan & Usage' });
+    await expect(section).toBeVisible();
+    await expect(section).toContainText(`ac_${step.name}`);
+
+    if (step.name === 'alice' && step.failGateway) {
+      await section.getByRole('textbox', { name: 'Invite code' }).fill('CODE-A');
+      await section.getByRole('button', { name: 'Redeem', exact: true }).click();
+      await expect.poll(() => posts.length).toBe(1);
+      await expect(section).toContainText('waiting to finish');
+      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'));
+      expect(saved?.ownerDid).toBe('did:dht:alice');
+    } else if (step.name === 'bob') {
+      await page.waitForTimeout(400);
+      expect(posts).toEqual(['alice']);
+      await expect(section).not.toContainText('waiting to finish');
+      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'));
+      expect(saved?.ownerDid).toBe('did:dht:alice');
+    } else {
+      await expect.poll(() => posts).toEqual(['alice', 'alice']);
+      await expect.poll(() => page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'))).toBeNull();
+      await expect(section).not.toContainText('waiting to finish');
+    }
+  }
+});

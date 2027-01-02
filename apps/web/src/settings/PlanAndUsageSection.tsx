@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, ExternalLink, Gauge, HardDrive, LoaderCircle, Lock, RefreshCw, Ticket } from 'lucide-react';
-import type { AccountOverviewResponse, RedeemEntitlementsResponse } from '../api';
-import { gatewayApi } from '../approval-service';
+import type { AccountOverviewResponse } from '../api';
 import { browserBackground } from '../background-client';
 import { errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
@@ -9,14 +8,16 @@ import {
   clearPendingAiRedeem,
   createStorageHandoff,
   getPendingAiRedeem,
+  hasPendingBriandReplay,
   redeemBriandPlan,
+  setPendingAiRedeem,
   type BlindToken,
   type StorageHandoffResult,
 } from '../mint';
 import { CopyButton } from '../shared/ui';
 import { formatResetCountdown, formatStorageUsage, type AccountUsageController } from '../shell/useAccountUsage';
 import { bucketStatusLabel, bucketTone } from '../shell/UsagePopover';
-import { describeInviteScopes, useInviteCodePreview } from '../shell/useOnboardingInvite';
+import { describeInviteScopes, redeemPlanTokenOnGateway, useInviteCodePreview } from '../shell/useOnboardingInvite';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 
 function formatDate(iso: string | null): string {
@@ -40,7 +41,7 @@ export function PlanAndUsageSection({
   const [applying, setApplying] = useState(false);
   const [successNote, setSuccessNote] = useState('');
   const [storageHandoff, setStorageHandoff] = useState<StorageHandoffResult | null>(null);
-  const [pendingToken, setPendingToken] = useState<BlindToken | null>(() => getPendingAiRedeem());
+  const [pendingToken, setPendingToken] = useState<BlindToken | null>(() => getPendingAiRedeem(undefined, ownerDid));
   const [canClearPending, setCanClearPending] = useState(false);
   const inFlightRef = useRef(false);
   const ownerRef = useRef(ownerDid);
@@ -54,35 +55,28 @@ export function PlanAndUsageSection({
   });
 
   useEffect(() => {
-    setPendingToken(getPendingAiRedeem());
+    setPendingToken(getPendingAiRedeem(undefined, ownerDid));
+  }, [ownerDid, overview]);
+  useEffect(() => {
     setCanClearPending(false);
   }, [ownerDid]);
 
-  const redeemOnGateway = useCallback(
-    async (token: BlindToken): Promise<RedeemEntitlementsResponse> =>
-      gatewayApi<RedeemEntitlementsResponse>(
-        '/v1/entitlements/redeem',
-        { method: 'POST', body: JSON.stringify({ tokens: [token] }) },
-        { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
-      ),
-    [ownerDid],
-  );
-
   async function handleFinishPending() {
     if (inFlightRef.current || applying) return;
-    const token = getPendingAiRedeem();
+    const token = getPendingAiRedeem(undefined, ownerDid);
     if (!token) {
       setPendingToken(null);
       return;
     }
+    if (!token.ownerDid) setPendingAiRedeem({ ...token, ownerDid });
     inFlightRef.current = true;
     setApplying(true);
     invite.setError('');
     setSuccessNote('');
     try {
-      const res = await redeemOnGateway(token);
+      const res = await redeemPlanTokenOnGateway(ownerDid, token);
       if (ownerRef.current !== ownerDid) return;
-      clearPendingAiRedeem();
+      clearPendingAiRedeem(undefined, ownerDid);
       setPendingToken(null);
       setCanClearPending(false);
       applyOverview(res.overview);
@@ -92,7 +86,7 @@ export function PlanAndUsageSection({
       setSuccessNote('Your 13-week Briand AI plan is active.');
     } catch (err) {
       if (ownerRef.current !== ownerDid) return;
-      setPendingToken(getPendingAiRedeem());
+      setPendingToken(getPendingAiRedeem(undefined, ownerDid));
       setCanClearPending(true);
       invite.setError(errorText(err));
     } finally {
@@ -104,8 +98,9 @@ export function PlanAndUsageSection({
   async function handleRedeemInvite(event: FormEvent) {
     event.preventDefault();
     if (inFlightRef.current || applying) return;
-    if (getPendingAiRedeem()) {
-      setPendingToken(getPendingAiRedeem());
+    const existing = getPendingAiRedeem(undefined, ownerDid);
+    if (existing) {
+      setPendingToken(existing);
       invite.setError('Finish applying your pending plan activation above before redeeming another invite.');
       return;
     }
@@ -127,7 +122,9 @@ export function PlanAndUsageSection({
           : await invite.check(candidate);
       if (ownerRef.current !== ownerDid || !checked) return;
 
-      const hasBriand = (checked.preview.scopes.briand?.remainingUses ?? 0) > 0;
+      const hasBriand =
+        (checked.preview.scopes.briand?.remainingUses ?? 0) > 0 || (await hasPendingBriandReplay(checked.code));
+      if (ownerRef.current !== ownerDid) return;
       const hasStorage = (checked.preview.scopes.storage?.remainingUses ?? 0) > 0;
       if (!hasBriand && !hasStorage) {
         invite.setError('That invite code has already been used.');
@@ -139,12 +136,12 @@ export function PlanAndUsageSection({
       if (handoff) setStorageHandoff(handoff);
 
       if (hasBriand) {
-        const token = await redeemBriandPlan(checked.code);
+        const token = await redeemBriandPlan(checked.code, { ownerDid });
         if (ownerRef.current !== ownerDid) return;
-        setPendingToken(token);
-        const res = await redeemOnGateway(token);
+        setPendingToken(getPendingAiRedeem(undefined, ownerDid));
+        const res = await redeemPlanTokenOnGateway(ownerDid, token);
         if (ownerRef.current !== ownerDid) return;
-        clearPendingAiRedeem();
+        clearPendingAiRedeem(undefined, ownerDid);
         setPendingToken(null);
         setCanClearPending(false);
         applyOverview(res.overview);
@@ -165,7 +162,7 @@ export function PlanAndUsageSection({
       }
     } catch (err) {
       if (ownerRef.current !== ownerDid) return;
-      setPendingToken(getPendingAiRedeem());
+      setPendingToken(getPendingAiRedeem(undefined, ownerDid));
       invite.setError(errorText(err));
     } finally {
       inFlightRef.current = false;
@@ -350,7 +347,7 @@ export function PlanAndUsageSection({
                     className="button ghost small"
                     disabled={applying}
                     onClick={() => {
-                      clearPendingAiRedeem();
+                      clearPendingAiRedeem(undefined, ownerDid);
                       setPendingToken(null);
                       setCanClearPending(false);
                       invite.setError('');

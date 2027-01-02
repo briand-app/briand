@@ -615,6 +615,8 @@ test('gateway-only pending AI token retry on boot makes zero Mint calls and neve
     return route.fulfill({ status: 503, json: { error: 'Mint should not be called' } });
   });
   await page.route('**/v1/entitlements/redeem', route => {
+    const wireToken = route.request().postDataJSON().tokens?.[0];
+    expect(wireToken).not.toHaveProperty('ownerDid');
     redeemCalls += 1;
     if (failRedeem) {
       return route.fulfill({ status: 503, json: { error: 'Temporary gateway outage' } });
@@ -629,6 +631,12 @@ test('gateway-only pending AI token retry on boot makes zero Mint calls and neve
 
   await page.goto('/');
   await expect.poll(() => redeemCalls).toBe(1);
+  // Pre-sign-in token is now bound to the signed-in ownerDid before submission.
+  const boundPending = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'),
+  );
+  expect(typeof boundPending?.ownerDid).toBe('string');
+  expect(boundPending?.ownerDid?.length).toBeGreaterThan(0);
   // Calm retry notice is shown, AND workspace composer stays completely accessible (non-blocking)!
   const retryBanner = page.getByTestId('pending-invite-retry-banner');
   await expect(retryBanner).toBeVisible();
