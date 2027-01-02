@@ -221,8 +221,44 @@ export interface Run {
   pendingSync?: boolean;
 }
 
-import type { AccountEntitlementOverview, AccountOverviewResponse } from '@briand/shared/account-overview';
-export type { AccountEntitlementOverview, AccountOverviewResponse };
+// Temporary pre-PR5 web view types; PR 5 deletes PlanAndCreditsSection and migrates web to @briand/shared/account-overview.
+export interface AccountEntitlementOverview {
+  accountId: string;
+  suspended: boolean;
+  vmSeatExpiresAt: string | null;
+  vmSeatActive: boolean;
+  llmGrantedMicros: number;
+  llmSpentMicros: number;
+  llmRemainingMicros: number;
+  entitlementsEnforced: boolean;
+  grants?: Array<{
+    grantId: string;
+    accountId: string;
+    kind: 'vm-seat' | 'llm-credit' | 'admin-adjustment';
+    unit: string;
+    amount: number;
+    source: 'blind-token' | 'admin';
+    createdAt: string;
+  }>;
+}
+export interface AccountOverviewResponse {
+  accountId: string;
+  mintUrl: string;
+  walletCreditsUrl: string;
+  entitlements: AccountEntitlementOverview | null;
+  llmUsage: { periodSpentMicros: number; periodCalls: number };
+  workspace: {
+    provisioned: boolean;
+    provider: 'cloudflare' | 'local';
+    status: 'running' | 'suspended' | 'not_provisioned';
+    region: string | null;
+    vcpus: number | null;
+    memoryMb: number | null;
+    volumeGb: number | null;
+    activeHours: number;
+  };
+  storage: { dwnNodes: unknown[]; resolutionError?: string };
+}
 export interface RedeemEntitlementsResponse {
   redeemed: {
     addedVmDays: number;

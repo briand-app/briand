@@ -522,26 +522,37 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
         { signal },
       );
       if (!response.ok) {
-        if (response.status === 402) {
-          await maybeThrowTinfoilEntitlementError(response);
-        }
+        await maybeThrowTinfoilEntitlementError(response);
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential media analysis failed');
       }
-      const body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
-      usage = addUsage(usage, usageOf(body?.usage));
-      signal.throwIfAborted();
-      const choice = body?.choices?.[0];
-      if (
-        body?.error ||
-        choice?.finish_reason !== 'stop' ||
-        typeof choice.message?.content !== 'string' ||
-        choice.message.refusal ||
-        choice.message.tool_calls?.length
-      ) {
-        throw new Error('Invalid confidential inspection response');
+      let settledOk = false;
+      let callUsage = zeroUsage();
+      let body: any;
+      try {
+        body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
+        callUsage = usageOf(body?.usage);
+        usage = addUsage(usage, callUsage);
+        signal.throwIfAborted();
+        const choice = body?.choices?.[0];
+        if (
+          body?.error ||
+          choice?.finish_reason !== 'stop' ||
+          typeof choice.message?.content !== 'string' ||
+          choice.message.refusal ||
+          choice.message.tool_calls?.length
+        ) {
+          throw new Error('Invalid confidential inspection response');
+        }
+        settledOk = true;
+      } finally {
+        await this.options.transport.settleResponse?.(response, {
+          model: activeModel,
+          usage: callUsage,
+          failed: !settledOk,
+        });
       }
-      const verdict = parseVerdict(JSON.parse(choice.message.content));
+      const verdict = parseVerdict(JSON.parse(body.choices[0].message.content));
       if (!verdict.allowed) return blocked();
       const result = {
         status: 'ready' as const,

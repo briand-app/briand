@@ -1,3 +1,4 @@
+import type { MeteringBucket } from '@briand/shared/account-overview';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Request } from 'express';
 
@@ -13,13 +14,18 @@ export class TurnError extends Error {
 }
 
 export class EntitlementError extends Error {
+  public readonly bucket?: MeteringBucket;
+  public readonly resetsAt?: string;
   constructor(
     message: string,
     public readonly status = 402,
-    public readonly code = 'ENTITLEMENT_REQUIRED',
+    public readonly code = 'WEEKLY_LIMIT_REACHED',
+    meta?: { bucket?: MeteringBucket; resetsAt?: string },
   ) {
     super(message);
     this.name = 'EntitlementError';
+    this.bucket = meta?.bucket;
+    this.resetsAt = meta?.resetsAt;
   }
 }
 

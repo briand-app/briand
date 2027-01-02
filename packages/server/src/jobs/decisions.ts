@@ -16,6 +16,7 @@ import {
 } from '@briand/shared/external-media';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
+import { estimateMediaUsagePercent } from '@briand/shared/tinfoil-pricing';
 import { BackgroundJobQueue } from './queue.js';
 import { BackgroundJobError, boundedText, iso, type JobLease } from './types.js';
 
@@ -40,6 +41,7 @@ export type MediaApprovalRequest =
       expectedCeilingMicroUsd: number;
       expectedProviderOnly: string[];
       expectedDataCollection: string;
+      estimatedUsagePercent?: number;
     };
 
 export type MediaApprovalOutcome =
@@ -501,6 +503,7 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
             ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
             ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
             quote,
+            estimatedUsagePercent: estimateMediaUsagePercent(quote.kind, quote.estimatedMicroUsd),
           },
         };
         const projected = projectPendingMedia(refreshedPending);
@@ -567,6 +570,7 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
           ...(quote.durationSeconds !== undefined ? { durationSeconds: quote.durationSeconds } : {}),
           ...(quote.generateAudio !== undefined ? { generateAudio: quote.generateAudio } : {}),
           quote,
+          estimatedUsagePercent: estimateMediaUsagePercent(quote.kind, quote.estimatedMicroUsd),
         },
         decision,
       };

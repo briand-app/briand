@@ -8,7 +8,7 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
-import { readBoundedJson } from './http-utils.js';
+import { readBoundedJson, usageOf, zeroUsage } from './http-utils.js';
 import { maybeThrowTinfoilEntitlementError, type TinfoilEhbpTransport } from './inference.js';
 
 const MAX_EMBED_TEXT_CHARS = 1_200;
@@ -69,16 +69,27 @@ export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
       { signal: options?.signal },
     );
     if (!response.ok) {
-      if (response.status === 402) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
+      await maybeThrowTinfoilEntitlementError(response);
       await response.body?.cancel().catch(() => {});
       throw new Error('Confidential embeddings provider could not complete the request.');
     }
-    const body = await readBoundedJson<unknown>(response, options?.signal, {
-      maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
-    });
-    return parseEmbeddingsPayload(body, texts.length);
+    let settledOk = false;
+    let callUsage = zeroUsage();
+    try {
+      const body = await readBoundedJson<unknown>(response, options?.signal, {
+        maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
+      });
+      callUsage = usageOf((body as { usage?: unknown } | null)?.usage);
+      const vectors = parseEmbeddingsPayload(body, texts.length);
+      settledOk = true;
+      return vectors;
+    } finally {
+      await this.transport.settleResponse?.(response, {
+        model: this.model,
+        usage: callUsage,
+        failed: !settledOk,
+      });
+    }
   }
 }
 

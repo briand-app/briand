@@ -1,4 +1,5 @@
 import { sha256Hex } from './capability-contract.js';
+import { estimateMediaUsagePercent } from './tinfoil-pricing.js';
 import rawCatalog from './external-media-catalog.v1.json' with { type: 'json' };
 
 export type ExternalMediaKind = 'image' | 'video';
@@ -551,6 +552,7 @@ export interface PendingMediaDraft {
   durationSeconds?: ExternalVideoDurationSeconds;
   generateAudio?: boolean;
   quote: ExternalMediaQuote;
+  estimatedUsagePercent?: number;
 }
 
 export interface PendingMediaDecision {
@@ -584,6 +586,7 @@ export interface PendingMediaProjection {
   requestId: string;
   revision: number;
   draft: PendingMediaDraft;
+  estimatedUsagePercent?: number;
   status: 'pending' | 'approved' | 'cancelled';
   purchaseId?: string;
 }
@@ -621,10 +624,14 @@ export function sanitizeMediaFilename(raw: unknown, kind: ExternalMediaKind, for
 }
 
 export function projectPendingMedia(pending: PendingMediaCheckpoint): PendingMediaProjection {
+  const estimatedUsagePercent =
+    pending.draft.estimatedUsagePercent ??
+    estimateMediaUsagePercent(pending.draft.kind, pending.draft.quote.estimatedMicroUsd);
   return {
     requestId: pending.requestId,
     revision: pending.revision,
-    draft: pending.draft,
+    draft: { ...pending.draft, estimatedUsagePercent },
+    estimatedUsagePercent,
     status: pending.decision ? (pending.decision.action === 'approve' ? 'approved' : 'cancelled') : 'pending',
     ...(pending.decision?.purchaseId ? { purchaseId: pending.decision.purchaseId } : {}),
   };

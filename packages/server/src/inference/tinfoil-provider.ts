@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ValidateFunction } from 'ajv';
 import { parseDsmlToolCalls, stripDsmlMarkup, visibleBeforeDsml } from '@briand/shared/dsml';
+import { computeTinfoilMicroUsd } from '@briand/shared/tinfoil-pricing';
 import type { InferenceRoundTrace } from '@briand/shared/traces';
 import { isRetryableSandboxStartupError } from '../code-sandbox.js';
 import { EntitlementError } from '../http-error.js';
@@ -23,6 +24,7 @@ import {
 import {
   TinfoilEhbpError,
   TinfoilEhbpTransport,
+  USER_ABORT_HOLD_MICRO_USD,
   maybeThrowTinfoilEntitlementError,
   redactTinfoilError,
   type TinfoilEhbpTransportOptions,
@@ -260,6 +262,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
               : undefined,
           isolateCache: input.isolateCache,
           signal,
+          callerSignal: input.signal,
           onDelta: delta => {
             raw += delta;
             const visible = visibleBeforeDsml(raw);
@@ -411,6 +414,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
             : undefined,
         isolateCache: input.isolateCache,
         signal,
+        callerSignal: input.signal,
       },
     );
     return {
@@ -447,6 +451,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       reasoningEffort?: TinfoilReasoningEffort;
       isolateCache?: boolean;
       signal: AbortSignal;
+      callerSignal?: AbortSignal;
       onDelta?: (text: string) => void;
       onReasoning?: (text: string) => void;
     },
@@ -489,6 +494,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       armIdle();
       response = await this.transport.postJson('/v1/chat/completions', body, {
         signal: attemptController.signal,
+        userSignal: options.callerSignal ?? null,
         accept: 'text/event-stream',
         ...(options.isolateCache ? { isolateCache: true } : {}),
       });
@@ -506,9 +512,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.ok) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
-      if (response.status === 402) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
+      await maybeThrowTinfoilEntitlementError(response);
       // Cancel body immediately without decoding or logging provider error text.
       await response.body?.cancel().catch(() => {});
       throw new InferenceError(
@@ -520,6 +524,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.body) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
+      await this.transport.settleResponse?.(response, { model: options.model, actualMicroUsd: 0, failed: true });
       throw new InferenceError(
         'The confidential inference stream ended before completion.',
         502,
@@ -636,6 +641,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     });
     abortRead.catch(() => {});
 
+    let settledOk = false;
     try {
       while (!terminal) {
         armIdle();
@@ -690,6 +696,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       if (result.toolCalls.some(call => !call.id || !call.function.name)) {
         throw new InferenceError('The model returned an incomplete tool request.', 502, 'TINFOIL_PROVIDER_ERROR');
       }
+      settledOk = true;
       return result;
     } catch (error) {
       let failure: InferenceError;
@@ -720,6 +727,29 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       options.signal.removeEventListener('abort', onParentAbort);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
+      let settleOpts: Parameters<TinfoilEhbpTransport['settleResponse']>[1] = {
+        model: options.model,
+        usage: result.usage,
+        failed: !settledOk,
+      };
+      if (!settledOk && options.callerSignal?.aborted) {
+        const outChars =
+          result.content.length +
+          [...details.values()].reduce(
+            (n, d) =>
+              n + (typeof d.text === 'string' ? d.text.length : typeof d.summary === 'string' ? d.summary.length : 0),
+            0,
+          ) +
+          [...calls.values()].reduce((n, c) => n + c.function.name.length + c.function.arguments.length, 0);
+        const inChars = messages.reduce((n, m) => n + (m.content?.length ?? 0), 0);
+        const usage =
+          result.usage.promptTokens > 0 || result.usage.completionTokens > 0
+            ? result.usage
+            : { promptTokens: Math.ceil(inChars / 4), completionTokens: Math.ceil(outChars / 4) };
+        const est = computeTinfoilMicroUsd(options.model, usage);
+        settleOpts = { model: options.model, actualMicroUsd: est || USER_ABORT_HOLD_MICRO_USD, failed: false };
+      }
+      await this.transport.settleResponse?.(response, settleOpts);
     }
   }
 }

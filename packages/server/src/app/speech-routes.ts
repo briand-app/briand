@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { isRecord as object } from '@briand/shared/record-schema';
 import { requireExactFields, requireText, TurnError, type OwnerAuth } from '../http-error.js';
+import { runWithMeteringContext } from '../inference/metering.js';
 import { SpeechSynthesisError, type SpeechOutputFormat, type SpeechSynthesisProvider } from '../speech-synthesis.js';
 import type { SpeechAudioFormat, SpeechTranscriptionProvider } from '../speech-transcription.js';
 
@@ -120,7 +122,11 @@ export function mountSpeechRoutes(
         ...(language ? { language } : {}),
       };
       const controller = res.locals.speechController as AbortController;
-      const result = await speechTranscriber!.transcribe(input, { signal: controller.signal });
+      const rpcId = req.get('x-briand-loopback-rpc-id')?.trim();
+      const result = await runWithMeteringContext(
+        { taskId: `speech-stt:${rpcId || randomUUID()}`, category: 'interactive' },
+        () => speechTranscriber!.transcribe(input, { signal: controller.signal }),
+      );
       res.json(result);
     },
   );
@@ -167,69 +173,75 @@ export function mountSpeechRoutes(
         speed = req.body.speed;
       }
       const controller = res.locals.ttsController as AbortController;
-      const result = await speechSynthesizer!.synthesize(
-        {
-          text: spokenText,
-          ...(voice ? { voice } : {}),
-          ...(format ? { format } : {}),
-          ...(speed !== undefined ? { speed } : {}),
+      const rpcId = req.get('x-briand-loopback-rpc-id')?.trim();
+      await runWithMeteringContext(
+        { taskId: `speech-tts:${rpcId || randomUUID()}`, category: 'interactive' },
+        async () => {
+          const result = await speechSynthesizer!.synthesize(
+            {
+              text: spokenText,
+              ...(voice ? { voice } : {}),
+              ...(format ? { format } : {}),
+              ...(speed !== undefined ? { speed } : {}),
+            },
+            { signal: controller.signal },
+          );
+          const reader = result.audio.getReader();
+          let wroteAudio = false;
+          try {
+            while (true) {
+              const part = await reader.read();
+              if (part.done) break;
+              if (!part.value || part.value.byteLength === 0) continue;
+              if (res.destroyed || res.writableEnded || controller.signal.aborted) break;
+              if (!wroteAudio) {
+                wroteAudio = true;
+                res.status(200);
+                res.setHeader('Content-Type', result.contentType);
+                res.setHeader('Cache-Control', 'no-store');
+                res.setHeader('X-Content-Type-Options', 'nosniff');
+                res.setHeader('X-Accel-Buffering', 'no');
+              }
+              if (!res.write(Buffer.from(part.value))) {
+                if (res.destroyed || res.writableEnded || controller.signal.aborted) {
+                  if (!res.destroyed && !res.writableEnded) res.destroy();
+                  break;
+                }
+                await new Promise<void>(resolve => {
+                  const onDone = () => {
+                    res.off('drain', onDone);
+                    res.off('close', onDone);
+                    res.off('error', onDone);
+                    controller.signal.removeEventListener('abort', onDone);
+                    resolve();
+                  };
+                  res.once('drain', onDone);
+                  res.once('close', onDone);
+                  res.once('error', onDone);
+                  controller.signal.addEventListener('abort', onDone, { once: true });
+                });
+                if (controller.signal.aborted && !res.destroyed && !res.writableEnded) {
+                  res.destroy();
+                  break;
+                }
+              }
+            }
+            if (!wroteAudio) {
+              if (controller.signal.aborted) return;
+              throw new SpeechSynthesisError('unavailable');
+            }
+            if (!res.destroyed && !res.writableEnded) res.end();
+          } catch (error) {
+            if (!res.headersSent) throw error;
+            res.destroy();
+          } finally {
+            void reader.cancel().catch(() => {});
+            try {
+              reader.releaseLock();
+            } catch {}
+          }
         },
-        { signal: controller.signal },
       );
-      const reader = result.audio.getReader();
-      let wroteAudio = false;
-      try {
-        while (true) {
-          const part = await reader.read();
-          if (part.done) break;
-          if (!part.value || part.value.byteLength === 0) continue;
-          if (res.destroyed || res.writableEnded || controller.signal.aborted) break;
-          if (!wroteAudio) {
-            wroteAudio = true;
-            res.status(200);
-            res.setHeader('Content-Type', result.contentType);
-            res.setHeader('Cache-Control', 'no-store');
-            res.setHeader('X-Content-Type-Options', 'nosniff');
-            res.setHeader('X-Accel-Buffering', 'no');
-          }
-          if (!res.write(Buffer.from(part.value))) {
-            if (res.destroyed || res.writableEnded || controller.signal.aborted) {
-              if (!res.destroyed && !res.writableEnded) res.destroy();
-              break;
-            }
-            await new Promise<void>(resolve => {
-              const onDone = () => {
-                res.off('drain', onDone);
-                res.off('close', onDone);
-                res.off('error', onDone);
-                controller.signal.removeEventListener('abort', onDone);
-                resolve();
-              };
-              res.once('drain', onDone);
-              res.once('close', onDone);
-              res.once('error', onDone);
-              controller.signal.addEventListener('abort', onDone, { once: true });
-            });
-            if (controller.signal.aborted && !res.destroyed && !res.writableEnded) {
-              res.destroy();
-              break;
-            }
-          }
-        }
-        if (!wroteAudio) {
-          if (controller.signal.aborted) return;
-          throw new SpeechSynthesisError('unavailable');
-        }
-        if (!res.destroyed && !res.writableEnded) res.end();
-      } catch (error) {
-        if (!res.headersSent) throw error;
-        res.destroy();
-      } finally {
-        void reader.cancel().catch(() => {});
-        try {
-          reader.releaseLock();
-        } catch {}
-      }
     },
   );
 

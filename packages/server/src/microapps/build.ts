@@ -17,6 +17,7 @@ import {
   type JobOutcome,
 } from '../background-job-runner.js';
 import { sumUsage } from '../http-utils.js';
+import { getMeteringContext, runWithMeteringContext } from '../inference/metering.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import { runCodegenAndVerifyPhase } from './codegen-phase.js';
 import { ensureFilesModuleBundle, resolveBuildAccess, resolveRuntimeModules } from './permissions.js';
@@ -503,6 +504,11 @@ export async function runAppBuild(
   context: JobExecutionContext,
   eligibleWriteModules?: readonly string[],
 ): Promise<JobOutcome> {
+  if (!getMeteringContext()) {
+    return runWithMeteringContext({ taskId: `app:${context.lease.job.id}`, category: 'interactive' }, () =>
+      runAppBuild(service, raw, context, eligibleWriteModules),
+    );
+  }
   const input = validateAppBuild(raw, true);
   const owner = context.lease.ownerDid;
   const createdAt = context.lease.job.createdAt;

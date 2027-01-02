@@ -1433,14 +1433,17 @@ test('multi-replica router discovery allows canonical router-N.tinfoil.sh only i
   }
 });
 
-test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, provider, safety, media, and embeddings', async () => {
+test('propagates structured 402 WEEKLY_LIMIT_REACHED as EntitlementError across transport, provider, safety, media, and embeddings', async () => {
+  const resetsAt = '2027-01-09T00:00:00.000Z';
   const server = await LocalEhbpMockServer.start({
     behavior: {
       handle: async () => ({
         status: 402,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          code: 'LLM_CREDITS_REQUIRED',
+          code: 'WEEKLY_LIMIT_REACHED',
+          bucket: 'private_ai',
+          resetsAt,
           error: 'SECRET_UPSTREAM_DIAG_SHOULD_NOT_ECHO',
         }),
       }),
@@ -1458,23 +1461,26 @@ test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, 
       ({ guardedFetch, proxyHref, verificationCheck }) =>
         server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
     );
-    const isCreditsErr = (err: unknown) =>
+    const isMeterErr = (err: unknown) =>
       err instanceof EntitlementError &&
       err.status === 402 &&
-      err.code === 'LLM_CREDITS_REQUIRED' &&
-      !err.message.includes('SECRET_UPSTREAM_DIAG');
+      err.code === 'WEEKLY_LIMIT_REACHED' &&
+      err.bucket === 'private_ai' &&
+      err.resetsAt === resetsAt &&
+      !err.message.includes('SECRET_UPSTREAM_DIAG') &&
+      !/\$|\bcredits?\b/i.test(err.message);
 
     await assert.rejects(
       () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
-      isCreditsErr,
+      isMeterErr,
     );
 
     const provider = new TinfoilEhbpProvider(transport);
-    await assert.rejects(() => provider.run({ messages: [{ role: 'user', content: 'hi' }] }), isCreditsErr);
-    await assert.rejects(() => provider.generate({ system: 's', prompt: 'p', purpose: 'capture' }), isCreditsErr);
+    await assert.rejects(() => provider.run({ messages: [{ role: 'user', content: 'hi' }] }), isMeterErr);
+    await assert.rejects(() => provider.generate({ system: 's', prompt: 'p', purpose: 'capture' }), isMeterErr);
 
     const safety = new TinfoilEhbpSafetyClassifier({ transport });
-    await assert.rejects(() => safety.check({ stage: 'input', content: 'hello' }), isCreditsErr);
+    await assert.rejects(() => safety.check({ stage: 'input', content: 'hello' }), isMeterErr);
 
     const media = new TinfoilEhbpAttachmentAnalyzer({ transport, safety });
     await assert.rejects(
@@ -1483,11 +1489,11 @@ test('propagates 402 LLM_CREDITS_REQUIRED as EntitlementError across transport, 
           { filename: 'shot.png', mimeType: 'image/png', data: PNG_1PX_BASE64, question: 'what is this?' },
           { signal: new AbortController().signal },
         ),
-      isCreditsErr,
+      isMeterErr,
     );
 
     const embeddings = new TinfoilEhbpEmbeddingProvider({ transport });
-    await assert.rejects(() => embeddings.embed(['hello']), isCreditsErr);
+    await assert.rejects(() => embeddings.embed(['hello']), isMeterErr);
   } finally {
     await transport?.close().catch(() => {});
     await server.stop();

@@ -1,3 +1,4 @@
+import { formatMeteringErrorMessage } from '@briand/shared/account-overview';
 import { createHash } from 'node:crypto';
 import {
   MAX_ASSISTANT_ATTACHMENTS,
@@ -41,12 +42,7 @@ import type { ChatCheckpoint } from '../chat/types.js';
 import { TurnError } from '../http-error.js';
 import type { InferenceResult } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-import {
-  formatMediaStatusCopy,
-  formatMicroUsdAmount,
-  patchMediaResultOntoMessage,
-  type MediaMessagePatchUpdate,
-} from './message-patch.js';
+import { formatMediaStatusCopy, patchMediaResultOntoMessage, type MediaMessagePatchUpdate } from './message-patch.js';
 import {
   ExternalMediaProxyError,
   type AckImageDeliveryResult,
@@ -312,17 +308,42 @@ function mapProxySubmitRejection(err: ExternalMediaProxyError): {
         failureCode: 'closed_unsubmitted',
         detail: 'Keep Private Briand open while starting a new media generation.',
       };
+    case 'WEEKLY_LIMIT_REACHED':
     case 'LLM_CREDITS_REQUIRED':
       return {
         terminal: true,
         failureCode: 'closed_unsubmitted',
-        detail: 'You do not have enough Briand credits for this media request.',
+        detail: formatMeteringErrorMessage('WEEKLY_LIMIT_REACHED', { bucket: err.bucket }),
       };
+    case 'AI_PLAN_EXPIRED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: formatMeteringErrorMessage('AI_PLAN_EXPIRED'),
+      };
+    case 'ACCOUNT_SUSPENDED':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: formatMeteringErrorMessage('ACCOUNT_SUSPENDED'),
+      };
+    case 'DAILY_SPEND_LIMIT':
     case 'DAILY_SPEND_CAP_EXCEEDED':
       return {
         terminal: true,
         failureCode: 'closed_unsubmitted',
-        detail: 'Your daily media spend limit was reached.',
+        detail: formatMeteringErrorMessage('DAILY_SPEND_LIMIT'),
+      };
+    case 'SESSION_SPEND_LIMIT':
+      return {
+        terminal: true,
+        failureCode: 'closed_unsubmitted',
+        detail: formatMeteringErrorMessage('SESSION_SPEND_LIMIT'),
+      };
+    case 'METERING_UNAVAILABLE':
+      return {
+        terminal: false,
+        failureCode: 'unresolved_no_receipt',
       };
     case 'EXTERNAL_MEDIA_DISABLED':
       return {
@@ -388,6 +409,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'provider_cancelled',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'failed_provider' || purchase.provider === 'failed') {
@@ -396,6 +418,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'provider_failed',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'expired' || purchase.provider === 'expired') {
@@ -404,6 +427,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'expired',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'unresolved_timeout' || purchase.provider === 'unresolved') {
@@ -415,11 +439,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
     };
   }
   if (purchase.kind === 'image' && purchase.billing !== 'reserved') {
-    if (
-      purchase.billingReason === 'stream_interrupted' ||
-      purchase.billing === 'released' ||
-      (purchase.userDebitMicroUsd ?? 0) === 0
-    ) {
+    if (purchase.billingReason === 'stream_interrupted' || purchase.billing === 'released') {
       return {
         status: 'failed',
         failureCode: 'undelivered_not_charged',
@@ -801,7 +821,7 @@ export class ExternalMediaService {
       if (!verdict.allowed) {
         noteStep('media-safety', 'Safety check blocked request', 'failed', 'answer_generated');
         const blockedContent =
-          'This media prompt could not pass Briand’s safety checks, so nothing was sent or charged. Revise the prompt and try again.';
+          'This media prompt could not pass Briand’s safety checks, so nothing was sent or counted against your weekly allowance. Revise the prompt and try again.';
         state.answer = makeMediaAnswer(blockedContent, model);
         state.partialText = blockedContent;
         state.answerReady = true;
@@ -827,7 +847,7 @@ export class ExternalMediaService {
     }
     if (!state.assistantMessage && this.nowMs() > submitDeadlineAtMs) {
       const expiredContent =
-        'This media approval expired before it could be sent — you weren’t charged. Ask again if you’d still like to create it.';
+        'This media approval expired before it could be sent — not counted against your weekly allowance. Ask again if you’d still like to create it.';
       state.answer = makeMediaAnswer(expiredContent, model);
       state.partialText = expiredContent;
       state.answerReady = true;
@@ -847,8 +867,8 @@ export class ExternalMediaService {
         const mediaNoun = kind === 'image' ? 'image' : 'video';
         const limitContent =
           existingAttachments.length >= MAX_ASSISTANT_ATTACHMENTS
-            ? `This reply already has the maximum of ${MAX_ASSISTANT_ATTACHMENTS} attached files, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`
-            : `This reply already reached Briand’s 30 MiB attachment size limit, so the ${mediaNoun} couldn’t be added to this message — you weren’t charged. Ask in a new message to create it.`;
+            ? `This reply already has the maximum of ${MAX_ASSISTANT_ATTACHMENTS} attached files, so the ${mediaNoun} couldn’t be added to this message — not counted against your weekly allowance. Ask in a new message to create it.`
+            : `This reply already reached Briand’s 30 MiB attachment size limit, so the ${mediaNoun} couldn’t be added to this message — not counted against your weekly allowance. Ask in a new message to create it.`;
         noteStep('media-placeholder', 'Attachment limit reached', 'failed', 'answer_generated');
         state.answer = makeMediaAnswer(limitContent, model);
         state.partialText = limitContent;
@@ -1846,6 +1866,7 @@ export class ExternalMediaService {
                 failureCode: 'expired',
                 userDebitMicroUsd: latestPurchase?.userDebitMicroUsd,
                 billing: latestPurchase?.billing,
+                billingReason: latestPurchase?.billingReason,
               },
               nowMs: this.nowMs,
               context,
@@ -1869,6 +1890,7 @@ export class ExternalMediaService {
                 failureCode: 'output_too_large',
                 userDebitMicroUsd: purchase?.userDebitMicroUsd,
                 billing: purchase?.billing,
+                billingReason: purchase?.billingReason,
               },
               nowMs: this.nowMs,
               context,
@@ -1886,10 +1908,7 @@ export class ExternalMediaService {
                 purchase?.provider === 'expired' || purchase?.billingReason === 'expired'
                   ? 'expired'
                   : 'provider_failed';
-              const billedPositive =
-                purchase?.billing === 'settled' &&
-                typeof purchase.userDebitMicroUsd === 'number' &&
-                purchase.userDebitMicroUsd > 0;
+              const counted = purchase?.billing === 'settled' && purchase?.billingReason === 'completed';
               const content =
                 failureCode === 'expired'
                   ? formatMediaStatusCopy({
@@ -1898,12 +1917,14 @@ export class ExternalMediaService {
                       failureCode: 'expired',
                       userDebitMicroUsd: purchase?.userDebitMicroUsd,
                       billing: purchase?.billing,
+                      billingReason: purchase?.billingReason,
                     })
-                  : billedPositive
-                    ? `The generated video finished at the provider, but its download link remained unavailable (charged ${formatMicroUsdAmount(purchase!.userDebitMicroUsd!)}).`
-                    : purchase?.billing === 'released' || purchase?.userDebitMicroUsd === 0
-                      ? 'The generated video could not be downloaded from the provider — you weren’t charged.'
-                      : 'The generated video finished at the provider, but its download link remained unavailable — billing may still apply.';
+                  : counted
+                    ? 'The generated video finished at the provider, but its download link remained unavailable (counted against your weekly allowance).'
+                    : purchase?.billing === 'released' ||
+                        (purchase?.billing === 'settled' && purchase?.billingReason !== 'completed')
+                      ? 'The generated video could not be downloaded from the provider — not counted against your weekly allowance.'
+                      : 'The generated video finished at the provider, but its download link remained unavailable — it may still count against your weekly allowance.';
               await patchMediaResultOntoMessage({
                 workspace: this.workspace,
                 owner,
@@ -1919,6 +1940,7 @@ export class ExternalMediaService {
                   failureCode,
                   userDebitMicroUsd: purchase?.userDebitMicroUsd,
                   billing: purchase?.billing,
+                  billingReason: purchase?.billingReason,
                   content,
                 },
                 nowMs: this.nowMs,

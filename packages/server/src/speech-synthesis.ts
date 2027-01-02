@@ -284,6 +284,11 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
         (Number.isFinite(declaredLength) && declaredLength > this.maxAudioBytes)
       ) {
         void response.body?.cancel().catch(() => {});
+        await this.options.transport.settleResponse?.(response, {
+          model: this.model,
+          actualMicroUsd: 0,
+          failed: true,
+        });
         throw new Error('Confidential speech synthesis failed');
       }
       const rawContentType = response.headers.get('content-type')?.trim() ?? '';
@@ -299,8 +304,47 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
         error instanceof SpeechSynthesisError
           ? error
           : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
+      const bounded = boundedStream(response.body, signal, this.maxAudioBytes, toSpeechError);
+      const reader = bounded.getReader();
+      let settlePromise: Promise<void> | undefined;
+      const finish = (failed: boolean): Promise<void> => {
+        if (!settlePromise) {
+          settlePromise =
+            this.options.transport.settleResponse?.(response, {
+              model: this.model,
+              ...(failed ? { actualMicroUsd: 0, failed: true } : {}),
+            }) ?? Promise.resolve();
+        }
+        return settlePromise;
+      };
+      const audio = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              await finish(false);
+              controller.close();
+              reader.releaseLock();
+            } else if (value) {
+              controller.enqueue(value);
+            }
+          } catch (err) {
+            await finish(true);
+            controller.error(err);
+            reader.releaseLock();
+          }
+        },
+        async cancel(reason) {
+          await finish(true);
+          return reader.cancel(reason).finally(() => {
+            try {
+              reader.releaseLock();
+            } catch {}
+          });
+        },
+      });
       return {
-        audio: boundedStream(response.body, signal, this.maxAudioBytes, toSpeechError),
+        audio,
         contentType: fullContentType,
         model: this.model,
         voice: validated.voice,

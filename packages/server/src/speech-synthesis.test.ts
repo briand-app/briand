@@ -202,13 +202,13 @@ test('TinfoilEhbpSpeechSynthesizer uses voxtral-tts presets, omits response_form
   }
 });
 
-test('TinfoilEhbpSpeechSynthesizer propagates 402 LLM_CREDITS_REQUIRED as EntitlementError', async () => {
+test('TinfoilEhbpSpeechSynthesizer propagates 402 WEEKLY_LIMIT_REACHED as EntitlementError', async () => {
   const server = await LocalEhbpMockServer.start({
     behavior: {
       handle: async () => ({
         status: 402,
         contentType: 'application/json',
-        body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+        body: JSON.stringify({ code: 'WEEKLY_LIMIT_REACHED', bucket: 'private_ai', message: 'Limit reached.' }),
       }),
     },
   });
@@ -221,8 +221,12 @@ test('TinfoilEhbpSpeechSynthesizer propagates 402 LLM_CREDITS_REQUIRED as Entitl
     );
     const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
     await assert.rejects(
-      () => synth.synthesize({ text: 'Hello credits.' }, { signal: new AbortController().signal }),
-      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+      () => synth.synthesize({ text: 'Hello metering.' }, { signal: new AbortController().signal }),
+      (err: unknown) =>
+        err instanceof EntitlementError &&
+        err.status === 402 &&
+        err.code === 'WEEKLY_LIMIT_REACHED' &&
+        !/\$|\bcredits?\b/i.test(err.message),
     );
   } finally {
     await transport?.close().catch(() => {});
