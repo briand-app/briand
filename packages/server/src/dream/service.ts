@@ -454,44 +454,62 @@ export class MemoryDreamService {
         },
       };
 
-      // Deterministic Pre-Pass: Archive explicitly expired time-bounded facts
-      for (const mem of [...activeById.values()]) {
-        const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
-        if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
-        const expDay = mem.expiresAt!.slice(0, 10);
-        await archiveOrStage(dream, mem, {
-          opId: `dream:${traceId}:expire:${mem.id}`,
-          reason: `Time-bounded fact expired on ${expDay}.`,
-          reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
-          effectiveUntil: mem.expiresAt,
-        });
-      }
-
-      // Reconciliation Pass (calmly defer on dreaming cap / plan expiry / 402 / 429)
+      // Deterministic Pre-Pass + Reconciliation Pass (persist partial journal on any post-mutation error)
       let passB: Awaited<ReturnType<typeof runReconciliation>>;
       try {
+        for (const mem of [...activeById.values()]) {
+          const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
+          if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
+          const expDay = mem.expiresAt!.slice(0, 10);
+          await archiveOrStage(dream, mem, {
+            opId: `dream:${traceId}:expire:${mem.id}`,
+            reason: `Time-bounded fact expired on ${expDay}.`,
+            reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
+            effectiveUntil: mem.expiresAt,
+          });
+        }
         passB = await runReconciliation(dream, structuredSummaries);
       } catch (error) {
-        if (!isDreamDeferError(error)) throw error;
-        const skipReason = error instanceof EntitlementError ? error.code.toLowerCase() : 'dreaming_deferred';
+        const deferred = isDreamDeferError(error);
         const appliedCount = dream.actions.filter(a => a.applied).length;
         const reviewCount = dream.actions.length - appliedCount;
         const finishedMs = this.now();
         const isExpired = error instanceof EntitlementError && error.code === 'AI_PLAN_EXPIRED';
+        const skipReason = error instanceof EntitlementError ? error.code.toLowerCase() : 'dreaming_deferred';
+        const status: MemoryDreamTrace['status'] = deferred
+          ? 'skipped'
+          : context.signal.aborted && !context.deadlineExceeded?.()
+            ? 'cancelled'
+            : 'failed';
         const prefixParts = [
           ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
           ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
         ];
-        const deferNote = isExpired
-          ? 'Memory consolidation paused because your 13-week Briand AI plan has ended.'
-          : 'Memory consolidation deferred to the next scheduled cycle.';
-        const summary = prefixParts.length ? `${prefixParts.join(', ')}; ${deferNote}` : deferNote;
+        const note = !deferred
+          ? 'Memory consolidation stopped early due to an error.'
+          : isExpired
+            ? 'Memory consolidation paused because your 13-week Briand AI plan has ended.'
+            : 'Memory consolidation deferred to the next scheduled cycle.';
+        const summary = prefixParts.length ? `${prefixParts.join(', ')}; ${note}` : note;
         if (dream.actions.length > 0) {
+          const code = (error as { code?: unknown })?.code;
+          const errInfo = {
+            ...(typeof code === 'string' ? { code } : {}),
+            message: error instanceof Error ? error.message.slice(0, 500) : 'Memory consolidation failed.',
+          };
+          const traceCtx: JobExecutionContext =
+            context.deadlineExceeded?.() && context.cleanupSignal
+              ? {
+                  ...context,
+                  signal: context.cleanupSignal,
+                  assertActive: () => (context.assertLeaseActive ?? context.assertActive)(),
+                }
+              : context;
           const partialTrace: MemoryDreamTrace = {
             schemaVersion: 1,
             kind: 'memory.dream',
-            status: 'skipped',
-            skipReason,
+            status,
+            ...(deferred ? { skipReason } : { error: errInfo }),
             traceId,
             mode: effectiveMode,
             trigger,
@@ -504,8 +522,9 @@ export class MemoryDreamService {
             createdAt: nowIso,
             updatedAt: new Date(finishedMs).toISOString(),
           };
-          await writeTraceBestEffort(this.workspace, owner, partialTrace, context);
+          await writeTraceBestEffort(this.workspace, owner, partialTrace, traceCtx);
         }
+        if (!deferred) throw error;
         return {
           result: {
             status: 'skipped',

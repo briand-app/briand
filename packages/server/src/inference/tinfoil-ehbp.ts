@@ -65,6 +65,15 @@ interface PendingMeterSettlement {
 }
 
 const activeCallMeterStorage = new AsyncLocalStorage<ActiveCallMeter>();
+export const USER_ABORT_HOLD_MICRO_USD = 50_000;
+const SETTLE_RETRY_DELAYS_MS = [250, 750] as const;
+
+const isUserAbortSignal = (signal?: AbortSignal, userSignal?: AbortSignal | null): boolean =>
+  userSignal === null
+    ? false
+    : userSignal
+      ? userSignal.aborted
+      : Boolean(signal?.aborted && (signal.reason as { name?: string } | undefined)?.name !== 'TimeoutError');
 
 export type TinfoilErrorCode =
   | 'TINFOIL_UNCONFIGURED'
@@ -597,7 +606,7 @@ export class TinfoilEhbpTransport {
   async postJson(
     path: ApprovedBlindProxyPath,
     body: Record<string, unknown>,
-    options: { signal?: AbortSignal; accept?: string; isolateCache?: boolean } = {},
+    options: { signal?: AbortSignal; userSignal?: AbortSignal | null; accept?: string; isolateCache?: boolean } = {},
   ): Promise<Response> {
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     await this.ensureVerified(options.signal);
@@ -634,6 +643,7 @@ export class TinfoilEhbpTransport {
           signal: options.signal,
         }),
       options.signal,
+      options.userSignal,
     );
   }
 
@@ -713,27 +723,34 @@ export class TinfoilEhbpTransport {
     path: '/v1/metering/settle' | '/v1/metering/task-release',
     payload: Record<string, unknown>,
   ): Promise<void> {
-    try {
-      const token = await this.resolveToken();
-      const headers = new Headers({
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      });
-      if (this.sessionId) headers.set('x-briand-session-id', this.sessionId);
-      const res = await this.baseFetch(`${this.proxyOrigin}${path}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(5_000),
-      });
-      await res.body?.cancel().catch(() => {});
-    } catch {
-      /* Metering control notifications fail silently so completed turns never leak diagnostics. */
+    const delays = path === '/v1/metering/settle' ? SETTLE_RETRY_DELAYS_MS : [];
+    const body = JSON.stringify(payload);
+    for (let i = 0; i <= delays.length; i += 1) {
+      try {
+        const token = await this.resolveToken();
+        const headers = new Headers({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
+        if (this.sessionId) headers.set('x-briand-session-id', this.sessionId);
+        const res = await this.baseFetch(`${this.proxyOrigin}${path}`, {
+          method: 'POST',
+          headers,
+          body,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(5_000),
+        });
+        await res.body?.cancel().catch(() => {});
+        if (res.status < 500 || res.status >= 600) return;
+      } catch (error) {
+        if (error instanceof TinfoilEhbpError) return;
+      }
+      if (i < delays.length) await new Promise<void>(resolve => setTimeout(resolve, delays[i]!));
     }
   }
 
-  private async dispatchMeteredFetch(sendFetch: () => Promise<Response>, signal?: AbortSignal): Promise<Response> {
+  private async dispatchMeteredFetch(
+    sendFetch: () => Promise<Response>,
+    signal?: AbortSignal,
+    userSignal?: AbortSignal | null,
+  ): Promise<Response> {
     const parentCtx = getMeteringContext();
     const taskId = parentCtx ? parentCtx.taskId : sanitizeMeteringTaskId(`call-${randomUUID()}`);
     const category: MeteringUsageCategory = parentCtx ? parentCtx.category : 'interactive';
@@ -752,12 +769,13 @@ export class TinfoilEhbpTransport {
       response = await activeCallMeterStorage.run(callMeter, sendFetch);
     } catch (error) {
       if (callMeter.meterId) {
+        const userAborted = isUserAbortSignal(signal, userSignal);
         await this.postMeteringControl('/v1/metering/settle', {
           requestId: callMeter.meterId,
           taskId,
           category,
-          actualMicroUsd: 0,
-          failed: true,
+          actualMicroUsd: userAborted ? USER_ABORT_HOLD_MICRO_USD : 0,
+          ...(userAborted ? {} : { failed: true }),
         });
       }
       if (ownsTaskRelease) {

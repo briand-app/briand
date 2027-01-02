@@ -14,6 +14,7 @@ import {
   BRIAND_TASK_ID_HEADER,
   BRIAND_USAGE_CATEGORY_HEADER,
   DEFAULT_TINFOIL_MODELS,
+  InferenceError,
   METERING_TASK_ID_RE,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
@@ -709,5 +710,332 @@ describe('usage metering (PR 3 server + shared)', () => {
       }),
       /\(counted against your weekly allowance\)/,
     );
+  });
+
+  it('User-stopped chat streams settle with failed:false and estimated/floored micro-USD, while idle stall/corrupt errors stay failed:true', async () => {
+    let mode: 'two_chunks' | 'corrupt_nonce' | 'hang_stream' = 'two_chunks';
+    let callSeq = 0;
+    let releaseHang: (() => void) | undefined;
+    const server = await LocalEhbpMockServer.start({
+      behavior: {
+        handle: async () => {
+          callSeq += 1;
+          if (mode === 'corrupt_nonce') {
+            return {
+              status: 200,
+              headers: { [BRIAND_METER_ID_HEADER]: `meter-corrupt-${callSeq}` },
+              corruptResponseNonce: true,
+              streamChunks: ['data: [DONE]\n\n'],
+            };
+          }
+          if (mode === 'hang_stream') {
+            await new Promise<void>(resolve => {
+              releaseHang = resolve;
+            });
+            return { status: 200, streamChunks: ['data: [DONE]\n\n'] };
+          }
+          return {
+            status: 200,
+            headers: { [BRIAND_METER_ID_HEADER]: `meter-stop-${callSeq}` },
+            streamChunks: [
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'A'.repeat(400) } }] })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'B'.repeat(400) } }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ],
+          };
+        },
+      },
+    });
+    let abortOnDecrypt: AbortController | undefined;
+    const transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-proxy-test-token',
+        sessionId: 'sess-abort-1',
+        allowLoopbackProxyForTests: true,
+      },
+      async ({ guardedFetch, proxyHref, verificationCheck }) => {
+        const inner = await server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck });
+        return {
+          ...inner,
+          fetch: async (input, init) => {
+            if (!abortOnDecrypt) return inner.fetch(input, init);
+            const ctrl = abortOnDecrypt;
+            abortOnDecrypt = undefined;
+            const res = await inner.fetch(input, init);
+            await res.body?.cancel().catch(() => {});
+            ctrl.abort();
+            throw new DOMException('Aborted', 'AbortError');
+          },
+        };
+      },
+    );
+    const provider = new TinfoilEhbpProvider(transport, { idleTimeoutMs: 40 });
+    try {
+      // 1. Mid-stream user stop settles with failed:false (omitted) and estimated prompt + streamed output micro-USD.
+      const stopCtrl = new AbortController();
+      await assert.rejects(
+        () =>
+          runWithMeteringContext({ taskId: 'turn:user-stop', category: 'interactive' }, () =>
+            provider.run({
+              messages: [{ role: 'user', content: 'Write a long answer' }],
+              signal: stopCtrl.signal,
+              onEvent: ev => {
+                if (ev.type === 'delta') stopCtrl.abort();
+              },
+            }),
+          ),
+        (err: unknown) => err instanceof InferenceError && err.code === 'TINFOIL_ABORTED' && err.status === 408,
+      );
+      assert.equal(server.observedMeteringSettles.length, 1);
+      const stopSettle = server.observedMeteringSettles[0]!.body;
+      const sentMsgs = (server.decryptedRequests[0]!.json?.messages as Array<{ content?: string }>) ?? [];
+      const inChars = sentMsgs.reduce((n, m) => n + (m.content?.length ?? 0), 0);
+      const expectedEst = computeTinfoilMicroUsd(DEFAULT_TINFOIL_MODELS.chat, {
+        promptTokens: Math.ceil(inChars / 4),
+        completionTokens: Math.ceil(400 / 4),
+      });
+      assert.equal(stopSettle.requestId, 'meter-stop-1');
+      assert.equal(stopSettle.failed, undefined);
+      assert.equal(stopSettle.actualMicroUsd, expectedEst);
+
+      // 2. Immediate user stop before stream opens (0 estimate) settles with failed:false and $0.05 (50_000) floor.
+      server.resetObservations();
+      const immediateCtrl = new AbortController();
+      abortOnDecrypt = immediateCtrl;
+      await assert.rejects(
+        () =>
+          runWithMeteringContext({ taskId: 'turn:immediate-stop', category: 'interactive' }, () =>
+            provider.run({
+              messages: [{ role: 'user', content: 'Cancel right away' }],
+              signal: immediateCtrl.signal,
+            }),
+          ),
+        (err: unknown) => err instanceof InferenceError && err.status === 408,
+      );
+      assert.equal(server.observedMeteringSettles.length, 1);
+      assert.equal(server.observedMeteringSettles[0]!.body.failed, undefined);
+      assert.equal(server.observedMeteringSettles[0]!.body.actualMicroUsd, 50_000);
+
+      // 3. Genuine upstream/decryption error after 2xx stays failed:true with actualMicroUsd=0.
+      server.resetObservations();
+      mode = 'corrupt_nonce';
+      await assert.rejects(() =>
+        runWithMeteringContext({ taskId: 'turn:corrupt-nonce', category: 'interactive' }, () =>
+          provider.run({ messages: [{ role: 'user', content: 'corrupt' }] }),
+        ),
+      );
+      assert.equal(server.observedMeteringSettles.length, 1);
+      assert.equal(server.observedMeteringSettles[0]!.body.failed, true);
+      assert.equal(server.observedMeteringSettles[0]!.body.actualMicroUsd, 0);
+
+      // 4. Idle timeout (no user stop) does not count as user abort.
+      server.resetObservations();
+      mode = 'hang_stream';
+      await assert.rejects(
+        () => provider.run({ messages: [{ role: 'user', content: 'stall' }] }),
+        (err: unknown) => err instanceof InferenceError && err.code === 'TINFOIL_TIMEOUT',
+      );
+      releaseHang?.();
+    } finally {
+      releaseHang?.();
+      await transport.close();
+      await server.stop();
+    }
+  });
+
+  it('POST /v1/metering/settle retries transient network/5xx errors (3 attempts, same requestId), skips 4xx, and never throws into caller', async () => {
+    let callSeq = 0;
+    const server = await LocalEhbpMockServer.start({
+      behavior: {
+        handle: async () => {
+          callSeq += 1;
+          return {
+            status: 200,
+            headers: { [BRIAND_METER_ID_HEADER]: `meter-retry-${callSeq}` },
+            streamChunks: [
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'Done!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } })}\n\n`,
+              'data: [DONE]\n\n',
+            ],
+          };
+        },
+      },
+    });
+    let settlePlan: Array<'network' | 502 | 503 | 400 | 'pass'> = [];
+    const seenSettlePayloads: Array<Record<string, unknown>> = [];
+    const transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-proxy-test-token',
+        sessionId: 'sess-retry-1',
+        allowLoopbackProxyForTests: true,
+        fetch: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (url.endsWith('/v1/metering/settle')) {
+            seenSettlePayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+            const next = settlePlan.shift() ?? 'pass';
+            if (next === 'network') throw new TypeError('transient socket reset');
+            if (typeof next === 'number') return new Response('err', { status: next });
+          }
+          return fetch(input, init);
+        },
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const provider = new TinfoilEhbpProvider(transport);
+    try {
+      // 1. Network error -> 503 -> 200 succeeds on attempt 3 with exact same requestId.
+      settlePlan = ['network', 503, 'pass'];
+      const r1 = await provider.run({ messages: [{ role: 'user', content: 'Hi 1' }] });
+      assert.equal(r1.content, 'Done!');
+      assert.equal(seenSettlePayloads.length, 3);
+      assert.equal(server.observedMeteringSettles.length, 1);
+      assert.deepEqual(seenSettlePayloads[0], seenSettlePayloads[1]);
+      assert.deepEqual(seenSettlePayloads[1], seenSettlePayloads[2]);
+      assert.equal(seenSettlePayloads[0]!.requestId, 'meter-retry-1');
+
+      // 2. All 3 attempts fail with 502: stops after 3 attempts and preserves completed turn without throwing.
+      seenSettlePayloads.length = 0;
+      server.resetObservations();
+      settlePlan = [502, 502, 502, 'pass'];
+      const r2 = await provider.run({ messages: [{ role: 'user', content: 'Hi 2' }] });
+      assert.equal(r2.content, 'Done!');
+      assert.equal(seenSettlePayloads.length, 3);
+      assert.equal(server.observedMeteringSettles.length, 0);
+
+      // 3. 4xx response does NOT retry (1 attempt only).
+      seenSettlePayloads.length = 0;
+      settlePlan = [400, 'pass'];
+      const r3 = await provider.run({ messages: [{ role: 'user', content: 'Hi 3' }] });
+      assert.equal(r3.content, 'Done!');
+      assert.equal(seenSettlePayloads.length, 1);
+    } finally {
+      await transport.close();
+      await server.stop();
+    }
+  });
+
+  it('Dream writes partial journal on ANY post-mutation error (provider error/post-merge error) and skips journal when zero mutations occurred', async () => {
+    let mode: 'provider_error' | 'merge_then_fail' | 'timeout_no_mutation' = 'provider_error';
+    let failOnOpPrefix = '';
+    const env = await createWorkspaceTestEnv({
+      prefix: 'dream-partial-any-err',
+      executeBackgroundData: async (_owner, req, opts, fallback) => {
+        if (
+          failOnOpPrefix &&
+          req.operation === 'commit' &&
+          typeof req.operationId === 'string' &&
+          req.operationId.startsWith(failOnOpPrefix)
+        ) {
+          throw new InferenceError('DWN timeout during second step', 504, 'TINFOIL_TIMEOUT');
+        }
+        return fallback(req, opts);
+      },
+      inference: createStubInference({
+        generate: async req => {
+          if (mode === 'provider_error') {
+            throw new InferenceError('Upstream provider failed', 502, 'TINFOIL_PROVIDER_ERROR');
+          }
+          if (mode === 'timeout_no_mutation') {
+            throw new InferenceError('Timed out', 408, 'INFERENCE_TIMEOUT');
+          }
+          const payload = JSON.parse(req.prompt) as { activeMemories: Array<{ id: string; content: string }> };
+          const dupA = payload.activeMemories.find(m => m.content.includes('espresso'))!;
+          const dupB = payload.activeMemories.find(m => m.content.includes('dark roast'))!;
+          const target = payload.activeMemories.find(m => m.content.includes('Austin'))!;
+          return {
+            content: JSON.stringify({
+              merges: [
+                {
+                  keepId: dupA.id,
+                  mergeIds: [dupB.id],
+                  mergedContent: 'Prefers dark roast espresso.',
+                  reason: 'Merged duplicate coffee preferences.',
+                },
+              ],
+              reconciliations: [
+                {
+                  targetId: target.id,
+                  newContent: 'Lives in Denver now.',
+                  reason: 'Updated city.',
+                },
+              ],
+            }),
+            reasoningDetails: [],
+            usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 },
+            finishReason: 'stop',
+            model: 'dream-test-model',
+          };
+        },
+      }),
+    });
+    const nowIso = new Date().toISOString();
+    const seed = (opId: string, content: string, extra: Record<string, unknown> = {}) =>
+      env.dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'memory',
+        operationId: opId,
+        data: {
+          content,
+          category: 'fact',
+          kind: 'fact',
+          status: 'confirmed',
+          originClass: 'user',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...extra,
+        },
+      });
+    try {
+      // 1. Pre-mutation timeout (0 mutations): job fails and NO partial dream trace is written.
+      await seed('mem-active-only', 'Likes hiking in Oregon.');
+      mode = 'timeout_no_mutation';
+      env.workspace.start();
+      const jobNoMut = env.workspace.memoryDream.runNow(env.owner, 'dream-no-mut-1', 'auto');
+      await env.untilJob(jobNoMut.id, 'failed');
+      let traces = (await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace' })).records!;
+      assert.equal(
+        traces.some(row => row.data.kind === 'memory.dream' && row.data.traceId === jobNoMut.id),
+        false,
+      );
+
+      // 2. Post-expiration provider error: error rethrown (job fails) AND partial dream trace is written with archived action!
+      await seed('mem-exp-1', 'Flying to Seattle yesterday.', { expiresAt: '2020-01-01T00:00:00.000Z' });
+      mode = 'provider_error';
+      const jobProvErr = env.workspace.memoryDream.runNow(env.owner, 'dream-prov-err-1', 'auto');
+      await env.untilJob(jobProvErr.id, 'failed');
+      traces = (await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace' })).records!;
+      const provTrace = traces.find(row => row.data.kind === 'memory.dream' && row.data.traceId === jobProvErr.id);
+      assert.ok(provTrace, 'partial dream trace must be written on provider error after archival');
+      assert.equal(provTrace.data.status, 'failed');
+      assert.equal((provTrace.data.error as { code?: string })?.code, 'TINFOIL_PROVIDER_ERROR');
+      assert.equal((provTrace.data.actions as Array<{ type: string; applied: boolean }>).length, 1);
+      assert.equal((provTrace.data.actions as Array<{ type: string; applied: boolean }>)[0]!.type, 'archived');
+
+      // 3. Post-merge error (merge succeeds & mutates, subsequent reconciliation write fails): partial trace preserves merged action!
+      await seed('mem-dup-a', 'Prefers espresso in the morning.');
+      await seed('mem-dup-b', 'Likes dark roast coffee every morning.');
+      await seed('mem-city', 'Lives in Austin.');
+      mode = 'merge_then_fail';
+      const jobMergeFail = env.workspace.memoryDream.runNow(env.owner, 'dream-merge-fail-1', 'auto');
+      failOnOpPrefix = `dream:${jobMergeFail.id}:reconcile-`;
+      await env.untilJob(jobMergeFail.id, 'failed');
+      traces = (await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace' })).records!;
+      const mergeTrace = traces.find(row => row.data.kind === 'memory.dream' && row.data.traceId === jobMergeFail.id);
+      assert.ok(mergeTrace, 'partial dream trace must be written after applied merge fails later');
+      assert.equal(mergeTrace.data.status, 'failed');
+      assert.equal((mergeTrace.data.error as { code?: string })?.code, 'TINFOIL_TIMEOUT');
+      assert.equal(
+        (mergeTrace.data.actions as Array<{ type: string; applied: boolean }>).some(
+          a => a.type === 'merged' && a.applied,
+        ),
+        true,
+      );
+    } finally {
+      env.workspace.dispose();
+      await env.cleanup();
+    }
   });
 });
