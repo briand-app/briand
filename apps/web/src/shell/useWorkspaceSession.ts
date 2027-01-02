@@ -8,7 +8,6 @@ import { browserData } from '../enbox';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
 import { resetReviewStoreState } from '../inbox/review-store';
 import { retrySignInNow } from '../inference-auth';
-import { hasUnresolvedOnboardingHandoff } from '../mint';
 import {
   browserProfile,
   hasSeenProfileOnboarding,
@@ -206,7 +205,6 @@ export function useWorkspaceSession({
       inviteApplyError ||
       loadingData ||
       backgroundConnection.phase !== 'ready' ||
-      hasUnresolvedOnboardingHandoff(undefined, owner) ||
       profileWizardMode
     ) {
       return;
@@ -330,7 +328,6 @@ export function useWorkspaceSession({
       clearInFlight: Boolean(previous),
       clearPreparing: Boolean(previous),
       clearNote: true,
-      refreshStorageSplit: true,
     });
     bridgeRef.current?.onOwnerChange(previous, browser.did);
     setDisconnectWarning(null);

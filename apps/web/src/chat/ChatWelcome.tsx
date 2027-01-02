@@ -94,7 +94,6 @@ export function ChatStarters({ app }: { app: WorkspaceAppState }) {
     app.voice.voice.phase !== 'idle' ||
     chat.busy ||
     invite.applyingInvite ||
-    invite.inviteApplyError ||
     phase === 'connecting' ||
     phase === 'error'
   )
@@ -175,7 +174,6 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
         <OnboardingFlow
           initializing={session.browser.phase === 'initializing'}
           connected={connected}
-          ownerDid={session.browser.did}
           preparingStorage={!connected && invite.preparingStorage}
           walletConnecting={!connected && session.browser.phase === 'connecting'}
           workspacePhase={workspacePhase}
@@ -187,42 +185,21 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
           justConnected={session.justConnected}
           pendingInviteCode={invite.pendingInviteCode}
           pendingInvitePreview={invite.pendingInvitePreview}
-          onboardingCreditsReady={invite.onboardingCreditsReady}
-          storageAlreadySplit={invite.storageAlreadySplit}
+          planPrepared={invite.planPrepared}
           applyingInvite={invite.applyingInvite}
           inviteAppliedNote={invite.inviteAppliedNote}
-          inviteApplyError={invite.inviteApplyError}
           onPendingInviteChange={invite.setPendingInvite}
           onPendingInvitePreviewChange={invite.setPendingInvitePreview}
           onConnect={intent => void session.startConnection(intent)}
           onConnectWithoutInvite={session.connectWithoutInvite}
-          onRetryInvite={() => {
-            if (!session.browser.did) return;
-            session.clearAppError();
-            retrySignInNow();
-            void invite.applyOnboardingInvite(session.browser.did).then(ok => {
-              if (ok) {
-                retrySignInNow();
-                void browserBackground.ensureReady().catch(err => session.setAppError(err));
-              }
-            });
-          }}
-          onDismissInviteError={() => {
-            session.clearAppError();
-            retrySignInNow();
-            invite.dismissInviteError();
-            void browserBackground.ensureReady().catch(err => session.setAppError(err));
-          }}
           onRetryWorkspace={forceNew => {
             session.clearAppError();
             retrySignInNow();
             const owner = browserData.getSnapshot().did;
             void (owner ? invite.applyOnboardingInvite(owner) : Promise.resolve(true))
-              .then(ok => {
-                if (ok) {
-                  retrySignInNow();
-                  return forceNew ? browserBackground.retry(true) : browserBackground.ensureReady();
-                }
+              .then(() => {
+                retrySignInNow();
+                return forceNew ? browserBackground.retry(true) : browserBackground.ensureReady();
               })
               .catch(err => session.setAppError(err));
           }}

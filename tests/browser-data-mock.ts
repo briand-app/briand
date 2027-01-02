@@ -8,7 +8,14 @@ const sharedModuleUrl = (file: string) =>
  * DWN transport. Production has no injection hook or alternate data endpoint. */
 export async function mockBrowserData(
   page: Page,
-  options: { connected?: boolean; did?: string; grant?: string; bitemporal?: boolean; profile?: boolean } = {},
+  options: {
+    connected?: boolean;
+    did?: string;
+    grant?: string;
+    bitemporal?: boolean;
+    profile?: boolean;
+    storageBytes?: number | null;
+  } = {},
 ) {
   await page.route('**/src/profile-service.ts*', route =>
     route.fulfill({
@@ -97,6 +104,7 @@ export const browserProfile={subscribe:()=>()=>{},load:async()=>null,save:async(
     did: options.did || 'did:jwk:user',
     grant: options.grant || 'active',
     bitemporal: options.bitemporal === true,
+    storageBytes: options.storageBytes === undefined ? null : options.storageBytes,
   };
   await page.route('**/src/inference-auth.ts*', route =>
     route.fulfill({
@@ -108,7 +116,7 @@ export const retrySignInNow=()=>{};
     }),
   );
   await page.route('**/src/confidential/config.ts*', async route => {
-    const response = await route.fetch();
+    const response = await route.fetch({ maxRetries: 2 });
     const body = (await response.text()).replace(
       /\blet\s+egressGuardInstalled\s*=\s*(?:false|!1)\b/,
       'let egressGuardInstalled = true',
@@ -253,7 +261,7 @@ const localState=new Map();
 const publish=(next)=>{snapshot=next;for(const fn of listeners)fn();return next;};
 export class BrowserDataError extends Error {constructor(message,status=500,issues=[]){super(message);this.status=status;this.issues=issues;}}
 async function q(path,body,method){const response=await fetch('/__dwn-test'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});const result=await response.json();if(!response.ok)throw new BrowserDataError(result.error,response.status,result.issues||[]);return result;}
-async function localAccess(owner){if(snapshot.phase!=='connected'||!snapshot.did||owner&&owner!==snapshot.did)throw new BrowserDataError('The connected wallet changed.',409);const wrap=record=>record?{id:record.id,value:async()=>{const{id,...value}=record;return value;}}:undefined;return{connectedDid:snapshot.did,delegateDid:snapshot.delegateDid,using:()=>({records:{create:async(type,input)=>q('/records/'+type,{data:input.data}),read:async(type,input)=>{const id=typeof input==='string'?input:input.filter.recordId;return wrap((await q('/records/'+type)).records.find(record=>record.id===id));},query:async type=>({records:(await q('/records/'+type)).records.map(wrap),next:async()=>undefined})}})};}
+async function localAccess(owner){if(snapshot.phase!=='connected'||!snapshot.did||owner&&owner!==snapshot.did)throw new BrowserDataError('The connected wallet changed.',409);const wrap=record=>record?{id:record.id,value:async()=>{const{id,...value}=record;return value;}}:undefined;const dwnOpt=typeof config.storageBytes==='number'?{agent:{permissions:{getPermissionForRequest:async()=>({grant:{id:'g-mock'}}),isGrantRevoked:async()=>false}},dwn:{records:{query:async({filter})=>{if(!filter?.module)throw new Error('Unscoped query forbidden');return{status:{code:200},records:filter.module.includes('briand')?[{dataSize:config.storageBytes}]:[]};}}}}:{};return{connectedDid:snapshot.did,delegateDid:snapshot.delegateDid,...dwnOpt,using:()=>({records:{create:async(type,input)=>q('/records/'+type,{data:input.data}),read:async(type,input)=>{const id=typeof input==='string'?input:input.filter.recordId;return wrap((await q('/records/'+type)).records.find(record=>record.id===id));},query:async type=>({records:(await q('/records/'+type)).records.map(wrap),next:async()=>undefined})}})};}
 function changed(type,record,deleted=false){for(const fn of recordListeners)fn({owner:snapshot.did,type,id:record.id,...(deleted?{deleted:true}:{record})});return record;}
 // Vite can address this test module by a cache-busted URL as well as by path.
 export const browserData=window.__briandWalletFixture??={

@@ -7,9 +7,9 @@
   "description": "Briand consumer web application: browser-owned encrypted workspace on Enbox.",
   "exports": {
     "./enbox-client": "./src/enbox/index.ts",
-    "./mint-client": "./src/mint/index.ts",
+    "./mint-client": "./src/mint.ts",
     "./enbox": "./src/enbox/index.ts",
-    "./mint": "./src/mint/index.ts",
+    "./mint": "./src/mint.ts",
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"
   },

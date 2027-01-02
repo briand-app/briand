@@ -318,7 +318,7 @@ export default function MediaApprovalCard({ job, onChanged }: { job: BackgroundJ
 
       <div className="media-approval-disclosure">
         <p>{formatMediaRecipientDisclosure(state.quote)}</p>
-        <p className="media-approval-cost">{formatMediaEstimateSummary(state.quote)}</p>
+        <p className="media-approval-cost">{formatMediaEstimateSummary(state.quote, state.estimatedUsagePercent)}</p>
       </div>
 
       <details className="media-approval-details">

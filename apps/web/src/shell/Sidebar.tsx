@@ -21,7 +21,9 @@ import {
 } from 'lucide-react';
 import { usePwaInstall } from '../pwa';
 import { ChatHistory } from './ChatHistory';
-import type { Conversation } from '../api';
+import type { AccountOverviewResponse, Conversation } from '../api';
+import type { DwnStorageEstimate } from './useAccountUsage';
+import { UsageWidget } from './UsageWidget';
 import type { WorkspaceView } from './types';
 
 export type { WorkspaceView };
@@ -116,6 +118,8 @@ export function Sidebar({
   onImport,
   wallet,
   onWallet,
+  usageOverview,
+  usageStorage,
 }: {
   /** Whether the sidebar is open as a drawer (small screens). */
   open: boolean;
@@ -145,6 +149,8 @@ export function Sidebar({
     avatarUrl?: string;
   };
   onWallet(): void;
+  usageOverview?: AccountOverviewResponse | null;
+  usageStorage?: DwnStorageEstimate;
 }) {
   const [compact, setCompact] = useState(() => readBoolPreference(compactKey));
   const [installDismissed, setInstallDismissed] = useState(() => readBoolPreference(installDismissedKey));
@@ -270,6 +276,17 @@ export function Sidebar({
             <X size={14} aria-hidden="true" />
           </button>
         </div>
+      )}
+      {wallet.connected && usageOverview && usageStorage && (
+        <UsageWidget
+          overview={usageOverview}
+          storage={usageStorage}
+          compact={compact}
+          onOpenSettings={() => {
+            onClose();
+            onNavigate('settings');
+          }}
+        />
       )}
       <button
         type="button"

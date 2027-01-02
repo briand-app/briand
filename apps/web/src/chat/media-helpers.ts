@@ -20,6 +20,7 @@ import {
   type VisibleMediaReconcileCandidate,
 } from '@briand/shared/external-media';
 import { isRecord } from '@briand/shared/record-schema';
+import { estimateMediaUsagePercent } from '@briand/shared/tinfoil-pricing';
 import type { Message } from '../api';
 import type { MediaApprovalPayload } from '../background-client';
 
@@ -35,6 +36,7 @@ export interface MediaApprovalCardState {
   durationSeconds?: ExternalVideoDurationSeconds;
   generateAudio?: boolean;
   quote: ExternalMediaQuote;
+  estimatedUsagePercent: number;
 }
 
 /** Extracts the active pending media approval projection from an `assistant.turn` waiting job. */
@@ -65,6 +67,10 @@ export function initMediaApprovalCardState(pending: PendingMediaProjection): Med
     ...(draft.durationSeconds !== undefined ? { durationSeconds: draft.durationSeconds } : {}),
     ...(draft.generateAudio !== undefined ? { generateAudio: draft.generateAudio } : {}),
     quote: { ...draft.quote, providerOnly: [...draft.quote.providerOnly] },
+    estimatedUsagePercent:
+      pending.estimatedUsagePercent ??
+      draft.estimatedUsagePercent ??
+      estimateMediaUsagePercent(draft.kind, draft.quote.estimatedMicroUsd),
   };
 }
 
@@ -95,6 +101,7 @@ export function updateMediaApprovalSelection(
       aspectRatio: quote.aspectRatio,
       resolution: quote.resolution,
       quote,
+      estimatedUsagePercent: estimateMediaUsagePercent('image', quote.estimatedMicroUsd),
     };
   }
   const clamped = clampExternalMediaSelection({
@@ -114,6 +121,7 @@ export function updateMediaApprovalSelection(
     durationSeconds: quote.durationSeconds,
     generateAudio: quote.generateAudio,
     quote,
+    estimatedUsagePercent: estimateMediaUsagePercent('video', quote.estimatedMicroUsd),
   };
 }
 
@@ -212,20 +220,14 @@ export function formatPromptPiiWarning(hints: readonly string[]): string | undef
   return `Heads up: prompt appears to contain ${joined} — edit if unintended.`;
 }
 
-export function formatMediaDollars(microUsd: number): string {
-  const dollars = microUsd / 1_000_000;
-  if (dollars > 0 && dollars < 0.01) {
-    return `$${dollars.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
-  }
-  return `$${dollars.toFixed(2)}`;
-}
-
-export function formatMediaEstimateSummary(quote: ExternalMediaQuote): string {
-  const est = formatMediaDollars(quote.estimatedMicroUsd);
-  const max = formatMediaDollars(quote.ceilingMicroUsd);
-  return quote.pricingIsEstimate
-    ? `Estimated ~${est} (token-billed est.) · max charge ${max}.`
-    : `Estimated ~${est} · max charge ${max}.`;
+export function formatMediaEstimateSummary(quote: ExternalMediaQuote, estimatedUsagePercent?: number): string {
+  const pct =
+    typeof estimatedUsagePercent === 'number' && Number.isFinite(estimatedUsagePercent)
+      ? estimatedUsagePercent
+      : estimateMediaUsagePercent(quote.kind, quote.estimatedMicroUsd);
+  const noun = quote.kind === 'image' ? 'image' : 'video';
+  const label = pct < 1 ? `<1% of weekly ${noun} allowance` : `~${Math.round(pct)}% of weekly ${noun} allowance`;
+  return quote.pricingIsEstimate ? `${label} (estimate).` : `${label}.`;
 }
 
 export function formatMediaRecipientDisclosure(quote: ExternalMediaQuote): string {

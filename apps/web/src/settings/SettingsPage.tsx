@@ -1,21 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
-import { ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
-import { gatewayApi } from '../approval-service';
-import { browserBackground } from '../background-client';
+import type { ModelRouting, SpeechVoiceOption } from '../api';
 import { KeyLockerSettingsSection } from '../confidential/KeyLockerSettingsSection';
-import { browserData } from '../enbox';
-import { retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
-import { CopyButton, PageHeader, errorText } from '../shared/ui';
+import { CopyButton, PageHeader } from '../shared/ui';
+import type { AccountUsageController } from '../shell/useAccountUsage';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { AssistantSettingsSection } from './AssistantSettingsSection';
 import { MemoryDreamingSection } from './MemoryDreamingSection';
 import { NotificationsSection } from './NotificationsSection';
-import { PlanAndCreditsSection } from './PlanAndCreditsSection';
-import { NodeStorageSection, WorkspaceSection } from './WorkspaceAndStorageSections';
+import { PlanAndUsageSection } from './PlanAndUsageSection';
+import { WorkspaceSection } from './WorkspaceAndStorageSections';
 
 export default function SettingsPage({
   connected,
@@ -27,6 +24,7 @@ export default function SettingsPage({
   model,
   models,
   busy,
+  usage,
   profile,
   avatarUrl,
   heroUrl,
@@ -50,6 +48,7 @@ export default function SettingsPage({
   model?: string;
   models?: Partial<ModelRouting>;
   busy: boolean;
+  usage: AccountUsageController;
   profile?: UserProfile | null;
   avatarUrl?: string;
   heroUrl?: string;
@@ -64,55 +63,13 @@ export default function SettingsPage({
   onRenew(): void;
   onDisconnect(): void;
 }) {
-  const [overview, setOverview] = useState<AccountOverviewResponse | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState(false);
-  const [overviewError, setOverviewError] = useState('');
-  const [overviewRev, setOverviewRev] = useState(0);
-  const reloadOverview = () => setOverviewRev(n => n + 1);
-
-  useEffect(() => {
-    if (!connected || !ownerDid || needsRenewal || tenantInactive) {
-      setOverview(null);
-      setOverviewError('');
-      setLoadingOverview(false);
-      return;
-    }
-    let active = true;
-    const isCurrent = () => active && browserData.getSnapshot().did === ownerDid;
-    setLoadingOverview(true);
-    setOverviewError('');
-    void (async () => {
-      try {
-        const res = await gatewayApi<AccountOverviewResponse>(
-          '/account/overview',
-          {},
-          { expectedOwner: ownerDid, requireConnectedPhase: false },
-        );
-        if (!res?.accountId) throw new ApiError('Overview unavailable.', 404);
-        if (isCurrent()) {
-          setOverview(res);
-          setOverviewError('');
-        }
-      } catch (err) {
-        if (isCurrent()) setOverviewError(errorText(err));
-      } finally {
-        if (isCurrent()) setLoadingOverview(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [connected, ownerDid, needsRenewal, tenantInactive, overviewRev]);
-
-  const entitlements = overview?.entitlements ?? null;
-  const walletCreditsHref = overview?.walletCreditsUrl || `${DEFAULT_WALLET_URL}/settings/credits`;
   const safeWebsite = safeWebSourceUrl(profile?.data.website?.trim());
 
   const account = useRef<HTMLDivElement>(null);
   const preferences = useRef<HTMLDivElement>(null);
   const plan = useRef<HTMLDivElement>(null);
   const activity = useRef<HTMLDivElement>(null);
-  const hasPlan = connected && !needsRenewal && Boolean((ownerDid && !tenantInactive) || overview?.storage);
+  const hasPlan = connected && !needsRenewal && Boolean(ownerDid && !tenantInactive);
 
   function jumpTo(group: HTMLDivElement | null) {
     group?.focus({ preventScroll: true });
@@ -211,7 +168,7 @@ export default function SettingsPage({
             </span>
             <p className="settings-note">
               {tenantInactive
-                ? 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Credits & Storage) or disconnect and sign in with an active identity.'
+                ? 'This identity’s Enbox Node isn’t active. Activate storage in Enbox Wallet (Storage) or disconnect and sign in with an active identity.'
                 : 'Your Briand workspace and connected tools can read and update the collections you approve, including while this tab is closed.'}
             </p>
             {grantExpiresAt && !tenantInactive && (
@@ -318,40 +275,14 @@ export default function SettingsPage({
         )}
         <KeyLockerSettingsSection ownerDid={ownerDid} keyLockerReady={keyLockerReady} />
       </div>
-      {hasPlan && (
+      {hasPlan && ownerDid && (
         <div className="settings-group" ref={plan} tabIndex={-1} role="group" aria-label="Plan and storage">
-          {connected && ownerDid && !needsRenewal && !tenantInactive && (
-            <PlanAndCreditsSection
-              ownerDid={ownerDid}
-              overview={overview}
-              entitlements={entitlements}
-              loadingOverview={loadingOverview}
-              overviewError={overviewError}
-              onReloadOverview={reloadOverview}
-              onRedeemedStatus={status => {
-                if (status) {
-                  setOverview(prev => (prev ? { ...prev, entitlements: status } : prev));
-                }
-                retrySignInNow();
-                void browserBackground.ensureReady().catch(() => {});
-                reloadOverview();
-              }}
-            />
-          )}
-
-          {connected && !needsRenewal && overview?.storage && (
-            <NodeStorageSection
-              storage={overview.storage}
-              walletCreditsHref={walletCreditsHref}
-              loadingOverview={loadingOverview}
-              onReloadOverview={reloadOverview}
-            />
-          )}
+          <PlanAndUsageSection ownerDid={ownerDid} usage={usage} />
         </div>
       )}
       {connected && !needsRenewal && (
         <div className="settings-group" ref={activity} tabIndex={-1} role="group" aria-label="Activity">
-          <WorkspaceSection workspace={overview?.workspace} onStopped={reloadOverview} />
+          <WorkspaceSection onStopped={() => void usage.refresh()} />
         </div>
       )}
     </section>

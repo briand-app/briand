@@ -255,7 +255,7 @@ export default function PersonalAppsPanel({
               <div className="app-card-actions">
                 {isEntitlementErrorCode(errorCode) && onOpenSettings && (
                   <button type="button" className="button primary" onClick={onOpenSettings}>
-                    Open Plan &amp; Credits
+                    Open Plan &amp; Usage
                   </button>
                 )}
                 <button

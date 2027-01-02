@@ -1,0 +1,340 @@
+import { constants, createPrivateKey, privateEncrypt } from 'node:crypto';
+import { expect, test } from '@playwright/test';
+import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
+import {
+  EXTERNAL_MEDIA_CATALOG,
+  MEDIA_GENERATION_APPROVAL_WAIT_CODE,
+  projectPendingMedia,
+  quoteExternalMedia,
+} from '@briand/shared/external-media';
+import { mockBrowserData } from './browser-data-mock';
+import {
+  deferred,
+  expectNoHorizontalOverflow,
+  makeAccountOverview,
+  makeJob,
+  mockBackgroundApi,
+  mockStandardApiRoutes,
+  openNavigation,
+  seedConversation,
+} from './background-api-mock';
+
+async function createMockMintV2() {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+    true,
+    ['sign', 'verify'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const privateKey = createPrivateKey({ key: privJwk as any, format: 'jwk' });
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const kid = 'briand:plan-13w:2027-Q1';
+  const config = {
+    version: 2,
+    issuer: 'https://mint.enbox.id',
+    suite: 'RSABSSA-SHA384-PSS-Randomized',
+    units: [{ aud: 'briand', unit: 'plan-13w' }],
+    currentEpoch: '2027-Q1',
+    keys: [
+      {
+        kty: 'RSA',
+        n: pubJwk.n,
+        e: pubJwk.e,
+        alg: 'PS384',
+        use: 'sig',
+        kid,
+        aud: 'briand',
+        unit: 'plan-13w',
+        epoch: '2027-Q1',
+        notAfter: future,
+        redeemBefore: future,
+        active: true,
+      },
+    ],
+  };
+  const blindSign = (blindedMsg: string) =>
+    toBase64Url(
+      new Uint8Array(
+        privateEncrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, Buffer.from(fromBase64Url(blindedMsg))),
+      ),
+    );
+  return { kid, config, blindSign };
+}
+
+test('renders prominent sidebar UsageWidget + UsagePopover, storage estimate, and zero-dollar 90%/buffer/100%/expired composer banners on desktop & mobile', async ({
+  page,
+}) => {
+  const resetsAt = new Date(Date.now() + 3 * 86_400_000 + 4 * 3_600_000).toISOString();
+  let currentOverview = makeAccountOverview({
+    accountId: 'ac_usage_demo_01',
+    plan: { active: true, weekNumber: 5, weekResetsAt: resetsAt },
+    usage: {
+      privateAi: { percent: 92, inBuffer: false, exhausted: false, resetsAt },
+      imageGen: { percent: 40, inBuffer: false, exhausted: false, resetsAt },
+      videoGen: { percent: 100, inBuffer: true, exhausted: false, resetsAt },
+    },
+  });
+
+  const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
+  await mockBrowserData(page, { connected: true, storageBytes: 42 * 1024 * 1024 });
+  await mockStandardApiRoutes(page, records, { overview: () => currentOverview });
+  await mockBackgroundApi(page, records);
+
+  await page.goto('/');
+
+  // >= 90% banner in ChatComposer
+  const nearBanner = page.getByTestId('composer-near-limit-banner');
+  await expect(nearBanner).toBeVisible();
+  await expect(nearBanner).toContainText('92% of your weekly Private AI allowance');
+  await expect(nearBanner).toContainText('Scheduled routines pause at 90%');
+  await expect(nearBanner).not.toContainText(/\$|credits/i);
+
+  // Open sidebar (on mobile drawer) & inspect UsageWidget + UsagePopover
+  await openNavigation(page);
+  const widget = page.getByTestId('sidebar-usage-widget');
+  await expect(widget).toBeVisible();
+  await expect(widget).toContainText('Week 5 of 13');
+  await expect(widget).toContainText('92%');
+  await expect(widget).toContainText('42 MB / 1 GB');
+  await expect(widget).not.toContainText(/\$|credits/i);
+
+  await widget.getByRole('button', { name: 'Usage and plan details' }).click();
+  const popover = page.getByTestId('usage-popover');
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText('Near limit');
+  await expect(popover).toContainText('Completion buffer');
+  await expect(popover).toContainText('42 MB / 1 GB');
+  await expect(popover).not.toContainText(/\$|credits/i);
+  await expectNoHorizontalOverflow(page);
+
+  await popover.getByRole('button', { name: 'Close usage details' }).click();
+  await expect(popover).toHaveCount(0);
+  const closeMenu = page.getByRole('button', { name: 'Close menu' });
+  if (await closeMenu.isVisible()) await closeMenu.click();
+
+  // Switch overview to 100% exhausted and trigger focus refresh
+  currentOverview = makeAccountOverview({
+    accountId: 'ac_usage_demo_01',
+    plan: { active: true, weekNumber: 5, weekResetsAt: resetsAt },
+    usage: {
+      privateAi: { percent: 100, inBuffer: false, exhausted: true, resetsAt },
+      imageGen: { percent: 40, inBuffer: false, exhausted: false, resetsAt },
+      videoGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt },
+    },
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByTestId('composer-limit-banner')).toBeVisible();
+  await expect(page.getByTestId('composer-limit-banner')).toContainText('100% of your weekly Private AI allowance');
+
+  // Switch overview to expired plan and trigger focus refresh
+  currentOverview = makeAccountOverview({
+    accountId: 'ac_usage_demo_01',
+    plan: { active: false, vmSeatActive: true, weekNumber: 13, weekResetsAt: null },
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByTestId('composer-plan-expired-banner')).toBeVisible();
+  await expect(page.getByTestId('composer-plan-expired-banner')).toContainText('13-week Briand AI plan has ended');
+  await expectNoHorizontalOverflow(page);
+});
+
+test('Settings PlanAndUsageSection renews via Mint v2 + /v1/entitlements/redeem, resists stale GET revert, and links Wallet storage handoff', async ({
+  page,
+}) => {
+  const signer = await createMockMintV2();
+  const staleGetGate = deferred();
+  let holdNextOverviewGet = false;
+  let heldOverviewCalls = 0;
+
+  const expiredOverview = makeAccountOverview({
+    accountId: 'ac_renew_support_99',
+    plan: { active: false, vmSeatActive: true, weekNumber: 13, weekResetsAt: null },
+    usage: {
+      privateAi: { percent: 100, inBuffer: false, exhausted: true, resetsAt: null },
+      imageGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt: null },
+      videoGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt: null },
+    },
+  });
+  const freshOverview = makeAccountOverview({
+    accountId: 'ac_renew_support_99',
+    plan: { active: true, vmSeatActive: true, weekNumber: 1 },
+    usage: {
+      privateAi: {
+        percent: 0,
+        inBuffer: false,
+        exhausted: false,
+        resetsAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+      imageGen: {
+        percent: 0,
+        inBuffer: false,
+        exhausted: false,
+        resetsAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+      videoGen: {
+        percent: 0,
+        inBuffer: false,
+        exhausted: false,
+        resetsAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    },
+  });
+
+  const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
+  await mockBrowserData(page, { connected: true, storageBytes: null });
+  await mockStandardApiRoutes(page, records, {
+    onRoute: async ({ path, json }) => {
+      if (path === '/api/account/overview') {
+        if (holdNextOverviewGet) {
+          holdNextOverviewGet = false;
+          heldOverviewCalls += 1;
+          // Hold this GET in flight so it finishes AFTER redeem's applyOverview -> must NOT revert fresh state!
+          await staleGetGate.promise;
+          await json(expiredOverview);
+          return true;
+        }
+        await json(expiredOverview);
+        return true;
+      }
+      return false;
+    },
+  });
+  await mockBackgroundApi(page, records);
+
+  await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
+    route.fulfill({ json: signer.config }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/check', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-early-access',
+        expiresAt: null,
+        scopes: {
+          storage: { remainingUses: 1, grants: [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }] },
+          briand: { remainingUses: 1, grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }] },
+        },
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/handoff', route =>
+    route.fulfill({
+      json: {
+        handoffId: 'hoff_settings_storage_24c',
+        expiresAt: '2027-01-02T01:00:00.000Z',
+        grants: [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }],
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', async route => {
+    const body = route.request().postDataJSON() as { outputs: Array<{ kid: string; blindedMsg: string }> };
+    return route.fulfill({
+      json: {
+        epoch: '2027-Q1',
+        scope: 'briand',
+        signatures: [{ kid: body.outputs[0]!.kid, blindSig: signer.blindSign(body.outputs[0]!.blindedMsg) }],
+      },
+    });
+  });
+  await page.route('**/v1/entitlements/redeem', route =>
+    route.fulfill({ json: { redeemed: true, overview: freshOverview } }),
+  );
+
+  await page.goto('/?view=settings');
+  const planSection = page.locator('.settings-section', { hasText: 'Plan & Usage' });
+  await expect(planSection).toBeVisible();
+  await expect(planSection).toContainText('AI plan ended');
+  await expect(planSection).toContainText('Unavailable');
+  await expect(planSection.getByTestId('support-id-value')).toHaveText('ac_renew_support_99');
+  await expect(planSection.getByRole('button', { name: 'Copy Support ID' })).toBeVisible();
+
+  // Trigger stale GET (stays pending), then redeem invite immediately
+  holdNextOverviewGet = true;
+  await planSection.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect.poll(() => heldOverviewCalls).toBe(1);
+
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-RENEW-2027');
+  await planSection.getByRole('button', { name: 'Redeem', exact: true }).click();
+
+  await expect(planSection).toContainText('Week 1 of 13');
+  const walletStorageLink = planSection.getByRole('link', { name: /Apply included 1 GB storage in Wallet/ });
+  await expect(walletStorageLink).toBeVisible();
+  await expect(walletStorageLink).toHaveAttribute(
+    'href',
+    'https://wallet.enbox.id/storage?st=hoff_settings_storage_24c',
+  );
+
+  // Release stale in-flight GET #2 -> monotonic revision guard MUST prevent reverting back to expired!
+  staleGetGate.resolve();
+  await page.waitForTimeout(80);
+  await expect(planSection).toContainText('Week 1 of 13');
+  await expect(planSection).not.toContainText('AI plan ended');
+  await expect(planSection).not.toContainText(/\$|credits/i);
+  await expectNoHorizontalOverflow(page);
+
+  // AI-only invite (409 ScopeUnavailable on /v1/handoff) redeems cleanly without showing Wallet storage CTA
+  await page.route('https://mint.enbox.id/v1/invites/check', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-ai-13w',
+        expiresAt: null,
+        scopes: { briand: { remainingUses: 1, grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }] } },
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/handoff', route =>
+    route.fulfill({ status: 409, json: { code: 'ScopeUnavailable' } }),
+  );
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill('ENBOX-AI-ONLY');
+  await planSection.getByRole('button', { name: 'Redeem', exact: true }).click();
+  await expect(planSection).toContainText('Your 13-week Briand AI plan is active.');
+  await expect(planSection.getByRole('link', { name: /Apply included 1 GB storage in Wallet/ })).toHaveCount(0);
+});
+
+test('MediaApprovalCard shows percentage of weekly allowance with zero dollars', async ({ page }) => {
+  const quote = quoteExternalMedia({
+    kind: 'image',
+    model: EXTERNAL_MEDIA_CATALOG.defaultImageModel,
+    aspectRatio: '1:1',
+    resolution: '1K',
+  });
+  const pendingMedia = projectPendingMedia({
+    requestId: 'req-img-zero-dollar',
+    revision: 1,
+    draft: {
+      kind: 'image',
+      prompt: 'A quiet harbor lighthouse at dawn',
+      model: quote.model,
+      filename: 'harbor.png',
+      aspectRatio: quote.aspectRatio,
+      resolution: quote.resolution,
+      quote,
+    },
+  });
+  const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
+  const conv = seedConversation(records, { id: 'conv-media-pct', title: 'Lighthouse art' }, [
+    { id: 'msg-u1', role: 'user', content: 'Create a lighthouse image' },
+  ]);
+  const waitingJob = makeJob({
+    id: 'job-media-approval-1',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    stage: 'media_draft_staged',
+    conversationId: conv.id,
+    error: { code: MEDIA_GENERATION_APPROVAL_WAIT_CODE, message: 'Review media prompt' },
+    progress: { conversation: conv, pendingMedia },
+  });
+
+  await mockBrowserData(page, { connected: true });
+  await mockStandardApiRoutes(page, records, {
+    overview: makeAccountOverview(),
+    background: { jobs: [waitingJob] },
+  });
+
+  await page.goto(`/?conversation=${conv.id}`);
+  const card = page.getByRole('article', { name: 'Approve external image generation' });
+  await expect(card).toBeVisible();
+  await expect(card).toContainText(/of weekly image allowance/i);
+  await expect(card).not.toContainText(/\$|\busd\b|\bcents?\b|credit/i);
+});

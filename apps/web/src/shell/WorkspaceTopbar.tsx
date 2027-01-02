@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
+import { retrySignInNow } from '../inference-auth';
 import { ConfidentialBadge } from '../confidential/ConfidentialBadge';
 import { useKeyLockerLiveStatus } from '../confidential/KeyLockerSettingsSection';
 import { PausedCheckpointsBanner } from '../confidential/PausedCheckpointsBanner';
@@ -14,7 +15,7 @@ import { WorkspaceSearch } from './LocalSearchPanel';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
 export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; signingIn: boolean }) {
-  const { nav, session, chat, updateBlocked } = app;
+  const { nav, session, chat, invite, updateBlocked } = app;
   const connected = !!session.status?.connected;
   const ownerDid = session.browser.did;
   // Keep silent background-access auto-enrollment and focus auto-heal active on every tab (including Chat).
@@ -249,6 +250,29 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
         </div>
       )}
 
+      {connected && ownerDid && invite.inviteApplyError && (
+        <div className="notice-banner page-banner" role="status" data-testid="pending-invite-retry-banner">
+          <span>Couldn’t finish activating your invite yet: {invite.inviteApplyError}</span>
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                retrySignInNow();
+                void invite.applyOnboardingInvite(ownerDid);
+              }}
+            >
+              Retry
+            </button>
+            <button type="button" onClick={() => nav.navigate('settings')}>
+              Plan &amp; Usage
+            </button>
+            <button type="button" aria-label="Dismiss invite notice" onClick={invite.dismissInviteError}>
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {nav.workspaceView !== 'chat' && session.error && (
         <div className="error-banner page-banner" role="alert">
           <span>{session.error}</span>
@@ -260,7 +284,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
               <button onClick={() => void session.renewBrowser()}>Renew access</button>
             )}
             {isEntitlementErrorCode(session.errorCode) && (
-              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Usage</button>
             )}
             {!connected && <button onClick={() => void session.startConnection()}>Connect</button>}
             <button aria-label="Dismiss error" onClick={session.clearAppError}>

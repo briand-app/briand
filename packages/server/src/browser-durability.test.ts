@@ -843,15 +843,29 @@ test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentia
 });
 
 test('error-text classifies ApiError, entitlement, transient connect, tenant-inactive, and renewal errors cleanly', () => {
-  const llmApiErr = new ApiError('No credits', 402, [], 'LLM_CREDITS_REQUIRED');
-  assert.equal(errorCodeOf(llmApiErr), 'LLM_CREDITS_REQUIRED');
-  assert.equal(isEntitlementErrorCode(errorCodeOf(llmApiErr)), true);
-  assert.match(errorText(llmApiErr), /AI credits/i);
+  const weeklyErr = new ApiError(
+    'Weekly allowance reached',
+    402,
+    [],
+    'WEEKLY_LIMIT_REACHED',
+    'private_ai',
+    '2099-01-09T00:00:00.000Z',
+  );
+  assert.equal(errorCodeOf(weeklyErr), 'WEEKLY_LIMIT_REACHED');
+  assert.equal(isEntitlementErrorCode(errorCodeOf(weeklyErr)), true);
+  assert.match(errorText(weeklyErr), /weekly Private AI allowance/i);
+  assert.doesNotMatch(errorText(weeklyErr), /\$|usd|\bcents?\b|credit/i);
 
-  const vmPlainErr = Object.assign(new Error('Pass missing'), { code: 'VM_SEAT_REQUIRED' });
+  const expiredErr = new ApiError('Plan ended', 402, [], 'AI_PLAN_EXPIRED');
+  assert.equal(isEntitlementErrorCode(errorCodeOf(expiredErr)), true);
+  assert.match(errorText(expiredErr), /13-week Briand AI plan has ended.*Plan & Usage/i);
+  assert.doesNotMatch(errorText(expiredErr), /\$|usd|\bcents?\b|credit/i);
+
+  const vmPlainErr = Object.assign(new Error('Plan missing'), { code: 'VM_SEAT_REQUIRED' });
   assert.equal(errorCodeOf(vmPlainErr), 'VM_SEAT_REQUIRED');
   assert.equal(isEntitlementErrorCode(errorCodeOf(vmPlainErr)), true);
-  assert.match(errorText(vmPlainErr), /Workspace Pass/i);
+  assert.match(errorText(vmPlainErr), /Briand workspace plan.*Plan & Usage/i);
+  assert.doesNotMatch(errorText(vmPlainErr), /\$|usd|\bcents?\b|credit/i);
 
   assert.match(errorText(Object.assign(new Error('Quota'), { status: 507 })), /storage is full/i);
   assert.match(errorText(Object.assign(new Error('Too big'), { code: 'DWN_PAYLOAD_TOO_LARGE' })), /too large/i);
@@ -865,6 +879,7 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
   for (const transient of [
     new ApiError('Bad gateway', 502),
     new ApiError('Service waking', 503, [], 'SERVICE_WAKING'),
+    new ApiError('Metering down', 503, [], 'METERING_UNAVAILABLE'),
     new ApiError('Gateway timeout', 504),
     new ApiError('Identity propagating', 503, [], 'WORKSPACE_IDENTITY_UNAVAILABLE'),
     new ApiError('DWN propagating', 503, [], 'WORKSPACE_DWN_UNAVAILABLE'),
@@ -880,8 +895,9 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
 
   const cancelled = Object.assign(new Error('User cancelled connect'), { name: 'ConnectDeniedError' });
   for (const permanent of [
-    new ApiError('Pass missing', 402, [], 'VM_SEAT_REQUIRED'),
-    new ApiError('Credits missing', 402, [], 'LLM_CREDITS_REQUIRED'),
+    new ApiError('Plan missing', 402, [], 'VM_SEAT_REQUIRED'),
+    new ApiError('Plan expired', 402, [], 'AI_PLAN_EXPIRED'),
+    new ApiError('Limit reached', 402, [], 'WEEKLY_LIMIT_REACHED'),
     new ApiError('Unauthorized', 401),
     new ApiError('Forbidden', 403),
     new ApiError('Conflict', 409),
@@ -902,7 +918,8 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
   assert.equal(isTenantInactiveError(inactiveApiErr), true);
   assert.equal(isRenewalRequiredError(inactiveErr), false);
   assert.equal(isRenewalRequiredError(inactiveApiErr), false);
-  assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Credits & Storage/i);
+  assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Storage/i);
+  assert.doesNotMatch(errorText(inactiveErr), /credit/i);
   assert.match(errorText(suspendedErr), /Enbox Node isn’t active/i);
 
   const renewErr = new Error('Renew your wallet access to enable workspace controls.');

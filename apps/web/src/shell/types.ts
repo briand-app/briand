@@ -2,7 +2,7 @@ import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { FeedbackFailureContext, FeedbackRating } from '@briand/shared/traces';
 import type { Conversation, Memory, Message } from '../api';
-import type { InvitePreview } from '../mint';
+import type { InviteCheckResponse } from '../mint';
 import type { FeedbackScope } from '../trace-bundle';
 
 /** Canonical top-level workspace destinations. */
@@ -25,7 +25,7 @@ export interface UrlLocators {
 
 /** Explicit wallet connection intent selected in the onboarding flow. */
 export type OnboardingConnectIntent =
-  { mode: 'starter'; inviteCode?: string | null; invitePreview?: InvitePreview | null } | { mode: 'signin' };
+  { mode: 'starter'; inviteCode?: string | null; invitePreview?: InviteCheckResponse | null } | { mode: 'signin' };
 
 /** Live micro-app currently shown in the chat split pane (`ResponseDetails`). */
 export interface ActiveAppPane {

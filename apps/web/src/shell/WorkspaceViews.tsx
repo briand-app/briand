@@ -202,6 +202,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             model={session.status?.model}
             models={session.status?.models}
             busy={chat.busy}
+            usage={app.usage}
             profile={session.userProfile}
             avatarUrl={session.profileAvatarUrl}
             heroUrl={session.profileHeroUrl}
