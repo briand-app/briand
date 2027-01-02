@@ -181,6 +181,14 @@ export function InviteRedeemCard({
     const activeOwner = ownerDid;
     const aiBefore = getPendingAiRedeem(activeOwner);
     const storageBefore = getPendingStorageHandoff(activeOwner);
+    const hasCommittedNewPending = () => {
+      const aiNow = getPendingAiRedeem(activeOwner);
+      const storageNow = getPendingStorageHandoff(activeOwner);
+      return (
+        Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow)) ||
+        Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow))
+      );
+    };
     inFlightRef.current = true;
     setApplying(true);
     setError('');
@@ -222,16 +230,8 @@ export function InviteRedeemCard({
         onRedeemed(result.overview);
       }
     } catch (err) {
-      const aiNow = getPendingAiRedeem(activeOwner);
-      const storageNow = getPendingStorageHandoff(activeOwner);
-      const committed =
-        Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow)) ||
-        Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
-      if (committed && getPendingInviteCode() === trimmed) {
-        setPendingInviteCode(null);
-      }
       if (ownerDidRef.current !== activeOwner) return;
-      if (committed) {
+      if (hasCommittedNewPending()) {
         invite.reset('');
       }
       const { nextStorage } = syncLocalPending(activeOwner);
@@ -241,12 +241,7 @@ export function InviteRedeemCard({
       invite.refreshResumable();
       setError(errorText(err));
     } finally {
-      const aiNow = getPendingAiRedeem(activeOwner);
-      const storageNow = getPendingStorageHandoff(activeOwner);
-      const committed =
-        Boolean(aiNow && !samePendingAiRedeem(aiBefore, aiNow)) ||
-        Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
-      if (committed && getPendingInviteCode() === trimmed) {
+      if (hasCommittedNewPending() && getPendingInviteCode() === trimmed) {
         setPendingInviteCode(null);
       }
       inFlightRef.current = false;

@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { ExternalLink, HardDrive, LoaderCircle, PauseCircle, RefreshCw, Server } from 'lucide-react';
 import type { AccountOverviewResponse } from '../api';
 import { browserBackground } from '../background-client';
-import { retrySignInNow } from '../inference-auth';
 import { errorText } from '../shared/ui';
 import {
   EMPTY_STORAGE_ESTIMATE,
@@ -159,10 +158,7 @@ export function NodeStorageSection({
             type="button"
             className="button secondary small"
             disabled={loadingOverview}
-            onClick={() => {
-              retrySignInNow();
-              onReloadOverview();
-            }}
+            onClick={onReloadOverview}
           >
             {loadingOverview ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />} Refresh
           </button>

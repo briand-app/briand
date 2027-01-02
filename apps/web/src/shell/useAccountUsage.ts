@@ -16,6 +16,7 @@ import {
   CLOUD_STORAGE_LIMIT_BYTES,
   EMPTY_STORAGE_ESTIMATE,
   UNAVAILABLE_STORAGE_ESTIMATE,
+  hasPendingHold,
   type ClientStorageEstimate,
 } from './usage-copy';
 
@@ -84,13 +85,7 @@ export function shouldRefreshOnFocus(
 
 /** Returns true if any bucket is currently blocked by an active in-flight `pending_hold`. */
 export function hasPendingHoldState(overview: AccountOverviewResponse | null): boolean {
-  const buckets = overview?.plan?.buckets;
-  if (!buckets) return false;
-  return (
-    buckets.privateAi.admissionState === 'pending_hold' ||
-    buckets.imageGen.admissionState === 'pending_hold' ||
-    buckets.videoGen.admissionState === 'pending_hold'
-  );
+  return hasPendingHold(overview?.plan);
 }
 
 /** Bounded `pending_hold` recheck backoff (`15s → 30s → 60s`), returning `null` once exhausted. */
@@ -294,6 +289,7 @@ export function useAccountUsage({
   activeRef.current = active;
   const overviewRef = useRef(overview);
   overviewRef.current = overview;
+  const mountedRef = useRef(true);
 
   const lastFetchedAtRef = useRef(0);
   const lastRefreshedDeadlineRef = useRef<number | null>(null);
@@ -307,11 +303,18 @@ export function useAccountUsage({
   } | null>(null);
   const seenTerminalJobsRef = useRef<Set<string>>(new Set());
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshStorageEstimate = useCallback(async (targetOwner?: string) => {
     const did = targetOwner ?? ownerRef.current;
-    if (!did || !activeRef.current) return;
+    if (!did || !activeRef.current || !mountedRef.current) return;
     const estimate = await estimateClientDwnStorage(did);
-    if (ownerRef.current === did && browserData.getSnapshot().did === did) {
+    if (mountedRef.current && activeRef.current && ownerRef.current === did && browserData.getSnapshot().did === did) {
       setStorageEstimate(estimate);
     }
   }, []);
@@ -343,6 +346,10 @@ export function useAccountUsage({
         return overviewRef.current;
       }
 
+      if (options?.includeStorage) {
+        void refreshStorageEstimate(did);
+      }
+
       const startedRevision = revisionRef.current;
       setLoading(true);
       let task!: Promise<AccountOverviewResponse | null>;
@@ -355,6 +362,8 @@ export function useAccountUsage({
           );
           if (!res?.accountId) throw new ApiError('Account overview unavailable.', 404);
           if (
+            !mountedRef.current ||
+            !activeRef.current ||
             revisionRef.current !== startedRevision ||
             ownerRef.current !== did ||
             browserData.getSnapshot().did !== did
@@ -368,12 +377,11 @@ export function useAccountUsage({
           if (!hasPendingHoldState(res)) {
             pendingHoldAttemptRef.current = 0;
           }
-          if (options?.includeStorage) {
-            void refreshStorageEstimate(did);
-          }
           return res;
         } catch (err) {
           if (
+            mountedRef.current &&
+            activeRef.current &&
             revisionRef.current === startedRevision &&
             ownerRef.current === did &&
             browserData.getSnapshot().did === did
@@ -387,15 +395,20 @@ export function useAccountUsage({
             const queued = queuedForceRefreshRef.current;
             if (queued) {
               queuedForceRefreshRef.current = null;
-              if (activeRef.current && ownerRef.current === did && browserData.getSnapshot().did === did) {
+              if (
+                mountedRef.current &&
+                activeRef.current &&
+                ownerRef.current === did &&
+                browserData.getSnapshot().did === did
+              ) {
                 void refresh({ force: true, includeStorage: queued.includeStorage }).then(queued.resolve, () =>
                   queued.resolve(null),
                 );
               } else {
                 queued.resolve(null);
-                if (ownerRef.current === did) setLoading(false);
+                if (mountedRef.current && ownerRef.current === did) setLoading(false);
               }
-            } else if (ownerRef.current === did) {
+            } else if (mountedRef.current && ownerRef.current === did) {
               setLoading(false);
             }
           }
@@ -407,24 +420,32 @@ export function useAccountUsage({
     [refreshStorageEstimate],
   );
 
-  const applyOverview = useCallback((next: AccountOverviewResponse) => {
-    revisionRef.current += 1;
-    inFlightRef.current = null;
-    if (queuedForceRefreshRef.current) {
-      const queued = queuedForceRefreshRef.current;
-      queuedForceRefreshRef.current = null;
-      queued.resolve(next);
-    }
-    lastFetchedAtRef.current = Date.now();
-    lastRefreshedDeadlineRef.current = null;
-    if (!hasPendingHoldState(next)) {
-      pendingHoldAttemptRef.current = 0;
-    }
-    overviewRef.current = next;
-    setOverview(next);
-    setError('');
-    setLoading(false);
-  }, []);
+  const applyOverview = useCallback(
+    (next: AccountOverviewResponse) => {
+      revisionRef.current += 1;
+      inFlightRef.current = null;
+      let shouldRefreshStorage = false;
+      if (queuedForceRefreshRef.current) {
+        const queued = queuedForceRefreshRef.current;
+        queuedForceRefreshRef.current = null;
+        shouldRefreshStorage = queued.includeStorage;
+        queued.resolve(next);
+      }
+      lastFetchedAtRef.current = Date.now();
+      lastRefreshedDeadlineRef.current = null;
+      if (!hasPendingHoldState(next)) {
+        pendingHoldAttemptRef.current = 0;
+      }
+      overviewRef.current = next;
+      setOverview(next);
+      setError('');
+      setLoading(false);
+      if (shouldRefreshStorage) {
+        void refreshStorageEstimate();
+      }
+    },
+    [refreshStorageEstimate],
+  );
 
   const retry = useCallback(() => {
     retrySignInNow();
@@ -432,7 +453,7 @@ export function useAccountUsage({
     return refresh({ force: true, includeStorage: true });
   }, [refresh]);
 
-  // Initial fetch & reset on owner/connection change.
+  // Initial fetch & reset on owner/connection change (with unmount cleanup).
   useEffect(() => {
     revisionRef.current += 1;
     inFlightRef.current = null;
@@ -451,10 +472,20 @@ export function useAccountUsage({
       setError('');
       setLoading(false);
       setStorageEstimate(EMPTY_STORAGE_ESTIMATE);
-      return;
+    } else {
+      void refreshStorageEstimate(ownerDid);
+      void refresh({ force: true });
     }
-    void refresh({ force: true, includeStorage: true });
-  }, [active, ownerDid, refresh]);
+    return () => {
+      revisionRef.current += 1;
+      inFlightRef.current = null;
+      if (queuedForceRefreshRef.current) {
+        const queued = queuedForceRefreshRef.current;
+        queuedForceRefreshRef.current = null;
+        queued.resolve(null);
+      }
+    };
+  }, [active, ownerDid, refresh, refreshStorageEstimate]);
 
   // 1. Single setTimeout at min(resetsAt, aiExpiresAt) + 1_500 ms.
   useEffect(() => {

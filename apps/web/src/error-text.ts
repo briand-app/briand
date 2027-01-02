@@ -1,4 +1,5 @@
 import { ApiError, extractEntitlementErrorDetails, type EntitlementErrorDetails } from './api';
+import { formatShortWeekdayDate } from './shell/usage-copy';
 
 export function isConnectCancelledError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -118,13 +119,6 @@ function formatBucketLabel(bucket?: EntitlementErrorDetails['bucket']): string {
   return 'Private AI';
 }
 
-function formatShortResetDate(iso?: string): string | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-}
-
 export function errorText(error: unknown): string {
   const code = errorCodeOf(error);
   const status = errorStatusOf(error);
@@ -140,7 +134,7 @@ export function errorText(error: unknown): string {
     if (details?.isFinalWeek) {
       return `You’ve reached this week’s ${bucketLabel} allowance during your final week. Redeem an invite code in Settings → Plan & Usage to extend.`;
     }
-    const resetLabel = formatShortResetDate(details?.resetsAt);
+    const resetLabel = formatShortWeekdayDate(details?.resetsAt);
     return resetLabel
       ? `You’ve reached this week’s ${bucketLabel} allowance. It resets ${resetLabel}.`
       : `You’ve reached this week’s ${bucketLabel} allowance. Check Settings → Plan & Usage for your reset time.`;
@@ -150,13 +144,13 @@ export function errorText(error: unknown): string {
     if (details?.isFinalWeek) {
       return `This week’s ${bucketLabel} completion buffer is full during your final week. Redeem an invite code in Settings → Plan & Usage to extend.`;
     }
-    const resetLabel = formatShortResetDate(details?.resetsAt);
+    const resetLabel = formatShortWeekdayDate(details?.resetsAt);
     return resetLabel
       ? `This week’s ${bucketLabel} completion buffer is full. Your allowance resets ${resetLabel}.`
       : `This week’s ${bucketLabel} completion buffer is full. Check Settings → Plan & Usage for your reset time.`;
   }
   if (code === 'BACKGROUND_RESERVE_REACHED') {
-    const resetLabel = formatShortResetDate(details?.resetsAt);
+    const resetLabel = formatShortWeekdayDate(details?.resetsAt);
     return resetLabel
       ? `Scheduled routines pause once 90% of this week’s Private AI allowance is used (resets ${resetLabel}). You can still run routines manually or chat normally.`
       : 'Scheduled routines pause once 90% of this week’s Private AI allowance is used. You can still run routines manually or chat normally.';

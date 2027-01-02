@@ -186,8 +186,6 @@ export async function inspectInvite(
   };
 }
 
-export const previewMintInvite = inspectInvite;
-
 export function expandGrantSpecs(grants: readonly MintGrantSpec[]): Array<{ aud: string; unit: string }> {
   const expanded: Array<{ aud: string; unit: string }> = [];
   for (const grant of grants) {
@@ -302,8 +300,8 @@ function prunePreparedBlindBatchEntries(
     }
   }
   const sorted = [...deduped.entries()]
-    .sort(([, a], [, b]) => b.batch.createdAtMs - a.batch.createdAtMs || b.order - a.order)
-    .slice(0, MAX_PREPARED_BLIND_BATCHES);
+    .sort(([, a], [, b]) => a.batch.createdAtMs - b.batch.createdAtMs || a.order - b.order)
+    .slice(-MAX_PREPARED_BLIND_BATCHES);
   const result: Record<string, StoredPreparedBlindBatch> = {};
   for (const [key, { batch }] of sorted) {
     result[key] = batch;
@@ -405,14 +403,7 @@ export function readPreparedBlindBatches(
   }
   if (shouldPruneStorage && needsRewrite) {
     try {
-      if (Object.keys(pruned).length === 0) {
-        resolved.removeItem(PREPARED_BLIND_STATE_KEY);
-      } else {
-        resolved.setItem(
-          PREPARED_BLIND_STATE_KEY,
-          JSON.stringify({ entries: pruned } satisfies StoredPreparedBlindBatchMap),
-        );
-      }
+      persistPreparedBlindBatchMap(pruned, resolved, effectiveNow);
     } catch {
       /* Ignore storage cleanup failures on read */
     }

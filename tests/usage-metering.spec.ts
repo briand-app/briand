@@ -1512,3 +1512,67 @@ test('Round 3 Rev 1 P1 #1: Settings preserves Invite A recovery batch after Invi
   expect(outputsA[0]).toBe(outputsA[1]);
   await assertZeroDollarsOrCreditsInChrome(page);
 });
+
+test('Round 3 P2 #2: applyOverview beating initial GET #1 still populates local Cloud Storage estimate', async ({
+  page,
+}) => {
+  const releases: Array<() => void> = [];
+  let initialGetCount = 0;
+
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'briand:pending-ai-redeem',
+      JSON.stringify({
+        intentId: 'intent-storage-race-1',
+        token: { kid: 'briand:plan-13w:2027-Q1', msg: 'm-storage-race', sig: 's-storage-race' },
+        boundOwnerDid: 'did:jwk:user',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      }),
+    );
+  });
+
+  await setupUsageFixture(page, {
+    storageRecordSizes: [16 * 1024 * 1024, 8 * 1024 * 1024], // ~24 MB
+    overview: makeAccountOverview({ accountId: 'ac_storage_race', plan: { currentWeek: 1, totalWeeks: 13 } }),
+  });
+
+  await page.route('**/api/account/overview', async route => {
+    initialGetCount += 1;
+    // Hold initial GET(s) open so retryPendingAiRedeem -> applyOverview beats them!
+    const gate = new Promise<void>(resolve => {
+      releases.push(resolve);
+    });
+    await gate;
+    return route.fulfill({
+      json: makeAccountOverview({ accountId: 'ac_storage_race', plan: { currentWeek: 1, totalWeeks: 13 } }),
+    });
+  });
+
+  await page.route('**/api/entitlements/redeem', route =>
+    route.fulfill({
+      json: {
+        redeemed: { addedWeeks: 13, totalWeeks: 26, aiExpiresAt: null, vmSeatExpiresAt: null },
+        overview: makeAccountOverview({
+          accountId: 'ac_storage_race',
+          plan: { currentWeek: 1, totalWeeks: 26, weeksRemaining: 26 },
+        }),
+      },
+    }),
+  );
+
+  await page.goto('/?view=settings');
+  const planSection = page.getByTestId('plan-and-usage-section');
+  // applyOverview beat the held initial GET and rendered Week 1 of 26
+  await expect(planSection).toContainText('Week 1 of 26');
+  expect(initialGetCount).toBeGreaterThanOrEqual(1);
+
+  // Cloud Storage estimate MUST already show ~24 MB / 1 GB (NOT stuck at ~0 MB / 1 GB!)
+  await expect(page.getByTestId('node-storage-section')).toContainText('~24 MB / 1 GB');
+
+  // Release all held initial GET(s) -> plan stays Week 1 of 26 AND storage estimate stays ~24 MB / 1 GB!
+  for (const release of releases.splice(0)) release();
+  await page.waitForTimeout(150);
+  await expect(planSection).toContainText('Week 1 of 26');
+  await expect(page.getByTestId('node-storage-section')).toContainText('~24 MB / 1 GB');
+  await assertZeroDollarsOrCreditsInChrome(page);
+});

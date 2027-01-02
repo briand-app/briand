@@ -267,6 +267,14 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
   });
   const sessionFenceRef = useRef(0);
 
+  const clearPendingInviteDraft = useCallback(() => {
+    pendingInviteCodeRef.current = null;
+    pendingInvitePreviewRef.current = null;
+    setPendingInviteCode(null);
+    setPendingInviteState(null);
+    setPendingInvitePreviewState(null);
+  }, []);
+
   const syncLocalReadyFlags = useCallback(() => {
     setStorageHandoffReady(hasUnboundOnboardingStorageHandoff());
     setAiRedeemReady(hasUnboundPendingAiRedeem());
@@ -276,6 +284,9 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
     const bump = () => {
       syncLocalReadyFlags();
       setStorageHandoffVersion(v => v + 1);
+      if (!pendingInviteCodeRef.current?.trim() && !getPendingAiRedeem(browserData.getSnapshot().did)) {
+        setInviteApplyError('');
+      }
     };
     const unsubscribe = subscribeInviteStateChanges(bump);
     if (typeof window === 'undefined') return unsubscribe;
@@ -310,15 +321,11 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
       getInviteCode: () => pendingInviteCodeRef.current,
       getInviteInfo: () => pendingInvitePreviewRef.current,
       onStorageClaimed: () => {
-        pendingInviteCodeRef.current = null;
-        pendingInvitePreviewRef.current = null;
-        setPendingInviteCode(null);
-        setPendingInviteState(null);
-        setPendingInvitePreviewState(null);
+        clearPendingInviteDraft();
         syncLocalReadyFlags();
       },
     });
-  }, [listenForStarterStorage, syncLocalReadyFlags]);
+  }, [listenForStarterStorage, clearPendingInviteDraft, syncLocalReadyFlags]);
 
   const applyOnboardingInvite = useCallback(
     async (ownerDid: string): Promise<boolean> => {
@@ -361,11 +368,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
               setInviteAppliedNote(formatPlanRedemptionNote(retried.redeemed.addedWeeks, retried.redeemed.totalWeeks));
             }
             if (!code) {
-              pendingInviteCodeRef.current = null;
-              pendingInvitePreviewRef.current = null;
-              setPendingInviteCode(null);
-              setPendingInviteState(null);
-              setPendingInvitePreviewState(null);
+              clearPendingInviteDraft();
               syncLocalReadyFlags();
               return true;
             }
@@ -383,11 +386,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
                 redeemOnGateway,
               });
               if (isStale()) return false;
-              pendingInviteCodeRef.current = null;
-              pendingInvitePreviewRef.current = null;
-              setPendingInviteCode(null);
-              setPendingInviteState(null);
-              setPendingInvitePreviewState(null);
+              clearPendingInviteDraft();
               syncLocalReadyFlags();
               if (result.overview) {
                 onOverviewUpdatedRef.current?.(result.overview);
@@ -406,11 +405,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
               const storageCommitted = Boolean(storageNow && !samePendingStorageHandoff(storageBefore, storageNow));
               if (aiCommitted || storageCommitted) {
                 if (!isStale() || pendingInviteCodeRef.current?.trim() === code) {
-                  pendingInviteCodeRef.current = null;
-                  pendingInvitePreviewRef.current = null;
-                  setPendingInviteCode(null);
-                  setPendingInviteState(null);
-                  setPendingInvitePreviewState(null);
+                  clearPendingInviteDraft();
                 }
               }
             }
@@ -435,7 +430,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
       applyingInvitePromiseRef.current = { did: ownerDid, promise: task };
       return task;
     },
-    [syncLocalReadyFlags],
+    [clearPendingInviteDraft, syncLocalReadyFlags],
   );
 
   const ensureConnectedSetup = useCallback(
@@ -563,11 +558,7 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
         if (isAttemptStale()) return undefined;
         // Clear the entered invite code once Mint redemption succeeded (either storage handoff or AI-only pending token saved).
         if (handoff || hasUnboundPendingAiRedeem()) {
-          pendingInviteCodeRef.current = null;
-          pendingInvitePreviewRef.current = null;
-          setPendingInviteCode(null);
-          setPendingInviteState(null);
-          setPendingInvitePreviewState(null);
+          clearPendingInviteDraft();
           syncLocalReadyFlags();
         }
         if (handoff?.handoffToken) {
@@ -585,18 +576,14 @@ export function useOnboardingInvite(options?: UseOnboardingInviteOptions) {
           hasUnboundAiNow && (!hadUnboundAiBefore || (getPendingAiRedeem()?.intentId ?? null) !== aiIntentBefore);
         if (storageCommitted || aiCommitted) {
           if (!isAttemptStale() || (inviteForAttempt && pendingInviteCodeRef.current?.trim() === inviteForAttempt)) {
-            pendingInviteCodeRef.current = null;
-            pendingInvitePreviewRef.current = null;
-            setPendingInviteCode(null);
-            setPendingInviteState(null);
-            setPendingInvitePreviewState(null);
+            clearPendingInviteDraft();
           }
         }
         syncLocalReadyFlags();
         setPreparingStorage(false);
       }
     },
-    [syncLocalReadyFlags],
+    [clearPendingInviteDraft, syncLocalReadyFlags],
   );
 
   const clearForSignInOnly = useCallback(() => {

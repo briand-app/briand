@@ -11,6 +11,7 @@ import {
   formatResetCountdown,
   formatShortDate,
   formatStorageEstimateLabel,
+  hasPendingHold,
   storagePercentUsed,
 } from './usage-copy';
 
@@ -113,12 +114,7 @@ export function UsagePopover({
 
   const { overview, plan, loading, error, storageEstimate, walletStorageHref } = usage;
   const privateAi = plan?.buckets.privateAi;
-  const hasPendingHold = Boolean(
-    plan &&
-      (plan.buckets.privateAi.admissionState === 'pending_hold' ||
-        plan.buckets.imageGen.admissionState === 'pending_hold' ||
-        plan.buckets.videoGen.admissionState === 'pending_hold'),
-  );
+  const pendingHold = hasPendingHold(plan);
   const storagePct = storagePercentUsed(storageEstimate.usedBytes, storageEstimate.limitBytes);
   const storageTone = storagePct >= 95 ? 'full' : storagePct >= 75 ? 'warn' : 'normal';
 
@@ -181,7 +177,7 @@ export function UsagePopover({
               Your {plan.totalWeeks}-week Private AI plan has ended. Chats, Library, Files, and built Apps remain
               usable.
             </div>
-          ) : hasPendingHold ? (
+          ) : pendingHold ? (
             <div className="usage-popover-notice is-warn" role="status" data-testid="usage-popover-pending-hold">
               <span>
                 Work in progress is temporarily holding remaining allowance. It updates once active tasks finish.

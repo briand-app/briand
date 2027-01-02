@@ -20,7 +20,8 @@ import {
   quoteExternalMedia,
 } from '@briand/shared/external-media';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { ApiError } from '../src/api';
+import { ApiError, extractEntitlementErrorDetails } from '../src/api';
+import { parseMediaApprovalResponse } from '../src/background-client';
 import {
   buildMediaApprovalSubmitPayload,
   formatMediaImpactSummary,
@@ -84,6 +85,7 @@ import {
   formatResetCountdown,
   formatStorageEstimate,
   formatStorageEstimateLabel,
+  hasPendingHold,
 } from '../src/shell/usage-copy';
 
 if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function') {
@@ -2576,5 +2578,104 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
     assert.equal(Object.keys(afterRemove).length, MAX_PREPARED_BLIND_BATCHES - 1);
     assert.equal(afterRemove[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-10')], undefined);
     assert.ok(afterRemove[preparedBlindBatchKey('https://mint.enbox.id', 'hash-item-11')]);
+  });
+
+  it('Round 3 P2 #3 & #4 & simplification: tie-order pruning is strictly idempotent after needsRewrite, entitlement details propagate in media/voice/job ApiErrors, and hasPendingHold is unified', async () => {
+    // 1. P2 #3: Equal-createdAtMs entries stay strictly ordered across needsRewrite read + next write!
+    const tieStorage = createMemoryStorage();
+    const now = Date.now();
+    const makeTiedBatch = (id: string, createdAtMs = now) => ({
+      inviteCodeHash: `hash-${id}`,
+      mintUrl: 'https://mint.enbox.id',
+      createdAtMs,
+      states: [
+        {
+          inviteCodeHash: `hash-${id}`,
+          kid: 'briand:plan-13w:2027-Q1',
+          aud: 'briand',
+          unit: 'plan-13w',
+          preparedMsg: `pm-${id}`,
+          blindedMsg: `bm-${id}`,
+          inv: `inv-${id}`,
+        },
+      ],
+    });
+    const rawEntries: Record<string, ReturnType<typeof makeTiedBatch>> = {
+      [preparedBlindBatchKey('https://mint.enbox.id', 'hash-expired')]: makeTiedBatch(
+        'expired',
+        now - PREPARED_BLIND_RECOVERY_TTL_MS - 10_000,
+      ),
+    };
+    for (let i = 0; i < MAX_PREPARED_BLIND_BATCHES; i += 1) {
+      rawEntries[preparedBlindBatchKey('https://mint.enbox.id', `hash-b${i}`)] = makeTiedBatch(`b${i}`, now);
+    }
+    tieStorage.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify({ entries: rawEntries }));
+
+    // Real-clock read triggers needsRewrite (prunes expired entry and persists map)
+    const afterFirstRead = readPreparedBlindBatches(tieStorage);
+    assert.equal(Object.keys(afterFirstRead).length, MAX_PREPARED_BLIND_BATCHES);
+    // Repeated reads preserve exact key order (strictly idempotent)
+    const afterSecondRead = readPreparedBlindBatches(tieStorage);
+    assert.deepEqual(Object.keys(afterSecondRead), Object.keys(afterFirstRead));
+
+    // Writing a 17th entry at the exact same timestamp MUST evict oldest (b0), NEVER newest prior (b15)!
+    writePreparedBlindBatch(makeTiedBatch('b16', now), tieStorage);
+    const afterWrite17 = readPreparedBlindBatches(tieStorage);
+    assert.equal(Object.keys(afterWrite17).length, MAX_PREPARED_BLIND_BATCHES);
+    assert.equal(afterWrite17[preparedBlindBatchKey('https://mint.enbox.id', 'hash-b0')], undefined);
+    assert.ok(afterWrite17[preparedBlindBatchKey('https://mint.enbox.id', 'hash-b1')]);
+    assert.ok(afterWrite17[preparedBlindBatchKey('https://mint.enbox.id', 'hash-b15')]);
+    assert.ok(afterWrite17[preparedBlindBatchKey('https://mint.enbox.id', 'hash-b16')]);
+
+    // 2. P2 #4: parseMediaApprovalResponse preserves EntitlementErrorDetails for bucket/reset errorText copy
+    const mediaLimitRes = new Response(
+      JSON.stringify({
+        error: 'Weekly video limit reached',
+        code: 'WEEKLY_LIMIT_REACHED',
+        bucket: 'video_gen',
+        isFinalWeek: true,
+        resetsAt: '2027-01-08T12:00:00.000Z',
+      }),
+      { status: 402, headers: { 'content-type': 'application/json' } },
+    );
+    await assert.rejects(
+      () => parseMediaApprovalResponse(mediaLimitRes),
+      err => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.code, 'WEEKLY_LIMIT_REACHED');
+        assert.deepEqual(err.details, {
+          bucket: 'video_gen',
+          isFinalWeek: true,
+          resetsAt: '2027-01-08T12:00:00.000Z',
+        });
+        assert.match(errorText(err), /Video allowance during your final week/i);
+        assert.doesNotMatch(errorText(err), /Private AI|\$\d|credits/i);
+        return true;
+      },
+    );
+
+    // Verify useChatVoice and useChatMutations wire extractEntitlementErrorDetails into ApiError
+    const voiceSource = readFileSync(new URL('../src/voice/useChatVoice.ts', import.meta.url), 'utf8');
+    assert.match(voiceSource, /extractEntitlementErrorDetails\(data\)/);
+    const mutationsSource = readFileSync(new URL('../src/chat/useChatMutations.ts', import.meta.url), 'utf8');
+    assert.match(mutationsSource, /extractEntitlementErrorDetails\(job\.error\)/);
+    assert.deepEqual(extractEntitlementErrorDetails({ bucket: 'safety', resetsAt: '2027-01-08T12:00:00.000Z' }), {
+      bucket: 'safety',
+      resetsAt: '2027-01-08T12:00:00.000Z',
+    });
+
+    // 3. Unified hasPendingHold helper
+    const basePlan = makePlan();
+    assert.equal(hasPendingHold(null), false);
+    assert.equal(hasPendingHold(basePlan), false);
+    assert.equal(
+      hasPendingHold({
+        buckets: {
+          ...basePlan.buckets,
+          imageGen: { ...basePlan.buckets.imageGen, admissionState: 'pending_hold', hasPendingHold: true },
+        },
+      }),
+      true,
+    );
   });
 });

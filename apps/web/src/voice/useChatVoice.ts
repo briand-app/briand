@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type SpeechTranscriptionResponse } from '../api';
+import { ApiError, extractEntitlementErrorDetails, type SpeechTranscriptionResponse } from '../api';
 import { gatewayApi, gatewayFetch } from '../approval-service';
 import type { ChatSendFn } from '../chat/types';
 import type { ChatTurnController } from '../chat/useChatTurn';
@@ -187,6 +187,7 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
         response.status,
         [],
         typeof data.code === 'string' ? data.code : undefined,
+        extractEntitlementErrorDetails(data),
       );
     }
     return {

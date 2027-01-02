@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { ApiError, type Conversation, type Message } from '../api';
+import { ApiError, extractEntitlementErrorDetails, type Conversation, type Message } from '../api';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
@@ -130,7 +130,7 @@ export function useChatMutations({
           : [];
     if (owner && browserData.getSnapshot().did !== owner) return;
     const errorMessage = job.error
-      ? errorText(new ApiError(job.error.message, 500, [], job.error.code))
+      ? errorText(new ApiError(job.error.message, 500, [], job.error.code, extractEntitlementErrorDetails(job.error)))
       : 'The background operation could not finish.';
     setFeedbackModal({
       scope: linkedConv

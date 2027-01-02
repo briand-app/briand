@@ -121,6 +121,16 @@ export function isBucketPaused(bucket: UsageBucketSnapshot | null | undefined): 
   );
 }
 
+export function hasPendingHold(plan: Pick<AccountPlanOverview, 'buckets'> | null | undefined): boolean {
+  const buckets = plan?.buckets;
+  if (!buckets) return false;
+  return (
+    buckets.privateAi.admissionState === 'pending_hold' ||
+    buckets.imageGen.admissionState === 'pending_hold' ||
+    buckets.videoGen.admissionState === 'pending_hold'
+  );
+}
+
 export function formatBucketSubtitle(
   bucket: UsageBucketSnapshot,
   plan: Pick<AccountPlanOverview, 'aiActive' | 'aiExpiresAt' | 'currentWeek' | 'totalWeeks'>,

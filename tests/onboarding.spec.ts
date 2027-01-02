@@ -1336,11 +1336,12 @@ test('Round 2 P2 #5: editing a prefilled ?invite= code while starterPrepared is 
   await expect(onboarding).toContainText('Finish setting up your wallet');
 });
 
-test('Round 3 Rev 2 #8: transient failure retrying saved pending AI plan does not block background workspace startup on load', async ({
+test('Round 3 Rev 2 #8 + P2 #5: transient pending AI failure does not block workspace startup and resolving it in Settings clears stale ChatWelcome error', async ({
   page,
 }) => {
   let redeemCalls = 0;
   let sessionCalls = 0;
+  let failRedeem = true;
 
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -1357,7 +1358,10 @@ test('Round 3 Rev 2 #8: transient failure retrying saved pending AI plan does no
   await setupOnboardingFixture(page, { connected: true });
   await page.route('**/api/entitlements/redeem', route => {
     redeemCalls += 1;
-    return route.fulfill({ status: 503, json: { error: 'Workspace waking up', code: 'SERVICE_WAKING' } });
+    if (failRedeem) {
+      return route.fulfill({ status: 503, json: { error: 'Workspace waking up', code: 'SERVICE_WAKING' } });
+    }
+    return route.fulfill({ json: makeRedeemSuccess() });
   });
   await page.route(
     url => url.pathname === '/api/background/session',
@@ -1374,4 +1378,19 @@ test('Round 3 Rev 2 #8: transient failure retrying saved pending AI plan does no
   await expect(page.getByRole('button', { name: 'Retry applying invite' })).toBeVisible();
   // Sidebar & composer remain accessible because background workspace started instead of staying idle.
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+
+  // P2 #5: Resolve pending AI in Settings -> returning to Chat clears stale inviteApplyError & restores ChatStarters!
+  failRedeem = false;
+  await page.getByRole('button', { name: /Settings and identity/ }).click();
+  const finishBtn = page.getByRole('button', { name: 'Finish applying' });
+  await expect(finishBtn).toBeVisible();
+  await finishBtn.click();
+  await expect(finishBtn).toHaveCount(0);
+
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Chat' }).click();
+  await expect(page.getByRole('button', { name: 'Retry applying invite' })).toHaveCount(0);
+  await expect(
+    page.getByText(/Couldn’t apply your starter invite yet|Couldn't apply your starter invite yet/),
+  ).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Chat suggestions' })).toBeVisible();
 });

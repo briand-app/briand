@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
-import { ApiError, clearInferenceSessionToken } from './api';
+import { ApiError, clearInferenceSessionToken, extractEntitlementErrorDetails } from './api';
 import {
   gatewayApi,
   gatewayFetch,
@@ -485,6 +485,7 @@ export async function parseMediaApprovalResponse(response: Response): Promise<Me
     response.status,
     [],
     typeof body.code === 'string' ? body.code : undefined,
+    extractEntitlementErrorDetails(body),
   );
 }
 

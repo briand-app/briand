@@ -1,6 +1,5 @@
 import { Gauge, LoaderCircle, RefreshCw } from 'lucide-react';
 import type { AccountOverviewResponse, UsageBucketKey, UsageBucketSnapshot } from '@briand/shared/account-overview';
-import { retrySignInNow } from '../inference-auth';
 import { CopyButton } from '../shared/ui';
 import { InviteRedeemCard } from '../shell/InviteRedeemCard';
 import {
@@ -10,6 +9,7 @@ import {
   formatPlanCycleBadge,
   formatShortDate,
   formatStorageEstimateLabel,
+  hasPendingHold,
   type ClientStorageEstimate,
 } from '../shell/usage-copy';
 
@@ -63,12 +63,7 @@ export function PlanAndUsageSection({
   onRedeemedOverview(next?: AccountOverviewResponse): void;
 }) {
   const plan = overview?.plan ?? null;
-  const hasPendingHold = Boolean(
-    plan &&
-      (plan.buckets.privateAi.admissionState === 'pending_hold' ||
-        plan.buckets.imageGen.admissionState === 'pending_hold' ||
-        plan.buckets.videoGen.admissionState === 'pending_hold'),
-  );
+  const pendingHold = hasPendingHold(plan);
   const anyWeeklyFull = Boolean(
     plan &&
       (plan.buckets.privateAi.admissionState === 'weekly_limit' ||
@@ -87,7 +82,7 @@ export function PlanAndUsageSection({
             ? { tone: 'warn', label: formatPlanCycleBadge(plan) }
             : anyWeeklyFull
               ? { tone: 'warn', label: 'Weekly limit reached' }
-              : hasPendingHold
+              : pendingHold
                 ? { tone: 'warn', label: 'Work in progress' }
                 : { tone: 'success', label: 'Active' };
 
@@ -109,13 +104,7 @@ export function PlanAndUsageSection({
           <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
             <span>{overviewError}</span>
             <div>
-              <button
-                type="button"
-                onClick={() => {
-                  retrySignInNow();
-                  onReloadOverview();
-                }}
-              >
+              <button type="button" onClick={onReloadOverview}>
                 Retry
               </button>
             </div>
@@ -140,10 +129,7 @@ export function PlanAndUsageSection({
                 aria-label="Refresh usage"
                 title="Refresh usage"
                 disabled={loadingOverview}
-                onClick={() => {
-                  retrySignInNow();
-                  onReloadOverview();
-                }}
+                onClick={onReloadOverview}
               >
                 <RefreshCw size={13} className={loadingOverview ? 'spin' : undefined} />
               </button>
@@ -160,7 +146,7 @@ export function PlanAndUsageSection({
               </div>
             )}
 
-            {plan && plan.aiActive && hasPendingHold && (
+            {plan && plan.aiActive && pendingHold && (
               <div className="inline-notice" role="status" data-testid="settings-pending-hold-notice">
                 Work in progress is temporarily holding remaining allowance. Unused allowance frees up automatically
                 once active tasks finish.

@@ -146,21 +146,11 @@ export function getPendingStorageHandoff(ownerDid?: string, storage?: StorageLik
   return record;
 }
 
-export function setPendingStorageHandoff(record: PendingStorageHandoff | null, storage?: StorageLike): void {
-  writeJson(PENDING_STORAGE_HANDOFF_KEY, record, resolveStorage(storage));
-}
-
 export function getPendingAiRedeem(ownerDid?: string, storage?: StorageLike): PendingAiRedeem | null {
   const record = readJson(PENDING_AI_REDEEM_KEY, resolveStorage(storage), isPendingAiRedeem);
   if (!record) return null;
   if (ownerDid && record.boundOwnerDid && record.boundOwnerDid !== ownerDid) return null;
   return record;
-}
-
-export function hasForeignPendingAiRedeem(ownerDid?: string, storage?: StorageLike): boolean {
-  const record = readJson(PENDING_AI_REDEEM_KEY, resolveStorage(storage), isPendingAiRedeem);
-  if (!record || !record.boundOwnerDid) return false;
-  return ownerDid ? record.boundOwnerDid !== ownerDid : true;
 }
 
 export function hasForeignPendingStorageHandoff(ownerDid?: string, storage?: StorageLike): boolean {

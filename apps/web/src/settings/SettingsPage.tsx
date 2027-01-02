@@ -67,7 +67,7 @@ export default function SettingsPage({
 }) {
   const { overview, loading: loadingOverview, error: overviewError, storageEstimate, walletStorageHref } = usage;
   const reloadOverview = () => {
-    void usage.refresh({ force: true, includeStorage: true });
+    void usage.retry();
   };
 
   useEffect(() => {
