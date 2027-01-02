@@ -160,41 +160,58 @@ export function setPendingInviteCode(code: string | null, storage: StorageLike |
     else storage?.removeItem(PENDING_INVITE_CODE_KEY);
   } catch {}
 }
-export function getPendingAiRedeem(
-  storage: StorageLike | null = defaultStorage(),
-  ownerDid?: string,
-): PendingAiRedeem | null {
+const pendingKeyFor = (ownerDid?: string) =>
+  ownerDid ? `${PENDING_AI_REDEEM_KEY}:${ownerDid}` : PENDING_AI_REDEEM_KEY;
+function readPendingRecord(storage: StorageLike | null, key: string): PendingAiRedeem | null {
   try {
-    const parsed = JSON.parse(storage?.getItem(PENDING_AI_REDEEM_KEY) ?? 'null') as Partial<PendingAiRedeem> | null;
-    if (typeof parsed?.kid !== 'string' || typeof parsed?.msg !== 'string' || typeof parsed?.sig !== 'string') {
-      return null;
-    }
-    const savedOwner =
-      typeof parsed.ownerDid === 'string' && parsed.ownerDid.trim() ? parsed.ownerDid.trim() : undefined;
-    if (ownerDid && savedOwner && savedOwner !== ownerDid) return null;
-    return savedOwner
-      ? { kid: parsed.kid, msg: parsed.msg, sig: parsed.sig, ownerDid: savedOwner }
-      : { kid: parsed.kid, msg: parsed.msg, sig: parsed.sig };
+    const p = JSON.parse(storage?.getItem(key) ?? 'null') as Partial<PendingAiRedeem> | null;
+    if (typeof p?.kid !== 'string' || typeof p?.msg !== 'string' || typeof p?.sig !== 'string') return null;
+    const ownerDid = typeof p.ownerDid === 'string' && p.ownerDid.trim() ? p.ownerDid.trim() : undefined;
+    return ownerDid ? { kid: p.kid, msg: p.msg, sig: p.sig, ownerDid } : { kid: p.kid, msg: p.msg, sig: p.sig };
   } catch {
     return null;
   }
 }
+export function getPendingAiRedeem(
+  storage: StorageLike | null = defaultStorage(),
+  ownerDid?: string,
+): PendingAiRedeem | null {
+  const owner = ownerDid?.trim();
+  const scoped = owner ? readPendingRecord(storage, pendingKeyFor(owner)) : null;
+  if (scoped && (!scoped.ownerDid || scoped.ownerDid === owner)) return scoped;
+  const unbound = readPendingRecord(storage, PENDING_AI_REDEEM_KEY);
+  return unbound && (!owner || !unbound.ownerDid || unbound.ownerDid === owner) ? unbound : null;
+}
 export function setPendingAiRedeem(token: PendingAiRedeem, storage: StorageLike | null = defaultStorage()): boolean {
   if (!storage) return false;
+  const owner = token.ownerDid?.trim();
+  const rec = owner
+    ? { kid: token.kid, msg: token.msg, sig: token.sig, ownerDid: owner }
+    : { kid: token.kid, msg: token.msg, sig: token.sig };
   try {
-    storage.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify(token));
-    return true;
+    storage.setItem(pendingKeyFor(owner), JSON.stringify(rec));
   } catch {
     return false;
   }
+  try {
+    const u = owner ? readPendingRecord(storage, PENDING_AI_REDEEM_KEY) : null;
+    if (u && (u.ownerDid === owner || (!u.ownerDid && u.kid === rec.kid && u.msg === rec.msg && u.sig === rec.sig))) {
+      storage.removeItem(PENDING_AI_REDEEM_KEY);
+    }
+  } catch {}
+  return true;
 }
 export function clearPendingAiRedeem(storage: StorageLike | null = defaultStorage(), ownerDid?: string): void {
   try {
-    if (ownerDid) {
-      const saved = getPendingAiRedeem(storage);
-      if (saved?.ownerDid && saved.ownerDid !== ownerDid) return;
+    const owner = ownerDid?.trim();
+    if (!owner) {
+      storage?.removeItem(PENDING_AI_REDEEM_KEY);
+      return;
     }
-    storage?.removeItem(PENDING_AI_REDEEM_KEY);
+    const hadScoped = readPendingRecord(storage, pendingKeyFor(owner)) !== null;
+    storage?.removeItem(pendingKeyFor(owner));
+    const u = readPendingRecord(storage, PENDING_AI_REDEEM_KEY);
+    if (u && (u.ownerDid === owner || (!hadScoped && !u.ownerDid))) storage?.removeItem(PENDING_AI_REDEEM_KEY);
   } catch {}
 }
 
@@ -286,7 +303,8 @@ export async function redeemBriandPlan(
   });
   if (!res.ok) {
     const err = await readMintError(res, `Could not redeem invite (${res.status}).`);
-    if (res.status >= 400 && res.status < 500 && err.code !== 'InvalidOutputKey') {
+    if (err.code === 'InvalidOutputKey') configCache.delete(base);
+    if (res.status >= 400 && res.status < 500 && res.status !== 429) {
       try {
         storage?.removeItem(replayKey);
       } catch {}

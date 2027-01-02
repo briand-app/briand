@@ -263,7 +263,7 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
     }
   });
 
-  it('keeps replay slot on localStorage save failure and InvalidOutputKey, and exposes hasPendingBriandReplay', async () => {
+  it('clears replay on InvalidOutputKey, keeps replay on 429 and storage failure, and exposes hasPendingBriandReplay', async () => {
     clearMintConfigCache();
     const issuer = await createTestIssuer();
     const baseStorage = makeMemoryStorage();
@@ -278,13 +278,15 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
         baseStorage.setItem(key, value);
       },
     };
-    let nowMs = Date.parse('2027-01-02T00:00:00.000Z');
-    let phase: 'invalid-key' | 'ok' | 'exhausted' = 'invalid-key';
+    const nowMs = Date.parse('2027-01-02T00:00:00.000Z');
+    let phase: 'invalid-key' | 'rate-limit' | 'ok' | 'exhausted' = 'invalid-key';
     const requestIds: string[] = [];
+    let configFetches = 0;
 
     const fetchFn: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith('/.well-known/mint-config.json')) {
+        configFetches += 1;
         return new Response(JSON.stringify(issuer.config), { status: 200 });
       }
       const body = JSON.parse(String(init?.body)) as {
@@ -294,6 +296,9 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
       requestIds.push(body.requestId);
       if (phase === 'invalid-key') {
         return new Response(JSON.stringify({ code: 'InvalidOutputKey' }), { status: 400 });
+      }
+      if (phase === 'rate-limit') {
+        return new Response(JSON.stringify({ code: 'RateLimited' }), { status: 429 });
       }
       if (phase === 'exhausted') {
         return new Response(JSON.stringify({ code: 'ScopeExhausted' }), { status: 409 });
@@ -312,21 +317,28 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
     const opts = { mintUrl: 'https://mint.test', fetchFn, storage, now: () => nowMs };
     assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), false);
 
-    // 400 InvalidOutputKey MUST keep the replay slot (quarter-rollover replay safety).
+    // 400 InvalidOutputKey MUST clear the replay slot and invalidate mint config cache so quarter rollover retries cleanly.
     await assert.rejects(redeemBriandPlan('ENBOX-ROLL', opts), /InvalidOutputKey/);
+    assert.equal(await hasPendingBriandReplay(' ENBOX-ROLL ', opts), false);
+
+    // 429 RateLimited MUST keep the replay slot (reuses same requestId on retry after fresh blind).
+    phase = 'rate-limit';
+    await assert.rejects(redeemBriandPlan('ENBOX-ROLL', opts), /RateLimited/);
+    assert.equal(configFetches, 2);
+    assert.notEqual(requestIds[1], requestIds[0]);
     assert.equal(await hasPendingBriandReplay(' ENBOX-ROLL ', opts), true);
 
     // Succeeding Mint response when localStorage.setItem throws on PENDING_AI_REDEEM_KEY MUST keep replay slot!
     phase = 'ok';
     const token = await redeemBriandPlan('ENBOX-ROLL', opts);
-    assert.equal(requestIds[1], requestIds[0]);
+    assert.equal(requestIds[2], requestIds[1]);
     assert.equal(getPendingAiRedeem(storage), null);
     assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), true);
 
     // Once storage is writable again, replay succeeds, saves pending token, and clears replay slot.
     failPendingSave = false;
     const replayed = await redeemBriandPlan('ENBOX-ROLL', opts);
-    assert.equal(requestIds[2], requestIds[0]);
+    assert.equal(requestIds[3], requestIds[1]);
     assert.deepEqual(replayed, token);
     assert.deepEqual(getPendingAiRedeem(storage), token);
     assert.equal(await hasPendingBriandReplay('ENBOX-ROLL', opts), false);
@@ -337,7 +349,7 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
     assert.equal(await hasPendingBriandReplay('ENBOX-USED', opts), false);
   });
 
-  it('binds ownerDid on briand:pending-ai-redeem and isolates reads and clears across profiles', async () => {
+  it('keys briand:pending-ai-redeem by ownerDid and isolates Alice -> Bob redeem -> Alice return', async () => {
     clearMintConfigCache();
     const issuer = await createTestIssuer();
     const storage = makeMemoryStorage();
@@ -352,25 +364,54 @@ describe('v2 mint client (@briand/web/mint-client)', () => {
       );
     };
 
-    const token = await redeemBriandPlan('ENBOX-ALICE', {
+    const aliceToken = await redeemBriandPlan('ENBOX-ALICE', {
       mintUrl: 'https://mint.test',
       fetchFn,
       storage,
       ownerDid: 'did:dht:alice',
     });
-    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...token, ownerDid: 'did:dht:alice' });
+    assert.equal(storage.map.has(`${PENDING_AI_REDEEM_KEY}:did:dht:alice`), true);
+    assert.equal(storage.map.has(PENDING_AI_REDEEM_KEY), false);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...aliceToken, ownerDid: 'did:dht:alice' });
     assert.equal(getPendingAiRedeem(storage, 'did:dht:bob'), null);
 
-    // Clearing as Bob must NOT remove Alice's pending token.
+    // Bob redeems his own invite on the same browser -> uses did:dht:bob key without overwriting Alice's slot!
+    const bobToken = await redeemBriandPlan('ENBOX-BOB', {
+      mintUrl: 'https://mint.test',
+      fetchFn,
+      storage,
+      ownerDid: 'did:dht:bob',
+    });
+    assert.notEqual(bobToken.msg, aliceToken.msg);
+    assert.equal(storage.map.has(`${PENDING_AI_REDEEM_KEY}:did:dht:bob`), true);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:bob'), { ...bobToken, ownerDid: 'did:dht:bob' });
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...aliceToken, ownerDid: 'did:dht:alice' });
+
+    // Clearing as Bob removes ONLY Bob's pending token and leaves Alice's intact.
     clearPendingAiRedeem(storage, 'did:dht:bob');
-    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...token, ownerDid: 'did:dht:alice' });
+    assert.equal(getPendingAiRedeem(storage, 'did:dht:bob'), null);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...aliceToken, ownerDid: 'did:dht:alice' });
 
-    // Clearing as Alice removes it.
+    // Clearing as Alice removes Alice's token.
     clearPendingAiRedeem(storage, 'did:dht:alice');
-    assert.equal(getPendingAiRedeem(storage), null);
+    assert.equal(getPendingAiRedeem(storage, 'did:dht:alice'), null);
 
-    // Unbound pre-sign-in tokens remain visible to whichever owner signs in first.
-    assert.equal(setPendingAiRedeem(token, storage), true);
-    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:bob'), token);
+    // Unbound pre-sign-in tokens fall back to whichever owner signs in first and migrate to ownerDid key when bound.
+    assert.equal(setPendingAiRedeem(aliceToken, storage), true);
+    assert.equal(storage.map.has(PENDING_AI_REDEEM_KEY), true);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:bob'), aliceToken);
+    assert.equal(setPendingAiRedeem({ ...aliceToken, ownerDid: 'did:dht:bob' }, storage), true);
+    assert.equal(storage.map.has(PENDING_AI_REDEEM_KEY), false);
+    assert.equal(getPendingAiRedeem(storage, 'did:dht:alice'), null);
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:bob'), { ...aliceToken, ownerDid: 'did:dht:bob' });
+    clearPendingAiRedeem(storage, 'did:dht:bob');
+
+    // Legacy owner-bound record in the base key remains readable/clearable only by its owner.
+    storage.setItem(PENDING_AI_REDEEM_KEY, JSON.stringify({ ...aliceToken, ownerDid: 'did:dht:alice' }));
+    assert.equal(getPendingAiRedeem(storage, 'did:dht:bob'), null);
+    clearPendingAiRedeem(storage, 'did:dht:bob');
+    assert.deepEqual(getPendingAiRedeem(storage, 'did:dht:alice'), { ...aliceToken, ownerDid: 'did:dht:alice' });
+    clearPendingAiRedeem(storage, 'did:dht:alice');
+    assert.equal(storage.map.has(PENDING_AI_REDEEM_KEY), false);
   });
 });

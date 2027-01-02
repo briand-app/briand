@@ -583,8 +583,10 @@ test('onboarding starter flow redeems briand:plan-13w, preserves ?st= handoff ac
   ]);
   expect(redeemedTokens).toHaveLength(1);
   expect(redeemedTokens[0]?.kid).toBe(signer.kid);
-  const remainingPending = await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'));
-  expect(remainingPending).toBeNull();
+  const remainingPending = await page.evaluate(() =>
+    Object.keys(localStorage).filter(k => k.startsWith('briand:pending-ai-redeem')),
+  );
+  expect(remainingPending).toEqual([]);
   const handoffAfterSuccess = await page.evaluate(async () => {
     const modPath = '/src/wallet-approval.ts';
     const mod = (await import(modPath)) as { getStarterHandoffToken: () => string | undefined };
@@ -631,12 +633,12 @@ test('gateway-only pending AI token retry on boot makes zero Mint calls and neve
 
   await page.goto('/');
   await expect.poll(() => redeemCalls).toBe(1);
-  // Pre-sign-in token is now bound to the signed-in ownerDid before submission.
+  // Pre-sign-in token is now bound and moved to the signed-in ownerDid key before submission.
   const boundPending = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'),
+    JSON.parse(localStorage.getItem('briand:pending-ai-redeem:did:jwk:user') || 'null'),
   );
-  expect(typeof boundPending?.ownerDid).toBe('string');
-  expect(boundPending?.ownerDid?.length).toBeGreaterThan(0);
+  expect(boundPending?.ownerDid).toBe('did:jwk:user');
+  expect(await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'))).toBeNull();
   // Calm retry notice is shown, AND workspace composer stays completely accessible (non-blocking)!
   const retryBanner = page.getByTestId('pending-invite-retry-banner');
   await expect(retryBanner).toBeVisible();
@@ -650,7 +652,9 @@ test('gateway-only pending AI token retry on boot makes zero Mint calls and neve
   await expect.poll(() => redeemCalls).toBe(2);
   await expect(retryBanner).toHaveCount(0);
   expect(mintCalls).toBe(0);
-  expect(await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'))).toBeNull();
+  expect(
+    await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('briand:pending-ai-redeem'))),
+  ).toEqual([]);
 });
 
 test('recovers from temporary workspace setup failure and sends messages across reload without a second setup prompt', async ({

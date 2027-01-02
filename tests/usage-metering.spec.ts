@@ -433,11 +433,13 @@ for (const storage of [false, true]) {
   });
 }
 
-test('pending AI token stays isolated to Alice across Alice -> Bob profile switch and completes when Alice returns', async ({
+test('pending AI token stays isolated to Alice across Alice -> Bob redeem -> Alice return and completes when Alice returns', async ({
   page,
 }) => {
   const signer = await createMockMintV2();
-  const posts: string[] = [];
+  const posts: Array<{ owner: string; msg: string }> = [];
+  let aliceMsg = '';
+  let bobMsg = '';
 
   for (const step of [
     { name: 'alice', failGateway: true },
@@ -468,9 +470,9 @@ test('pending AI token stays isolated to Alice across Alice -> Bob profile switc
       });
     });
     await page.route('**/v1/entitlements/redeem', r => {
-      const wireToken = r.request().postDataJSON().tokens?.[0];
+      const wireToken = r.request().postDataJSON().tokens?.[0] as { kid: string; msg: string; sig: string };
       expect(wireToken).not.toHaveProperty('ownerDid');
-      posts.push(step.name);
+      posts.push({ owner: step.name, msg: wireToken.msg });
       return step.failGateway
         ? r.fulfill({ status: 503, json: { error: 'offline' } })
         : r.fulfill({ json: { redeemed: true, overview: makeAccountOverview({ accountId: `ac_${step.name}` }) } });
@@ -485,18 +487,44 @@ test('pending AI token stays isolated to Alice across Alice -> Bob profile switc
       await section.getByRole('textbox', { name: 'Invite code' }).fill('CODE-A');
       await section.getByRole('button', { name: 'Redeem', exact: true }).click();
       await expect.poll(() => posts.length).toBe(1);
+      aliceMsg = posts[0]!.msg;
       await expect(section).toContainText('waiting to finish');
-      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'));
+      const saved = await page.evaluate(() =>
+        JSON.parse(localStorage.getItem('briand:pending-ai-redeem:did:dht:alice') || 'null'),
+      );
       expect(saved?.ownerDid).toBe('did:dht:alice');
+      expect(saved?.msg).toBe(aliceMsg);
+      expect(await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'))).toBeNull();
     } else if (step.name === 'bob') {
       await page.waitForTimeout(400);
-      expect(posts).toEqual(['alice']);
+      expect(posts).toHaveLength(1);
       await expect(section).not.toContainText('waiting to finish');
-      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('briand:pending-ai-redeem') || 'null'));
-      expect(saved?.ownerDid).toBe('did:dht:alice');
+
+      // Bob redeems his own invite -> writes & clears did:dht:bob key without overwriting Alice's pending slot!
+      await section.getByRole('textbox', { name: 'Invite code' }).fill('CODE-B');
+      await section.getByRole('button', { name: 'Redeem', exact: true }).click();
+      await expect.poll(() => posts.length).toBe(2);
+      bobMsg = posts[1]!.msg;
+      expect(bobMsg).not.toBe(aliceMsg);
+      await expect(section).toContainText('Your 13-week Briand AI plan is active.');
+      expect(await page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem:did:dht:bob'))).toBeNull();
+      const aliceSaved = await page.evaluate(() =>
+        JSON.parse(localStorage.getItem('briand:pending-ai-redeem:did:dht:alice') || 'null'),
+      );
+      expect(aliceSaved?.ownerDid).toBe('did:dht:alice');
+      expect(aliceSaved?.msg).toBe(aliceMsg);
     } else {
-      await expect.poll(() => posts).toEqual(['alice', 'alice']);
-      await expect.poll(() => page.evaluate(() => localStorage.getItem('briand:pending-ai-redeem'))).toBeNull();
+      await expect.poll(() => posts.length).toBe(3);
+      expect(posts).toEqual([
+        { owner: 'alice', msg: aliceMsg },
+        { owner: 'bob', msg: bobMsg },
+        { owner: 'alice', msg: aliceMsg },
+      ]);
+      await expect
+        .poll(() =>
+          page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('briand:pending-ai-redeem'))),
+        )
+        .toEqual([]);
       await expect(section).not.toContainText('waiting to finish');
     }
   }
