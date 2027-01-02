@@ -1900,3 +1900,115 @@ test('update reviews expand beyond 6 diff rows (including later removals) and su
   expect(eventText).not.toContain('ctx-internal-old');
   expect(eventText).not.toContain('ctx-internal-new');
 });
+
+test('nested identity-document review surfaces amber Verify chips, edits address inline, and prunes empty parents in full editor', async ({
+  page,
+}) => {
+  const IDENTITY_DOCS = 'https://enbox.id/modules/identity-documents/v1';
+  const mock = await mockWorkspace(page, {
+    granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), IDENTITY_DOCS],
+    extraModules: ['identity-documents'],
+  });
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'id-doc-glare-review',
+      jobId: 'job-id-glare',
+      module: IDENTITY_DOCS,
+      path: 'document',
+      data: {
+        label: 'Florida Driver License',
+        reviewState: 'unreviewed',
+        documentType: 'drivers-licence',
+        fields: {
+          holder: {
+            fullName: 'JANE MARIE DOE',
+            dateOfBirth: '1990-05-14',
+            address: {
+              formatted: '444 NE 34TH ST, MIAMI, FL 33137',
+              street: '444 NE 34TH ST',
+              locality: 'MIAMI',
+              region: 'FL',
+              postalCode: '33137',
+              countryCode: 'US',
+            },
+          },
+          issuer: { region: 'FL' },
+          documentNumber: 'D123-456-90-123-0',
+          drivingPrivileges: [{ category: 'E', restrictions: 'A' }],
+        },
+      },
+      uncertainFields: [
+        { field: 'fields.holder.address', reason: 'Glare over house number' },
+        { field: 'fields.documentNumber', reason: 'Verify last digit' },
+      ],
+      reason: 'This change contains sensitive data.',
+      evidence: { source: 'site', sourceId: 'm-glare-1', excerpt: 'Save my Florida driver license.' },
+    }),
+  );
+
+  await page.goto('/?view=activity');
+  const card = page.getByRole('article', { name: 'Save this document to Identity Documents' });
+  await expect(card).toBeVisible();
+
+  // Verify banner uses humanized labels and never raw dotted paths.
+  const verifyBanner = card.locator('.review-uncertain-note');
+  await expect(verifyBanner).toContainText(
+    'Verify: Holder › Address (Glare over house number), Document number (Verify last digit)',
+  );
+  await expect(verifyBanner).not.toContainText('fields.holder.address');
+
+  // Both uncertain fields are surfaced immediately as amber clickable chips without clicking "+N more".
+  const addressChip = card.getByRole('button', { name: '444 NE 34TH ST, MIAMI, FL 33137' });
+  const docNumChip = card.getByRole('button', { name: 'D123-456-90-123-0' });
+  await expect(addressChip).toHaveClass(/is-uncertain/);
+  await expect(docNumChip).toHaveClass(/is-uncertain/);
+
+  // Click amber address chip -> inline popover renders scoped address sub-editor (no redundant Formatted); Cancel reverts.
+  await addressChip.click();
+  const popover = card.locator('.review-inline-popover');
+  await expect(popover.locator('.review-inline-group-label')).toHaveText('Holder › Address');
+  await expect(popover.getByLabel(/^Formatted/)).toHaveCount(0);
+  await popover.getByLabel(/^Street/).fill('999 TEMP ST');
+  // Sibling Verify tags stay visible while editing inside the group popover until Done.
+  await expect(popover.locator('.editor-verify-tag')).toHaveCount(5);
+  await popover.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(card.getByRole('button', { name: '444 NE 34TH ST, MIAMI, FL 33137' })).toHaveClass(/is-uncertain/);
+
+  // Fix ONLY Street (444 -> 121) and click Done -> formatted & chip stay 100% in sync and Verify drops Holder › Address.
+  await card.getByRole('button', { name: '444 NE 34TH ST, MIAMI, FL 33137' }).click();
+  await popover.getByLabel(/^Street/).fill('121 NE 34TH ST');
+  await expect(popover.locator('.editor-verify-tag')).toHaveCount(5);
+  await popover.getByRole('button', { name: 'Done', exact: true }).click();
+  const fixedChip = card.getByRole('button', { name: '121 NE 34TH ST, MIAMI, FL 33137, US' });
+  await expect(fixedChip).toBeVisible();
+  await expect(fixedChip).not.toHaveClass(/is-uncertain/);
+  await expect(verifyBanner).toContainText('Verify: Document number (Verify last digit)');
+  await expect(verifyBanner).not.toContainText('Holder › Address');
+
+  // Open full Edit form -> nested fields appear with humanized labels; clearing sole issuer subfield prunes empty issuer object.
+  await card.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = card.locator('.review-editor');
+  await expect(editor.getByLabel(/^Holder › Full name/)).toHaveValue('JANE MARIE DOE');
+  await expect(editor.getByLabel(/^Document number/)).toHaveValue('D123-456-90-123-0');
+  await editor.getByLabel(/^Issuer › Region/).fill('');
+  await card.getByRole('button', { name: 'Done', exact: true }).click();
+
+  await card.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(card).toHaveCount(0);
+
+  const reviewPost = mock.requests.find(
+    request => request.path === '/api/background/reviews' && request.method === 'POST',
+  );
+  expect(reviewPost).toBeTruthy();
+  const savedData = reviewPost!.body.decisions[0].data;
+  expect(savedData.fields.holder.address).toMatchObject({
+    formatted: '121 NE 34TH ST, MIAMI, FL 33137, US',
+    street: '121 NE 34TH ST',
+    locality: 'MIAMI',
+    region: 'FL',
+    postalCode: '33137',
+    countryCode: 'US',
+  });
+  expect(savedData.fields.issuer).toBeUndefined();
+  expect(savedData.fields.drivingPrivileges).toEqual([{ category: 'E', restrictions: 'A' }]);
+});

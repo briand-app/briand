@@ -47,6 +47,68 @@ export function humanize(key: string): string {
   return joined.charAt(0).toUpperCase() + joined.slice(1);
 }
 
+const BLOCKED_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const splitPath = (path: string) => path.split('.').filter(Boolean);
+
+/** Humanizes a dotted or slash field path, omitting a leading "fields." wrapper. */
+export function formatFieldPath(path: string): string {
+  const raw = splitPath(path.replace(/^\/+/, '').replaceAll('/', '.'));
+  return (raw.length > 1 && raw[0] === 'fields' ? raw.slice(1) : raw).map(humanize).join(' › ');
+}
+
+/** Reads a value along a dotted path, guarding against prototype keys. */
+export function getAtPath(obj: unknown, path: string): unknown {
+  const segments = splitPath(path);
+  let cur: unknown = segments.length ? obj : undefined;
+  for (const key of segments) {
+    if (BLOCKED_PATH_SEGMENTS.has(key) || !isFields(cur) || !Object.hasOwn(cur, key)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+/** Immutably updates a dotted path, pruning empty parent plain objects when deleting leaves. */
+export function setAtPath(obj: Fields, path: string, value: unknown): Fields {
+  const segments = splitPath(path);
+  if (!segments.length || segments.some(key => BLOCKED_PATH_SEGMENTS.has(key))) return { ...obj };
+  const update = (cur: Fields, idx: number): Fields => {
+    const key = segments[idx]!;
+    if (idx === segments.length - 1) {
+      const copy = { ...cur };
+      if (value === undefined) delete copy[key];
+      else copy[key] = value;
+      return copy;
+    }
+    const existing = Object.hasOwn(cur, key) && isFields(cur[key]) ? cur[key] : undefined;
+    if (value === undefined && !existing) return { ...cur };
+    const next = update(existing ?? {}, idx + 1);
+    const copy = { ...cur };
+    if (value === undefined && !Object.keys(next).length) delete copy[key];
+    else copy[key] = next;
+    return copy;
+  };
+  return update(obj, 0);
+}
+
+/** Resolves the `$ref`-dereferenced JSON Schema at a dotted property path. */
+export function resolvePathSchema(rootSchema: JsonSchema | undefined, path: string): JsonSchema | undefined {
+  const segments = splitPath(path);
+  if (!rootSchema || !segments.length) return undefined;
+  let cur: JsonSchema = rootSchema;
+  for (const key of segments) {
+    const obj = BLOCKED_PATH_SEGMENTS.has(key) ? undefined : resolve(cur, rootSchema);
+    const next =
+      obj?.properties && Object.hasOwn(obj.properties, key)
+        ? obj.properties[key]
+        : typeof obj?.additionalProperties === 'object'
+          ? obj.additionalProperties
+          : undefined;
+    if (next === undefined) return undefined;
+    cur = resolveSchema(next, rootSchema);
+  }
+  return cur;
+}
+
 /** The record type a path names: "budget/allocation" → "Allocation". */
 export const typeLabel = (path: string) => humanize(path.split('/').at(-1) ?? path);
 export function plural(label: string): string {
@@ -358,6 +420,32 @@ function withVisit<T>(obj: object, seen: WeakSet<object> | undefined, fn: (v: We
   }
 }
 
+const ADDRESS_PART_KEYS = ['street', 'locality', 'region', 'postalCode', 'countryCode'] as const;
+const ADDRESS_ALL_KEYS = new Set<string>(['formatted', ...ADDRESS_PART_KEYS]);
+
+/** Formats structured address parts (`street`, `locality`, `region`, `postalCode`, `countryCode`) into one line. */
+export function formatAddressParts(value: Fields): string | undefined {
+  const part = (key: (typeof ADDRESS_PART_KEYS)[number]) => (typeof value[key] === 'string' ? value[key].trim() : '');
+  const regionPostal = [part('region'), part('postalCode')].filter(Boolean).join(' ');
+  const parts = [part('street'), part('locality'), regionPostal, part('countryCode')].filter(Boolean);
+  return parts.length ? parts.join(', ') : undefined;
+}
+
+function formatAddress(value: Fields): string | undefined {
+  const keys = Object.keys(value).filter(key => !HIDDEN_FIELDS.has(key));
+  if (!keys.length || !keys.every(key => ADDRESS_ALL_KEYS.has(key)) || !keys.some(key => key !== 'region')) {
+    return undefined;
+  }
+  if (typeof value.formatted === 'string' && value.formatted.trim()) return value.formatted.trim();
+  return formatAddressParts(value);
+}
+
+const isAtomicFactObject = (value: Fields): boolean =>
+  isMoney(value) ||
+  (typeof value.frequency === 'string' && value.frequency.trim().length > 0) ||
+  typeof value.recordId === 'string' ||
+  formatAddress(value) !== undefined;
+
 /** Plain text for one stored value, or undefined when there is nothing worth showing. */
 export function displayValue(
   value: unknown,
@@ -387,7 +475,8 @@ export function displayValue(
   if (recurrence) return recurrence;
   const link = recordLinkText(value);
   if (link) return link;
-  if (depth > 1) return undefined;
+  const address = formatAddress(value);
+  if (address) return address;
   return withVisit(value, seen, visited => {
     const parts = Object.entries(value)
       .filter(([key]) => !HIDDEN_FIELDS.has(key))
@@ -441,34 +530,36 @@ interface RecordFact {
 export function recordFacts(data: unknown, schema?: JsonSchema, { summary = false, limit = 99 } = {}): RecordFact[] {
   if (!isFields(data))
     return typeof data === 'string' && !summary ? [{ key: 'value', label: 'Text', value: data }] : [];
-  const s = resolve(schema, schema);
   const title = recordTitle(data);
-  const order = [...Object.keys(s?.properties ?? {}), ...Object.keys(data)];
   const facts: RecordFact[] = [];
-  for (const key of new Set(order)) {
-    if (HIDDEN_FIELDS.has(key) || !(key in data)) continue;
-    const raw = data[key],
-      fieldSchema = childSchema(s, key);
-    // A group such as an instrument reads as its values ("Alphabet · NASDAQ"), minus the title.
-    const group =
-      summary &&
-      isFields(raw) &&
-      !isMoney(raw) &&
-      !(typeof raw.frequency === 'string' && raw.frequency.trim()) &&
-      typeof raw.recordId !== 'string';
-    const value = group
-      ? Object.entries(raw)
-          .filter(([field]) => !HIDDEN_FIELDS.has(field))
-          .map(([field, child]) => displayValue(child, childSchema(resolve(fieldSchema, schema), field), schema, 1))
-          .filter((text): text is string => !!text && text !== title)
-          .join(' · ') || undefined
-      : displayValue(raw, fieldSchema, schema);
-    if (!value) continue;
-    if (summary && (value === title || value.length > 60 || /^(?:notes|description|content|body)$/i.test(key)))
-      continue;
-    facts.push({ key, label: humanize(key), value });
-    if (facts.length >= limit) break;
-  }
+  const walk = (
+    obj: Fields,
+    currentSchema: SchemaObject | undefined,
+    prefix: string,
+    depth: number,
+    seen?: WeakSet<object>,
+  ): void => {
+    withVisit(obj, seen, visited => {
+      const order = [...Object.keys(currentSchema?.properties ?? {}), ...Object.keys(obj)];
+      for (const key of new Set(order)) {
+        if (facts.length >= limit) return;
+        if (HIDDEN_FIELDS.has(key) || !Object.hasOwn(obj, key)) continue;
+        const raw = obj[key];
+        const fieldSchema = childSchema(currentSchema, key);
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (isFields(raw) && !isAtomicFactObject(raw) && depth < 6) {
+          walk(raw, resolve(fieldSchema, schema), path, depth + 1, visited);
+          continue;
+        }
+        const value = displayValue(raw, fieldSchema, schema);
+        if (!value) continue;
+        if (summary && (value === title || value.length > 60 || /^(?:notes|description|content|body)$/i.test(key)))
+          continue;
+        facts.push({ key: path, label: formatFieldPath(path), value });
+      }
+    });
+  };
+  walk(data, resolve(schema, schema), '', 0);
   return facts;
 }
 
