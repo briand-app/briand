@@ -477,7 +477,7 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
     await rt3.cleanup();
   });
 
-  it('persists manual Dreaming 2/24h recentManualRuns across forget and fresh ConfidentialWorkerCoordinator VM replacement with idempotent requestId replay', async () => {
+  it('persists manual Dreaming 2/24h recentManualRuns across forget and fresh ConfidentialWorkerCoordinator VM replacement while blocking cross-VM requestId replay bypasses', async () => {
     const store = new FakePrivateDwnStore();
     const kUser = crypto.getRandomValues(new Uint8Array(32));
     const startMs = NOW_MS;
@@ -493,9 +493,12 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
     const ws1 = rt1.runtime.getWorkspace()!;
     const job1 = ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-1', 'auto');
     assert.ok(job1.id);
+    // Same-VM replay of an existing local job returns that exact job idempotently without adding a 2nd run.
+    assert.equal(ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-1', 'auto').id, job1.id);
     currentTime += 60_000;
     const job2 = ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto');
     assert.ok(job2.id && job2.id !== job1.id);
+    assert.equal(ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto').id, job2.id);
 
     // 3rd manual run is rate-limited on Worker 1.
     assert.throws(
@@ -548,24 +551,37 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
         (err as { status?: number }).status === 429,
     );
 
-    // Duplicate requestId from Worker 1 replays cleanly on Worker 2 without double-counting or altering admittedAt!
-    const replayed = ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto');
-    assert.ok(replayed.id);
-    assert.deepEqual(ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID), originalAdmittedAt);
-
-    // New requestId is STILL rate-limited after replay!
+    // Replaying a prior requestId from Worker 1 on fresh Worker 2 at cap MUST NOT enqueue a runnable job!
     assert.throws(
-      () => ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-4-still-blocked', 'auto'),
+      () => ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto'),
       (err: unknown) =>
         err instanceof Error &&
         (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
         (err as { status?: number }).status === 429,
     );
+    assert.equal(ws2.coordinator.jobs.list(OWNER_DID).length, 0, 'cross-VM replay at cap must enqueue zero jobs');
+    assert.deepEqual(ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID), originalAdmittedAt);
 
-    // Once 24h has elapsed since manual-vm-1, rolling window admits a fresh manual run and retains newest 2 entries.
+    // Once 24h has elapsed since manual-vm-1 (now below cap 1/2 with only manual-vm-2 active):
+    // 1. Replaying manual-vm-2 on fresh Worker 2 (no local job row) rejects with 409 DREAM_REQUEST_ALREADY_ADMITTED (zero new jobs!).
     currentTime = startMs + MANUAL_DREAM_RATE_LIMIT_WINDOW_MS;
+    assert.throws(
+      () => ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === 'DREAM_REQUEST_ALREADY_ADMITTED' &&
+        (err as { status?: number }).status === 409,
+    );
+    assert.equal(ws2.coordinator.jobs.list(OWNER_DID).length, 0, 'cross-VM replay below cap must enqueue zero jobs');
+    assert.deepEqual(
+      ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID).map(entry => entry.requestId),
+      ['manual-vm-2'],
+    );
+
+    // 2. A fresh requestId succeeds and retains newest 2 entries in rolling window.
     const rolled = ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-after-24h', 'auto');
     assert.ok(rolled.id);
+    assert.equal(ws2.coordinator.jobs.list(OWNER_DID).length, 1);
     assert.deepEqual(
       ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID).map(entry => entry.requestId),
       ['manual-vm-2', 'manual-vm-after-24h'],

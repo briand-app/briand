@@ -105,18 +105,13 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
     const clean = boundedText(owner, 'owner', 2048);
     this.tx(() => {
       const existingMeta = this.getOwnerActivity(clean).dreamMeta;
-      const pruneNow = Math.max(at, this.now());
+      const base = dreamMeta ?? existingMeta;
       const recentManualRuns = normalizeRecentManualDreamRuns(
         dreamMeta?.recentManualRuns !== undefined ? dreamMeta.recentManualRuns : existingMeta?.recentManualRuns,
-        pruneNow,
+        Math.max(at, this.now()),
       );
-      let nextMeta: DreamRunMeta | undefined;
-      if (dreamMeta) {
-        nextMeta = { ...dreamMeta };
-        if (recentManualRuns.length > 0) nextMeta.recentManualRuns = recentManualRuns;
-        else delete nextMeta.recentManualRuns;
-      } else if (existingMeta) {
-        nextMeta = { ...existingMeta };
+      const nextMeta: DreamRunMeta | undefined = base ? { ...base } : undefined;
+      if (nextMeta) {
         if (recentManualRuns.length > 0) nextMeta.recentManualRuns = recentManualRuns;
         else delete nextMeta.recentManualRuns;
       }

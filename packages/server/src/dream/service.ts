@@ -243,16 +243,23 @@ export class MemoryDreamService {
     const nowOverride = this.options.now ? this.options.now() : undefined;
     const cleanRequestId = requestId.trim();
     const idempotencyKey = `memory.dream:${cleanRequestId}`;
-    const recentManualRuns = jobs.getRecentManualDreamRuns(ownerDid, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS, nowOverride);
-    const alreadyAdmitted =
-      Boolean(jobs.findByIdempotencyKey(ownerDid, idempotencyKey)) ||
-      recentManualRuns.some(entry => entry.requestId === cleanRequestId);
-    if (!alreadyAdmitted && recentManualRuns.length >= MANUAL_DREAM_MAX_RUNS_PER_24H) {
-      throw new BackgroundJobError(
-        'You can run manual memory cleanup up to twice every 24 hours. Automatic cleanup will continue on schedule.',
-        'DREAM_RATE_LIMITED',
-        429,
-      );
+    const existingJob = jobs.findByIdempotencyKey(ownerDid, idempotencyKey);
+    if (!existingJob) {
+      const recentManualRuns = jobs.getRecentManualDreamRuns(ownerDid, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS, nowOverride);
+      if (recentManualRuns.length >= MANUAL_DREAM_MAX_RUNS_PER_24H) {
+        throw new BackgroundJobError(
+          'You can run manual memory cleanup up to twice every 24 hours. Automatic cleanup will continue on schedule.',
+          'DREAM_RATE_LIMITED',
+          429,
+        );
+      }
+      if (recentManualRuns.some(entry => entry.requestId === cleanRequestId)) {
+        throw new BackgroundJobError(
+          'That manual memory cleanup request was already admitted. Start a new request to run another cleanup.',
+          'DREAM_REQUEST_ALREADY_ADMITTED',
+          409,
+        );
+      }
     }
     const job = this.workspace.submit(
       ownerDid,
@@ -515,6 +522,52 @@ export class MemoryDreamService {
       });
     }
 
+    const formatActionParts = (applied: number, review: number): string[] => [
+      ...(applied ? [`${applied} update${applied === 1 ? '' : 's'} applied`] : []),
+      ...(review ? [`${review} item${review === 1 ? '' : 's'} ready for review`] : []),
+    ];
+    const finishWithTrace = async (opts: {
+      status: 'completed' | 'skipped';
+      skipReason?: string;
+      summary: string;
+      model?: string;
+      usage?: MemoryDreamTrace['usage'];
+      applied: number;
+      review: number;
+    }): Promise<JobOutcome> => {
+      const finishedMs = this.now();
+      const base = {
+        status: opts.status,
+        ...(opts.skipReason ? { skipReason: opts.skipReason } : {}),
+        traceId,
+        mode: effectiveMode,
+        trigger,
+        conversationsScanned: 0,
+        memoriesScanned: visibleMemories.length,
+        recordsScanned: structuredSummaries.length,
+        summary: opts.summary,
+      };
+      const dreamTrace: MemoryDreamTrace = {
+        schemaVersion: 1,
+        kind: 'memory.dream',
+        ...base,
+        actions: dream.actions,
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.usage ? { usage: opts.usage } : {}),
+        durationMs: Math.max(0, finishedMs - startedMs),
+        createdAt: nowIso,
+        updatedAt: new Date(finishedMs).toISOString(),
+      };
+      await writeTraceBestEffort(this.workspace, owner, dreamTrace, context);
+      this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
+        lastDreamAt: nowIso,
+        lastTraceId: traceId,
+        lastStatus: opts.status,
+        lastSummary: opts.summary,
+      });
+      return { result: { ...base, appliedCount: opts.applied, reviewCount: opts.review } };
+    };
+
     // Reconciliation Pass
     let passB: Awaited<ReturnType<typeof runReconciliation>>;
     try {
@@ -531,42 +584,17 @@ export class MemoryDreamService {
         const appliedCount = dream.actions.filter(a => a.applied).length;
         const reviewCount = dream.actions.length - appliedCount;
         if (appliedCount > 0 || didMutateMemory) {
-          const parts = [
-            ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
-            ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
-          ];
+          const parts = formatActionParts(appliedCount, reviewCount);
           const partialSummary = parts.length ? `${parts.join(', ')} before pausing. ${pauseSummary}` : pauseSummary;
-          const finishedMs = this.now();
-          const base = {
-            status: 'skipped' as const,
+          return finishWithTrace({
+            status: 'skipped',
             skipReason: 'deferred',
-            traceId,
-            mode: effectiveMode,
-            trigger,
-            conversationsScanned: 0,
-            memoriesScanned: visibleMemories.length,
-            recordsScanned: structuredSummaries.length,
             summary: partialSummary,
-          };
-          const partialTrace: MemoryDreamTrace = {
-            schemaVersion: 1,
-            kind: 'memory.dream',
-            ...base,
-            actions: dream.actions,
-            ...(dream.modelUsed ? { model: dream.modelUsed } : {}),
-            ...(dream.usage ? { usage: dream.usage } : {}),
-            durationMs: Math.max(0, finishedMs - startedMs),
-            createdAt: nowIso,
-            updatedAt: new Date(finishedMs).toISOString(),
-          };
-          await writeTraceBestEffort(this.workspace, owner, partialTrace, context);
-          this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
-            lastDreamAt: nowIso,
-            lastTraceId: traceId,
-            lastStatus: 'skipped',
-            lastSummary: partialSummary,
+            model: dream.modelUsed,
+            usage: dream.usage,
+            applied: appliedCount,
+            review: reviewCount,
           });
-          return { result: { ...base, appliedCount, reviewCount } };
         }
         return skipOutcome('deferred', pauseSummary);
       }
@@ -576,40 +604,15 @@ export class MemoryDreamService {
     // Phase 3: Journal Trace + Gateway SQLite State Persistence
     const appliedCount = dream.actions.filter(a => a.applied).length;
     const reviewCount = dream.actions.length - appliedCount;
-    const parts = [
-      ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
-      ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
-    ];
+    const parts = formatActionParts(appliedCount, reviewCount);
     const summary = `${parts.length ? parts.join(', ') : 'All memories look consistent and up to date'} (${visibleMemories.length} memor${visibleMemories.length === 1 ? 'y' : 'ies'} checked).`;
-    const finishedMs = this.now();
-    const base = {
-      status: 'completed' as const,
-      traceId,
-      mode: effectiveMode,
-      trigger,
-      conversationsScanned: 0,
-      memoriesScanned: visibleMemories.length,
-      recordsScanned: structuredSummaries.length,
+    return finishWithTrace({
+      status: 'completed',
       summary,
-    };
-    const dreamTrace: MemoryDreamTrace = {
-      schemaVersion: 1,
-      kind: 'memory.dream',
-      ...base,
-      actions: dream.actions,
-      ...(passB.modelUsed ? { model: passB.modelUsed } : {}),
-      ...(passB.usage ? { usage: passB.usage } : {}),
-      durationMs: Math.max(0, finishedMs - startedMs),
-      createdAt: nowIso,
-      updatedAt: new Date(finishedMs).toISOString(),
-    };
-    await writeTraceBestEffort(this.workspace, owner, dreamTrace, context);
-    this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
-      lastDreamAt: nowIso,
-      lastTraceId: traceId,
-      lastStatus: 'completed',
-      lastSummary: summary,
+      model: passB.modelUsed,
+      usage: passB.usage,
+      applied: appliedCount,
+      review: reviewCount,
     });
-    return { result: { ...base, appliedCount, reviewCount } };
   }
 }
