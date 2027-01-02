@@ -98,9 +98,7 @@ async function readBoundedErrorJson(response: Response): Promise<Record<string, 
       offset += chunk.byteLength;
     }
     const parsed = JSON.parse(new TextDecoder().decode(combined));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }

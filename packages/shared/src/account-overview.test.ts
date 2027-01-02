@@ -85,7 +85,10 @@ test('computeTinfoilMicroUsd prices tokens, cached tokens, and per-request audio
   assert.equal(computeTinfoilMicroUsd('voxtral-tts'), 2_000);
   assert.equal(computeTinfoilMicroUsd('qwen-embed-text', { promptTokens: 500 }), 10);
   assert.equal(computeTinfoilMicroUsd('unknown-model', { promptTokens: 1000, completionTokens: 1000 }), 2050);
-  assert.equal(computeTinfoilMicroUsd('deepseek-v4-1-flash-1214', { promptTokens: -10, completionTokens: Number.NaN }), 0);
+  assert.equal(
+    computeTinfoilMicroUsd('deepseek-v4-1-flash-1214', { promptTokens: -10, completionTokens: Number.NaN }),
+    0,
+  );
 });
 
 test('estimateMediaUsagePercent and projectPendingMedia attach weekly % against $3.75 image / $7.50 video', () => {

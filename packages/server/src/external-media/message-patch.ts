@@ -11,6 +11,7 @@ import type { ExternalMediaKind, MediaOrderFailureCode, MessageMediaOrder } from
 import { isRecord } from '@briand/shared/record-schema';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
+import type { ProxyMediaBillingReason } from './proxy-client.js';
 
 const MAX_CAS_PATCH_ATTEMPTS = 5;
 
@@ -20,6 +21,7 @@ export function formatMediaStatusCopy(params: {
   failureCode?: MediaOrderFailureCode;
   userDebitMicroUsd?: number;
   billing?: 'reserved' | 'settled' | 'released';
+  billingReason?: ProxyMediaBillingReason;
   detail?: string;
 }): string {
   const mediaNoun = params.kind === 'image' ? 'image' : 'video';
@@ -32,12 +34,7 @@ export function formatMediaStatusCopy(params: {
     }
     return 'Stopped waiting — the request was already sent, so it may still count against your weekly allowance.';
   }
-  const counted =
-    params.billing === 'settled' ||
-    (params.billing !== 'released' &&
-      params.billing !== 'reserved' &&
-      typeof params.userDebitMicroUsd === 'number' &&
-      params.userDebitMicroUsd > 0);
+  const counted = params.billing === 'settled' && params.billingReason === 'completed';
   switch (params.failureCode) {
     case 'closed_unsubmitted':
       return params.detail
@@ -66,10 +63,10 @@ export function formatMediaStatusCopy(params: {
     case 'undelivered_charged':
       return `The generated ${mediaNoun} counted against your weekly allowance but could not be recovered to your wallet.`;
     case 'output_too_large':
-      if (params.billing === 'settled') {
+      if (params.billing === 'settled' && (!params.billingReason || params.billingReason === 'completed')) {
         return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message (counted against your weekly allowance).`;
       }
-      if (params.billing === 'released') {
+      if (params.billing === 'released' || (params.billing === 'settled' && params.billingReason !== 'completed')) {
         return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message — not counted against your weekly allowance.`;
       }
       return `The generated ${mediaNoun} exceeded Briand’s attachment size limit and could not be attached to this message.`;
@@ -85,6 +82,7 @@ export type MediaMessagePatchUpdate =
       content?: string;
       userDebitMicroUsd?: number;
       billing?: 'reserved' | 'settled' | 'released';
+      billingReason?: ProxyMediaBillingReason;
     }
   | {
       status: 'abandoned';
@@ -97,6 +95,7 @@ export type MediaMessagePatchUpdate =
       content?: string;
       userDebitMicroUsd?: number;
       billing?: 'reserved' | 'settled' | 'released';
+      billingReason?: ProxyMediaBillingReason;
       detail?: string;
     };
 
@@ -297,6 +296,7 @@ export async function patchMediaResultOntoMessage(params: {
             failureCode: 'output_too_large',
             userDebitMicroUsd: update.userDebitMicroUsd,
             billing: update.billing,
+            billingReason: update.billingReason,
           }),
           mediaOrder: nextOrder,
         };
@@ -362,6 +362,7 @@ export async function patchMediaResultOntoMessage(params: {
             failureCode: update.failureCode,
             userDebitMicroUsd: update.userDebitMicroUsd,
             billing: update.billing,
+            billingReason: update.billingReason,
             detail: update.detail,
           }),
         mediaOrder: nextOrder,

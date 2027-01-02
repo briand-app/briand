@@ -519,11 +519,7 @@ export class RoutineService {
                 !isRecord(item.data)
               )
                 continue;
-              if (
-                !item.module.startsWith('https://') ||
-                isReservedModule(item.module) ||
-                isPlatformModule(item.module)
-              )
+              if (!item.module.startsWith('https://') || isReservedModule(item.module) || isPlatformModule(item.module))
                 continue;
               candidates.push({
                 module: item.module,
@@ -586,8 +582,7 @@ export class RoutineService {
           rescheduleNext();
           this.emitChanged(owner);
 
-          const webPush =
-            typeof this.options.webPush === 'function' ? this.options.webPush() : this.options.webPush;
+          const webPush = typeof this.options.webPush === 'function' ? this.options.webPush() : this.options.webPush;
           const shouldPush =
             Boolean(webPush) && updatedRoutine.notifyPush && (routine.kind === 'briefing' || triggered);
           if (shouldPush) {
@@ -644,9 +639,7 @@ export class RoutineService {
                 lastRunAt: nowIso,
                 lastStatus: 'skipped',
                 lastSummary:
-                  error.code === 'AI_PLAN_EXPIRED'
-                    ? 'Paused — your 13-week Briand AI plan has ended.'
-                    : error.message,
+                  error.code === 'AI_PLAN_EXPIRED' ? 'Paused — your 13-week Briand AI plan has ended.' : error.message,
                 enabled: false,
               });
               if (paused) this.syncSchedule(owner, paused, true);

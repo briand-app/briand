@@ -7,7 +7,7 @@ import { computeTinfoilMicroUsd } from '@briand/shared/tinfoil-pricing';
 import express from 'express';
 import { createBackgroundRouter } from './background-routes.js';
 import { createAccountOverviewProxyHandler, createLoopbackErrorHandler } from './confidential-worker-main.js';
-import { ExternalMediaProxyClient, ExternalMediaProxyError } from './external-media/index.js';
+import { ExternalMediaProxyClient, ExternalMediaProxyError, formatMediaStatusCopy } from './external-media/index.js';
 import { EntitlementError } from './http-error.js';
 import {
   BRIAND_METER_ID_HEADER,
@@ -355,9 +355,8 @@ describe('usage metering (PR 3 server + shared)', () => {
       assert.equal(res.partialTrace, true);
 
       // Partial dream trace was written because the expired memory archival already mutated state!
-      const traces = (
-        await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace' })
-      ).records!;
+      const traces = (await env.dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace' }))
+        .records!;
       const dreamTrace = traces.find(row => row.data.kind === 'memory.dream' && row.data.traceId === job.id);
       assert.ok(dreamTrace, 'partial dream trace must be written when mutations occurred before cap');
       assert.equal(dreamTrace.data.status, 'skipped');
@@ -666,6 +665,49 @@ describe('usage metering (PR 3 server + shared)', () => {
         err.bucket === 'video_gen' &&
         err.resetsAt === '2027-01-09T00:00:00.000Z' &&
         !/\$|\bUSD\b|\bcredits?\b/i.test(err.message),
+    );
+
+    // Provider-billed failures (billing='settled', billingReason !== 'completed') are NOT debited from the user's weekly allowance.
+    assert.match(
+      formatMediaStatusCopy({
+        status: 'failed',
+        kind: 'video',
+        failureCode: 'provider_failed',
+        billing: 'settled',
+        billingReason: 'failed_provider',
+      }),
+      /not counted against your weekly allowance/,
+    );
+    assert.match(
+      formatMediaStatusCopy({
+        status: 'failed',
+        kind: 'video',
+        failureCode: 'provider_cancelled',
+        billing: 'settled',
+        billingReason: 'cancelled_provider',
+      }),
+      /not counted against your weekly allowance/,
+    );
+    assert.match(
+      formatMediaStatusCopy({
+        status: 'failed',
+        kind: 'video',
+        failureCode: 'expired',
+        billing: 'settled',
+        billingReason: 'expired',
+      }),
+      /not counted against your weekly allowance/,
+    );
+    // Completed videos whose download later expired ARE counted against the weekly allowance even when userDebitMicroUsd is stripped.
+    assert.match(
+      formatMediaStatusCopy({
+        status: 'failed',
+        kind: 'video',
+        failureCode: 'expired',
+        billing: 'settled',
+        billingReason: 'completed',
+      }),
+      /\(counted against your weekly allowance\)/,
     );
   });
 });

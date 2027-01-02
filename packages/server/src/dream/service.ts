@@ -473,8 +473,7 @@ export class MemoryDreamService {
         passB = await runReconciliation(dream, structuredSummaries);
       } catch (error) {
         if (!isDreamDeferError(error)) throw error;
-        const skipReason =
-          error instanceof EntitlementError ? error.code.toLowerCase() : 'dreaming_deferred';
+        const skipReason = error instanceof EntitlementError ? error.code.toLowerCase() : 'dreaming_deferred';
         const appliedCount = dream.actions.filter(a => a.applied).length;
         const reviewCount = dream.actions.length - appliedCount;
         const finishedMs = this.now();

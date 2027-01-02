@@ -420,7 +420,9 @@ export function createAccountOverviewProxyHandler(options: {
       });
       if (upstream.type === 'opaqueredirect' || (upstream.status >= 300 && upstream.status < 400)) {
         await upstream.body?.cancel().catch(() => {});
-        res.status(502).json({ error: 'Account overview upstream returned a redirect.', code: 'OVERVIEW_UPSTREAM_ERROR' });
+        res
+          .status(502)
+          .json({ error: 'Account overview upstream returned a redirect.', code: 'OVERVIEW_UPSTREAM_ERROR' });
         return;
       }
       const payload = await readBoundedJson<unknown>(upstream, {

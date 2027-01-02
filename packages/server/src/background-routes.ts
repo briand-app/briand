@@ -616,11 +616,7 @@ export function createBackgroundRouter(options: {
     if (error instanceof JobExecutionError) {
       const status =
         error.status ??
-        (isMeteringErrorCode(error.code) || error.code === 'LLM_CREDITS_REQUIRED'
-          ? 402
-          : error.retryable
-            ? 503
-            : 422);
+        (isMeteringErrorCode(error.code) || error.code === 'LLM_CREDITS_REQUIRED' ? 402 : error.retryable ? 503 : 422);
       return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
     }
     if (error instanceof BackgroundJobError) {

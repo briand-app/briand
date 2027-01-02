@@ -42,11 +42,7 @@ import type { ChatCheckpoint } from '../chat/types.js';
 import { TurnError } from '../http-error.js';
 import type { InferenceResult } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-import {
-  formatMediaStatusCopy,
-  patchMediaResultOntoMessage,
-  type MediaMessagePatchUpdate,
-} from './message-patch.js';
+import { formatMediaStatusCopy, patchMediaResultOntoMessage, type MediaMessagePatchUpdate } from './message-patch.js';
 import {
   ExternalMediaProxyError,
   type AckImageDeliveryResult,
@@ -413,6 +409,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'provider_cancelled',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'failed_provider' || purchase.provider === 'failed') {
@@ -421,6 +418,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'provider_failed',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'expired' || purchase.provider === 'expired') {
@@ -429,6 +427,7 @@ function mapTerminalProxyPurchaseToPatch(purchase: StoredProxyMediaPurchase): Me
       failureCode: 'expired',
       userDebitMicroUsd: purchase.userDebitMicroUsd,
       billing: purchase.billing,
+      billingReason: purchase.billingReason,
     };
   }
   if (purchase.billingReason === 'unresolved_timeout' || purchase.provider === 'unresolved') {
@@ -1867,6 +1866,7 @@ export class ExternalMediaService {
                 failureCode: 'expired',
                 userDebitMicroUsd: latestPurchase?.userDebitMicroUsd,
                 billing: latestPurchase?.billing,
+                billingReason: latestPurchase?.billingReason,
               },
               nowMs: this.nowMs,
               context,
@@ -1890,6 +1890,7 @@ export class ExternalMediaService {
                 failureCode: 'output_too_large',
                 userDebitMicroUsd: purchase?.userDebitMicroUsd,
                 billing: purchase?.billing,
+                billingReason: purchase?.billingReason,
               },
               nowMs: this.nowMs,
               context,
@@ -1907,7 +1908,7 @@ export class ExternalMediaService {
                 purchase?.provider === 'expired' || purchase?.billingReason === 'expired'
                   ? 'expired'
                   : 'provider_failed';
-              const counted = purchase?.billing === 'settled';
+              const counted = purchase?.billing === 'settled' && purchase?.billingReason === 'completed';
               const content =
                 failureCode === 'expired'
                   ? formatMediaStatusCopy({
@@ -1916,10 +1917,12 @@ export class ExternalMediaService {
                       failureCode: 'expired',
                       userDebitMicroUsd: purchase?.userDebitMicroUsd,
                       billing: purchase?.billing,
+                      billingReason: purchase?.billingReason,
                     })
                   : counted
                     ? 'The generated video finished at the provider, but its download link remained unavailable (counted against your weekly allowance).'
-                    : purchase?.billing === 'released'
+                    : purchase?.billing === 'released' ||
+                        (purchase?.billing === 'settled' && purchase?.billingReason !== 'completed')
                       ? 'The generated video could not be downloaded from the provider — not counted against your weekly allowance.'
                       : 'The generated video finished at the provider, but its download link remained unavailable — it may still count against your weekly allowance.';
               await patchMediaResultOntoMessage({
@@ -1937,6 +1940,7 @@ export class ExternalMediaService {
                   failureCode,
                   userDebitMicroUsd: purchase?.userDebitMicroUsd,
                   billing: purchase?.billing,
+                  billingReason: purchase?.billingReason,
                   content,
                 },
                 nowMs: this.nowMs,

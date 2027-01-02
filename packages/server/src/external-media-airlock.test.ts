@@ -1258,6 +1258,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ...proxy.purchases.get(purchaseId)!,
       provider: 'completed',
       billing: 'settled',
+      billingReason: 'completed',
       userDebitMicroUsd: 350_000,
     });
 
@@ -1777,6 +1778,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
       ...proxy.purchases.get(purchaseId)!,
       provider: 'completed',
       billing: 'settled',
+      billingReason: 'completed',
       userDebitMicroUsd: 350_000,
     });
     proxy.onDownloadVideo = async () => {
@@ -2338,6 +2340,7 @@ describe('External media worker airlock & recovery (Rev 8 §9)', () => {
         ...p,
         provider: 'completed',
         billing: 'settled',
+        billingReason: 'completed',
         userDebitMicroUsd: 350_000,
       };
       proxy.purchases.set(purchaseId, completedNoUrl);
