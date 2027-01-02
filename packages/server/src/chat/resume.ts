@@ -1,6 +1,7 @@
+import { APP_BUILD_CONFIRM_WAIT_CODE } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { BackgroundWorkspace } from '../background-workspace.js';
-import { describeAppBuildStatusForResume, requestedAppChange } from './intent.js';
+import { chatTurnUserText, describeAppBuildStatusForResume, requestedAppChange } from './intent.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
 
 /** Builds the Pass-2 resume settlement prompt and whether research/mutation tools should be disabled. */
@@ -78,7 +79,10 @@ export function buildResumeContext(params: {
     for (const build of queuedBuilds) {
       const liveJob = workspace.coordinator.jobs.get(owner, build.jobId);
       const liveStatus = liveJob?.status ?? 'queued';
-      const buildOutcomePrompt = describeAppBuildStatusForResume(liveStatus, liveJob?.error?.message);
+      const buildOutcomePrompt =
+        liveStatus === 'waiting_review' && liveJob?.error?.code === APP_BUILD_CONFIRM_WAIT_CODE
+          ? 'note that an app build card is ready below for the user to review and start (do not claim it is already building)'
+          : describeAppBuildStatusForResume(liveStatus, liveJob?.error?.message);
       parts.push(
         `App build status: ${liveStatus} (jobId: ${build.jobId}). ${buildOutcomePrompt} and refer to the app card for live status.`,
       );
@@ -96,7 +100,11 @@ export function buildResumeContext(params: {
         );
       }
     }
-    if (anyCommitted && !hasSettledBuilds && requestedAppChange(input.text, Boolean(hasAppContext), true)) {
+    if (
+      anyCommitted &&
+      !hasSettledBuilds &&
+      requestedAppChange(chatTurnUserText(input, state), Boolean(hasAppContext), true)
+    ) {
       parts.push(
         'The user’s original request also asked to build or update an app. Call app_build now over the newly saved collection(s) before writing your final reply.',
       );

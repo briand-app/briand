@@ -1,7 +1,12 @@
 import { useState } from 'react';
 import { ArrowRight, Check, MessageCircleQuestion, Share2, Sparkles } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { AppBuildProposal, AppBuildQuestion } from '@briand/shared/personal-apps';
+import {
+  MAX_APP_REQUEST_LENGTH,
+  type AppBuildConfirmation,
+  type AppBuildProposal,
+  type AppBuildQuestion,
+} from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 
 type Sharing = { field: string; collection: string; host: string; url?: string; purpose?: string };
@@ -354,6 +359,103 @@ function AppStructuredQuestions({
         </div>
       </form>
     </section>
+  );
+}
+
+/**
+ * Inline confirmation card shown before a chat-proposed app build spends inference/sandbox compute.
+ * Lets the owner inspect collections, toggle write access, edit the spec, and start or dismiss.
+ */
+export function AppBuildConfirm({
+  confirm,
+  busy,
+  onConfirm,
+  onDismiss,
+}: {
+  confirm: AppBuildConfirmation;
+  busy: boolean;
+  onConfirm(options: { request?: string; writeModules?: string[] }): void;
+  onDismiss(): void;
+}) {
+  const isUpdate = Boolean(confirm.appId);
+  const [request, setRequest] = useState(confirm.request);
+  const [writable, setWritable] = useState<Set<string>>(
+    () => new Set(confirm.writeModules ?? (isUpdate ? [] : confirm.modules)),
+  );
+  const [writeTouched, setWriteTouched] = useState(false);
+  const showWriteToggle = !isUpdate || confirm.writeModules !== undefined || writeTouched;
+
+  const toggleWritable = (uri: string) => {
+    setWriteTouched(true);
+    setWritable(prev => {
+      const next = new Set(prev);
+      if (next.has(uri)) next.delete(uri);
+      else next.add(uri);
+      return next;
+    });
+  };
+
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const nextWriteModules =
+      !isUpdate || confirm.writeModules !== undefined || writeTouched
+        ? confirm.modules.filter(uri => writable.has(uri))
+        : undefined;
+    onConfirm({
+      request: request.trim(),
+      ...(nextWriteModules !== undefined ? { writeModules: nextWriteModules } : {}),
+    });
+  };
+
+  return (
+    <form
+      className="app-decision is-confirm"
+      aria-label={isUpdate ? 'Confirm app update' : 'Confirm app build'}
+      onSubmit={handleSubmit}
+    >
+      <h4>
+        <Sparkles size={16} aria-hidden="true" />
+        {isUpdate ? 'Review changes before updating' : 'Review before building'}
+      </h4>
+      <ul className="app-confirm-modules" aria-label="Selected collections">
+        {confirm.modules.map((uri, index) => {
+          const label = confirm.moduleLabels[index] ?? uri;
+          const canWrite = writable.has(uri);
+          return (
+            <li key={uri}>
+              <strong>{label}</strong>
+              {showWriteToggle ? (
+                <label className="app-confirm-write-toggle">
+                  <input type="checkbox" checked={canWrite} disabled={busy} onChange={() => toggleWritable(uri)} />
+                  <span>{canWrite ? 'Read & write' : 'Read-only'}</span>
+                </label>
+              ) : (
+                <span className="app-confirm-access-note">Existing access</span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <textarea
+        className="app-confirm-request"
+        value={request}
+        onChange={event => setRequest(event.target.value)}
+        maxLength={MAX_APP_REQUEST_LENGTH}
+        rows={3}
+        disabled={busy}
+        aria-label="App description"
+        placeholder="Describe what you want this app to do…"
+      />
+      <div className="app-decision-actions">
+        <button type="submit" className="button primary" disabled={busy}>
+          <Check size={14} aria-hidden="true" />
+          {isUpdate ? 'Update app' : 'Build app'}
+        </button>
+        <button type="button" className="button secondary" disabled={busy} onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </form>
   );
 }
 

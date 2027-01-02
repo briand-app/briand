@@ -72,10 +72,13 @@ const SELF_ADVICE_RE =
   /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would)\s+i\b)/i;
 const DELETE_QUESTION_RE = /^\s*(?:(?:can|could)\s+i\b|what\s+happens\s+if\b|is\s+it\s+possible\s+to\b|explain\b)/i;
 const NEGATED_CLAUSE_RE = /^(?:please\s+)?(?:do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to)\b/i;
-const POLITE_PREFIX_RE =
-  /^(?:(?:please|also|now|first)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?|let['’]s|we\s+should)\s+)?(?:(?:please|first)\s+)*(?:go\s+ahead\s+and\s+)?/i;
+const DISCOURSE_ADVERB_PAT = '(?:(?:please|also|now|first|actually|just)\\s+)*';
+const MODAL_LEADIN_PAT =
+  "(?:i(?:['’]d|\\s+would)?\\s+(?:like|love|want|need)(?:\\s+(?:for\\s+)?you)?\\s+to|(?:can|could|would|will)\\s+(?:you|we)(?:\\s+please)?|let['’]s|we\\s+should)";
+const POLITE_PREFIX_PAT = `${DISCOURSE_ADVERB_PAT}(?:${MODAL_LEADIN_PAT}\\s+(?:(?:please|first)\\s+)?)?(?:go\\s+ahead\\s+and\\s+)?(?:help\\s+(?:me|us)\\s+(?:to\\s+)?)?`;
+const POLITE_PREFIX_RE = new RegExp(`^${POLITE_PREFIX_PAT}`, 'i');
 const CLAUSE_SPLIT_RE =
-  /(?:[.!?;,\n]+|\s+\b(?:and\s+then|and|then|but)\b\s+(?=(?:please\s+|first\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)|(?:can|could|would|will)\s+(?:you|we)|let['’]s|we\s+should|go\s+ahead\s+and|do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|save|remember|record|log|store|add|track|watch|follow|keep\s+track|bookmark|catalog(?:ue)?|schedule|put|create|make|build|generate|design|turn|convert|craft|spin\s+up|update|edit|revise|redesign|improve|remove|change|fix|refresh|rebuild|modify|upgrade|extend|explain|tell|show|find|search|look\s+up|check|keep|use|switch|set|rename|mark|delete|publish|deploy)\b)))/i;
+  /(?:[.!?;,\n]+|\s+\b(?:and\s+then|and|then|but)\b\s+(?=(?:please\s+|first\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)|(?:can|could|would|will)\s+(?:you|we)|let['’]s|we\s+should|go\s+ahead\s+and|help\s+(?:me|us)\b|do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|save|remember|record|log|store|add|track|watch|follow|keep\s+track|bookmark|catalog(?:ue)?|schedule|put|create|make|build|generate|design|turn|convert|craft|spin\s+up|update|edit|revise|redesign|improve|remove|change|fix|refresh|rebuild|modify|upgrade|extend|explain|tell|show|find|search|look\s+up|check|keep|use|switch|set|rename|mark|delete|publish|deploy)\b)))/i;
 
 const APP_TARGET_NOUN_PAT =
   '(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|mini-?apps?|mini\\s+app|web\\s+apps?|webapps?|dashboards?|trackers?|viewers?|websites?|applications?|tools?|kanban|boards?|workspaces?|interfaces?|portals?|previews?|uis?)';
@@ -139,10 +142,14 @@ const NEGATED_APP_BUILD_RE = new RegExp(
   `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*|updat\\w*|revis\\w*|edit\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
   'i',
 );
-const APP_COMMAND_RE =
-  /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:please\s+)?(?:(?:could|can|will|would)\s+(?:you|we)(?:\s+please)?\s+|I\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:let['’]s|we\s+should)\s+)?(?:make|build|create|generate|design|turn|convert|craft|spin\s+up|put\s+together|give me|show me|I(?:['’]d like| want| need| would like))\b/gi;
-const APP_REVISION_RE =
-  /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:(?:please|also|now)\s+)*(?:(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?\s+|i(?:['’]d|\s+would)?\s+(?:like|want|need)(?:\s+(?:for\s+)?you)?\s+to\s+|(?:let['’]s|we\s+should)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|show|hide|style|make|enable|disable)\b/gi;
+const APP_COMMAND_RE = new RegExp(
+  `(?:^|[.!?;,\\n]\\s*|\\b(?:and|then)\\s+)${POLITE_PREFIX_PAT}(?:make|build|create|generate|design|turn|convert|craft|spin\\s+up|put\\s+together|give\\s+me|show\\s+me|i(?:['’]d\\s+(?:like|love)|\\s+(?:want|need|would\\s+(?:like|love)))(?!\\s+to\\b))\\b`,
+  'gi',
+);
+const APP_REVISION_RE = new RegExp(
+  `(?:^|[.!?;,\\n]\\s*|\\b(?:and|then)\\s+)${POLITE_PREFIX_PAT}(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|show|hide|style|make|enable|disable)\\b`,
+  'gi',
+);
 export const EXPLICIT_DELETE_CLAUSE_RE = new RegExp(
   `(?:^|[.!?;,]\\s*|\\b(?:and|then)\\s+)(?:(?:please|also|now)\\s+)*(?:(?:i(?:['’]d|\\s+would)?\\s+(?:like|love|want|need)(?:\\s+(?:for\\s+)?you)?\\s+to|(?:can|could|would|will)\\s+(?:you|we)(?:\\s+please)?|let['’]s|we\\s+should)\\s+)?(?:delete|remove|erase|drop|clear|unbookmark|unfollow|cancel)\\b(?!\\s+(?:the\\s+|an?\\s+|this\\s+|that\\s+|my\\s+|our\\s+)?(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}\\b)`,
   'i',
@@ -225,9 +232,29 @@ export const isExplicitUpdateRequest = (text: string): boolean =>
 export const isExplicitDeleteRequest = (text: string): boolean =>
   !SELF_ADVICE_RE.test(text) && !DELETE_QUESTION_RE.test(text) && EXPLICIT_DELETE_CLAUSE_RE.test(text);
 
+export const negatedAppBuild = (text: string): boolean => NEGATED_APP_BUILD_RE.test(text.trim());
+
+export function chatTurnUserText(
+  input: Pick<BackgroundChatInput, 'text'>,
+  state: {
+    plan?: { status?: string; userNote?: string };
+    appliedSteerings?: ReadonlyArray<{ text: string }>;
+  },
+): string {
+  const parts = [input.text];
+  if (state.plan?.status === 'approved' && state.plan.userNote?.trim()) {
+    parts.push(state.plan.userNote.trim());
+  }
+  for (const item of state.appliedSteerings ?? []) {
+    if (item.text.trim()) parts.push(item.text.trim());
+  }
+  return parts.join('\n');
+}
+
 export function requestedAppChange(text: string, revising: boolean, hasAppContext: boolean): boolean {
   const request = text.trim().replace(/^(?:yes|sure|okay|ok)[,!.]?\s+/i, '');
   if (NEGATED_APP_BUILD_RE.test(request)) return false;
+  if (SELF_ADVICE_RE.test(request) && !/[.!?\n]\s*\S/.test(request)) return false;
   const sliceTarget = (matches: RegExpMatchArray[], idx: number) => {
     const m = matches[idx]!;
     const tail = request.slice((m.index ?? 0) + m[0].length, matches[idx + 1]?.index ?? request.length);

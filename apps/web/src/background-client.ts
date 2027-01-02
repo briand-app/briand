@@ -407,6 +407,15 @@ export async function decideTurnPlan(
     body: JSON.stringify(decision),
   });
 }
+export async function confirmAppBuild(
+  jobId: string,
+  options: { request?: string; writeModules?: string[] } = {},
+): Promise<{ job: BackgroundJob }> {
+  return backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(jobId)}/confirm-build`, {
+    method: 'POST',
+    body: JSON.stringify(options),
+  });
+}
 
 export type MediaApprovalPayload =
   | {

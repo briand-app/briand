@@ -2,7 +2,9 @@ import { type AppArtifact, type AppVerificationSummary } from '@briand/shared/ap
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import {
+  APP_BUILD_CONFIRM_WAIT_CODE,
   reachableAppPaths,
+  type AppBuildConfirmation,
   type AppBuildInput,
   type PersonalApp,
   type PersonalAppVersion,
@@ -563,6 +565,23 @@ export async function runAppBuild(
       remainingLlmBudgetMs,
       writeBuildTrace,
     });
+    if (input.requireConfirmation) {
+      const confirmBuild: AppBuildConfirmation = {
+        request: input.request,
+        modules: input.modules,
+        moduleLabels: state.moduleLabels ?? ctx.selectedBundles.map(bundle => moduleTitle(bundle).slice(0, 60)),
+        ...(input.writeModules !== undefined ? { writeModules: input.writeModules } : {}),
+        ...(input.appId ? { appId: input.appId } : {}),
+        ...(state.previous?.name ? { appName: state.previous.name } : {}),
+      };
+      persistCheckpoint('awaiting_build_confirmation');
+      throw new JobWaitError(
+        'waiting_review',
+        APP_BUILD_CONFIRM_WAIT_CODE,
+        input.appId ? 'Review the proposed app changes before updating.' : 'Review the proposed app before building.',
+        { confirmBuild, ...(input.appId ? { appId: input.appId } : {}) },
+      );
+    }
     await runPlanningPhase(ctx);
     if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
       ensureFilesModuleBundle(ctx.modules, ctx.directory);

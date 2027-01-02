@@ -73,7 +73,8 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Use a description of up to 4,000 characters.', false);
   if (
     (value.appId !== undefined && (typeof value.appId !== 'string' || !appIdPattern.test(value.appId))) ||
-    (value.interactive !== undefined && typeof value.interactive !== 'boolean' && value.interactive !== 'auto')
+    (value.interactive !== undefined && typeof value.interactive !== 'boolean' && value.interactive !== 'auto') ||
+    (value.requireConfirmation !== undefined && typeof value.requireConfirmation !== 'boolean')
   )
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app build options.', false);
   const request =
@@ -115,6 +116,7 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
       ? { interactive: value.interactive }
       : {}),
     ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}),
+    ...(value.requireConfirmation ? { requireConfirmation: true } : {}),
     ...(context ? { context } : {}),
     ...(value.clarifications ? { clarifications: value.clarifications } : {}),
     ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings)

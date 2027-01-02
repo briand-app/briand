@@ -8,6 +8,7 @@ export {
   isSimpleGeneralTurn,
   needsDeepReasoning,
   needsLiveWebLookup,
+  negatedAppBuild,
   requestedAppChange,
   requiresSaveBeforeBuild,
   validateBackgroundChat,

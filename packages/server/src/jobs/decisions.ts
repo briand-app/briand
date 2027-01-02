@@ -15,6 +15,7 @@ import {
   type PendingMediaProjection,
 } from '@briand/shared/external-media';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import { APP_BUILD_CONFIRM_WAIT_CODE, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import { estimateMediaUsagePercent } from '@briand/shared/tinfoil-pricing';
 import { BackgroundJobQueue } from './queue.js';
@@ -638,6 +639,50 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
           ...new Set([...(payload.input.approvedSourceBindings ?? []), ...result.sharingApprovals]),
         ];
       }
+      return this.requeue(owner, id, 'queued', { column: 'payload', value: payload });
+    });
+  }
+
+  confirmAppBuild(
+    owner: string,
+    id: string,
+    options: { request?: string; writeModules?: string[] } = {},
+  ): BackgroundJob {
+    return this.tx(() => {
+      const row = this.row(owner, id);
+      const error = this.unseal(owner, id, 'error', row.error);
+      if (row.kind !== 'apps.build' || row.status !== 'waiting_review' || error?.code !== APP_BUILD_CONFIRM_WAIT_CODE) {
+        throw new BackgroundJobError('This app build is not waiting for confirmation.', 'JOB_NOT_WAITING', 409);
+      }
+      const payload = this.unseal(owner, id, 'payload', row.payload);
+      const input = isRecord(payload?.input) ? payload.input : undefined;
+      if (!input || !Array.isArray(input.modules)) {
+        throw new BackgroundJobError('Invalid app build payload.', 'INVALID_APP_REQUEST', 400);
+      }
+      if (options.request !== undefined) {
+        if (typeof options.request !== 'string' || options.request.length > MAX_APP_REQUEST_LENGTH) {
+          throw new BackgroundJobError('Use a description of up to 4,000 characters.', 'INVALID_APP_REQUEST', 400);
+        }
+        const trimmed = options.request.trim();
+        if (detectCredentialLeak(trimmed).leaked) {
+          throw new BackgroundJobError(
+            'Do not include credentials in app requests. Connect the required service separately.',
+            'CREDENTIAL_BLOCKED',
+            400,
+          );
+        }
+        input.request = trimmed;
+      }
+      if (options.writeModules !== undefined) {
+        if (
+          !Array.isArray(options.writeModules) ||
+          options.writeModules.some(uri => typeof uri !== 'string' || !input.modules.includes(uri))
+        ) {
+          throw new BackgroundJobError('Editable modules must be part of this app.', 'INVALID_APP_PERMISSIONS', 400);
+        }
+        input.writeModules = [...new Set(options.writeModules)];
+      }
+      delete input.requireConfirmation;
       return this.requeue(owner, id, 'queued', { column: 'payload', value: payload });
     });
   }

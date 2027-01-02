@@ -1,14 +1,14 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { AlertTriangle, Check, LoaderCircle, Pencil, Sparkles } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { backgroundApi, steerJob } from '../background-client';
+import { backgroundApi, confirmAppBuild, steerJob } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
 import type { AppDraft } from '../chat/types';
 import { browserData } from '../enbox';
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import { approveJobAccess, cancelJob, needsRenewal, renewJobAccess } from '../job-access';
 import { errorText } from '../shared/ui';
-import { AppDecision } from './AppDecision';
+import { AppBuildConfirm, AppDecision } from './AppDecision';
 import { AppActionModals, AppVerificationNote } from './useAppActions';
 import './apps.css';
 import { type JobViewProps, useAppBuildState } from './useAppBuildState';
@@ -151,6 +151,15 @@ export function AppBuildCard({
           busy={s.busy}
           onRenew={() => void s.action(() => renewJobAccess(s.active!))}
           onCancel={() => void s.action(() => cancelJob(s.active!.id))}
+        />
+      )}
+      {s.confirmBuild && s.active && (
+        <AppBuildConfirm
+          key={s.active.id}
+          confirm={s.confirmBuild}
+          busy={s.busy}
+          onConfirm={options => void s.action(() => confirmAppBuild(s.active!.id, options))}
+          onDismiss={() => void s.action(() => cancelJob(s.active!.id))}
         />
       )}
       {s.question && s.active && (

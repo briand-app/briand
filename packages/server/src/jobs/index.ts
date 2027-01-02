@@ -4,6 +4,7 @@ export {
   BackgroundJobError,
   JobLeaseLostError,
   type EnqueueJob,
+  type EnqueueJobInitialWait,
   type JobLease,
   type LedgerStateChangeListener,
   type LedgerStateChangeMeta,

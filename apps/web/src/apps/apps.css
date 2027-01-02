@@ -198,6 +198,7 @@
   gap: 8px;
 }
 .app-decision-answer textarea,
+.app-confirm-request,
 .app-question-custom,
 .app-question-extra textarea {
   width: 100%;
@@ -210,15 +211,32 @@
   font-size: 13.5px;
 }
 .app-decision-answer textarea,
+.app-confirm-request,
 .app-question-extra textarea {
   resize: vertical;
 }
 .app-decision-answer textarea:focus-visible,
+.app-confirm-request:focus-visible,
 .app-question-custom:focus-visible,
 .app-question-extra textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
   border-color: transparent;
+}
+.app-confirm-modules li {
+  justify-content: space-between;
+}
+.app-confirm-write-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.app-confirm-access-note {
+  font-size: 12.5px;
+  color: var(--ink-3);
 }
 
 /* Personal app library and delete modal */

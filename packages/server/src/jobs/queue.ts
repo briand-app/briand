@@ -271,9 +271,16 @@ export class BackgroundJobQueue {
     if (!Number.isSafeInteger(availableAt) || availableAt < 0)
       throw new BackgroundJobError('Invalid scheduled time.', 'INVALID_JOB');
     const id = `job-${randomUUID()}`;
+    const wait = input.initialWait;
+    const status = wait ? wait.status : 'queued';
+    const stage = wait ? (wait.stage ?? wait.status) : 'queued';
+    const checkpoint =
+      wait && wait.checkpoint !== undefined ? this.seal(owner, id, 'checkpoint', wait.checkpoint) : null;
+    const result = wait && wait.result !== undefined ? this.seal(owner, id, 'result', wait.result) : null;
+    const error = wait ? this.seal(owner, id, 'error', { code: wait.code, message: wait.message }) : null;
     this.db
-      .prepare(`INSERT INTO background_jobs(id,owner_did,kind,idempotency_key,request_hash,payload,status,max_attempts,available_at,created_at,updated_at,parent_job_id)
-        VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)`)
+      .prepare(`INSERT INTO background_jobs(id,owner_did,kind,idempotency_key,request_hash,payload,checkpoint,result,error,status,stage,max_attempts,available_at,created_at,updated_at,parent_job_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(
         id,
         owner,
@@ -281,6 +288,11 @@ export class BackgroundJobQueue {
         key,
         hash,
         this.seal(owner, id, 'payload', payload),
+        checkpoint,
+        result,
+        error,
+        status,
+        stage,
         maxAttempts,
         availableAt,
         now,

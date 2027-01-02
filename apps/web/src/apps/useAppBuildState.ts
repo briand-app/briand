@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { PersonalApp } from '@briand/shared/personal-apps';
+import { APP_BUILD_CONFIRM_WAIT_CODE, type AppBuildConfirmation, type PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
 import { jobPermission } from '../job-access';
@@ -19,7 +19,31 @@ export function messageAppJobs(message: { appBuildJobIds?: unknown }): string[] 
   ].slice(0, 8);
 }
 
+function parseConfirmBuild(job: BackgroundJob | undefined): AppBuildConfirmation | undefined {
+  if (!job || job.status !== 'waiting_review' || job.error?.code !== APP_BUILD_CONFIRM_WAIT_CODE) return undefined;
+  const raw = isRecord(job.result) && isRecord(job.result.confirmBuild) ? job.result.confirmBuild : undefined;
+  if (!raw || !Array.isArray(raw.modules) || !raw.modules.length) return undefined;
+  const modules = raw.modules.filter((m): m is string => typeof m === 'string' && m.length > 0);
+  if (!modules.length) return undefined;
+  const moduleLabels = Array.isArray(raw.moduleLabels)
+    ? raw.moduleLabels.filter((l): l is string => typeof l === 'string' && l.length > 0)
+    : modules;
+  const writeModules = Array.isArray(raw.writeModules)
+    ? raw.writeModules.filter((m): m is string => typeof m === 'string' && modules.includes(m))
+    : undefined;
+  return {
+    request: typeof raw.request === 'string' ? raw.request : '',
+    modules,
+    moduleLabels: moduleLabels.length === modules.length ? moduleLabels : modules,
+    ...(writeModules !== undefined ? { writeModules } : {}),
+    ...(typeof raw.appId === 'string' && raw.appId ? { appId: raw.appId } : {}),
+    ...(typeof raw.appName === 'string' && raw.appName ? { appName: raw.appName } : {}),
+  };
+}
+
 function waitingReviewLabel(job: BackgroundJob): string {
+  const confirm = parseConfirmBuild(job);
+  if (confirm) return confirm.appId ? 'Ready to update' : 'Ready to build';
   const result = isRecord(job.result) ? job.result : undefined;
   if (result && Array.isArray(result.sharingApprovals) && result.sharingApprovals.length > 0)
     return 'Sharing approval needed';
@@ -88,18 +112,26 @@ export function useAppBuildState({
   const [error, setError] = useState('');
 
   const result = isRecord(build?.result) ? build.result : undefined;
+  const confirmBuild = parseConfirmBuild(build);
   const app = isRecord(result?.app) ? result.app : undefined;
   const appId = typeof app?.appId === 'string' ? app.appId : undefined;
+  const lookupAppId = appId ?? confirmBuild?.appId;
   const str = (record: Record<string, unknown> | undefined, key: string) =>
     typeof record?.[key] === 'string' && record[key] ? (record[key] as string) : undefined;
   const version = str(result, 'versionId') ?? str(app, 'currentVersion');
-  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
-  const moduleLabels = build?.progress?.moduleLabels;
+  const moduleLabels = build?.progress?.moduleLabels ?? confirmBuild?.moduleLabels;
   const description = typeof app?.description === 'string' ? app.description.trim() : '';
 
   // Observe SSE-backed owner-scoped apps store directly whenever this card identifies an app.
-  const sharedApps = useSharedApps(owner, Boolean(appId));
-  const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const sharedApps = useSharedApps(owner, Boolean(lookupAppId));
+  const liveAppRecord = lookupAppId ? sharedApps.apps.find(item => item.appId === lookupAppId) : undefined;
+  const name =
+    typeof app?.name === 'string'
+      ? app.name
+      : liveAppRecord?.name ||
+        confirmBuild?.appName ||
+        build?.progress?.appName ||
+        (confirmBuild ? (confirmBuild.appId ? 'Update your app' : 'New personal app') : 'Your app');
   const [verifiedFor, setVerifiedFor] = useState<{ appId: string; owner: string; minSeq: number } | null>(null);
   const liveAppRecordRef = useRef(liveAppRecord);
   liveAppRecordRef.current = liveAppRecord;
@@ -189,14 +221,17 @@ export function useAppBuildState({
   const startedMs = active?.createdAt ? Date.parse(active.createdAt) : Number.NaN;
   const elapsedMs = isRunning && Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : 0;
   const metaParts: string[] = [];
-  if (moduleLabels?.length && !description) metaParts.push(moduleLabels.join(' · '));
+  if (moduleLabels?.length && !description && !confirmBuild) metaParts.push(moduleLabels.join(' · '));
   if (isRunning && elapsedMs >= 5_000 && elapsedMs < 12 * 3_600_000)
     metaParts.push(`Elapsed ${formatElapsed(elapsedMs)}`);
   if (isRunning && active && active.attempts > 1) metaParts.push(`Attempt ${active.attempts} of ${active.maxAttempts}`);
   const buildMeta = metaParts.join(' · ');
 
   const question =
-    active?.status === 'waiting_review' && isRecord(active.result) && typeof active.result.question === 'string'
+    !confirmBuild &&
+    active?.status === 'waiting_review' &&
+    isRecord(active.result) &&
+    typeof active.result.question === 'string'
       ? active.result.question
       : undefined;
   const decisionKey =
@@ -207,7 +242,7 @@ export function useAppBuildState({
       isRecord(active?.result) && active.result.questions,
       isRecord(active?.result) && active.result.sharingApprovals,
     ]);
-  const showSteps = active && ['queued', 'running', 'waiting_review'].includes(active.status);
+  const showSteps = Boolean(active && ['queued', 'running', 'waiting_review'].includes(active.status) && !confirmBuild);
   const stepsList = showSteps ? appBuildSteps(build) : [];
 
   const openPreview = () => {
@@ -249,6 +284,7 @@ export function useAppBuildState({
     working,
     status,
     buildMeta,
+    confirmBuild,
     question,
     decisionKey,
     showSteps,
