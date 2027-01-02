@@ -21,7 +21,7 @@ import type { ConfidentialDwnBackend } from './confidential-worker-runtime.js';
 import { dreamScheduleId } from './dream/service.js';
 import { TurnError } from './http-error.js';
 import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
-import type { DreamRunMeta } from './jobs/types.js';
+import { mergeDreamRunMeta, sanitizeDreamRunMeta } from './jobs/types.js';
 
 export type ConfidentialStateDomain = LedgerStateDomain | 'connectors' | 'media';
 
@@ -759,8 +759,10 @@ export class ConfidentialDwnStateSync {
             ? Math.max(current.lastActivityAt, remoteLastActivityAt)
             : remoteLastActivityAt;
           const lastDreamAt = current ? Math.max(current.lastDreamAt, remoteLastDreamAt) : remoteLastDreamAt;
-          const remoteDreamMeta = isRecord(value.dreamMeta) ? (value.dreamMeta as unknown as DreamRunMeta) : undefined;
-          const dreamMeta = localDirty ? (current?.dreamMeta ?? remoteDreamMeta) : remoteDreamMeta;
+          const remoteDreamMeta = sanitizeDreamRunMeta(value.dreamMeta, this.nowMs());
+          const dreamMeta = localDirty
+            ? mergeDreamRunMeta(current?.dreamMeta, remoteDreamMeta, this.nowMs())
+            : remoteDreamMeta;
           this.options.ledger.restoreOwnerActivity(owner, {
             lastActivityAt,
             lastDreamAt,
@@ -870,12 +872,13 @@ export class ConfidentialDwnStateSync {
           }
         : undefined;
       const activity = this.options.ledger.getOwnerActivity(owner);
+      const dreamMeta = sanitizeDreamRunMeta(activity.dreamMeta, this.nowMs());
       return {
         schemaVersion: 1,
         ...(config ? { config, nextRunAt: sched!.nextRunAt } : {}),
         lastActivityAt: activity.lastActivityAt,
         lastDreamAt: activity.lastDreamAt,
-        ...(activity.dreamMeta ? { dreamMeta: activity.dreamMeta } : {}),
+        ...(dreamMeta ? { dreamMeta } : {}),
       };
     }
 
@@ -977,14 +980,12 @@ export class ConfidentialDwnStateSync {
         );
         const baseMetaJson = isRecord(baseValue?.dreamMeta) ? canonicalJson(baseValue.dreamMeta) : undefined;
         const localMetaJson = isRecord(localValue.dreamMeta) ? canonicalJson(localValue.dreamMeta) : undefined;
+        const localMeta = sanitizeDreamRunMeta(localValue.dreamMeta, this.nowMs());
+        const remoteMeta = sanitizeDreamRunMeta(remoteValue.dreamMeta, this.nowMs());
         const dreamMeta =
           localMetaJson !== baseMetaJson
-            ? ((isRecord(localValue.dreamMeta) ? localValue.dreamMeta : remoteValue.dreamMeta) as
-                | DreamRunMeta
-                | undefined)
-            : ((isRecord(remoteValue.dreamMeta) ? remoteValue.dreamMeta : localValue.dreamMeta) as
-                | DreamRunMeta
-                | undefined);
+            ? mergeDreamRunMeta(localMeta, remoteMeta, this.nowMs())
+            : mergeDreamRunMeta(remoteMeta, localMeta, this.nowMs());
         this.options.ledger.restoreOwnerActivity(owner, {
           lastActivityAt,
           lastDreamAt,

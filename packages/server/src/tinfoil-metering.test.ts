@@ -40,6 +40,7 @@ import { computeFirstRoutineRunAtOrAfterMs } from './jobs/schedules.js';
 import { MemoryMcpError, MemoryMcpServer } from './mcp/server/index.js';
 import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from './protocols.js';
+import { BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS } from './routine-service.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
 import { TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
 import { TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
@@ -327,12 +328,15 @@ test('aborted SSE chat stream and short-timeout aborted embedding call both capt
   }
 });
 
-test('parses all structured 402/403 denial payloads with zero dollar/credit strings and maps operator breakers neutrally', async () => {
+test('parses all structured 402/403/429/503 denial payloads with exact codes, safety bucket wording, and zero dollar/credit strings', async () => {
   const cases: Array<{
     status: number;
     payload: Record<string, unknown>;
-    expectCode?: string;
-    expectNeutralProviderError?: boolean;
+    expectCode: string;
+    expectStatus?: number;
+    expectMessage?: string;
+    expectMessagePattern?: RegExp;
+    rawUnencrypted?: boolean;
   }> = [
     {
       status: 402,
@@ -343,6 +347,18 @@ test('parses all structured 402/403 denial payloads with zero dollar/credit stri
         isFinalWeek: false,
       },
       expectCode: 'WEEKLY_LIMIT_REACHED',
+      expectMessage: 'You’ve reached your weekly Private AI allowance.',
+    },
+    {
+      status: 402,
+      payload: {
+        code: 'WEEKLY_LIMIT_REACHED',
+        bucket: 'safety',
+        resetsAt: '2027-01-08T00:00:00.000Z',
+        isFinalWeek: false,
+      },
+      expectCode: 'WEEKLY_LIMIT_REACHED',
+      expectMessage: 'Background safety check limit reached for this week.',
     },
     {
       status: 402,
@@ -363,6 +379,7 @@ test('parses all structured 402/403 denial payloads with zero dollar/credit stri
       status: 402,
       payload: { code: 'DREAM_SAFETY_CAP_REACHED', resetsAt: '2027-01-08T00:00:00.000Z' },
       expectCode: 'DREAM_SAFETY_CAP_REACHED',
+      expectMessage: 'Memory consolidation paused for this run; it will continue on the next scheduled run.',
     },
     {
       status: 402,
@@ -375,56 +392,120 @@ test('parses all structured 402/403 denial payloads with zero dollar/credit stri
       expectCode: 'ACCOUNT_SUSPENDED',
     },
     {
-      status: 402,
+      status: 429,
+      payload: { code: 'BACKGROUND_HOLD_BUSY', bucket: 'private_ai' },
+      expectCode: 'BACKGROUND_HOLD_BUSY',
+      expectMessagePattern: /retry shortly/i,
+      rawUnencrypted: true,
+    },
+    {
+      status: 429,
+      payload: { code: 'SESSION_SPEND_CAP_EXCEEDED' },
+      expectCode: 'SESSION_SPEND_CAP_EXCEEDED',
+      expectMessagePattern: /start a new session to continue/i,
+      rawUnencrypted: true,
+    },
+    {
+      status: 429,
       payload: { code: 'DAILY_SPEND_CAP_EXCEEDED' },
-      expectNeutralProviderError: true,
+      expectCode: 'DAILY_SPEND_CAP_EXCEEDED',
+      expectMessagePattern: /daily usage limit reached/i,
+      rawUnencrypted: true,
+    },
+    {
+      status: 429,
+      payload: { code: 'TOO_MANY_CONCURRENT_TASKS' },
+      expectCode: 'TOO_MANY_CONCURRENT_TASKS',
+      expectMessagePattern: /too many concurrent tasks/i,
+      rawUnencrypted: true,
+    },
+    {
+      status: 503,
+      payload: { code: 'OPERATOR_CAPACITY_LIMIT' },
+      expectCode: 'OPERATOR_CAPACITY_LIMIT',
+      expectMessagePattern: /temporarily at capacity/i,
+      rawUnencrypted: true,
     },
   ];
 
-  let activeCase = cases[0]!;
+  let activeCase: (typeof cases)[number] | { rawStatus: number; rawBody: string } = cases[0]!;
   const server = await LocalEhbpMockServer.start({
     behavior: {
-      handle: async () => ({
-        status: activeCase.status,
-        contentType: 'application/json',
-        body: JSON.stringify(activeCase.payload),
-      }),
+      handle: async () => {
+        if ('rawStatus' in activeCase) {
+          return {
+            rawStatusWithoutNonce: activeCase.rawStatus,
+            contentType: 'application/json',
+            rawUnencryptedErrorBody: activeCase.rawBody,
+          };
+        }
+        if (activeCase.rawUnencrypted) {
+          return {
+            rawStatusWithoutNonce: activeCase.status,
+            contentType: 'application/json',
+            rawUnencryptedErrorBody: JSON.stringify(activeCase.payload),
+          };
+        }
+        return {
+          status: activeCase.status,
+          contentType: 'application/json',
+          body: JSON.stringify(activeCase.payload),
+        };
+      },
     },
   });
   let transport: TinfoilEhbpTransport | undefined;
   try {
     transport = await createMockTransport(server);
+    const provider = new TinfoilEhbpProvider(transport);
     for (const c of cases) {
       activeCase = c;
-      if (c.expectNeutralProviderError) {
+      const assertStructuredError = (err: unknown) => {
+        assert.ok(err instanceof EntitlementError, `expected EntitlementError for ${c.expectCode}`);
+        assert.equal(err.status, c.expectStatus ?? c.status);
+        assert.equal(err.code, c.expectCode);
+        assert.doesNotMatch(err.message, /\$\d|credits/i);
+        if (c.expectMessage) assert.equal(err.message, c.expectMessage);
+        if (c.expectMessagePattern) assert.match(err.message, c.expectMessagePattern);
+        if (c.expectCode === 'DREAM_SAFETY_CAP_REACHED') {
+          assert.doesNotMatch(err.message, /weekly|allowance/i);
+        }
+        if (c.payload.bucket === 'safety') {
+          assert.doesNotMatch(err.message, /private ai allowance/i);
+        }
+        if (c.expectCode === 'BACKGROUND_HOLD_BUSY') {
+          assert.equal(err.resetsAt, undefined);
+        }
+        if (c.payload.bucket) assert.equal(err.bucket, c.payload.bucket);
+        if (c.payload.resetsAt) assert.equal(err.resetsAt, c.payload.resetsAt);
+        if (c.payload.isFinalWeek !== undefined) assert.equal(err.isFinalWeek, c.payload.isFinalWeek);
+        if (c.payload.aiExpiresAt) assert.equal(err.aiExpiresAt, c.payload.aiExpiresAt);
+        return true;
+      };
+      await assert.rejects(
+        () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        assertStructuredError,
+      );
+      if (c.status === 429 || c.status === 503 || c.payload.bucket === 'safety') {
         await assert.rejects(
-          () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
-          (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_PROVIDER_ERROR',
-        );
-      } else {
-        await assert.rejects(
-          () => transport!.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
-          (err: unknown) => {
-            assert.ok(err instanceof EntitlementError, `expected EntitlementError for ${c.expectCode}`);
-            assert.equal(err.status, c.status);
-            assert.equal(err.code, c.expectCode);
-            assert.doesNotMatch(err.message, /\$\d|credits/i);
-            if (c.expectCode === 'DREAM_SAFETY_CAP_REACHED') {
-              assert.equal(
-                err.message,
-                'Memory consolidation paused for this run; it will continue on the next scheduled run.',
-              );
-              assert.doesNotMatch(err.message, /weekly|allowance/i);
-            }
-            if (c.payload.bucket) assert.equal(err.bucket, c.payload.bucket);
-            if (c.payload.resetsAt) assert.equal(err.resetsAt, c.payload.resetsAt);
-            if (c.payload.isFinalWeek !== undefined) assert.equal(err.isFinalWeek, c.payload.isFinalWeek);
-            if (c.payload.aiExpiresAt) assert.equal(err.aiExpiresAt, c.payload.aiExpiresAt);
-            return true;
-          },
+          () => provider.run({ messages: [{ role: 'user', content: 'hi' }] }),
+          assertStructuredError,
         );
       }
     }
+
+    // Generic upstream 429 / 503 without a structured proxy code still map to INFERENCE_RATE_LIMITED / TINFOIL_PROVIDER_ERROR.
+    activeCase = { rawStatus: 429, rawBody: JSON.stringify({ error: 'upstream_rate_limit' }) };
+    await assert.rejects(
+      () => provider.run({ messages: [{ role: 'user', content: 'hi' }] }),
+      (err: unknown) => err instanceof InferenceError && err.status === 429 && err.code === 'INFERENCE_RATE_LIMITED',
+    );
+    activeCase = { rawStatus: 503, rawBody: JSON.stringify({ error: 'upstream_unavailable' }) };
+    await assert.rejects(
+      () => provider.run({ messages: [{ role: 'user', content: 'hi' }] }),
+      (err: unknown) => err instanceof InferenceError && err.status === 502 && err.code === 'TINFOIL_PROVIDER_ERROR',
+    );
+
     // Non-2xx denials never fire settle or task-release.
     assert.equal(server.observedSettles.length, 0);
     assert.equal(server.observedTaskReleases.length, 0);
@@ -575,6 +656,273 @@ test('MemoryDreamService runs as category dream (inheriting into safety.check) a
     assert.equal((expOutcome.result as { status: string }).status, 'skipped');
     assert.equal((expOutcome.result as { skipReason: string }).skipReason, 'deferred');
     assert.doesNotMatch((expOutcome.result as { summary: string }).summary, /\$\d|credits/i);
+  } finally {
+    ledger.close();
+  }
+});
+
+test('MemoryDreamService writes journal trace and records partial state when DREAM_SAFETY_CAP_REACHED or AI_PLAN_EXPIRED hits after actions were already applied', async () => {
+  const owner = 'did:dht:dream-partial-trace-owner';
+  let nowMs = Date.parse('2027-01-06T12:00:00.000Z');
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET, now: () => nowMs });
+  const writtenTraces: Array<Record<string, unknown>> = [];
+  let safetyCalls = 0;
+  let scenario: 'mid_merge_cap' | 'prepass_expired' | 'complete_next' = 'mid_merge_cap';
+
+  const makeMemories = (): BackgroundDataRecord[] => [
+    {
+      id: 'mem-a1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-a1',
+      dataCid: 'cid-a1',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Likes dark roast coffee.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-a2',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-a2',
+      dataCid: 'cid-a2',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Prefers dark roast coffee in the morning.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-b1',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-b1',
+      dataCid: 'cid-b1',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Lives in Seattle.',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    {
+      id: 'mem-b2',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      contextId: 'mem-b2',
+      dataCid: 'cid-b2',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      data: {
+        content: 'Currently based in Seattle, WA.',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+      },
+    },
+    ...(scenario === 'prepass_expired'
+      ? [
+          {
+            id: 'mem-exp',
+            module: BRIAND_PROTOCOL_URI,
+            path: 'memory',
+            contextId: 'mem-exp',
+            dataCid: 'cid-exp',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+            data: {
+              content: 'Out of office until Jan 2.',
+              category: 'fact',
+              kind: 'fact',
+              status: 'confirmed',
+              originClass: 'user',
+              expiresAt: '2027-01-02T00:00:00.000Z',
+            },
+          },
+        ]
+      : []),
+  ];
+
+  const workspace = {
+    coordinator: { jobs: ledger },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        throw new Error('unused');
+      },
+      generate: async () => {
+        if (scenario === 'prepass_expired') {
+          throw new EntitlementError('Plan expired', 402, 'AI_PLAN_EXPIRED', {
+            bucket: 'private_ai',
+            aiExpiresAt: '2027-01-06T00:00:00.000Z',
+          });
+        }
+        return {
+          content: JSON.stringify({
+            merges:
+              scenario === 'mid_merge_cap'
+                ? [
+                    {
+                      keepId: 'mem-a1',
+                      mergeIds: ['mem-a2'],
+                      mergedContent: 'Prefers dark roast coffee.',
+                      reason: 'dup-1',
+                    },
+                    { keepId: 'mem-b1', mergeIds: ['mem-b2'], mergedContent: 'Lives in Seattle, WA.', reason: 'dup-2' },
+                  ]
+                : [],
+            reconciliations: [],
+            archivals: [],
+            conflicts: [],
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 120, completionTokens: 40, totalTokens: 160 },
+          finishReason: 'stop',
+          model: DEFAULT_TINFOIL_MODELS.chat,
+        };
+      },
+    },
+    capture: {
+      records: async (_o: string, _m: string, path: string) => (path === 'memory' ? makeMemories() : []),
+      directory: async () => [],
+      upsertModule: async (_o: string, _m: string, path: string, _recordId: string, data: Record<string, unknown>) => {
+        if (path === 'trace') {
+          writtenTraces.push(data);
+        }
+        return `trace-${writtenTraces.length}`;
+      },
+    },
+    data: async (
+      _o: string,
+      req: { operation: string; path?: string; recordId?: string; data?: Record<string, unknown> },
+    ) => {
+      if (req.operation === 'status') return { modules: [] };
+      return { committed: true, recordId: req.recordId ?? 'mem-new', dataCid: 'cid-updated' };
+    },
+  } as unknown as BackgroundWorkspace;
+
+  const dreamService = new MemoryDreamService(workspace, {
+    now: () => nowMs,
+    safety: {
+      check: async () => {
+        safetyCalls += 1;
+        if (scenario === 'mid_merge_cap' && safetyCalls === 2) {
+          throw new EntitlementError(
+            'Memory consolidation paused for this run; it will continue on the next scheduled run.',
+            402,
+            'DREAM_SAFETY_CAP_REACHED',
+          );
+        }
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          model: DEFAULT_TINFOIL_MODELS.safety,
+          version: 'test',
+          durationMs: 1,
+        };
+      },
+    },
+  });
+
+  const makeCtx = (jobId: string): JobExecutionContext => ({
+    lease: {
+      ownerDid: owner,
+      job: { id: jobId, kind: 'memory.dream' } as JobExecutionContext['lease']['job'],
+      token: 'tok',
+      input: {},
+      generation: 1,
+      expiresAt: nowMs + 60_000,
+      checkpoint: undefined,
+    },
+    signal: new AbortController().signal,
+    assertActive() {},
+    checkpoint() {},
+  });
+
+  try {
+    // 1. Mid-reconciliation DREAM_SAFETY_CAP_REACHED after merge #1 was applied -> writes journal trace & records partial run state!
+    ledger.recordOwnerActivity(owner, nowMs - 60_000);
+    const partialCap = await dreamService.run({ trigger: 'schedule', mode: 'auto' }, makeCtx('dream-partial-cap'));
+    const partialCapResult = partialCap.result as {
+      status: string;
+      skipReason: string;
+      appliedCount: number;
+      summary: string;
+      traceId: string;
+    };
+    assert.equal(partialCapResult.status, 'skipped');
+    assert.equal(partialCapResult.skipReason, 'deferred');
+    assert.equal(partialCapResult.appliedCount, 1);
+    assert.equal(partialCapResult.traceId, 'dream-partial-cap');
+    assert.match(partialCapResult.summary, /1 update applied before pausing/i);
+    assert.doesNotMatch(partialCapResult.summary, /weekly|allowance|\$\d|credits/i);
+    assert.equal(writtenTraces.length, 1, 'partial dream run must still write a journal trace');
+    assert.equal(writtenTraces[0]!.traceId, 'dream-partial-cap');
+    assert.equal(writtenTraces[0]!.status, 'skipped');
+    assert.equal(writtenTraces[0]!.skipReason, 'deferred');
+    assert.equal(writtenTraces[0]!.model, DEFAULT_TINFOIL_MODELS.chat);
+    assert.equal((writtenTraces[0]!.actions as Array<{ type: string; applied: boolean }>).length, 1);
+    assert.equal((writtenTraces[0]!.actions as Array<{ type: string; applied: boolean }>)[0]!.type, 'merged');
+    const activityAfterPartial = ledger.getOwnerActivity(owner);
+    assert.equal(activityAfterPartial.dreamMeta?.lastTraceId, 'dream-partial-cap');
+    assert.equal(activityAfterPartial.dreamMeta?.lastStatus, 'skipped');
+    assert.match(activityAfterPartial.dreamMeta?.lastSummary ?? '', /1 update applied before pausing/i);
+
+    // 2. Subsequent scheduled run without new user activity is NOT blocked by no_new_activity because prior run deferred partway through!
+    scenario = 'complete_next';
+    nowMs += 12 * 60 * 60 * 1000;
+    const resumed = await dreamService.run(
+      { trigger: 'schedule', mode: 'auto' },
+      makeCtx('dream-resumed-after-partial'),
+    );
+    assert.equal((resumed.result as { status: string }).status, 'completed');
+
+    // 3. Deterministic pre-pass archives an expired memory, then AI_PLAN_EXPIRED hits on generate() -> still writes journal trace!
+    scenario = 'prepass_expired';
+    nowMs += 60_000;
+    const partialExp = await dreamService.run(
+      { trigger: 'manual', force: true, mode: 'auto' },
+      makeCtx('dream-partial-expired'),
+    );
+    const partialExpResult = partialExp.result as {
+      status: string;
+      skipReason: string;
+      appliedCount: number;
+      summary: string;
+    };
+    assert.equal(partialExpResult.status, 'skipped');
+    assert.equal(partialExpResult.skipReason, 'deferred');
+    assert.equal(partialExpResult.appliedCount, 1);
+    assert.doesNotMatch(partialExpResult.summary, /\$\d|credits/i);
+    const expTrace = writtenTraces.at(-1)!;
+    assert.equal(expTrace.traceId, 'dream-partial-expired');
+    assert.equal(expTrace.status, 'skipped');
+    assert.equal(expTrace.skipReason, 'deferred');
+    assert.equal(
+      (expTrace.actions as Array<{ type: string; memoryId?: string; applied: boolean }>)[0]!.type,
+      'archived',
+    );
+    assert.equal(
+      (expTrace.actions as Array<{ type: string; memoryId?: string; applied: boolean }>)[0]!.memoryId,
+      'mem-exp',
+    );
+    assert.equal(ledger.getOwnerActivity(owner).dreamMeta?.lastTraceId, 'dream-partial-expired');
+    assert.equal(ledger.getOwnerActivity(owner).dreamMeta?.lastStatus, 'skipped');
   } finally {
     ledger.close();
   }
@@ -769,6 +1117,129 @@ test('RoutineService pauses at 90% reserve, reschedules nextRunAt >= resetsAt pr
       env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!.lastStatus,
       'paused_expired',
     );
+  } finally {
+    env.workspace.dispose();
+    await env.cleanup();
+  }
+});
+
+test('RoutineService treats BACKGROUND_HOLD_BUSY (429) as a short retryable error without pausing until next week, unlike BACKGROUND_RESERVE_REACHED', async () => {
+  let nowMs = Date.parse('2027-01-06T13:00:00.000Z'); // Wed 08:00 EST
+  const expectedTomorrowIso = '2027-01-07T13:00:00.000Z'; // Thu 08:00 EST
+  const nextWeekResetsAt = '2027-01-08T14:00:00.000Z'; // Fri 09:00 EST -> Sat 08:00 EST
+  const expectedNextWeekIso = '2027-01-09T13:00:00.000Z';
+
+  let mode: 'hold_busy_once' | 'reserve_90' = 'hold_busy_once';
+  let attempts = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'routine-hold-busy',
+    now: () => nowMs,
+    workspace: { now: () => nowMs },
+    inference: {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      run: async () => {
+        attempts += 1;
+        if (mode === 'hold_busy_once' && attempts === 1) {
+          throw new EntitlementError(
+            'Private AI is briefly busy finishing another request. This routine will retry shortly.',
+            429,
+            'BACKGROUND_HOLD_BUSY',
+          );
+        }
+        if (mode === 'reserve_90') {
+          throw new EntitlementError(
+            'Background routines are paused until your weekly Private AI allowance resets.',
+            402,
+            'BACKGROUND_RESERVE_REACHED',
+            { bucket: 'private_ai', resetsAt: nextWeekResetsAt },
+          );
+        }
+        return {
+          content: JSON.stringify({
+            triggered: true,
+            headline: 'Morning update after hold cleared',
+            summary: 'Hold cleared cleanly.',
+            markdown: 'Routine succeeded on short retry.',
+          }),
+          reasoningDetails: [],
+          usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 },
+          model: DEFAULT_TINFOIL_MODELS.chat,
+          durationMs: 5,
+          generationIds: [],
+          finishReason: 'stop',
+          toolRuns: [],
+          sources: [],
+        };
+      },
+      generate: async () => {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  try {
+    env.workspace.start();
+    const routine = env.workspace.routines.create(env.owner, {
+      name: 'Hold Busy Brief',
+      kind: 'briefing',
+      prompt: 'Summarize my open tasks.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+    });
+    assert.equal(routine.nextRunAt, expectedTomorrowIso);
+
+    // 1. Attempt 1 hits 429 BACKGROUND_HOLD_BUSY (no resetsAt) -> job queues for short retry (15s),
+    // routine is NOT marked paused_limit and nextRunAt stays tomorrow (NOT pushed to next week!).
+    const busyJob = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-hold-busy-1',
+      { channel: 'system', actorId: env.owner },
+    );
+    const deadline = Date.now() + 5_000;
+    let retrying = env.ledger.get(env.owner, busyJob.id);
+    while (retrying.stage !== 'retrying' && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      retrying = env.ledger.get(env.owner, busyJob.id);
+    }
+    assert.equal(retrying.status, 'queued');
+    assert.equal(retrying.stage, 'retrying');
+    assert.equal(retrying.attempts, 1);
+    assert.equal(retrying.error?.code, 'BACKGROUND_HOLD_BUSY');
+    assert.equal(retrying.error?.retryable, true);
+    assert.equal(Date.parse(retrying.nextAttemptAt), nowMs + BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS);
+
+    const afterBusyRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.notEqual(afterBusyRoutine.lastStatus, 'paused_limit');
+    assert.equal(afterBusyRoutine.nextRunAt, expectedTomorrowIso);
+
+    // 2. Advance clock past short retry delay -> attempt 2 succeeds cleanly!
+    nowMs += BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS;
+    env.runner.tick();
+    const succeeded = await env.untilJob(busyJob.id, 'succeeded');
+    assert.equal((succeeded.result as { routineId?: string }).routineId, routine.id);
+    assert.equal(attempts, 2);
+    const afterRetryRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.equal(afterRetryRoutine.lastStatus, 'succeeded');
+    assert.equal(afterRetryRoutine.nextRunAt, expectedTomorrowIso);
+
+    // 3. Contrast: settled usage over 90% -> 402 BACKGROUND_RESERVE_REACHED pauses & reschedules >= resetsAt!
+    mode = 'reserve_90';
+    const pausedJob = env.workspace.submit(
+      env.owner,
+      'routine.run',
+      { trigger: 'schedule', routineId: routine.id },
+      'sched-reserve-90-contrast',
+      { channel: 'system', actorId: env.owner },
+    );
+    const pausedDone = await env.untilJob(pausedJob.id, 'succeeded');
+    assert.equal((pausedDone.result as { reason?: string }).reason, 'paused_limit');
+    const pausedRoutine = env.workspace.routines.list(env.owner).routines.find(r => r.id === routine.id)!;
+    assert.equal(pausedRoutine.lastStatus, 'paused_limit');
+    assert.equal(pausedRoutine.nextRunAt, expectedNextWeekIso);
   } finally {
     env.workspace.dispose();
     await env.cleanup();
@@ -1968,6 +2439,7 @@ test('POST /api/background/jobs rejects direct memory.dream and POST /api/backgr
   const env = await createWorkspaceTestEnv({
     prefix: 'dream-manual-rl',
     now: () => nowMs,
+    workspace: { now: () => nowMs },
   });
   let currentOwner = env.owner;
   const auth: OwnerAuth = {
@@ -2055,17 +2527,40 @@ test('POST /api/background/jobs rejects direct memory.dream and POST /api/backgr
     assert.equal(run3Body.code, 'DREAM_RATE_LIMITED');
     assert.doesNotMatch(String(run3Body.error ?? ''), /\$\d|credits/i);
     assert.equal(
-      env.ledger.countRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS),
+      env.ledger.getRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS).length,
       MANUAL_DREAM_MAX_RUNS_PER_24H,
     );
 
-    // 5. Rate limit persists across SQLite reopen (process restart).
+    // 4b. POST /api/background/forget and subsequent recordDreamCompleted must NOT clear recentManualRuns!
+    const forgetRes = await fetch(`${baseUrl}/forget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(forgetRes.status, 200);
+    env.ledger.recordDreamCompleted(env.owner, nowMs, {
+      lastDreamAt: new Date(nowMs).toISOString(),
+      lastTraceId: 'dream-trace-after-forget',
+      lastStatus: 'completed',
+      lastSummary: 'Completed scheduled run.',
+    });
+    assert.equal(
+      env.ledger.getRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS).length,
+      MANUAL_DREAM_MAX_RUNS_PER_24H,
+    );
+    const runAfterForget = await fetch(`${baseUrl}/memory/dream/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'manual-dream-after-forget', mode: 'auto' }),
+    });
+    assert.equal(runAfterForget.status, 429);
+    assert.equal(((await runAfterForget.json()) as { code?: string }).code, 'DREAM_RATE_LIMITED');
+
+    // 5. Rate limit persists across SQLite reopen (process restart) and fresh in-memory coordinator restoring synced DreamRunMeta.
     const reopenedLedger = new BackgroundJobLedger({ path: env.ledgerPath, secret: env.secret, now: () => nowMs });
     try {
-      assert.equal(
-        reopenedLedger.countRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS),
-        MANUAL_DREAM_MAX_RUNS_PER_24H,
-      );
+      const persistedRuns = reopenedLedger.getRecentManualDreamRuns(env.owner, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS);
+      assert.equal(persistedRuns.length, MANUAL_DREAM_MAX_RUNS_PER_24H);
       const restartedDream = new MemoryDreamService(
         {
           coordinator: { jobs: reopenedLedger, jobRunner: { tick() {} } },

@@ -534,9 +534,7 @@ export class TinfoilEhbpAttachmentAnalyzer implements AttachmentAnalyzer {
         },
       );
       if (!response.ok) {
-        if (response.status === 402 || response.status === 403) {
-          await maybeThrowTinfoilEntitlementError(response);
-        }
+        await maybeThrowTinfoilEntitlementError(response);
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential media analysis failed');
       }

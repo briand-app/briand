@@ -69,6 +69,20 @@ export interface TurnPlanPreview {
 
 export type EntitlementErrorBucket = 'private_ai' | 'image_gen' | 'video_gen' | 'dream' | 'safety';
 
+export type EntitlementErrorCode =
+  | 'WEEKLY_LIMIT_REACHED'
+  | 'BACKGROUND_RESERVE_REACHED'
+  | 'BACKGROUND_HOLD_BUSY'
+  | 'COMPLETION_BUFFER_EXHAUSTED'
+  | 'DREAM_SAFETY_CAP_REACHED'
+  | 'AI_PLAN_EXPIRED'
+  | 'ACCOUNT_SUSPENDED'
+  | 'VM_SEAT_REQUIRED'
+  | 'SESSION_SPEND_CAP_EXCEEDED'
+  | 'DAILY_SPEND_CAP_EXCEEDED'
+  | 'TOO_MANY_CONCURRENT_TASKS'
+  | 'OPERATOR_CAPACITY_LIMIT';
+
 export interface BackgroundJobError {
   code: string;
   message: string;

@@ -48,7 +48,7 @@ import { GuardedInferenceProvider } from './policy.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { createConfidentialChannel } from './confidential-channel.js';
 import { decodeBase64Url } from './confidential-channel.js';
-import { dreamScheduleId } from './dream/service.js';
+import { MANUAL_DREAM_MAX_RUNS_PER_24H, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS, dreamScheduleId } from './dream/service.js';
 
 const BUILD_TIME = 1_766_700_000;
 const NOW_SEC = BUILD_TIME + 3_600;
@@ -475,6 +475,102 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
     assert.equal(ws3.routines.list(OWNER_DID).routines.length, 0);
     assert.equal(ws3.routines.list(OWNER_DID).briefings.length, 0);
     await rt3.cleanup();
+  });
+
+  it('persists manual Dreaming 2/24h recentManualRuns across forget and fresh ConfidentialWorkerCoordinator VM replacement with idempotent requestId replay', async () => {
+    const store = new FakePrivateDwnStore();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const startMs = NOW_MS;
+    let currentTime = startMs;
+
+    // Boot #1: fresh in-memory ConfidentialWorkerCoordinator admits 2 manual dream runs.
+    const rt1 = await bootAndBindRuntime({
+      sessionId: 'sess-dream-rl-0001',
+      store,
+      kUser,
+      nowMs: () => currentTime,
+    });
+    const ws1 = rt1.runtime.getWorkspace()!;
+    const job1 = ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-1', 'auto');
+    assert.ok(job1.id);
+    currentTime += 60_000;
+    const job2 = ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto');
+    assert.ok(job2.id && job2.id !== job1.id);
+
+    // 3rd manual run is rate-limited on Worker 1.
+    assert.throws(
+      () => ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-3', 'auto'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
+        (err as { status?: number }).status === 429,
+    );
+
+    // POST /api/background/forget (purgeOwner) and recordDreamCompleted must NOT clear recentManualRuns.
+    await ws1.coordinator.purgeOwner(OWNER_DID);
+    ws1.coordinator.jobs.recordDreamCompleted(OWNER_DID, currentTime, {
+      lastDreamAt: new Date(currentTime).toISOString(),
+      lastTraceId: 'dream-trace-preserved',
+      lastStatus: 'completed',
+      lastSummary: 'Consolidated 1 memory',
+    });
+    assert.throws(
+      () => ws1.memoryDream.runNow(OWNER_DID, 'manual-vm-3-post-forget', 'auto'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
+        (err as { status?: number }).status === 429,
+    );
+    const originalAdmittedAt = ws1.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID);
+    assert.equal(originalAdmittedAt.length, MANUAL_DREAM_MAX_RUNS_PER_24H);
+
+    // Flush briand-state:dream:v1 and terminate Worker 1 (simulating 4-hour TDX VM replacement).
+    await rt1.cleanup();
+
+    // Boot #2: brand-new ConfidentialWorkerCoordinator (:memory: SQLite with zero local jobs) hydrated from DWN!
+    currentTime = startMs + 4 * 60 * 60 * 1_000;
+    const rt2 = await bootAndBindRuntime({
+      sessionId: 'sess-dream-rl-0002',
+      store,
+      kUser,
+      nowMs: () => currentTime,
+    });
+    const ws2 = rt2.runtime.getWorkspace()!;
+    assert.equal(ws2.coordinator.jobs.list(OWNER_DID).length, 0, 'fresh VM starts with empty local job queue');
+    assert.deepEqual(ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID), originalAdmittedAt);
+
+    // 3rd manual run is STILL rate-limited across VM replacement!
+    assert.throws(
+      () => ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-3-after-replacement', 'auto'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
+        (err as { status?: number }).status === 429,
+    );
+
+    // Duplicate requestId from Worker 1 replays cleanly on Worker 2 without double-counting or altering admittedAt!
+    const replayed = ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-2', 'auto');
+    assert.ok(replayed.id);
+    assert.deepEqual(ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID), originalAdmittedAt);
+
+    // New requestId is STILL rate-limited after replay!
+    assert.throws(
+      () => ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-4-still-blocked', 'auto'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string; status?: number }).code === 'DREAM_RATE_LIMITED' &&
+        (err as { status?: number }).status === 429,
+    );
+
+    // Once 24h has elapsed since manual-vm-1, rolling window admits a fresh manual run and retains newest 2 entries.
+    currentTime = startMs + MANUAL_DREAM_RATE_LIMIT_WINDOW_MS;
+    const rolled = ws2.memoryDream.runNow(OWNER_DID, 'manual-vm-after-24h', 'auto');
+    assert.ok(rolled.id);
+    assert.deepEqual(
+      ws2.coordinator.jobs.getRecentManualDreamRuns(OWNER_DID).map(entry => entry.requestId),
+      ['manual-vm-2', 'manual-vm-after-24h'],
+    );
+    await rt2.cleanup();
   });
 
   it('Test 3: auto-enqueues and runs an overdue Memory Dream on wake when lastActivityAt > lastDreamAt', async () => {

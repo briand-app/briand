@@ -14,7 +14,11 @@ import {
 import { isRecord } from '@briand/shared/record-schema';
 import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
-import { BackgroundJobError } from '../background-jobs.js';
+import {
+  BackgroundJobError,
+  MANUAL_DREAM_MAX_RUNS_PER_24H,
+  MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+} from '../background-jobs.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { readAuthorizedCollectionSnapshots } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
@@ -35,12 +39,10 @@ import {
   type StructuredSummary,
 } from './reconcile.js';
 
-export { MAX_PROMPT_BYTES };
+export { MANUAL_DREAM_MAX_RUNS_PER_24H, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS, MAX_PROMPT_BYTES };
 
 const QUIET_SWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
-export const MANUAL_DREAM_MAX_RUNS_PER_24H = 2;
-export const MANUAL_DREAM_RATE_LIMIT_WINDOW_MS = 24 * HOUR_MS;
 
 export const dreamScheduleId = (ownerDid: string): string => `memory-dream-${sha256(ownerDid).slice(0, 32)}`;
 
@@ -205,10 +207,25 @@ export class MemoryDreamService {
         journals.push({ ...journal, actions: visibleActions });
       }
       const { dreamMeta } = this.workspace.coordinator.jobs.getOwnerActivity(ownerDid);
+      let state: MemoryDreamState | null = null;
+      if (dreamMeta) {
+        const recentManualRuns = this.workspace.coordinator.jobs.getRecentManualDreamRuns(
+          ownerDid,
+          MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+          this.options.now ? this.options.now() : undefined,
+        );
+        const { recentManualRuns: _raw, ...metaRest } = dreamMeta;
+        state = {
+          schemaVersion: 1,
+          config,
+          ...metaRest,
+          ...(recentManualRuns.length > 0 ? { recentManualRuns } : {}),
+        };
+      }
       return {
         schedule: effectiveSchedule,
         config,
-        state: dreamMeta ? { schemaVersion: 1, config, ...dreamMeta } : null,
+        state,
         activeJob,
         journals,
         backgroundConnected: true,
@@ -223,25 +240,38 @@ export class MemoryDreamService {
   runNow(ownerDid: string, requestId: string, modeOverride?: MemoryDreamMode): BackgroundJob {
     const mode = modeOverride ?? this.getScheduleConfig(ownerDid).config.mode;
     const jobs = this.workspace.coordinator.jobs;
-    const idempotencyKey = `memory.dream:${requestId}`.trim();
-    if (!jobs.findByIdempotencyKey(ownerDid, idempotencyKey)) {
-      const recentManualRuns = jobs.countRecentManualDreamRuns(
-        ownerDid,
-        MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
-        this.options.now ? this.options.now() : undefined,
+    const nowOverride = this.options.now ? this.options.now() : undefined;
+    const cleanRequestId = requestId.trim();
+    const idempotencyKey = `memory.dream:${cleanRequestId}`;
+    const recentManualRuns = jobs.getRecentManualDreamRuns(ownerDid, MANUAL_DREAM_RATE_LIMIT_WINDOW_MS, nowOverride);
+    const alreadyAdmitted =
+      Boolean(jobs.findByIdempotencyKey(ownerDid, idempotencyKey)) ||
+      recentManualRuns.some(entry => entry.requestId === cleanRequestId);
+    if (!alreadyAdmitted && recentManualRuns.length >= MANUAL_DREAM_MAX_RUNS_PER_24H) {
+      throw new BackgroundJobError(
+        'You can run manual memory cleanup up to twice every 24 hours. Automatic cleanup will continue on schedule.',
+        'DREAM_RATE_LIMITED',
+        429,
       );
-      if (recentManualRuns >= MANUAL_DREAM_MAX_RUNS_PER_24H) {
-        throw new BackgroundJobError(
-          'You can run manual memory cleanup up to twice every 24 hours. Automatic cleanup will continue on schedule.',
-          'DREAM_RATE_LIMITED',
-          429,
-        );
-      }
     }
-    return this.workspace.submit(ownerDid, 'memory.dream', { trigger: 'manual', force: true, mode }, requestId, {
-      channel: 'site',
-      actorId: ownerDid,
-    });
+    const job = this.workspace.submit(
+      ownerDid,
+      'memory.dream',
+      { trigger: 'manual', force: true, mode },
+      cleanRequestId,
+      {
+        channel: 'site',
+        actorId: ownerDid,
+      },
+    );
+    jobs.recordManualDreamRun(
+      ownerDid,
+      cleanRequestId,
+      nowOverride,
+      MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+      MANUAL_DREAM_MAX_RUNS_PER_24H,
+    );
+    return job;
   }
 
   /** Restores a dream-archived or dream-superseded memory back to active confirmed status. */
@@ -336,7 +366,13 @@ export class MemoryDreamService {
     }
     const activity = this.workspace.coordinator.jobs.getOwnerActivity(owner);
     const quietSweepDue = activity.lastDreamAt > 0 && startedMs - activity.lastDreamAt >= QUIET_SWEEP_INTERVAL_MS;
-    if (activity.lastDreamAt > 0 && activity.lastActivityAt <= activity.lastDreamAt && !quietSweepDue) {
+    const previousRunDeferred = activity.dreamMeta?.lastStatus === 'skipped';
+    if (
+      activity.lastDreamAt > 0 &&
+      activity.lastActivityAt <= activity.lastDreamAt &&
+      !quietSweepDue &&
+      !previousRunDeferred
+    ) {
       return skipOutcome('no_new_activity', 'No new conversations or memory changes since the last consolidation.');
     }
     return null;
@@ -412,10 +448,12 @@ export class MemoryDreamService {
     const nowIso = new Date(this.now()).toISOString();
     const activeById = new Map<string, MemoryRecord>(visibleMemories.filter(isActiveMemory).map(m => [m.id, { ...m }]));
     const seenActiveContent = new Set([...activeById.values()].map(m => normalizeText(m.content)));
+    let didMutateMemory = false;
     const write: DreamContext['write'] = async (payload, operationId, existingId) => {
       const existingRow = existingId ? memoryRowById.get(existingId) : undefined;
       if (existingId && !existingRow) return null;
       const committed = await this.commitMemory(owner, payload, operationId, existingRow, context);
+      didMutateMemory = true;
       const id = committed.recordId;
       const record: MemoryRecord = { ...payload, id };
       memoryRowById.set(id, {
@@ -486,12 +524,51 @@ export class MemoryDreamService {
         error instanceof EntitlementError &&
         (error.code === 'DREAM_SAFETY_CAP_REACHED' || error.code === 'AI_PLAN_EXPIRED')
       ) {
-        return skipOutcome(
-          'deferred',
+        const pauseSummary =
           error.code === 'AI_PLAN_EXPIRED'
             ? 'Memory consolidation paused because your Private AI plan has expired.'
-            : 'Memory consolidation paused for this run; it will continue on the next scheduled run.',
-        );
+            : 'Memory consolidation paused for this run; it will continue on the next scheduled run.';
+        const appliedCount = dream.actions.filter(a => a.applied).length;
+        const reviewCount = dream.actions.length - appliedCount;
+        if (appliedCount > 0 || didMutateMemory) {
+          const parts = [
+            ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
+            ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
+          ];
+          const partialSummary = parts.length ? `${parts.join(', ')} before pausing. ${pauseSummary}` : pauseSummary;
+          const finishedMs = this.now();
+          const base = {
+            status: 'skipped' as const,
+            skipReason: 'deferred',
+            traceId,
+            mode: effectiveMode,
+            trigger,
+            conversationsScanned: 0,
+            memoriesScanned: visibleMemories.length,
+            recordsScanned: structuredSummaries.length,
+            summary: partialSummary,
+          };
+          const partialTrace: MemoryDreamTrace = {
+            schemaVersion: 1,
+            kind: 'memory.dream',
+            ...base,
+            actions: dream.actions,
+            ...(dream.modelUsed ? { model: dream.modelUsed } : {}),
+            ...(dream.usage ? { usage: dream.usage } : {}),
+            durationMs: Math.max(0, finishedMs - startedMs),
+            createdAt: nowIso,
+            updatedAt: new Date(finishedMs).toISOString(),
+          };
+          await writeTraceBestEffort(this.workspace, owner, partialTrace, context);
+          this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
+            lastDreamAt: nowIso,
+            lastTraceId: traceId,
+            lastStatus: 'skipped',
+            lastSummary: partialSummary,
+          });
+          return { result: { ...base, appliedCount, reviewCount } };
+        }
+        return skipOutcome('deferred', pauseSummary);
       }
       throw error;
     }

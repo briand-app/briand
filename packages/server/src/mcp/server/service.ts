@@ -382,8 +382,14 @@ export class MemoryMcpServer {
       return await this.executeTool(name, args, options);
     } catch (error) {
       if (error instanceof EntitlementError) {
+        const appendManagePlan =
+          error.code !== 'BACKGROUND_HOLD_BUSY' &&
+          error.code !== 'TOO_MANY_CONCURRENT_TASKS' &&
+          error.code !== 'OPERATOR_CAPACITY_LIMIT' &&
+          error.code !== 'SESSION_SPEND_CAP_EXCEEDED' &&
+          error.code !== 'DAILY_SPEND_CAP_EXCEEDED';
         throw new MemoryMcpError(
-          `${error.message} Open ${this.site()}/?view=settings to manage your plan.`,
+          appendManagePlan ? `${error.message} Open ${this.site()}/?view=settings to manage your plan.` : error.message,
           error.status,
           error.code,
         );

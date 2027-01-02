@@ -7,6 +7,7 @@ export {
   type MemoryCandidate,
   type MemoryCategory,
   type MemoryDreamConfig,
+  type MemoryDreamManualRun,
   type MemoryDreamMode,
   type MemoryDreamState,
   type MemoryEvidence,

@@ -78,9 +78,7 @@ export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
       },
     );
     if (!response.ok) {
-      if (response.status === 402 || response.status === 403) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
+      await maybeThrowTinfoilEntitlementError(response);
       await response.body?.cancel().catch(() => {});
       throw new Error('Confidential embeddings provider could not complete the request.');
     }

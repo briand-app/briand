@@ -41,6 +41,7 @@ const MAX_ROUTINE_MODULES = 6;
 const MAX_RECORDS_PER_MODULE = 25;
 const MAX_ROUTINE_COLLECTIONS_CHARS = 31_000;
 const MAX_PROPOSED_RECORDS = 5;
+export const BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS = 15_000;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const routineScheduleId = (ownerDid: string, routineId: string) =>
@@ -631,6 +632,16 @@ export class RoutineService {
     } catch (error) {
       if (error instanceof EntitlementError) {
         const nowIso = new Date(this.now()).toISOString();
+        if (error.code === 'BACKGROUND_HOLD_BUSY') {
+          // Transient in-flight hold pushed effective usage over 90% while settled usage is still
+          // below 90%. Treat as a short retryable error instead of pausing until weekly reset.
+          throw new JobExecutionError(error.code, error.message, true, {
+            autoRetry: true,
+            status: error.status,
+            delayMs: BACKGROUND_HOLD_BUSY_RETRY_DELAY_MS,
+            entitlement: error.toEntitlementMeta(),
+          });
+        }
         if (
           error.code === 'BACKGROUND_RESERVE_REACHED' ||
           error.code === 'WEEKLY_LIMIT_REACHED' ||

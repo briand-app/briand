@@ -268,7 +268,7 @@ export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
       if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
         httpStatus = response.status;
       }
-      if (response.status === 402 || response.status === 403) {
+      if (!response.ok) {
         await maybeThrowTinfoilEntitlementError(response);
       }
       let settledCost: TinfoilCostResult | undefined;

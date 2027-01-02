@@ -3,6 +3,13 @@ export { type MediaApprovalOutcome, type MediaApprovalRequest } from './decision
 export {
   BackgroundJobError,
   JobLeaseLostError,
+  MANUAL_DREAM_MAX_RUNS_PER_24H,
+  MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+  mergeDreamRunMeta,
+  mergeRecentManualDreamRuns,
+  normalizeRecentManualDreamRuns,
+  sanitizeDreamRunMeta,
+  type DreamRunMeta,
   type EnqueueJob,
   type JobLease,
   type LedgerStateChangeListener,

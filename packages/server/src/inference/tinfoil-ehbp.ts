@@ -21,7 +21,13 @@ import {
   type VerificationReport,
   type VerifiedFacts,
 } from 'tinfoil';
-import { EntitlementError, type EntitlementErrorBucket, type EntitlementErrorMeta } from '../http-error.js';
+import {
+  EntitlementError,
+  type EntitlementErrorBucket,
+  type EntitlementErrorCode,
+  type EntitlementErrorMeta,
+} from '../http-error.js';
+export type { EntitlementErrorCode };
 import { getMeteringContext } from './metering.js';
 import {
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
@@ -276,7 +282,7 @@ export function sanitizeProxyHeaders(
   return clean;
 }
 
-const ALLOWED_402_ENTITLEMENT_CODES = new Set([
+const ALLOWED_402_ENTITLEMENT_CODES = new Set<EntitlementErrorCode>([
   'WEEKLY_LIMIT_REACHED',
   'BACKGROUND_RESERVE_REACHED',
   'COMPLETION_BUFFER_EXHAUSTED',
@@ -284,8 +290,18 @@ const ALLOWED_402_ENTITLEMENT_CODES = new Set([
   'AI_PLAN_EXPIRED',
   'VM_SEAT_REQUIRED',
 ]);
-const ALLOWED_403_ENTITLEMENT_CODES = new Set(['ACCOUNT_SUSPENDED']);
-const OPERATOR_BREAKER_CODES = new Set(['DAILY_SPEND_CAP_EXCEEDED', 'SESSION_SPEND_CAP_EXCEEDED']);
+const ALLOWED_403_ENTITLEMENT_CODES = new Set<EntitlementErrorCode>(['ACCOUNT_SUSPENDED']);
+const ALLOWED_429_ENTITLEMENT_CODES = new Set<EntitlementErrorCode>([
+  'BACKGROUND_HOLD_BUSY',
+  'SESSION_SPEND_CAP_EXCEEDED',
+  'DAILY_SPEND_CAP_EXCEEDED',
+  'TOO_MANY_CONCURRENT_TASKS',
+]);
+const ALLOWED_503_ENTITLEMENT_CODES = new Set<EntitlementErrorCode>(['OPERATOR_CAPACITY_LIMIT']);
+const OPERATOR_BREAKER_CODES = new Set<EntitlementErrorCode>([
+  'DAILY_SPEND_CAP_EXCEEDED',
+  'SESSION_SPEND_CAP_EXCEEDED',
+]);
 const ALLOWED_ENTITLEMENT_BUCKETS = new Set<EntitlementErrorBucket>([
   'private_ai',
   'image_gen',
@@ -294,6 +310,10 @@ const ALLOWED_ENTITLEMENT_BUCKETS = new Set<EntitlementErrorBucket>([
   'safety',
 ]);
 const MAX_ENTITLEMENT_ERROR_BODY_BYTES = 2_048;
+
+function isEntitlementHttpStatus(status: number): boolean {
+  return status === 402 || status === 403 || status === 429 || status === 503;
+}
 
 function sanitizeIsoTimestamp(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -367,9 +387,12 @@ function safeEntitlementMessage(code: string, meta: EntitlementErrorMeta): strin
     case 'WEEKLY_LIMIT_REACHED':
       if (meta.bucket === 'image_gen') return 'You’ve reached your weekly image generation allowance.';
       if (meta.bucket === 'video_gen') return 'You’ve reached your weekly video generation allowance.';
+      if (meta.bucket === 'safety') return 'Background safety check limit reached for this week.';
       return 'You’ve reached your weekly Private AI allowance.';
     case 'BACKGROUND_RESERVE_REACHED':
       return 'Background routines are paused until your weekly Private AI allowance resets.';
+    case 'BACKGROUND_HOLD_BUSY':
+      return 'Private AI is briefly busy finishing another request. This routine will retry shortly.';
     case 'COMPLETION_BUFFER_EXHAUSTED':
       return 'This task reached the weekly completion limit and paused until your allowance resets.';
     case 'DREAM_SAFETY_CAP_REACHED':
@@ -380,19 +403,34 @@ function safeEntitlementMessage(code: string, meta: EntitlementErrorMeta): strin
       return 'An active Briand workspace plan is required.';
     case 'ACCOUNT_SUSPENDED':
       return 'Your Briand account is currently suspended.';
+    case 'SESSION_SPEND_CAP_EXCEEDED':
+      return 'Session usage limit reached. Start a new session to continue.';
+    case 'DAILY_SPEND_CAP_EXCEEDED':
+      return 'Daily usage limit reached. Please try again later.';
+    case 'TOO_MANY_CONCURRENT_TASKS':
+      return 'Too many concurrent tasks in progress. Please wait for a task to finish.';
+    case 'OPERATOR_CAPACITY_LIMIT':
+      return 'Private AI is temporarily at capacity. Please try again shortly.';
     default:
       return 'You’ve reached your weekly Private AI allowance.';
   }
 }
 
 /**
- * Converts an HTTP 402 or structured 403 (`ACCOUNT_SUSPENDED`) blind-proxy response into a
- * typed, dollar-free `EntitlementError` carrying `{ code, bucket, resetsAt, isFinalWeek, aiExpiresAt }`
- * without echoing arbitrary provider body text.
+ * Converts structured HTTP 402, 403 (`ACCOUNT_SUSPENDED`), 429 (`BACKGROUND_HOLD_BUSY`,
+ * `SESSION_SPEND_CAP_EXCEEDED`, `DAILY_SPEND_CAP_EXCEEDED`, `TOO_MANY_CONCURRENT_TASKS`),
+ * or 503 (`OPERATOR_CAPACITY_LIMIT`) blind-proxy responses into a typed, dollar-free
+ * `EntitlementError` without echoing arbitrary provider body text.
  */
 export async function maybeThrowTinfoilEntitlementError(response: Response): Promise<void> {
-  if (response.status !== 402 && response.status !== 403) return;
-  if (response.status === 403) {
+  if (!isEntitlementHttpStatus(response.status)) return;
+  if (response.status === 403 || response.status === 429 || response.status === 503) {
+    const allowedCodes =
+      response.status === 403
+        ? ALLOWED_403_ENTITLEMENT_CODES
+        : response.status === 429
+          ? ALLOWED_429_ENTITLEMENT_CODES
+          : ALLOWED_503_ENTITLEMENT_CODES;
     let cloned: Response;
     try {
       cloned = response.clone();
@@ -402,16 +440,17 @@ export async function maybeThrowTinfoilEntitlementError(response: Response): Pro
     const parsed = await readBoundedErrorJson(cloned);
     if (!parsed) return;
     const { code, meta } = parseEntitlementBody(parsed);
-    if (!code || !ALLOWED_403_ENTITLEMENT_CODES.has(code)) return;
+    if (!code || !allowedCodes.has(code as EntitlementErrorCode)) return;
     await response.body?.cancel().catch(() => {});
-    throw new EntitlementError(safeEntitlementMessage(code, meta), 403, code, meta);
+    throw new EntitlementError(safeEntitlementMessage(code, meta), response.status, code, meta);
   }
   const parsed = await readBoundedErrorJson(response);
   const { code: rawCode, meta } = parsed ? parseEntitlementBody(parsed) : { code: undefined, meta: {} };
-  if (rawCode && OPERATOR_BREAKER_CODES.has(rawCode)) {
-    throw new TinfoilEhbpError('TINFOIL_PROVIDER_ERROR', 503, true);
+  if (rawCode && OPERATOR_BREAKER_CODES.has(rawCode as EntitlementErrorCode)) {
+    throw new EntitlementError(safeEntitlementMessage(rawCode, meta), 429, rawCode, meta);
   }
-  const resolvedCode = rawCode && ALLOWED_402_ENTITLEMENT_CODES.has(rawCode) ? rawCode : 'WEEKLY_LIMIT_REACHED';
+  const resolvedCode =
+    rawCode && ALLOWED_402_ENTITLEMENT_CODES.has(rawCode as EntitlementErrorCode) ? rawCode : 'WEEKLY_LIMIT_REACHED';
   throw new EntitlementError(safeEntitlementMessage(resolvedCode, meta), 402, resolvedCode, meta);
 }
 
@@ -932,7 +971,7 @@ export class TinfoilEhbpTransport {
           signal: options.signal,
         }),
       );
-      if (response.status === 402 || response.status === 403) {
+      if (isEntitlementHttpStatus(response.status)) {
         await maybeThrowTinfoilEntitlementError(response);
       }
       if (callSlot.meterId) {
@@ -986,7 +1025,7 @@ export class TinfoilEhbpTransport {
           signal: options.signal,
         }),
       );
-      if (response.status === 402 || response.status === 403) {
+      if (isEntitlementHttpStatus(response.status)) {
         await maybeThrowTinfoilEntitlementError(response);
       }
       if (callSlot.meterId) {
@@ -1291,8 +1330,8 @@ function createGuardedProxyFetch(config: {
       ok: response.ok,
       ...(!response.ok ? { errorCategory: 'http' as const } : {}),
     });
-    // Return 402/403 untouched through `tinfoil`'s EHBP `deliver()` (which wraps non-TinfoilError
-    // throws into NetworkError); `TinfoilEhbpTransport.postJson`/`postFormData` handles 402/403.
+    // Return 402/403/429/503 untouched through `tinfoil`'s EHBP `deliver()` (which wraps non-TinfoilError
+    // throws into NetworkError); `TinfoilEhbpTransport.postJson`/`postFormData` handles structured denials.
     return response;
   };
 }

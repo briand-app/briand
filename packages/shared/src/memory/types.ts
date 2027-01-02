@@ -34,6 +34,11 @@ export interface MemoryDreamConfig {
   mode: MemoryDreamMode;
 }
 
+export interface MemoryDreamManualRun {
+  requestId: string;
+  admittedAt: string;
+}
+
 export interface MemoryDreamState {
   schemaVersion: 1;
   config: MemoryDreamConfig;
@@ -44,6 +49,8 @@ export interface MemoryDreamState {
   lastTraceId?: string;
   lastStatus?: 'completed' | 'skipped' | 'waiting_permission' | 'failed';
   lastSummary?: string;
+  /** Recent manual consolidation admissions retained for rolling 24h rate limiting across restarts. */
+  recentManualRuns?: MemoryDreamManualRun[];
 }
 
 export const DEFAULT_MEMORY_DREAM_CONFIG: Readonly<MemoryDreamConfig> = {

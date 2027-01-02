@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind, type BackgroundSchedule } from '@briand/shared/background-jobs';
+import type { MemoryDreamManualRun } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
@@ -17,6 +18,9 @@ import {
   BackgroundJobError,
   boundedText,
   iso,
+  MANUAL_DREAM_MAX_RUNS_PER_24H,
+  MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+  normalizeRecentManualDreamRuns,
   type DreamRunMeta,
   type JobRow,
   type StoredPushSubscription,
@@ -99,13 +103,32 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
 
   recordDreamCompleted(owner: string, at = this.now(), dreamMeta?: DreamRunMeta): void {
     const clean = boundedText(owner, 'owner', 2048);
-    const sealed = dreamMeta ? this.seal(clean, 'dream-state', 'dream-state', dreamMeta) : null;
-    this.db
-      .prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at,dream_state) VALUES(?,?,?,?)
-        ON CONFLICT(owner_did) DO UPDATE SET
-          last_dream_at=MAX(background_owner_activity.last_dream_at,excluded.last_dream_at),
-          dream_state=COALESCE(excluded.dream_state,background_owner_activity.dream_state)`)
-      .run(clean, at, at, sealed);
+    this.tx(() => {
+      const existingMeta = this.getOwnerActivity(clean).dreamMeta;
+      const pruneNow = Math.max(at, this.now());
+      const recentManualRuns = normalizeRecentManualDreamRuns(
+        dreamMeta?.recentManualRuns !== undefined ? dreamMeta.recentManualRuns : existingMeta?.recentManualRuns,
+        pruneNow,
+      );
+      let nextMeta: DreamRunMeta | undefined;
+      if (dreamMeta) {
+        nextMeta = { ...dreamMeta };
+        if (recentManualRuns.length > 0) nextMeta.recentManualRuns = recentManualRuns;
+        else delete nextMeta.recentManualRuns;
+      } else if (existingMeta) {
+        nextMeta = { ...existingMeta };
+        if (recentManualRuns.length > 0) nextMeta.recentManualRuns = recentManualRuns;
+        else delete nextMeta.recentManualRuns;
+      }
+      const sealed =
+        nextMeta && Object.keys(nextMeta).length > 0 ? this.seal(clean, 'dream-state', 'dream-state', nextMeta) : null;
+      this.db
+        .prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at,dream_state) VALUES(?,?,?,?)
+          ON CONFLICT(owner_did) DO UPDATE SET
+            last_dream_at=MAX(background_owner_activity.last_dream_at,excluded.last_dream_at),
+            dream_state=COALESCE(excluded.dream_state,background_owner_activity.dream_state)`)
+        .run(clean, at, at, sealed);
+    });
     this.emitStateChange(clean, 'dream');
   }
 
@@ -123,7 +146,17 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
       typeof state.lastDreamAt === 'number' && Number.isFinite(state.lastDreamAt) && state.lastDreamAt > 0
         ? Math.floor(state.lastDreamAt)
         : 0;
-    const sealed = state.dreamMeta ? this.seal(clean, 'dream-state', 'dream-state', state.dreamMeta) : null;
+    let normalizedMeta: DreamRunMeta | undefined;
+    if (state.dreamMeta) {
+      normalizedMeta = { ...state.dreamMeta };
+      if (state.dreamMeta.recentManualRuns !== undefined) {
+        const pruned = normalizeRecentManualDreamRuns(state.dreamMeta.recentManualRuns, this.now());
+        if (pruned.length > 0) normalizedMeta.recentManualRuns = pruned;
+        else delete normalizedMeta.recentManualRuns;
+      }
+      if (Object.keys(normalizedMeta).length === 0) normalizedMeta = undefined;
+    }
+    const sealed = normalizedMeta ? this.seal(clean, 'dream-state', 'dream-state', normalizedMeta) : null;
     this.db
       .prepare(
         `INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at,dream_state) VALUES(?,?,?,?)
@@ -150,24 +183,67 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
   }
 
   /**
-   * Counts manual `memory.dream` jobs submitted by `owner` within the rolling `windowMs`
-   * ending at `nowMs`. Scheduled `memory.dream` jobs (`trigger !== 'manual'`) are excluded.
+   * Returns manual `memory.dream` admission entries for `owner` within the rolling `windowMs`
+   * ending at `nowMs` from the synchronized `dream_state` record (survives `forget` and VM replacement).
    */
-  countRecentManualDreamRuns(owner: string, windowMs: number, nowMs = this.now()): number {
-    const cutoff = nowMs - windowMs;
-    const rows = this.db
-      .prepare(
-        "SELECT id, payload FROM background_jobs WHERE owner_did=? AND kind='memory.dream' AND created_at>? ORDER BY created_at DESC",
-      )
-      .all(owner, cutoff) as Array<{ id: string; payload: string }>;
-    let count = 0;
-    for (const row of rows) {
-      const decoded = this.unseal(owner, row.id, 'payload', row.payload) as { input?: unknown } | undefined;
-      if (isRecord(decoded?.input) && decoded.input.trigger === 'manual') {
-        count += 1;
+  getRecentManualDreamRuns(
+    owner: string,
+    windowMs = MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+    nowMs = this.now(),
+    maxEntries = MANUAL_DREAM_MAX_RUNS_PER_24H,
+  ): MemoryDreamManualRun[] {
+    return normalizeRecentManualDreamRuns(
+      this.getOwnerActivity(owner).dreamMeta?.recentManualRuns,
+      nowMs,
+      windowMs,
+      maxEntries,
+    );
+  }
+
+  /**
+   * Records a manual `memory.dream` admission inside `background_owner_activity.dream_state`
+   * (pruned to rolling `windowMs`, capped at `maxEntries`, idempotent per `requestId`) and emits
+   * a `'dream'` state change so DWN sync persists it across worker replacements.
+   */
+  recordManualDreamRun(
+    owner: string,
+    requestId: string,
+    at = this.now(),
+    windowMs = MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+    maxEntries = MANUAL_DREAM_MAX_RUNS_PER_24H,
+  ): MemoryDreamManualRun[] {
+    const clean = boundedText(owner, 'owner', 2048);
+    const cleanRequestId = boundedText(requestId, 'request ID', 160);
+    let changed = false;
+    const result = this.tx(() => {
+      const existingMeta = this.getOwnerActivity(clean).dreamMeta;
+      const existingPruned = normalizeRecentManualDreamRuns(existingMeta?.recentManualRuns, at, windowMs, maxEntries);
+      if (existingPruned.some(entry => entry.requestId === cleanRequestId)) {
+        return existingPruned;
       }
+      const nextRuns = normalizeRecentManualDreamRuns(
+        [...existingPruned, { requestId: cleanRequestId, admittedAt: iso(at) }],
+        at,
+        windowMs,
+        maxEntries,
+      );
+      const nextMeta: DreamRunMeta = {
+        ...(existingMeta ?? {}),
+        recentManualRuns: nextRuns,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at,dream_state) VALUES(?,0,0,?)
+           ON CONFLICT(owner_did) DO UPDATE SET dream_state=excluded.dream_state`,
+        )
+        .run(clean, this.seal(clean, 'dream-state', 'dream-state', nextMeta));
+      changed = true;
+      return nextRuns;
+    });
+    if (changed) {
+      this.emitStateChange(clean, 'dream');
     }
-    return count;
+    return result;
   }
 
   listSchedules(owner: string): BackgroundSchedule[] {

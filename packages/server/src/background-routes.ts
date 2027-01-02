@@ -613,7 +613,14 @@ export function createBackgroundRouter(options: {
         (isEntitlementErrorCode(error.code)
           ? error.code === 'ACCOUNT_SUSPENDED'
             ? 403
-            : 402
+            : error.code === 'OPERATOR_CAPACITY_LIMIT'
+              ? 503
+              : error.code === 'BACKGROUND_HOLD_BUSY' ||
+                  error.code === 'SESSION_SPEND_CAP_EXCEEDED' ||
+                  error.code === 'DAILY_SPEND_CAP_EXCEEDED' ||
+                  error.code === 'TOO_MANY_CONCURRENT_TASKS'
+                ? 429
+                : 402
           : error.retryable
             ? 503
             : 422);

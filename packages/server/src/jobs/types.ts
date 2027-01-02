@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { BackgroundJob, BackgroundJobKind, BackgroundJobStatus } from '@briand/shared/background-jobs';
-import type { MemoryDreamState } from '@briand/shared/memory';
+import type { MemoryDreamManualRun, MemoryDreamState } from '@briand/shared/memory';
+import { isRecord } from '@briand/shared/record-schema';
 
 export class BackgroundJobError extends Error {
   constructor(
@@ -60,7 +61,113 @@ export interface StoredPushSubscription {
   lastError?: string;
 }
 
-export type DreamRunMeta = Pick<MemoryDreamState, 'lastDreamAt' | 'lastTraceId' | 'lastStatus' | 'lastSummary'>;
+export type DreamRunMeta = Pick<
+  MemoryDreamState,
+  'lastDreamAt' | 'lastTraceId' | 'lastStatus' | 'lastSummary' | 'recentManualRuns'
+>;
+
+export const MANUAL_DREAM_MAX_RUNS_PER_24H = 2;
+export const MANUAL_DREAM_RATE_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+const DREAM_STATUS_SET = new Set<NonNullable<MemoryDreamState['lastStatus']>>([
+  'completed',
+  'skipped',
+  'waiting_permission',
+  'failed',
+]);
+
+/**
+ * Validates, deduplicates (by `requestId`, keeping earliest valid `admittedAt`), prunes to the
+ * rolling `windowMs` ending at `nowMs`, and caps manual Dreaming admission entries to the newest `maxEntries`.
+ */
+export function normalizeRecentManualDreamRuns(
+  raw: unknown,
+  nowMs: number,
+  windowMs = MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+  maxEntries = MANUAL_DREAM_MAX_RUNS_PER_24H,
+): MemoryDreamManualRun[] {
+  if (!Array.isArray(raw) || maxEntries <= 0) return [];
+  const cutoff = nowMs - windowMs;
+  const byRequestId = new Map<string, { requestId: string; admittedAt: string; admittedMs: number }>();
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.requestId !== 'string' || typeof item.admittedAt !== 'string') continue;
+    const requestId = item.requestId.trim();
+    if (!requestId || requestId.length > 160) continue;
+    const admittedMs = Date.parse(item.admittedAt);
+    if (!Number.isFinite(admittedMs) || admittedMs <= cutoff) continue;
+    const existing = byRequestId.get(requestId);
+    if (!existing || admittedMs < existing.admittedMs) {
+      byRequestId.set(requestId, {
+        requestId,
+        admittedAt: new Date(admittedMs).toISOString(),
+        admittedMs,
+      });
+    }
+  }
+  const sorted = [...byRequestId.values()].sort((a, b) =>
+    a.admittedMs !== b.admittedMs ? a.admittedMs - b.admittedMs : a.requestId.localeCompare(b.requestId),
+  );
+  return sorted.slice(-maxEntries).map(({ requestId, admittedAt }) => ({ requestId, admittedAt }));
+}
+
+export function mergeRecentManualDreamRuns(
+  lists: readonly unknown[],
+  nowMs: number,
+  windowMs = MANUAL_DREAM_RATE_LIMIT_WINDOW_MS,
+  maxEntries = MANUAL_DREAM_MAX_RUNS_PER_24H,
+): MemoryDreamManualRun[] {
+  const combined: unknown[] = [];
+  for (const list of lists) {
+    if (Array.isArray(list)) combined.push(...list);
+  }
+  return normalizeRecentManualDreamRuns(combined, nowMs, windowMs, maxEntries);
+}
+
+export function sanitizeDreamRunMeta(raw: unknown, nowMs: number): DreamRunMeta | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: DreamRunMeta = {};
+  if (typeof raw.lastDreamAt === 'string' && raw.lastDreamAt.trim() && raw.lastDreamAt.length <= 64) {
+    if (Number.isFinite(Date.parse(raw.lastDreamAt))) out.lastDreamAt = raw.lastDreamAt.trim();
+  }
+  if (typeof raw.lastTraceId === 'string' && raw.lastTraceId.trim() && raw.lastTraceId.length <= 240) {
+    out.lastTraceId = raw.lastTraceId.trim();
+  }
+  if (
+    typeof raw.lastStatus === 'string' &&
+    DREAM_STATUS_SET.has(raw.lastStatus as NonNullable<MemoryDreamState['lastStatus']>)
+  ) {
+    out.lastStatus = raw.lastStatus as NonNullable<MemoryDreamState['lastStatus']>;
+  }
+  if (typeof raw.lastSummary === 'string' && raw.lastSummary.trim()) {
+    out.lastSummary = raw.lastSummary.trim().slice(0, 1000);
+  }
+  const recentManualRuns = normalizeRecentManualDreamRuns(raw.recentManualRuns, nowMs);
+  if (recentManualRuns.length > 0) {
+    out.recentManualRuns = recentManualRuns;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function mergeDreamRunMeta(
+  primary: DreamRunMeta | undefined,
+  secondary: DreamRunMeta | undefined,
+  nowMs: number,
+): DreamRunMeta | undefined {
+  const cleanPrimary = sanitizeDreamRunMeta(primary, nowMs);
+  const cleanSecondary = sanitizeDreamRunMeta(secondary, nowMs);
+  if (!cleanPrimary && !cleanSecondary) return undefined;
+  const mergedRuns = mergeRecentManualDreamRuns(
+    [cleanSecondary?.recentManualRuns, cleanPrimary?.recentManualRuns],
+    nowMs,
+  );
+  const merged: DreamRunMeta = {
+    ...(cleanSecondary ?? {}),
+    ...(cleanPrimary ?? {}),
+  };
+  if (mergedRuns.length > 0) merged.recentManualRuns = mergedRuns;
+  else delete merged.recentManualRuns;
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
 
 export type LedgerStateDomain = 'routines' | 'briefings' | 'dream' | 'notification-prefs';
 export interface LedgerStateChangeMeta {

@@ -511,9 +511,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.ok) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
-      if (response.status === 402 || response.status === 403) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
+      await maybeThrowTinfoilEntitlementError(response);
       // Cancel body immediately without decoding or logging provider error text.
       await response.body?.cancel().catch(() => {});
       throw new InferenceError(

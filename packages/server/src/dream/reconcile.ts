@@ -40,6 +40,8 @@ export interface DreamContext {
   readonly activeById: Map<string, MemoryRecord>;
   readonly seenActiveContent: Set<string>;
   readonly actions: MemoryDreamActionRecord[];
+  modelUsed?: string;
+  usage?: TraceUsage;
   screenText(text: string): Promise<boolean>;
   write(payload: Omit<MemoryRecord, 'id'>, operationId: string, existingId?: string): Promise<MemoryRecord | null>;
   archive(
@@ -542,6 +544,8 @@ export async function runReconciliation(
     });
     usage = res.usage;
     modelUsed = res.model ?? dream.inference.model;
+    dream.usage = usage;
+    dream.modelUsed = modelUsed;
     const parsed = parseGeneratedJson(res.content);
     if (isRecord(parsed)) parsedB = parsed;
   } catch (error) {

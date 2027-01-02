@@ -89,6 +89,7 @@ export {
   validateWorkerProxyToken,
   verifyPinnedSdkVersion,
   verifyTinfoilFacts,
+  type EntitlementErrorCode,
   type MeterSettlementHandle,
   type TinfoilEhbpTransportOptions,
   type TinfoilErrorCode,

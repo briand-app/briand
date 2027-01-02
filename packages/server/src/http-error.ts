@@ -1,9 +1,9 @@
-import type { EntitlementErrorBucket } from '@briand/shared/background-jobs';
+import type { EntitlementErrorBucket, EntitlementErrorCode } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Request } from 'express';
 
 export { FixedWindowRateLimiter, type RateLimitCheckResult } from '@briand/shared/rate-limit';
-export type { EntitlementErrorBucket };
+export type { EntitlementErrorBucket, EntitlementErrorCode };
 
 export interface EntitlementErrorMeta {
   bucket?: EntitlementErrorBucket;
@@ -12,18 +12,23 @@ export interface EntitlementErrorMeta {
   aiExpiresAt?: string;
 }
 
-export const ENTITLEMENT_ERROR_CODES = new Set([
+export const ENTITLEMENT_ERROR_CODES = new Set<EntitlementErrorCode>([
   'WEEKLY_LIMIT_REACHED',
   'BACKGROUND_RESERVE_REACHED',
+  'BACKGROUND_HOLD_BUSY',
   'COMPLETION_BUFFER_EXHAUSTED',
   'DREAM_SAFETY_CAP_REACHED',
   'AI_PLAN_EXPIRED',
   'ACCOUNT_SUSPENDED',
   'VM_SEAT_REQUIRED',
+  'SESSION_SPEND_CAP_EXCEEDED',
+  'DAILY_SPEND_CAP_EXCEEDED',
+  'TOO_MANY_CONCURRENT_TASKS',
+  'OPERATOR_CAPACITY_LIMIT',
 ]);
 
-export function isEntitlementErrorCode(code?: string): boolean {
-  return typeof code === 'string' && ENTITLEMENT_ERROR_CODES.has(code);
+export function isEntitlementErrorCode(code?: string): code is EntitlementErrorCode {
+  return typeof code === 'string' && ENTITLEMENT_ERROR_CODES.has(code as EntitlementErrorCode);
 }
 
 export class TurnError extends Error {
