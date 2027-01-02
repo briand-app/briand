@@ -3042,5 +3042,62 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       assert.notEqual(seenOutputs[1], seenOutputs[0], 'must generate fresh blinded outputs past 10m');
       assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
     }
+
+    // Case 4: Multi-use invite (remainingUses: 4) with stale resumable: true inviteInfo past 10m MUST reject
+    // with InviteReceiptExpired and send ZERO /v1/invites/redeem calls instead of consuming another use!
+    {
+      const storage = createMemoryStorage();
+      const code = 'ENBOX-STALE-RESUMABLE-MULTI';
+      const staleMultiResumableInfo = { ...cachedPreview, remainingUses: 4, resumable: true };
+      let nowMs = t0;
+      let redeemCalls = 0;
+
+      const fetchFn: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/invites/info')) {
+          return new Response(JSON.stringify({ ...cachedPreview, remainingUses: 4 }), { status: 200 });
+        }
+        if (url.endsWith('/v1/invites/redeem')) {
+          redeemCalls += 1;
+          if (redeemCalls === 1) throw new TypeError('Dropped 200 at 0:00');
+          const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+          return new Response(
+            JSON.stringify({
+              signatures: body.outputs.map(o => ({
+                kid: o.kid,
+                blindSig: blindSign(keys.get(o.kid)!.privateKey, o.blindedMsg),
+              })),
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+      await assert.rejects(
+        () =>
+          redeemTypedInvite({
+            inviteCode: code,
+            inviteInfo: { ...cachedPreview, remainingUses: 4 },
+            storage,
+            fetchFn,
+            nowMs,
+          }),
+        /Dropped 200/,
+      );
+      assert.equal(redeemCalls, 1);
+
+      nowMs = t10m10s;
+      await assert.rejects(
+        () => redeemTypedInvite({ inviteCode: code, inviteInfo: staleMultiResumableInfo, storage, fetchFn, nowMs }),
+        err =>
+          err instanceof MintProtocolError &&
+          err.status === 409 &&
+          err.code === 'InviteReceiptExpired' &&
+          err.message === INVITE_RECEIPT_EXPIRED_MESSAGE,
+      );
+      assert.equal(redeemCalls, 1, 'stale resumable: true past 10m must never send a fresh /v1/invites/redeem');
+    }
   });
 });

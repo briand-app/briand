@@ -783,6 +783,9 @@ export async function redeemTypedInvite(params: {
     states = savedBatch.states;
     reusedState = true;
   } else {
+    if (info?.resumable && !hasMatchingSavedBatch) {
+      throw new MintProtocolError(INVITE_RECEIPT_EXPIRED_MESSAGE, 409, 'InviteReceiptExpired');
+    }
     if (!info || !info.valid || info.remainingUses <= 0) {
       if (hasExpiredSavedBatch) {
         throw new MintProtocolError(INVITE_RECEIPT_EXPIRED_MESSAGE, 409, 'InviteReceiptExpired');

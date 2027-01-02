@@ -4,6 +4,8 @@ import type { AccountOverviewResponse } from '@briand/shared/account-overview';
 import { API_BASE } from '../api';
 import {
   DEFAULT_MINT_URL,
+  INVITE_RECEIPT_EXPIRED_MESSAGE,
+  MintProtocolError,
   PENDING_AI_REDEEM_KEY,
   PENDING_STORAGE_HANDOFF_KEY,
   buildWalletStorageClaimUrl,
@@ -13,6 +15,7 @@ import {
   getPendingAiRedeem,
   getPendingInviteCode,
   getPendingStorageHandoff,
+  hasMatchingPreparedBatch,
   reconcileOnboardingStorageHandoff,
   redeemInviteForAccount,
   retryPendingAiRedeem,
@@ -194,17 +197,35 @@ export function InviteRedeemCard({
     setError('');
     setSuccessNote('');
     try {
+      const wasResumable = invite.resumable;
+      if (wasResumable) {
+        const stillResumable = await hasMatchingPreparedBatch(trimmed, activeMintUrl);
+        if (ownerDidRef.current !== activeOwner || invite.draftRef.current.trim() !== trimmed) return;
+        if (!stillResumable) {
+          invite.invalidate();
+          invite.refreshResumable();
+          setError(INVITE_RECEIPT_EXPIRED_MESSAGE);
+          return;
+        }
+      }
+
       let verifiedInfo = invite.preview;
       if (!verifiedInfo) {
         const checked = await invite.check(trimmed);
         if (ownerDidRef.current !== activeOwner || !checked) return;
+        if (wasResumable && !checked.preview.resumable) {
+          invite.invalidate();
+          invite.refreshResumable();
+          setError(INVITE_RECEIPT_EXPIRED_MESSAGE);
+          return;
+        }
         verifiedInfo = checked.preview;
       }
 
       const result = await redeemInviteForAccount({
         ownerDid: activeOwner,
         inviteCode: trimmed,
-        inviteInfo: verifiedInfo,
+        inviteInfo: wasResumable ? { ...verifiedInfo, resumable: true } : verifiedInfo,
         apiBase: API_BASE || window.location.origin,
         mintUrl: activeMintUrl,
         walletUrl: activeWalletUrl,
@@ -233,6 +254,8 @@ export function InviteRedeemCard({
       if (ownerDidRef.current !== activeOwner) return;
       if (hasCommittedNewPending()) {
         invite.reset('');
+      } else if (err instanceof MintProtocolError && err.code === 'InviteReceiptExpired') {
+        invite.invalidate();
       }
       const { nextStorage } = syncLocalPending(activeOwner);
       if (nextStorage && !nextStorage.openerClaimed) {

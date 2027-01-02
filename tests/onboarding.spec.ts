@@ -1397,3 +1397,104 @@ test('Round 3 Rev 2 #8 + P2 #5: transient pending AI failure does not block work
   ).toHaveCount(0);
   await expect(page.getByRole('region', { name: 'Chat suggestions' })).toBeVisible();
 });
+
+test('OnboardingFlow blocks stale Resume activation on multi-use invite past 10m with cached valid preview and zero Mint redeem calls', async ({
+  page,
+}) => {
+  const code = 'ENBOX-MULTI-ONBOARD-EXPIRED';
+  const codeHash = createHash('sha256').update(code).digest('hex');
+  let mintRedeemCalls = 0;
+  let walletConnectCalls = 0;
+
+  await page.addInitScript(
+    ({ hash }) => {
+      if (localStorage.getItem('briand:prepared-blind-state:v1')) return;
+      const key = `https://mint.enbox.id::${hash}`;
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          entries: {
+            [key]: {
+              inviteCodeHash: hash,
+              mintUrl: 'https://mint.enbox.id',
+              createdAtMs: Date.now() - 60_000,
+              states: [
+                {
+                  inviteCodeHash: hash,
+                  kid: 'briand:plan-13w:2027-Q1',
+                  aud: 'briand',
+                  unit: 'plan-13w',
+                  preparedMsg: 'pm-onboard-multi',
+                  blindedMsg: 'bm-onboard-multi',
+                  inv: 'inv-onboard-multi',
+                },
+              ],
+            },
+          },
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
+
+  await setupOnboardingFixture(page, {
+    connected: false,
+    onWalletConnect: async () => {
+      walletConnectCalls += 1;
+    },
+  });
+
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: 4,
+        expiresAt: null,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    return route.fulfill({ status: 500, json: { error: 'Must not consume a new use' } });
+  });
+
+  await page.goto(`/?invite=${code}`);
+  const onboarding = page.getByRole('region', { name: 'Get started with Briand' });
+  await expect(onboarding.locator('.onboarding-included')).toContainText('Resume activation');
+  const resumeBtn = onboarding.getByRole('button', { name: /Resume activation/ });
+  await expect(resumeBtn).toBeVisible();
+
+  // Tab stays open past 10m while cached valid preview & "Resume activation" CTA remain visible
+  await page.evaluate(
+    ({ hash }) => {
+      const key = `https://mint.enbox.id::${hash}`;
+      const raw = JSON.parse(localStorage.getItem('briand:prepared-blind-state:v1') || 'null');
+      const entry = raw?.entries?.[key];
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          entries: {
+            [key]: { ...entry, createdAtMs: Date.now() - 11 * 60_000 },
+          },
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
+
+  await resumeBtn.click();
+  await expect(onboarding.getByRole('alert')).toContainText(
+    "That invite code was already attempted here and the 10-minute recovery window has passed. Contact support with your Support ID if your plan didn't activate.",
+  );
+  await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toHaveCount(0);
+  await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeVisible();
+  await expect(onboarding.locator('.onboarding-included')).toHaveCount(0);
+  await page.waitForTimeout(100);
+  await expect(onboarding.getByRole('alert')).toContainText('10-minute recovery window has passed');
+  expect(await page.evaluate(() => sessionStorage.getItem('briand:pending-invite-code:v1'))).toBeNull();
+  expect(mintRedeemCalls).toBe(0);
+  expect(walletConnectCalls).toBe(0);
+});

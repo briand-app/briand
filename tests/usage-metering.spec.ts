@@ -1581,3 +1581,106 @@ test('Round 3 P2 #2: applyOverview beating initial GET #1 still populates local 
   await expect(page.getByTestId('node-storage-section')).toContainText('~24 MB / 1 GB');
   await assertZeroDollarsOrCreditsInChrome(page);
 });
+
+test('Settings InviteRedeemCard blocks stale Resume activation on multi-use invite past 10m with zero Mint redeem calls', async ({
+  page,
+}) => {
+  const code = 'ENBOX-MULTI-RESUME-EXPIRED';
+  const codeHash = createHash('sha256').update(code).digest('hex');
+  let mintRedeemCalls = 0;
+
+  await setupUsageFixture(page, {
+    overview: makeAccountOverview({ accountId: 'ac_resume_guard_settings', plan: null }),
+  });
+
+  await page.route('https://mint.enbox.id/v1/invites/info', route =>
+    route.fulfill({
+      json: {
+        valid: true,
+        template: 'briand-ai-13w',
+        label: '13-Week Private AI',
+        grants: [{ aud: 'briand', unit: 'plan-13w', count: 1 }],
+        remainingUses: 4,
+        expiresAt: null,
+      },
+    }),
+  );
+  await page.route('https://mint.enbox.id/v1/invites/redeem', route => {
+    mintRedeemCalls += 1;
+    return route.fulfill({ status: 500, json: { error: 'Must not consume a new use' } });
+  });
+
+  await page.goto('/?view=settings');
+  await page.evaluate(
+    ({ hash }) => {
+      const key = `https://mint.enbox.id::${hash}`;
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          entries: {
+            [key]: {
+              inviteCodeHash: hash,
+              mintUrl: 'https://mint.enbox.id',
+              createdAtMs: Date.now() - 60_000,
+              states: [
+                {
+                  inviteCodeHash: hash,
+                  kid: 'briand:plan-13w:2027-Q1',
+                  aud: 'briand',
+                  unit: 'plan-13w',
+                  preparedMsg: 'pm-multi',
+                  blindedMsg: 'bm-multi',
+                  inv: 'inv-multi',
+                },
+              ],
+            },
+          },
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
+
+  const planSection = page.getByTestId('plan-and-usage-section');
+  await planSection.getByRole('textbox', { name: 'Invite code' }).fill(code);
+  await planSection.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(planSection.getByTestId('invite-preview-box')).toBeVisible();
+  await expect(planSection.getByTestId('invite-preview-box')).toContainText('Resume activation');
+  const resumeBtn = planSection.getByRole('button', { name: 'Resume activation' });
+  await expect(resumeBtn).toBeVisible();
+
+  // Tab stays open past the 10-minute recovery deadline while cached valid preview & "Resume activation" remain visible
+  await page.evaluate(
+    ({ hash }) => {
+      const key = `https://mint.enbox.id::${hash}`;
+      const raw = JSON.parse(localStorage.getItem('briand:prepared-blind-state:v1') || 'null');
+      const entry = raw?.entries?.[key];
+      localStorage.setItem(
+        'briand:prepared-blind-state:v1',
+        JSON.stringify({
+          entries: {
+            [key]: { ...entry, createdAtMs: Date.now() - 11 * 60_000 },
+          },
+        }),
+      );
+    },
+    { hash: codeHash },
+  );
+
+  await resumeBtn.click();
+  await expect(planSection.getByRole('alert')).toContainText(
+    "That invite code was already attempted here and the 10-minute recovery window has passed. Contact support with your Support ID if your plan didn't activate.",
+  );
+  await expect(planSection.getByRole('button', { name: 'Resume activation' })).toHaveCount(0);
+  await expect(planSection.getByRole('button', { name: 'Apply invite' })).toBeVisible();
+  await expect(planSection.getByTestId('invite-preview-box')).toHaveCount(0);
+  expect(mintRedeemCalls).toBe(0);
+
+  // User can explicitly re-check if they genuinely want a brand-new redemption on the remaining uses
+  await planSection.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect(planSection.getByTestId('invite-preview-box')).toContainText('13-Week Private AI');
+  await expect(planSection.getByTestId('invite-preview-box')).not.toContainText('Resume activation');
+  await expect(planSection.getByRole('button', { name: 'Apply invite' })).toBeVisible();
+  expect(mintRedeemCalls).toBe(0);
+  await assertZeroDollarsOrCreditsInChrome(page);
+});

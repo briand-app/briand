@@ -3,7 +3,13 @@ import { ArrowRight, Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X }
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
 import { InviteRedeemCard } from './InviteRedeemCard';
-import { setPendingInviteCode, summarizeInviteGrants, type InvitePreview } from '../mint';
+import {
+  INVITE_RECEIPT_EXPIRED_MESSAGE,
+  hasMatchingPreparedBatch,
+  setPendingInviteCode,
+  summarizeInviteGrants,
+  type InvitePreview,
+} from '../mint';
 import { useInviteCodePreview } from './useOnboardingInvite';
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
@@ -80,6 +86,7 @@ export function OnboardingFlow({
   const [editingWhilePrepared, setEditingWhilePrepared] = useState(false);
   const lastAutoCheckedRef = useRef<string | null>(null);
   const lastSyncedIncomingRef = useRef<string>(pendingInviteCode?.trim() ?? '');
+  const continuingRef = useRef(false);
   const starterPrepared = storageHandoffReady || aiRedeemReady;
 
   // Keep user-typed draft text separate from confirmed invite state so edits never trigger
@@ -179,7 +186,7 @@ export function OnboardingFlow({
   }, [connected, pendingInviteCode, invitePreview, invite.checking, invite.check, invite.draftRef]);
 
   async function handleStarterContinue() {
-    if (preConnectBusy || invite.checking) return;
+    if (preConnectBusy || invite.checking || continuingRef.current) return;
     if (showPrepared) {
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
@@ -190,19 +197,54 @@ export function OnboardingFlow({
       onConnect({ mode: 'starter', inviteCode: null, invitePreview: null });
       return;
     }
-    if (
-      (invitePreview?.valid || invitePreview?.resumable) &&
-      invite.matchesConfirmed &&
-      invite.confirmedCode === currentDraft
-    ) {
-      setEditingWhilePrepared(false);
-      onConnect({ mode: 'starter', inviteCode: invite.confirmedCode, invitePreview });
-      return;
-    }
-    const checked = await invite.check(currentDraft);
-    if ((checked?.preview.valid || checked?.preview.resumable) && invite.draftRef.current.trim() === checked.code) {
-      setEditingWhilePrepared(false);
-      onConnect({ mode: 'starter', inviteCode: checked.code, invitePreview: checked.preview });
+    continuingRef.current = true;
+    try {
+      const wasResumable = isResumableInvite;
+      if (wasResumable && currentDraft) {
+        const stillResumable = await hasMatchingPreparedBatch(currentDraft);
+        if (invite.draftRef.current.trim() !== currentDraft) return;
+        if (!stillResumable) {
+          lastAutoCheckedRef.current = currentDraft;
+          if (starterPrepared) setEditingWhilePrepared(true);
+          invite.invalidate();
+          invite.refreshResumable();
+          invite.setError(INVITE_RECEIPT_EXPIRED_MESSAGE);
+          return;
+        }
+      }
+      if (
+        (invitePreview?.valid || invitePreview?.resumable) &&
+        invite.matchesConfirmed &&
+        invite.confirmedCode === currentDraft
+      ) {
+        setEditingWhilePrepared(false);
+        onConnect({
+          mode: 'starter',
+          inviteCode: invite.confirmedCode,
+          invitePreview: wasResumable ? { ...invitePreview, resumable: true } : invitePreview,
+        });
+        return;
+      }
+      const checked = await invite.check(currentDraft);
+      if (invite.draftRef.current.trim() !== currentDraft) return;
+      if (wasResumable && checked && !checked.preview.resumable) {
+        lastAutoCheckedRef.current = currentDraft;
+        if (starterPrepared) setEditingWhilePrepared(true);
+        invite.invalidate();
+        invite.refreshResumable();
+        invite.setError(INVITE_RECEIPT_EXPIRED_MESSAGE);
+        return;
+      }
+      if ((checked?.preview.valid || checked?.preview.resumable) && invite.draftRef.current.trim() === checked.code) {
+        setEditingWhilePrepared(false);
+        onConnect({
+          mode: 'starter',
+          inviteCode: checked.code,
+          invitePreview: wasResumable ? { ...checked.preview, resumable: true } : checked.preview,
+        });
+      }
+    } finally {
+      continuingRef.current = false;
     }
   }
 

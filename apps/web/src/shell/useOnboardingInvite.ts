@@ -147,6 +147,15 @@ export function useInviteCodePreview({
     draftRef.current = next;
   }, []);
 
+  const invalidate = useCallback(() => {
+    checkSeqRef.current += 1;
+    setChecking(false);
+    setLocalPreview(null);
+    setConfirmedCode('');
+    setResumableMatch(false);
+    callbacksRef.current.onInvalidate?.();
+  }, []);
+
   const reset = useCallback((nextDraft = '') => {
     checkSeqRef.current += 1;
     setChecking(false);
@@ -204,6 +213,7 @@ export function useInviteCodePreview({
     setError,
     setDraft,
     syncDraft,
+    invalidate,
     reset,
     check,
     refreshResumable,
