@@ -4,6 +4,7 @@ import {
   displayValue,
   fieldShape,
   formatExactMoney,
+  formatFieldPath,
   humanize,
   isTechnicalField,
   normalizeDecimalAmount,
@@ -476,10 +477,7 @@ const childDiffSchema = (resolved: Exclude<JsonSchema, boolean> | undefined, key
   return undefined;
 };
 
-const formatDiffLabel = (path: readonly string[]): string => {
-  const parts = path.length > 1 && path[0] === 'fields' ? path.slice(1) : path;
-  return parts.map(humanize).join(' › ');
-};
+const formatDiffLabel = (path: readonly string[]): string => formatFieldPath(path.join('.'));
 
 function formatDiffValue(
   value: unknown,
@@ -638,7 +636,7 @@ export function reviewFieldDiffs(
 }
 
 export function formatValidationIssue(issue: CaptureValidationIssue): string {
-  const field = issue.path ? humanize(issue.path.split('.').at(-1) ?? issue.path) : '';
+  const field = issue.path ? formatFieldPath(issue.path) : '';
   return field ? `${field}: ${issue.message}` : issue.message;
 }
 

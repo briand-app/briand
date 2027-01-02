@@ -1,6 +1,15 @@
 import { AlertCircle, LoaderCircle, Paperclip, Pencil, Upload } from 'lucide-react';
-import type { JsonSchema } from '@briand/shared/json-schema';
-import { recordFacts, recordTitle, recordTitleField, typeLabel } from '@briand/shared/record-display';
+import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
+import {
+  formatFieldPath,
+  getAtPath,
+  recordFacts,
+  recordTitle,
+  recordTitleField,
+  resolvePathSchema,
+  setAtPath,
+  typeLabel,
+} from '@briand/shared/record-display';
 import { RecordEditor } from '../data/RecordEditor';
 import { clearReviewFileLink } from '../review-file-utils';
 import {
@@ -13,6 +22,7 @@ import {
   type ReviewDraftState,
 } from '../review-wizard';
 import {
+  matchesFieldPath,
   ReviewFactSummary,
   ReviewInlinePopover,
   ReviewTitleControl,
@@ -63,8 +73,6 @@ export function ReviewItemRow({
 }) {
   const summaryFacts = recordFacts(draft.data, schema, { summary: true, limit: 4 });
   const fullFacts = recordFacts(draft.data, schema, { summary: false, limit: 24 });
-  const hasMoreFields = fullFacts.length > summaryFacts.length;
-  const shownFacts = draft.showAllSummary ? fullFacts : summaryFacts;
   const linkLabels = new Map<string, string>();
   for (const file of walletFiles) {
     if (file.id && file.name && file.name !== file.id) linkLabels.set(file.id, file.name);
@@ -93,10 +101,13 @@ export function ReviewItemRow({
   const hasMoreDiffs = allDiffs.length > COMPACT_DIFF_LIMIT;
   const hiddenDiffCount = hiddenDiffs.length;
   const hiddenRemovalCount = hiddenDiffs.filter(diff => diff.kind === 'removed').length;
-  const verifiedSet = new Set(draft.verifiedFields ?? []);
+  const verifiedList = draft.verifiedFields ?? [];
+  const verifiedSet = new Set(verifiedList);
+  const isVerifiedPath = (path: string) => verifiedList.some(v => path === v || path.startsWith(`${v}.`));
   const serverIssues = reviewValidationIssues(review).filter(issue => {
-    const leaf = issue.path.split('.').at(-1) ?? issue.path;
-    return !verifiedSet.has(issue.path) && !verifiedSet.has(leaf);
+    const normalized = issue.path.replace(/^\/+/, '').replaceAll('/', '.');
+    const leaf = normalized.split('.').at(-1) ?? normalized;
+    return !isVerifiedPath(normalized) && !verifiedSet.has(leaf);
   });
   const done = reviewStanding(review) !== 'pending';
   const isDeleteItem = review.candidate.operation === 'delete';
@@ -108,15 +119,31 @@ export function ReviewItemRow({
     seenIssueKeys.add(key);
     return true;
   });
-  const uncertainList = reviewUncertainFields(review).filter(item => !verifiedSet.has(item.field));
+  const uncertainList = reviewUncertainFields(review).filter(item => !isVerifiedPath(item.field));
   const uncertainSet = new Set(uncertainList.map(item => item.field));
   const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
   const canEdit = !done && !isDeleteItem && !isEditing;
   const activeInline = canEdit && inlineEdit?.reviewId === review.reviewId ? inlineEdit : null;
-  const schemaProps = typeof schema === 'object' && schema?.properties ? schema.properties : {};
-  const schemaRequired = new Set(typeof schema === 'object' && Array.isArray(schema?.required) ? schema.required : []);
   const titleKey = recordTitleField(draft.data);
   const titleText = recordTitle(draft.data) ?? typeLabel(review.candidate.path);
+  const surfacedFacts = fullFacts.filter(
+    fact =>
+      fact.key !== titleKey &&
+      (uncertainList.some(item => matchesFieldPath(fact.key, item.field)) ||
+        verifiedList.some(v => matchesFieldPath(fact.key, v))),
+  );
+  const collapsedFacts = surfacedFacts.length
+    ? [...surfacedFacts, ...summaryFacts.filter(fact => !surfacedFacts.some(s => s.key === fact.key))]
+    : summaryFacts;
+  const hasMoreFields = fullFacts.length > collapsedFacts.length;
+  const shownFacts = draft.showAllSummary ? fullFacts : collapsedFacts;
+  const activeInlineSchema =
+    activeInline && !activeInline.isTitle ? resolvePathSchema(schema, activeInline.field) : undefined;
+  const isPathRequired = (path: string) => {
+    const dot = path.lastIndexOf('.');
+    const parent = dot === -1 ? resolveSchema(schema, schema) : resolvePathSchema(schema, path.slice(0, dot));
+    return typeof parent === 'object' && !!parent.required?.includes(dot === -1 ? path : path.slice(dot + 1));
+  };
 
   const markVerified = (field: string) => {
     const existing = draft.verifiedFields ?? [];
@@ -129,16 +156,13 @@ export function ReviewItemRow({
   const commitInlineTitle = (nextText: string) => {
     if (!activeInline?.isTitle || !titleKey) return;
     const trimmed = nextText.trim();
-    const nextData = { ...draft.data };
-    nextData[titleKey] = trimmed || activeInline.originalValue;
+    const nextData = setAtPath(draft.data, titleKey, trimmed || activeInline.originalValue);
     onUpdateDraft({ data: nextData, verifiedFields: markVerified(titleKey) });
     onSetInlineEdit(null);
   };
   const cancelInlineEdit = () => {
     if (!activeInline) return;
-    const nextData = { ...draft.data };
-    if (activeInline.originalValue === undefined) delete nextData[activeInline.field];
-    else nextData[activeInline.field] = activeInline.originalValue;
+    const nextData = setAtPath(draft.data, activeInline.field, activeInline.originalValue);
     const nextVerified = activeInline.wasVerified
       ? draft.verifiedFields
       : (draft.verifiedFields ?? []).filter(field => field !== activeInline.field);
@@ -188,7 +212,6 @@ export function ReviewItemRow({
             reviewId={review.reviewId}
             data={draft.data}
             schema={schema}
-            schemaProps={schemaProps}
             diffs={shownDiffs}
             hasMoreDiffs={hasMoreDiffs}
             hiddenDiffCount={hiddenDiffCount}
@@ -196,7 +219,7 @@ export function ReviewItemRow({
             showAllDiffs={showAllDiffs}
             shownFacts={shownFacts}
             hasMoreFields={hasMoreFields}
-            hiddenCount={fullFacts.length - summaryFacts.length}
+            hiddenCount={Math.max(0, fullFacts.length - collapsedFacts.length)}
             showAllSummary={Boolean(draft.showAllSummary)}
             canEdit={canEdit}
             isEditing={isEditing}
@@ -211,20 +234,20 @@ export function ReviewItemRow({
             onCommitField={commitInlineField}
           />
         </div>
-        {activeInline && !activeInline.isTitle && schemaProps[activeInline.field] && (
+        {activeInline && !activeInline.isTitle && activeInlineSchema && (
           <ReviewInlinePopover
             field={activeInline.field}
-            propSchema={schemaProps[activeInline.field]!}
+            propSchema={activeInlineSchema}
             rootSchema={schema}
-            required={schemaRequired.has(activeInline.field)}
-            uncertain={uncertainSet.has(activeInline.field)}
-            value={draft.data[activeInline.field]}
-            onChangeValue={nextVal => {
-              const copy = { ...draft.data };
-              if (nextVal === undefined) delete copy[activeInline.field];
-              else copy[activeInline.field] = nextVal;
-              onUpdateDraft({ data: copy, verifiedFields: markVerified(activeInline.field) });
-            }}
+            required={isPathRequired(activeInline.field)}
+            uncertainSet={uncertainSet}
+            value={getAtPath(draft.data, activeInline.field)}
+            onChangeValue={nextVal =>
+              onUpdateDraft({
+                data: setAtPath(draft.data, activeInline.field, nextVal),
+                verifiedFields: markVerified(activeInline.field),
+              })
+            }
             onDone={() => commitInlineField(activeInline.field)}
             onCancel={cancelInlineEdit}
             onOpenAllFields={() => {
@@ -237,7 +260,10 @@ export function ReviewItemRow({
           <p className="review-uncertain-note" role="status">
             <AlertCircle size={13} aria-hidden="true" />
             <span>
-              Verify: {uncertainList.map(item => `${item.field}${item.reason ? ` (${item.reason})` : ''}`).join(', ')}
+              Verify:{' '}
+              {uncertainList
+                .map(item => `${formatFieldPath(item.field)}${item.reason ? ` (${item.reason})` : ''}`)
+                .join(', ')}
             </span>
           </p>
         )}

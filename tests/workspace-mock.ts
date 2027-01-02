@@ -37,8 +37,16 @@ export const artifactFile = (path: string, text: string) => ({
   sha256: 'test',
 });
 
-export async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
+export async function mockWorkspace(
+  page: Page,
+  options: { connected?: boolean; granted?: string[]; extraModules?: string[] } = {},
+) {
   await mockBrowserData(page, options);
+  const extra = (options.extraModules ?? []).map(id => {
+    const bundle = PROTOCOL_CATALOG.find(entry => entry.id === id || entry.definition.module === id)!;
+    return { ...bundle, protocol: bundle.definition.module, paths: protocolPaths(bundle) };
+  });
+  const allModules = [...appModules, ...extra];
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
   if (granted.has(APPS_PROTOCOL_URI)) granted.add(BRIAND_PRIVATE_PROTOCOL_URI);
   const lastWrites: Record<string, string> = {
@@ -243,7 +251,7 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
       }
       if (path.startsWith('/__dwn-test/protocols/')) {
         const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
-        const module = appModules.find(module => module.id === key || module.protocol === key);
+        const module = allModules.find(module => module.id === key || module.protocol === key);
         return module
           ? reply({ protocol: state(module), records: module.id === watchlist.id ? [stockRecord] : [] })
           : reply({ error: 'Unknown module' }, 404);

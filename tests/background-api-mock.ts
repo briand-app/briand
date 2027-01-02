@@ -161,6 +161,7 @@ export function makeReview(
     confidence,
     ambiguous,
     fileRequests,
+    uncertainFields,
     evidence,
     ...rest
   } = overrides;
@@ -184,6 +185,7 @@ export function makeReview(
       ...(operation ? { operation } : {}),
       ...(recordId ? { recordId } : {}),
       ...(fileRequests ? { fileRequests } : {}),
+      ...(uncertainFields ? { uncertainFields } : {}),
       ...(ambiguous !== undefined ? { ambiguous } : {}),
     },
   };

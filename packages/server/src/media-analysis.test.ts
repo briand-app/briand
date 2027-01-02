@@ -106,6 +106,9 @@ test('TinfoilEhbpAttachmentAnalyzer handles all supported media with isolated da
     assert.equal(JSON.stringify(sent).includes('PRIVATE_FILENAME'), false);
     assert.match(sent.messages[0].content, /character-by-character/i);
     assert.match(sent.messages[0].content, /directional prefixes/i);
+    assert.match(sent.messages[0].content, /specular glare or holographic overlay/i);
+    assert.match(sent.messages[0].content, /\[\?\]\[\?\]\[\?\] NE 34TH ST/);
+    assert.match(sent.messages[0].content, /note the glare in coverage/i);
     const contentParts = sent.messages[1].content;
     const mediaPart = contentParts[0];
     const textPart = contentParts.at(-1);

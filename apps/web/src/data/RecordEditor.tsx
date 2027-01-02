@@ -1,6 +1,13 @@
 import { useId } from 'react';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
-import { fieldShape, humanize, isTechnicalField } from '@briand/shared/record-display';
+import {
+  fieldShape,
+  formatFieldPath,
+  getAtPath,
+  humanize,
+  isTechnicalField,
+  setAtPath,
+} from '@briand/shared/record-display';
 import { localOffsetIso } from '@briand/shared/record-temporal';
 import './records.css';
 
@@ -57,9 +64,10 @@ function Field({
   const id = useId();
   const shape = fieldShape(schema, root);
   const s = objectSchema(schema, root);
+  const displayName = formatFieldPath(name);
   const label = (
     <label htmlFor={id}>
-      {humanize(name)}
+      {displayName}
       {required && <span aria-label="required"> *</span>}
       {uncertain && <span className="editor-verify-tag">Verify</span>}
     </label>
@@ -79,14 +87,14 @@ function Field({
           <input
             id={id}
             inputMode="decimal"
-            aria-label={`${humanize(name)} amount`}
+            aria-label={`${displayName} amount`}
             value={String(money.amount ?? '')}
             required={required}
             pattern="(?:0|[1-9][0-9]*)(?:\.[0-9]+)?"
             onChange={event => set('amount', event.target.value)}
           />
           <input
-            aria-label={`${humanize(name)} currency`}
+            aria-label={`${displayName} currency`}
             value={String(money.currency ?? '')}
             maxLength={3}
             placeholder="USD"
@@ -147,7 +155,7 @@ function Field({
     return (
       <label className={`editor-field is-check${fieldClass}`}>
         <input type="checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />
-        {humanize(name)}
+        {displayName}
         {uncertain && <span className="editor-verify-tag">Verify</span>}
       </label>
     );
@@ -203,8 +211,9 @@ function Field({
         : shape.kind === 'Web address'
           ? 'url'
           : 'text';
+  const wide = /notes|description|(?:^|\.)formatted$/i.test(name) ? ' is-wide' : '';
   return (
-    <div className={'editor-field' + (/notes|description/i.test(name) ? ' is-wide' : '') + fieldClass}>
+    <div className={`editor-field${wide}${fieldClass}`}>
       {label}
       <input
         id={id}
@@ -218,10 +227,52 @@ function Field({
   );
 }
 
+const MAX_EDITOR_DEPTH = 5;
+const matchesHighlight = (path: string, highlighted?: ReadonlySet<string>, includeDescendants = false) =>
+  !!highlighted?.size &&
+  [...highlighted].some(
+    u => u === '*' || path === u || path.startsWith(`${u}.`) || (includeDescendants && u.startsWith(`${path}.`)),
+  );
+
+function collectEditorFields(
+  schema: JsonSchema,
+  root: JsonSchema,
+  value: Fields,
+  everyField: boolean,
+  highlightedFields?: ReadonlySet<string>,
+) {
+  const out: Array<{ path: string; schema: JsonSchema; required: boolean; uncertain: boolean }> = [];
+  const walk = (cur: JsonSchema, prefix: string, depth: number, parentPresent: boolean) => {
+    const s = objectSchema(cur, root);
+    const required = new Set(s.required ?? []);
+    for (const [name, prop] of Object.entries(s.properties ?? {})) {
+      if (isTechnicalField(name)) continue;
+      const path = prefix ? `${prefix}.${name}` : name;
+      const kind = fieldShape(prop, root).kind;
+      const req = parentPresent && required.has(name);
+      if (SIMPLE.has(kind)) {
+        const uncertain = matchesHighlight(path, highlightedFields);
+        if (everyField || req || getAtPath(value, path) !== undefined || uncertain) {
+          out.push({ path, schema: prop, required: req, uncertain });
+        }
+      } else if (kind === 'Group of fields' && depth < MAX_EDITOR_DEPTH) {
+        const present = isFields(getAtPath(value, path));
+        if (everyField || req || present || matchesHighlight(path, highlightedFields, true)) {
+          walk(prop, path, depth + 1, present);
+        }
+      }
+    }
+  };
+  walk(schema, '', 0, true);
+  return out;
+}
+
 /** Returns true when a schema field supports compact inline editing in approval cards. */
 export function isInlineEditableKind(schema: JsonSchema | undefined, root: JsonSchema): boolean {
   if (!schema) return false;
-  return SIMPLE.has(fieldShape(schema, root).kind);
+  const kind = fieldShape(schema, root).kind;
+  if (SIMPLE.has(kind)) return true;
+  return kind === 'Group of fields' && collectEditorFields(schema, root, {}, true).length > 0;
 }
 
 /** Reuses Field directly for single-field inline popovers inside approval cards. */
@@ -262,43 +313,33 @@ export function InlineFieldControl({
  */
 export function RecordEditor({
   schema,
+  rootSchema,
   value,
   onChange,
   everyField,
   highlightedFields,
 }: {
   schema: JsonSchema;
+  rootSchema?: JsonSchema;
   value: Fields;
   onChange(next: Fields): void;
   everyField: boolean;
   highlightedFields?: ReadonlySet<string>;
 }) {
-  const s = objectSchema(schema, schema);
-  const required = new Set(s.required ?? []);
-  const fields = Object.entries(s.properties ?? {}).filter(
-    ([name, field]) =>
-      !isTechnicalField(name) &&
-      SIMPLE.has(fieldShape(field, schema).kind) &&
-      (everyField || required.has(name) || name in value || highlightedFields?.has(name)),
-  );
-  const set = (name: string, next: unknown) => {
-    const copy = { ...value };
-    if (next === undefined) delete copy[name];
-    else copy[name] = next;
-    onChange(copy);
-  };
+  const root = rootSchema ?? schema;
+  const fields = collectEditorFields(schema, root, value, everyField, highlightedFields);
   return (
     <div className="record-editor">
-      {fields.map(([name, field]) => (
+      {fields.map(field => (
         <Field
-          key={name}
-          name={name}
-          schema={field}
-          root={schema}
-          required={required.has(name)}
-          uncertain={highlightedFields?.has(name)}
-          value={value[name]}
-          onChange={next => set(name, next)}
+          key={field.path}
+          name={field.path}
+          schema={field.schema}
+          root={root}
+          required={field.required}
+          uncertain={field.uncertain}
+          value={getAtPath(value, field.path)}
+          onChange={next => onChange(setAtPath(value, field.path, next))}
         />
       ))}
     </div>

@@ -256,6 +256,11 @@
   border: 1px solid var(--line-strong);
   background: var(--surface-2);
 }
+.review-inline-group-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
 .review-inline-popover-actions {
   display: flex;
   flex-wrap: wrap;

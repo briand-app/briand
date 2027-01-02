@@ -1,10 +1,19 @@
 import { ChevronDown } from 'lucide-react';
 import type { JsonSchema } from '@briand/shared/json-schema';
-import type { recordFacts } from '@briand/shared/record-display';
-import { InlineFieldControl, isInlineEditableKind } from '../data/RecordEditor';
+import {
+  fieldShape,
+  formatFieldPath,
+  getAtPath,
+  resolvePathSchema,
+  type recordFacts,
+} from '@briand/shared/record-display';
+import { InlineFieldControl, isInlineEditableKind, RecordEditor } from '../data/RecordEditor';
 import type { ReviewFieldDiff } from '../review-wizard';
 
 type RecordFact = ReturnType<typeof recordFacts>[number];
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+export const matchesFieldPath = (a: string, b: string) => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
 
 export interface ReviewInlineEditState {
   reviewId: string;
@@ -93,7 +102,6 @@ export function ReviewFactSummary({
   reviewId,
   data,
   schema,
-  schemaProps,
   diffs,
   hasMoreDiffs,
   hiddenDiffCount,
@@ -118,7 +126,6 @@ export function ReviewFactSummary({
   reviewId: string;
   data: Record<string, unknown>;
   schema: JsonSchema;
-  schemaProps: Record<string, JsonSchema>;
   diffs: readonly ReviewFieldDiff[];
   hasMoreDiffs: boolean;
   hiddenDiffCount: number;
@@ -191,13 +198,15 @@ export function ReviewFactSummary({
         shownFacts.length > 0 && (
           <span className="review-facts">
             {shownFacts.map(fact => {
-              const propSchema = schemaProps[fact.key];
+              const propSchema = resolvePathSchema(schema, fact.key);
               const canInline = canEdit && isInlineEditableKind(propSchema, schema);
               const isActiveChip = Boolean(activeInline && !activeInline.isTitle && activeInline.field === fact.key);
+              const matchedUncertain = [...uncertainSet].find(u => matchesFieldPath(fact.key, u));
+              const uncertainReason = matchedUncertain ? uncertainReasons.get(matchedUncertain) : undefined;
               const cls =
                 [
                   canInline ? 'review-fact-chip' : '',
-                  uncertainSet.has(fact.key) ? 'is-uncertain' : '',
+                  matchedUncertain ? 'is-uncertain' : '',
                   isActiveChip ? 'is-active' : '',
                 ]
                   .filter(Boolean)
@@ -209,11 +218,7 @@ export function ReviewFactSummary({
                     type="button"
                     className={cls}
                     disabled={busy}
-                    title={
-                      uncertainReasons.get(fact.key)
-                        ? `Click to edit · ${uncertainReasons.get(fact.key)}`
-                        : `Click to edit ${fact.label}`
-                    }
+                    title={uncertainReason ? `Click to edit · ${uncertainReason}` : `Click to edit ${fact.label}`}
                     onClick={() => {
                       if (isActiveChip) {
                         onCommitField(fact.key);
@@ -221,7 +226,7 @@ export function ReviewFactSummary({
                         onStartFieldEdit({
                           reviewId,
                           field: fact.key,
-                          originalValue: data[fact.key],
+                          originalValue: structuredClone(getAtPath(data, fact.key)),
                           wasVerified: verifiedSet.has(fact.key),
                         });
                       }
@@ -232,7 +237,7 @@ export function ReviewFactSummary({
                 );
               }
               return (
-                <span key={fact.key} className={cls} title={uncertainReasons.get(fact.key) || fact.label}>
+                <span key={fact.key} className={cls} title={uncertainReason || fact.label}>
                   {fact.value}
                 </span>
               );
@@ -254,7 +259,7 @@ export function ReviewInlinePopover({
   propSchema,
   rootSchema,
   required,
-  uncertain,
+  uncertainSet,
   value,
   onChangeValue,
   onDone,
@@ -265,13 +270,19 @@ export function ReviewInlinePopover({
   propSchema: JsonSchema;
   rootSchema: JsonSchema;
   required: boolean;
-  uncertain: boolean;
+  uncertainSet: ReadonlySet<string>;
   value: unknown;
   onChangeValue(nextVal: unknown): void;
   onDone(): void;
   onCancel(): void;
   onOpenAllFields(): void;
 }) {
+  const isGroup = fieldShape(propSchema, rootSchema).kind === 'Group of fields';
+  const scopedHighlights = new Set(
+    [...uncertainSet].flatMap(u =>
+      field === u || field.startsWith(`${u}.`) ? ['*'] : u.startsWith(`${field}.`) ? [u.slice(field.length + 1)] : [],
+    ),
+  );
   return (
     <div
       className="review-inline-popover"
@@ -285,15 +296,29 @@ export function ReviewInlinePopover({
         }
       }}
     >
-      <InlineFieldControl
-        name={field}
-        schema={propSchema}
-        root={rootSchema}
-        required={required}
-        uncertain={uncertain}
-        value={value}
-        onChange={onChangeValue}
-      />
+      {isGroup ? (
+        <>
+          <div className="review-inline-group-label">{formatFieldPath(field)}</div>
+          <RecordEditor
+            schema={propSchema}
+            rootSchema={rootSchema}
+            value={isPlainObject(value) ? value : {}}
+            everyField
+            highlightedFields={scopedHighlights.size ? scopedHighlights : undefined}
+            onChange={next => onChangeValue(Object.keys(next).length ? next : undefined)}
+          />
+        </>
+      ) : (
+        <InlineFieldControl
+          name={field}
+          schema={propSchema}
+          root={rootSchema}
+          required={required}
+          uncertain={scopedHighlights.size > 0}
+          value={value}
+          onChange={onChangeValue}
+        />
+      )}
       <div className="review-inline-popover-actions">
         <button type="button" className="button primary small" onClick={onDone}>
           Done
