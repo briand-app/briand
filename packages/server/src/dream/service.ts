@@ -16,6 +16,8 @@ import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/t
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { readAuthorizedCollectionSnapshots } from '../capture/index.js';
+import { EntitlementError } from '../http-error.js';
+import { runWithMeteringContext } from '../inference/metering.js';
 import { filterActiveOwnerMemories, suppressedDigestsFromPurgeRows } from '../memory.js';
 import { isGuardedInference } from '../policy.js';
 import type { SafetyChecker } from '../safety-classifier.js';
@@ -56,6 +58,23 @@ export interface MemoryDreamServiceOptions {
 const skipOutcome = (skipReason: string, summary: string): JobOutcome => ({
   result: { status: 'skipped', skipReason, summary },
 });
+
+function isDreamDeferError(error: unknown): boolean {
+  if (error instanceof EntitlementError) {
+    return (
+      error.code === 'DREAMING_CAP_REACHED' ||
+      error.code === 'AI_PLAN_EXPIRED' ||
+      error.code === 'ACCOUNT_SUSPENDED' ||
+      error.code === 'WEEKLY_LIMIT_REACHED' ||
+      error.code === 'DAILY_SPEND_LIMIT' ||
+      error.code === 'SESSION_SPEND_LIMIT' ||
+      error.status === 402 ||
+      error.status === 429
+    );
+  }
+  const status = (error as { status?: unknown } | undefined)?.status;
+  return status === 402 || status === 429;
+}
 
 export class MemoryDreamService {
   private readonly now: () => number;
@@ -131,7 +150,8 @@ export class MemoryDreamService {
         signal,
       });
       return verdict.allowed;
-    } catch {
+    } catch (error) {
+      if (error instanceof EntitlementError) throw error;
       return false;
     }
   }
@@ -332,158 +352,212 @@ export class MemoryDreamService {
       input.mode === 'review' || input.mode === 'auto' ? input.mode : scheduleCfg.mode;
     const traceId = context.lease.job.id;
 
-    // Phase 0: $0 Gateway-Side Idle & Credit Gate (ZERO worker wakeups!)
+    // Phase 0: Gateway-Side Idle Gate (ZERO worker wakeups!)
     const skipped = this.checkGate(owner, traceId, startedMs, force);
     if (skipped) return skipped;
 
-    context.checkpoint('gathering', { trigger, mode: effectiveMode });
+    return runWithMeteringContext({ taskId: `dream:${traceId}`, category: 'dreaming' }, async () => {
+      context.checkpoint('gathering', { trigger, mode: effectiveMode });
 
-    // Phase 1: Purge-Safe Gather of memories & read-only structured records
-    const [purgeRows, rawMemoryRows, status] = await Promise.all([
-      this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
-      this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory', context),
-      this.workspace.data(owner, { operation: 'status' }, context),
-    ]);
-    const memoryRowById = new Map(rawMemoryRows.map(row => [row.id, row]));
-    const parsedMemories = rawMemoryRows.map(row =>
-      normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord),
-    );
-    const visibleMemories = (
-      await filterActiveOwnerMemories(parsedMemories, {
-        suppressedDigests: suppressedDigestsFromPurgeRows(purgeRows),
-        isForgotten: id => Boolean(id && this.workspace.coordinator.jobs.isForgottenSource(owner, id)),
-      })
-    ).filter(mem => mem.status !== 'hidden' && !detectCredentialLeak(mem.content).leaked);
+      // Phase 1: Purge-Safe Gather of memories & read-only structured records
+      const [purgeRows, rawMemoryRows, status] = await Promise.all([
+        this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
+        this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory', context),
+        this.workspace.data(owner, { operation: 'status' }, context),
+      ]);
+      const memoryRowById = new Map(rawMemoryRows.map(row => [row.id, row]));
+      const parsedMemories = rawMemoryRows.map(row =>
+        normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord),
+      );
+      const visibleMemories = (
+        await filterActiveOwnerMemories(parsedMemories, {
+          suppressedDigests: suppressedDigestsFromPurgeRows(purgeRows),
+          isForgotten: id => Boolean(id && this.workspace.coordinator.jobs.isForgottenSource(owner, id)),
+        })
+      ).filter(mem => mem.status !== 'hidden' && !detectCredentialLeak(mem.content).leaked);
 
-    const snapshots = await readAuthorizedCollectionSnapshots(this.workspace, {
-      owner,
-      context,
-      authorizedModules: status.modules ?? [],
-      maxModules: 8,
-      maxPathsPerModule: 2,
-      maxRecordsPerPath: 15,
-      maxFieldsPerRecord: 8,
-      maxStringLength: 160,
-    });
-    const structuredSummaries: StructuredSummary[] = snapshots.flatMap(s =>
-      s.records.map(r => ({
-        module: s.module,
-        label: s.label,
-        path: s.path,
-        recordId: r.id,
-        title: r.title,
-        summary: r.data,
-      })),
-    );
-
-    const nowIso = new Date(this.now()).toISOString();
-    const activeById = new Map<string, MemoryRecord>(visibleMemories.filter(isActiveMemory).map(m => [m.id, { ...m }]));
-    const seenActiveContent = new Set([...activeById.values()].map(m => normalizeText(m.content)));
-    const write: DreamContext['write'] = async (payload, operationId, existingId) => {
-      const existingRow = existingId ? memoryRowById.get(existingId) : undefined;
-      if (existingId && !existingRow) return null;
-      const committed = await this.commitMemory(owner, payload, operationId, existingRow, context);
-      const id = committed.recordId;
-      const record: MemoryRecord = { ...payload, id };
-      memoryRowById.set(id, {
-        ...(existingRow ?? { id, module: BRIAND_PROTOCOL_URI, path: 'memory', contextId: id, createdAt: nowIso }),
-        data: payload as unknown as Record<string, unknown>,
-        dataCid: committed.dataCid ?? existingRow?.dataCid ?? '',
-        updatedAt: nowIso,
+      const snapshots = await readAuthorizedCollectionSnapshots(this.workspace, {
+        owner,
+        context,
+        authorizedModules: status.modules ?? [],
+        maxModules: 8,
+        maxPathsPerModule: 2,
+        maxRecordsPerPath: 15,
+        maxFieldsPerRecord: 8,
+        maxStringLength: 160,
       });
-      if (payload.status === 'superseded') activeById.delete(id);
-      else {
-        activeById.set(id, record);
-        seenActiveContent.add(normalizeText(payload.content));
+      const structuredSummaries: StructuredSummary[] = snapshots.flatMap(s =>
+        s.records.map(r => ({
+          module: s.module,
+          label: s.label,
+          path: s.path,
+          recordId: r.id,
+          title: r.title,
+          summary: r.data,
+        })),
+      );
+
+      const nowIso = new Date(this.now()).toISOString();
+      const activeById = new Map<string, MemoryRecord>(
+        visibleMemories.filter(isActiveMemory).map(m => [m.id, { ...m }]),
+      );
+      const seenActiveContent = new Set([...activeById.values()].map(m => normalizeText(m.content)));
+      const write: DreamContext['write'] = async (payload, operationId, existingId) => {
+        const existingRow = existingId ? memoryRowById.get(existingId) : undefined;
+        if (existingId && !existingRow) return null;
+        const committed = await this.commitMemory(owner, payload, operationId, existingRow, context);
+        const id = committed.recordId;
+        const record: MemoryRecord = { ...payload, id };
+        memoryRowById.set(id, {
+          ...(existingRow ?? { id, module: BRIAND_PROTOCOL_URI, path: 'memory', contextId: id, createdAt: nowIso }),
+          data: payload as unknown as Record<string, unknown>,
+          dataCid: committed.dataCid ?? existingRow?.dataCid ?? '',
+          updatedAt: nowIso,
+        });
+        if (payload.status === 'superseded') activeById.delete(id);
+        else {
+          activeById.set(id, record);
+          seenActiveContent.add(normalizeText(payload.content));
+        }
+        return record;
+      };
+      const dream: DreamContext = {
+        owner,
+        traceId,
+        nowIso,
+        effectiveMode,
+        jobContext: context,
+        inference: this.workspace.inference!,
+        activeById,
+        seenActiveContent,
+        actions: [],
+        screenText: text => this.screenText(owner, text, context.signal),
+        write,
+        archive: async (memory, opts, operationId) => {
+          const { id: _id, ...rest } = memory;
+          return Boolean(
+            await write(
+              {
+                ...rest,
+                status: 'superseded',
+                ...(opts.supersededById ? { supersededById: opts.supersededById } : {}),
+                effectiveUntil: opts.effectiveUntil ?? nowIso,
+                archiveReason: opts.reason,
+                consolidationId: traceId,
+                lastConsolidatedAt: nowIso,
+                updatedAt: nowIso,
+              },
+              operationId,
+              memory.id,
+            ),
+          );
+        },
+      };
+
+      // Deterministic Pre-Pass: Archive explicitly expired time-bounded facts
+      for (const mem of [...activeById.values()]) {
+        const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
+        if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
+        const expDay = mem.expiresAt!.slice(0, 10);
+        await archiveOrStage(dream, mem, {
+          opId: `dream:${traceId}:expire:${mem.id}`,
+          reason: `Time-bounded fact expired on ${expDay}.`,
+          reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
+          effectiveUntil: mem.expiresAt,
+        });
       }
-      return record;
-    };
-    const dream: DreamContext = {
-      owner,
-      traceId,
-      nowIso,
-      effectiveMode,
-      jobContext: context,
-      inference: this.workspace.inference!,
-      activeById,
-      seenActiveContent,
-      actions: [],
-      screenText: text => this.screenText(owner, text, context.signal),
-      write,
-      archive: async (memory, opts, operationId) => {
-        const { id: _id, ...rest } = memory;
-        return Boolean(
-          await write(
-            {
-              ...rest,
-              status: 'superseded',
-              ...(opts.supersededById ? { supersededById: opts.supersededById } : {}),
-              effectiveUntil: opts.effectiveUntil ?? nowIso,
-              archiveReason: opts.reason,
-              consolidationId: traceId,
-              lastConsolidatedAt: nowIso,
-              updatedAt: nowIso,
-            },
-            operationId,
-            memory.id,
-          ),
-        );
-      },
-    };
 
-    // Deterministic Pre-Pass: Archive explicitly expired time-bounded facts
-    for (const mem of [...activeById.values()]) {
-      const expMs = mem.expiresAt ? Date.parse(mem.expiresAt) : Number.NaN;
-      if (!Number.isFinite(expMs) || expMs > startedMs || !memoryRowById.has(mem.id)) continue;
-      const expDay = mem.expiresAt!.slice(0, 10);
-      await archiveOrStage(dream, mem, {
-        opId: `dream:${traceId}:expire:${mem.id}`,
-        reason: `Time-bounded fact expired on ${expDay}.`,
-        reviewReason: `Time-bounded fact expired on ${expDay}; awaiting review.`,
-        effectiveUntil: mem.expiresAt,
+      // Reconciliation Pass (calmly defer on dreaming cap / plan expiry / 402 / 429)
+      let passB: Awaited<ReturnType<typeof runReconciliation>>;
+      try {
+        passB = await runReconciliation(dream, structuredSummaries);
+      } catch (error) {
+        if (!isDreamDeferError(error)) throw error;
+        const skipReason =
+          error instanceof EntitlementError ? error.code.toLowerCase() : 'dreaming_deferred';
+        const appliedCount = dream.actions.filter(a => a.applied).length;
+        const reviewCount = dream.actions.length - appliedCount;
+        const finishedMs = this.now();
+        const isExpired = error instanceof EntitlementError && error.code === 'AI_PLAN_EXPIRED';
+        const prefixParts = [
+          ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
+          ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
+        ];
+        const deferNote = isExpired
+          ? 'Memory consolidation paused because your 13-week Briand AI plan has ended.'
+          : 'Memory consolidation deferred to the next scheduled cycle.';
+        const summary = prefixParts.length ? `${prefixParts.join(', ')}; ${deferNote}` : deferNote;
+        if (dream.actions.length > 0) {
+          const partialTrace: MemoryDreamTrace = {
+            schemaVersion: 1,
+            kind: 'memory.dream',
+            status: 'skipped',
+            skipReason,
+            traceId,
+            mode: effectiveMode,
+            trigger,
+            conversationsScanned: 0,
+            memoriesScanned: visibleMemories.length,
+            recordsScanned: structuredSummaries.length,
+            summary,
+            actions: dream.actions,
+            durationMs: Math.max(0, finishedMs - startedMs),
+            createdAt: nowIso,
+            updatedAt: new Date(finishedMs).toISOString(),
+          };
+          await writeTraceBestEffort(this.workspace, owner, partialTrace, context);
+        }
+        return {
+          result: {
+            status: 'skipped',
+            skipReason,
+            summary,
+            deferred: true,
+            appliedCount,
+            reviewCount,
+            ...(dream.actions.length > 0 ? { partialTrace: true } : {}),
+          },
+        };
+      }
+
+      // Phase 3: Journal Trace + Gateway SQLite State Persistence
+      const appliedCount = dream.actions.filter(a => a.applied).length;
+      const reviewCount = dream.actions.length - appliedCount;
+      const parts = [
+        ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
+        ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
+      ];
+      const summary = `${parts.length ? parts.join(', ') : 'All memories look consistent and up to date'} (${visibleMemories.length} memor${visibleMemories.length === 1 ? 'y' : 'ies'} checked).`;
+      const finishedMs = this.now();
+      const base = {
+        status: 'completed' as const,
+        traceId,
+        mode: effectiveMode,
+        trigger,
+        conversationsScanned: 0,
+        memoriesScanned: visibleMemories.length,
+        recordsScanned: structuredSummaries.length,
+        summary,
+      };
+      const dreamTrace: MemoryDreamTrace = {
+        schemaVersion: 1,
+        kind: 'memory.dream',
+        ...base,
+        actions: dream.actions,
+        ...(passB.modelUsed ? { model: passB.modelUsed } : {}),
+        ...(passB.usage ? { usage: passB.usage } : {}),
+        durationMs: Math.max(0, finishedMs - startedMs),
+        createdAt: nowIso,
+        updatedAt: new Date(finishedMs).toISOString(),
+      };
+      await writeTraceBestEffort(this.workspace, owner, dreamTrace, context);
+      this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
+        lastDreamAt: nowIso,
+        lastTraceId: traceId,
+        lastStatus: 'completed',
+        lastSummary: summary,
       });
-    }
-
-    // Reconciliation Pass
-    const passB = await runReconciliation(dream, structuredSummaries);
-
-    // Phase 3: Journal Trace + Gateway SQLite State Persistence
-    const appliedCount = dream.actions.filter(a => a.applied).length;
-    const reviewCount = dream.actions.length - appliedCount;
-    const parts = [
-      ...(appliedCount ? [`${appliedCount} update${appliedCount === 1 ? '' : 's'} applied`] : []),
-      ...(reviewCount ? [`${reviewCount} item${reviewCount === 1 ? '' : 's'} ready for review`] : []),
-    ];
-    const summary = `${parts.length ? parts.join(', ') : 'All memories look consistent and up to date'} (${visibleMemories.length} memor${visibleMemories.length === 1 ? 'y' : 'ies'} checked).`;
-    const finishedMs = this.now();
-    const base = {
-      status: 'completed' as const,
-      traceId,
-      mode: effectiveMode,
-      trigger,
-      conversationsScanned: 0,
-      memoriesScanned: visibleMemories.length,
-      recordsScanned: structuredSummaries.length,
-      summary,
-    };
-    const dreamTrace: MemoryDreamTrace = {
-      schemaVersion: 1,
-      kind: 'memory.dream',
-      ...base,
-      actions: dream.actions,
-      ...(passB.modelUsed ? { model: passB.modelUsed } : {}),
-      ...(passB.usage ? { usage: passB.usage } : {}),
-      durationMs: Math.max(0, finishedMs - startedMs),
-      createdAt: nowIso,
-      updatedAt: new Date(finishedMs).toISOString(),
-    };
-    await writeTraceBestEffort(this.workspace, owner, dreamTrace, context);
-    this.workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs, {
-      lastDreamAt: nowIso,
-      lastTraceId: traceId,
-      lastStatus: 'completed',
-      lastSummary: summary,
+      return { result: { ...base, appliedCount, reviewCount } };
     });
-    return { result: { ...base, appliedCount, reviewCount } };
   }
 }

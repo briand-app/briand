@@ -934,6 +934,10 @@ export class ConfidentialWorkerRuntime {
     return this.workerProxyToken;
   }
 
+  getProxyBaseUrl(): string | undefined {
+    return this.proxyBaseUrl;
+  }
+
   isExternalMediaEnabled(): boolean {
     return this.externalMediaEnabled;
   }
@@ -2214,7 +2218,13 @@ export class ConfidentialWorkerRuntime {
             response = {
               requestId: rpcReq.requestId,
               status: err.status,
-              body: { error: err.message, code: err.code },
+              body: {
+                error: err.message,
+                message: err.message,
+                code: err.code,
+                ...(err.bucket ? { bucket: err.bucket } : {}),
+                ...(err.resetsAt ? { resetsAt: err.resetsAt } : {}),
+              },
             };
           } else {
             response = {

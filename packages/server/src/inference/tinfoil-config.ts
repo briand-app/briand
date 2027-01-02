@@ -38,6 +38,8 @@ export const OUTBOUND_PROXY_ALLOWED_HEADERS = [
   'ehbp-encapsulated-key',
   'accept',
   'x-briand-session-id',
+  'x-briand-task-id',
+  'x-briand-usage-category',
 ] as const;
 export const OUTBOUND_PROXY_ALLOWED_HEADER_SET: ReadonlySet<string> = new Set(OUTBOUND_PROXY_ALLOWED_HEADERS);
 
@@ -50,6 +52,9 @@ export const INBOUND_PROXY_REQUIRED_HEADERS = ['ehbp-response-nonce'] as const;
 export const ENCLAVE_URL_HEADER = 'x-tinfoil-enclave-url';
 export const EHBP_ENCAPSULATED_KEY_HEADER = 'ehbp-encapsulated-key';
 export const EHBP_RESPONSE_NONCE_HEADER = 'ehbp-response-nonce';
+export const BRIAND_TASK_ID_HEADER = 'x-briand-task-id';
+export const BRIAND_USAGE_CATEGORY_HEADER = 'x-briand-usage-category';
+export const BRIAND_METER_ID_HEADER = 'x-briand-meter-id';
 
 /**
  * Role-to-model defaults qualified for Tinfoil confidential inference.

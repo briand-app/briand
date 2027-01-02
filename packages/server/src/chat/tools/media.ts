@@ -9,6 +9,7 @@ import {
   quoteExternalMedia,
   sanitizeMediaFilename,
 } from '@briand/shared/external-media';
+import { estimateMediaUsagePercent } from '@briand/shared/tinfoil-pricing';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import {
@@ -562,6 +563,7 @@ function buildExternalMediaDraftImageTool(ctx: ChatTurnContext): InferenceTool {
           aspectRatio: quote.aspectRatio,
           resolution: quote.resolution,
           quote,
+          estimatedUsagePercent: estimateMediaUsagePercent('image', quote.estimatedMicroUsd),
         },
       };
       ctx.persist('media_draft_staged');
@@ -668,6 +670,7 @@ function buildExternalMediaDraftVideoTool(ctx: ChatTurnContext): InferenceTool {
           durationSeconds: quote.durationSeconds,
           generateAudio: quote.generateAudio,
           quote,
+          estimatedUsagePercent: estimateMediaUsagePercent('video', quote.estimatedMicroUsd),
         },
       };
       ctx.persist('media_draft_staged');

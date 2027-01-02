@@ -506,9 +506,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.ok) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
-      if (response.status === 402) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
+      await maybeThrowTinfoilEntitlementError(response);
       // Cancel body immediately without decoding or logging provider error text.
       await response.body?.cancel().catch(() => {});
       throw new InferenceError(
@@ -520,6 +518,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     if (!response.body) {
       clearIdle();
       options.signal.removeEventListener('abort', onParentAbort);
+      await this.transport.settleResponse?.(response, { model: options.model, actualMicroUsd: 0, failed: true });
       throw new InferenceError(
         'The confidential inference stream ended before completion.',
         502,
@@ -636,6 +635,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
     });
     abortRead.catch(() => {});
 
+    let settledOk = false;
     try {
       while (!terminal) {
         armIdle();
@@ -690,6 +690,7 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       if (result.toolCalls.some(call => !call.id || !call.function.name)) {
         throw new InferenceError('The model returned an incomplete tool request.', 502, 'TINFOIL_PROVIDER_ERROR');
       }
+      settledOk = true;
       return result;
     } catch (error) {
       let failure: InferenceError;
@@ -720,6 +721,11 @@ export class TinfoilEhbpProvider implements InferenceProvider {
       options.signal.removeEventListener('abort', onParentAbort);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
+      await this.transport.settleResponse?.(response, {
+        model: options.model,
+        usage: result.usage,
+        failed: !settledOk,
+      });
     }
   }
 }

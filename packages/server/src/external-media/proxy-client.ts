@@ -1,3 +1,9 @@
+import {
+  formatMeteringErrorMessage,
+  isMeteringBucket,
+  isMeteringErrorCode,
+  type MeteringBucket,
+} from '@briand/shared/account-overview';
 import { MAX_BACKGROUND_VIDEO_ATTACHMENT_BYTES } from '@briand/shared/attachments';
 import type {
   ExternalImageResolution,
@@ -38,8 +44,8 @@ export interface StoredProxyMediaPurchase {
   dataCollection: 'deny';
   approvalDigest?: string;
   submitDeadlineAtMs: number;
-  ceilingMicroUsd: number;
-  estimatedMicroUsd: number;
+  ceilingMicroUsd?: number;
+  estimatedMicroUsd?: number;
   accountingDayUtc?: string;
   billing: ProxyMediaBillingStatus;
   billingReason?: ProxyMediaBillingReason;
@@ -77,8 +83,8 @@ export type ImageGenerateProxyResponse =
       purchaseId: string;
       model: string;
       b64Json: string;
-      ceilingMicroUsd: number;
-      userDebitMicroUsd: number;
+      ceilingMicroUsd?: number;
+      userDebitMicroUsd?: number;
       settlement?: 'pending_ack' | 'settled';
     }
   | {
@@ -125,14 +131,19 @@ export interface CancelPurchaseProxyResponse {
 }
 
 export class ExternalMediaProxyError extends Error {
+  readonly bucket?: MeteringBucket;
+  readonly resetsAt?: string;
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
     readonly retryAfterSec?: number,
+    meta?: { bucket?: MeteringBucket; resetsAt?: string },
   ) {
     super(message);
     this.name = 'ExternalMediaProxyError';
+    this.bucket = meta?.bucket;
+    this.resetsAt = meta?.resetsAt;
   }
 }
 
@@ -261,18 +272,32 @@ async function parseErrorResponse(res: Response): Promise<ExternalMediaProxyErro
   const retryAfterSec = res.status === 429 ? parseRetryAfterSeconds(res) : undefined;
   let code = `PROXY_HTTP_${res.status}`;
   let message = `External media proxy returned HTTP ${res.status}.`;
+  let bucket: MeteringBucket | undefined;
+  let resetsAt: string | undefined;
   try {
     const bytes = await readBoundedBytes(res, 16 * 1024, 'ERROR_BODY_TOO_LARGE');
     if (bytes.byteLength > 0) {
       const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
       if (typeof parsed.code === 'string' && parsed.code.trim()) code = parsed.code.trim();
-      if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error.trim();
-      else if (typeof parsed.message === 'string' && parsed.message.trim()) message = parsed.message.trim();
+      if (isMeteringBucket(parsed.bucket)) bucket = parsed.bucket;
+      if (typeof parsed.resetsAt === 'string' && Number.isFinite(Date.parse(parsed.resetsAt))) {
+        resetsAt = parsed.resetsAt.trim();
+      }
+      if (isMeteringErrorCode(code)) {
+        message = formatMeteringErrorMessage(code, { bucket, resetsAt });
+      } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        message = parsed.error.trim();
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        message = parsed.message.trim();
+      }
     }
   } catch {
     /* ignore malformed error body */
   }
-  return new ExternalMediaProxyError(res.status, code, message, retryAfterSec);
+  return new ExternalMediaProxyError(res.status, code, message, retryAfterSec, {
+    ...(bucket ? { bucket } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+  });
 }
 
 function assertStoredPurchase(value: unknown): StoredProxyMediaPurchase {
@@ -383,9 +408,7 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
       payload.outcome === 'completed' &&
       typeof payload.purchaseId === 'string' &&
       typeof payload.model === 'string' &&
-      typeof payload.b64Json === 'string' &&
-      typeof payload.ceilingMicroUsd === 'number' &&
-      typeof payload.userDebitMicroUsd === 'number'
+      typeof payload.b64Json === 'string'
     ) {
       const settlement =
         payload.settlement === 'pending_ack' || payload.settlement === 'settled' ? payload.settlement : undefined;
@@ -394,8 +417,8 @@ export class ExternalMediaProxyClient implements ExternalMediaProxy {
         purchaseId: payload.purchaseId,
         model: payload.model,
         b64Json: payload.b64Json,
-        ceilingMicroUsd: payload.ceilingMicroUsd,
-        userDebitMicroUsd: payload.userDebitMicroUsd,
+        ...(typeof payload.ceilingMicroUsd === 'number' ? { ceilingMicroUsd: payload.ceilingMicroUsd } : {}),
+        ...(typeof payload.userDebitMicroUsd === 'number' ? { userDebitMicroUsd: payload.userDebitMicroUsd } : {}),
         ...(settlement ? { settlement } : {}),
       };
     }

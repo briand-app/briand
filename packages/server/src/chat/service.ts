@@ -14,6 +14,7 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { CaptureRunOptions } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
+import { getMeteringContext, runWithMeteringContext } from '../inference/metering.js';
 import { isGuardedInference } from '../policy.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
 import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '../turn-plan.js';
@@ -720,6 +721,11 @@ export class BackgroundChatService {
   }
 
   async run(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
+    if (!getMeteringContext()) {
+      return runWithMeteringContext({ taskId: `turn:${context.lease.job.id}`, category: 'interactive' }, () =>
+        this.run(raw, context),
+      );
+    }
     const input = validateBackgroundChat(raw);
     const inference = this.workspace.inference;
     if (!inference) {

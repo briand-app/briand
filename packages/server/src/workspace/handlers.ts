@@ -11,6 +11,7 @@ import {
 import { validateCaptureInput } from '../capture/index.js';
 import { EntitlementError } from '../http-error.js';
 import { InferenceError } from '../inference.js';
+import { runWithMeteringContext } from '../inference/metering.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
 import type { BackgroundWorkspace } from './service.js';
@@ -39,7 +40,9 @@ export function registerWrappedJobHandler(
       return await handler(input, context);
     } catch (error) {
       if (error instanceof JobWaitError || error instanceof JobExecutionError) throw error;
-      if (error instanceof EntitlementError) throw new JobExecutionError(error.code, error.message, false);
+      if (error instanceof EntitlementError) {
+        throw new JobExecutionError(error.code, error.message, false, { status: error.status });
+      }
       const code = (error as { code?: string })?.code;
       if (code === 'UNATTENDED_WRITE_FORBIDDEN') {
         throw new JobExecutionError('UNATTENDED_WAKE_READ_ONLY', UNATTENDED_WAKE_WRITE_MESSAGE, false);
@@ -116,10 +119,8 @@ export function registerWorkspaceHandlers(
 
   register('capture.records', (raw, context) => {
     const input = validateCaptureInput(raw);
-    if (
-      context.lease.job.origin?.channel === 'mcp' &&
-      !host.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'module:prepare')
-    ) {
+    const isMcp = context.lease.job.origin?.channel === 'mcp';
+    if (isMcp && !host.connectorHasScope(context.lease.ownerDid, context.lease.job.origin, 'module:prepare')) {
       throw new JobExecutionError(
         'INSUFFICIENT_SCOPE',
         'This connection does not have permission to prepare structured saves. Reconnect with save access to continue.',
@@ -128,10 +129,13 @@ export function registerWorkspaceHandlers(
     }
     const hasUpdate = Boolean(input.candidates?.some(candidate => candidate.operation === 'update'));
     const directRequest =
-      context.lease.job.origin?.channel === 'mcp' &&
+      isMcp &&
       !!input.candidates?.length &&
       (isExplicitSaveRequest(input.text) || (hasUpdate && isExplicitUpdateRequest(input.text)));
-    return host.capture.run(input, context, { directRequest });
+    return runWithMeteringContext(
+      { taskId: `capture:${context.lease.job.id}`, category: isMcp ? 'safety' : 'interactive' },
+      () => host.capture.run(input, context, { directRequest }),
+    );
   });
 
   register('module.access', async (input, context) => {
@@ -143,33 +147,39 @@ export function registerWorkspaceHandlers(
   });
 
   register('capture.undo', (input, context) => host.capture.undo(input, context));
-  register('assistant.turn', deps.runChat);
+  register('assistant.turn', (input, context) =>
+    runWithMeteringContext({ taskId: `turn:${context.lease.job.id}`, category: 'interactive' }, () =>
+      deps.runChat(input, context),
+    ),
+  );
 
-  register('apps.build', async (input, context: JobExecutionContext) => {
-    const {
-      ownerDid,
-      job: { origin },
-    } = context.lease;
-    let eligibleWriteModules: string[] | undefined;
-    if (origin?.channel === 'mcp') {
-      if (!host.connectorHasScope(ownerDid, origin, 'apps:manage')) {
-        throw new JobExecutionError(
-          'INSUFFICIENT_SCOPE',
-          'This connection does not have permission to build personal apps.',
-          false,
-        );
+  register('apps.build', (input, context: JobExecutionContext) =>
+    runWithMeteringContext({ taskId: `app:${context.lease.job.id}`, category: 'interactive' }, async () => {
+      const {
+        ownerDid,
+        job: { origin },
+      } = context.lease;
+      let eligibleWriteModules: string[] | undefined;
+      if (origin?.channel === 'mcp') {
+        if (!host.connectorHasScope(ownerDid, origin, 'apps:manage')) {
+          throw new JobExecutionError(
+            'INSUFFICIENT_SCOPE',
+            'This connection does not have permission to build personal apps.',
+            false,
+          );
+        }
+        const validated = validateAppBuild(input, true);
+        eligibleWriteModules = [];
+        for (const module of validated.modules) {
+          host.requireConnectorAccess(ownerDid, origin, module, 'read');
+          await host.data(ownerDid, { operation: 'check-access', module, access: 'read' }, context);
+          if (host.connector(ownerDid, origin, module).write) eligibleWriteModules.push(module);
+        }
       }
-      const validated = validateAppBuild(input, true);
-      eligibleWriteModules = [];
-      for (const module of validated.modules) {
-        host.requireConnectorAccess(ownerDid, origin, module, 'read');
-        await host.data(ownerDid, { operation: 'check-access', module, access: 'read' }, context);
-        if (host.connector(ownerDid, origin, module).write) eligibleWriteModules.push(module);
-      }
-    }
-    await host.data(ownerDid, { operation: 'check-access', module: APPS_PROTOCOL_URI, access: 'write' }, context);
-    return host.microapps.build(input, context, eligibleWriteModules);
-  });
+      await host.data(ownerDid, { operation: 'check-access', module: APPS_PROTOCOL_URI, access: 'write' }, context);
+      return host.microapps.build(input, context, eligibleWriteModules);
+    }),
+  );
 
   register('conversation.sync', deps.syncConversation);
   register('memory.propose', deps.syncMemory);

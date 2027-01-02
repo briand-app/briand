@@ -30,11 +30,22 @@ export interface ObservedProxyHop {
   readonly rawBodyText: string;
 }
 
+export interface ObservedMeteringSettle {
+  readonly headers: Record<string, string>;
+  readonly body: Record<string, unknown>;
+}
+
+export interface ObservedTaskRelease {
+  readonly headers: Record<string, string>;
+  readonly body: Record<string, unknown>;
+}
+
 export interface MockEnclaveBehavior {
   /** Override response status/headers/body (return plaintext — harness seals with EHBP). */
   handle: (req: DecryptedMockRequest) => Promise<{
     status?: number;
     contentType?: string;
+    headers?: Record<string, string>;
     body?: string | Uint8Array;
     streamChunks?: readonly (string | Uint8Array)[];
     /** Fault injection hooks for negative security tests. */
@@ -58,6 +69,8 @@ export interface MockEnclaveBehavior {
 export class LocalEhbpMockServer {
   readonly server: Server;
   readonly observedProxyHops: ObservedProxyHop[] = [];
+  readonly observedMeteringSettles: ObservedMeteringSettle[] = [];
+  readonly observedTaskReleases: ObservedTaskRelease[] = [];
   readonly decryptedRequests: DecryptedMockRequest[] = [];
   private identity!: Identity;
   private publicKeyHex = '';
@@ -115,6 +128,8 @@ export class LocalEhbpMockServer {
 
   resetObservations(): void {
     this.observedProxyHops.length = 0;
+    this.observedMeteringSettles.length = 0;
+    this.observedTaskReleases.length = 0;
     this.decryptedRequests.length = 0;
   }
 
@@ -276,7 +291,25 @@ export class LocalEhbpMockServer {
     for (const [k, v] of Object.entries(req.headers)) {
       if (v !== undefined) observedHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(',') : v;
     }
-    const urlPath = (req.url ?? '/').replace(/^\/tinfoil/, '');
+    const rawUrl = req.url ?? '/';
+    if (rawUrl === '/v1/metering/settle' || rawUrl === '/v1/metering/task-release') {
+      if (observedHeaders.authorization !== `Bearer ${this.expectedProxyToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      const parsed = JSON.parse(Buffer.from(rawBodyBytes).toString('utf8') || '{}') as Record<string, unknown>;
+      if (rawUrl === '/v1/metering/settle') {
+        this.observedMeteringSettles.push({ headers: observedHeaders, body: parsed });
+      } else {
+        this.observedTaskReleases.push({ headers: observedHeaders, body: parsed });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const urlPath = rawUrl.replace(/^\/tinfoil/, '');
     this.observedProxyHops.push({
       path: urlPath,
       method: req.method ?? 'GET',
@@ -361,6 +394,7 @@ export class LocalEhbpMockServer {
     const km = await deriveResponseKeys(exportedSecret, requestEnc, responseNonce);
 
     const headers: Record<string, string> = {
+      ...(reply.headers ?? {}),
       'Content-Type': reply.contentType ?? (reply.streamChunks ? 'text/event-stream' : 'application/json'),
     };
     if (!reply.omitResponseNonce) {

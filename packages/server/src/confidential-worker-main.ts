@@ -37,6 +37,7 @@ import { createWasmTdxVerifierBackend } from '../../tdx-verifier/src/index.js';
 import { createBackgroundRouter } from './background-routes.js';
 import { mountSpeechRoutes, type SpeechRouteControl } from './app/speech-routes.js';
 import { EntitlementError, TurnError, type OwnerAuth } from './http-error.js';
+import { readBoundedJson } from './http-utils.js';
 import {
   resolveTtsVoiceCatalog,
   SpeechSynthesisError,
@@ -383,8 +384,56 @@ export function normalizeLoopbackRpcPath(path: string): string {
   const withSlash = path.startsWith('/') ? path : `/${path}`;
   if (/^\/background(?:\/|\?|$)/.test(withSlash)) return `/api${withSlash}`;
   if (/^\/connectors(?:\/|\?|$)/.test(withSlash)) return `/api${withSlash}`;
+  if (/^\/account\/overview(?:\?|$)/.test(withSlash)) return `/api${withSlash}`;
   if (/^\/inference\/(?:transcribe|speak)(?:\?|$)/.test(withSlash)) return `/api${withSlash}`;
   return withSlash;
+}
+
+/** Proxies `GET /api/account/overview` to `briand-private-api` `GET /v1/account/overview` with gateway auth. */
+export function createAccountOverviewProxyHandler(options: {
+  getUpstreamBaseUrl: () => string | undefined;
+  getFallbackHeaders?: () => Record<string, string> | undefined;
+  fetchImpl?: typeof fetch;
+}): express.RequestHandler {
+  const send = options.fetchImpl ?? fetch;
+  return async (req, res, next) => {
+    try {
+      const base = options.getUpstreamBaseUrl()?.trim().replace(/\/+$/, '');
+      if (!base) {
+        res.status(503).json({ error: 'Account overview service is unavailable.', code: 'OVERVIEW_UNAVAILABLE' });
+        return;
+      }
+      const headers = new Headers({ Accept: 'application/json' });
+      const authHeader = req.get('authorization')?.trim();
+      if (authHeader) {
+        headers.set('Authorization', authHeader);
+      } else {
+        for (const [k, v] of Object.entries(options.getFallbackHeaders?.() ?? {})) {
+          if (v) headers.set(k, v);
+        }
+      }
+      const upstream = await send(`${base}/v1/account/overview`, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (upstream.type === 'opaqueredirect' || (upstream.status >= 300 && upstream.status < 400)) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).json({ error: 'Account overview upstream returned a redirect.', code: 'OVERVIEW_UPSTREAM_ERROR' });
+        return;
+      }
+      const payload = await readBoundedJson<unknown>(upstream, {
+        maxBytes: 64 * 1024,
+        missingBodyError: () => new TurnError(502, 'Account overview returned an empty response.'),
+        tooLargeError: () => new TurnError(502, 'Account overview response exceeded size limit.'),
+      });
+      res.status(upstream.status).json(payload);
+    } catch (err) {
+      if (err instanceof TurnError) return next(err);
+      res.status(502).json({ error: 'Could not reach account overview service.', code: 'OVERVIEW_UNAVAILABLE' });
+    }
+  };
 }
 
 export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: Response, next: NextFunction) => void {
@@ -401,8 +450,17 @@ export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: 
       });
       return;
     }
+    if (err instanceof EntitlementError) {
+      res.status(err.status).json({
+        error: err.message,
+        message: err.message,
+        code: err.code,
+        ...(err.bucket ? { bucket: err.bucket } : {}),
+        ...(err.resetsAt ? { resetsAt: err.resetsAt } : {}),
+      });
+      return;
+    }
     if (
-      err instanceof EntitlementError ||
       err instanceof ConfidentialSecurityError ||
       err instanceof KeyLockerError ||
       err instanceof SpeechTranscriptionError ||
@@ -877,6 +935,16 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           getConnectorStore: () => runtime.getConnectorStore(),
           getWorkspace: () => runtime.getWorkspace(),
           buildWorkerEvidence: (challengeB, pkB) => runtime.buildWorkerEvidence(challengeB, pkB),
+        }),
+      );
+      app.get(
+        '/api/account/overview',
+        createAccountOverviewProxyHandler({
+          getUpstreamBaseUrl: () => runtime.getProxyBaseUrl(),
+          getFallbackHeaders: () => {
+            const tok = runtime.getWorkerProxyToken();
+            return tok ? { Authorization: `Bearer ${tok}`, 'X-Briand-Session-Id': meta.sessionId } : undefined;
+          },
         }),
       );
       // Key Locker proxy routes: forward browser attestation & HPKE-sealed actions verbatim to the VPC Key Locker

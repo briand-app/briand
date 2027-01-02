@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AccountOverviewResponse } from '@briand/shared/account-overview';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -32,6 +33,7 @@ import {
 import type { WebSocketConstructor, WebSocketLike } from './confidential-relay-client.js';
 import {
   LOOPBACK_SECRET_HEADER,
+  createAccountOverviewProxyHandler,
   createBoundConfidentialDwnBackend,
   createLoopbackAuth,
   createLoopbackErrorHandler,
@@ -564,6 +566,8 @@ export async function startConfidentialDevServer(options?: {
   host?: string;
   env?: NodeJS.ProcessEnv;
   roleFileExists?: boolean;
+  privateApiUrl?: string;
+  overviewFetch?: typeof fetch;
 }): Promise<ConfidentialDevServerHandle> {
   assertConfidentialDevAllowed({ env: options?.env, roleFileExists: options?.roleFileExists });
   const env = options?.env ?? process.env;
@@ -682,53 +686,40 @@ export async function startConfidentialDevServer(options?: {
     res.json({ authenticated: false });
   });
 
-  app.get('/api/account/overview', (req, res) => {
+  const privateApiUrl = (options?.privateApiUrl ?? env.BRIAND_PRIVATE_API_URL)?.trim().replace(/\/+$/, '');
+  const overviewProxy = privateApiUrl
+    ? createAccountOverviewProxyHandler({
+        getUpstreamBaseUrl: () => privateApiUrl,
+        fetchImpl: options?.overviewFetch,
+      })
+    : undefined;
+  app.get('/api/account/overview', (req, res, next) => {
+    if (overviewProxy) {
+      overviewProxy(req, res, next);
+      return;
+    }
     const accountId = resolveWorkspace(req);
-    const activeId = activeSessionByWorkspace.get(accountId);
-    const active = activeId ? sessions.get(activeId) : undefined;
-    const running = Boolean(active && !active.runtime.isShuttingDown());
-    const nowIso = new Date().toISOString();
-    res.json({
+    const nowMs = Date.now();
+    const weekResetsAt = new Date(nowMs + 7 * 86_400_000).toISOString();
+    const overview: AccountOverviewResponse = {
       accountId,
-      mintUrl: '',
-      walletCreditsUrl: '',
-      entitlements: {
-        accountId,
-        suspended: false,
-        vmSeatExpiresAt: null,
+      suspended: false,
+      plan: {
+        active: true,
         vmSeatActive: true,
-        llmGrantedMicros: 999_000_000,
-        llmSpentMicros: 0,
-        llmRemainingMicros: 999_000_000,
-        entitlementsEnforced: false,
+        weekNumber: 1,
+        totalWeeks: 13,
+        aiExpiresAt: new Date(nowMs + 91 * 86_400_000).toISOString(),
+        vmSeatExpiresAt: new Date(nowMs + 365 * 86_400_000).toISOString(),
+        weekResetsAt,
       },
-      llmUsage: {
-        totalSpentMicros: 0,
-        periodSpentMicros: 0,
-        periodInputTokens: 0,
-        periodOutputTokens: 0,
-        periodCalls: 0,
-        from: nowIso,
-        to: nowIso,
-        byPurpose: [],
+      usage: {
+        privateAi: { percent: 0, inBuffer: false, exhausted: false, resetsAt: weekResetsAt },
+        imageGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt: weekResetsAt },
+        videoGen: { percent: 0, inBuffer: false, exhausted: false, resetsAt: weekResetsAt },
       },
-      workspace: {
-        provisioned: running,
-        provider: 'local',
-        status: running ? 'running' : 'not_provisioned',
-        region: 'local-dev',
-        vcpus: null,
-        memoryMb: null,
-        volumeGb: null,
-        activeComputeSeconds: 0,
-        activeHours: 0,
-        activeStartedAt: null,
-        updatedAt: nowIso,
-      },
-      storage: {
-        dwnNodes: [],
-      },
-    });
+    };
+    res.json(overview);
   });
 
   let boundPort = requestedPort;

@@ -1,5 +1,6 @@
 import { registerLibraryRoutes } from './library-routes.js';
 import { Router, type Request } from 'express';
+import { isMeteringErrorCode } from '@briand/shared/account-overview';
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
 import {
   isValidMediaPurchaseId,
@@ -91,6 +92,11 @@ export function createBackgroundRouter(options: {
     exact(req.body, ['kind', 'input', 'requestId']);
     const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
     if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
+    if (kind === 'memory.dream') {
+      throw Object.assign(new TurnError(403, 'Memory consolidation jobs cannot be submitted directly.'), {
+        code: 'DIRECT_DREAM_JOB_FORBIDDEN',
+      });
+    }
     if (['conversation.sync', 'memory.propose', 'module.access', 'media.generate'].includes(kind))
       throw new TurnError(400, 'This job cannot be submitted directly.');
     let input = req.body.input;
@@ -609,7 +615,12 @@ export function createBackgroundRouter(options: {
       );
     if (error instanceof JobExecutionError) {
       const status =
-        error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
+        error.status ??
+        (isMeteringErrorCode(error.code) || error.code === 'LLM_CREDITS_REQUIRED'
+          ? 402
+          : error.retryable
+            ? 503
+            : 422);
       return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
     }
     if (error instanceof BackgroundJobError) {

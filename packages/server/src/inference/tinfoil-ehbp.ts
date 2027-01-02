@@ -1,4 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { MeteringUsageCategory } from '@briand/shared/account-overview';
+import { computeTinfoilMicroUsd, type TinfoilTokenUsageInput } from '@briand/shared/tinfoil-pricing';
 import {
   AttestationError,
   ConfigurationError,
@@ -15,8 +18,16 @@ import {
   type VerificationReport,
   type VerifiedFacts,
 } from 'tinfoil';
-import { EntitlementError } from '../http-error.js';
 import {
+  EntitlementError,
+  getMeteringContext,
+  parseEntitlementErrorResponse,
+  sanitizeMeteringTaskId,
+} from './metering.js';
+import {
+  BRIAND_METER_ID_HEADER,
+  BRIAND_TASK_ID_HEADER,
+  BRIAND_USAGE_CATEGORY_HEADER,
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
   DEFAULT_MAX_FRESHNESS_AGE_MS,
   DEFAULT_TINFOIL_MODELS,
@@ -38,6 +49,22 @@ import {
   type TinfoilTransportMode,
   type TinfoilTrustDisclosure,
 } from './tinfoil-config.js';
+
+interface ActiveCallMeter {
+  readonly taskId: string;
+  readonly category: MeteringUsageCategory;
+  meterId?: string;
+}
+
+interface PendingMeterSettlement {
+  readonly meterId?: string;
+  readonly taskId: string;
+  readonly category: MeteringUsageCategory;
+  readonly ownsTaskRelease: boolean;
+  settled: boolean;
+}
+
+const activeCallMeterStorage = new AsyncLocalStorage<ActiveCallMeter>();
 
 export type TinfoilErrorCode =
   | 'TINFOIL_UNCONFIGURED'
@@ -261,56 +288,10 @@ export function sanitizeProxyHeaders(
   return clean;
 }
 
-const ALLOWED_ENTITLEMENT_ERROR_CODES = new Set(['LLM_CREDITS_REQUIRED', 'VM_SEAT_REQUIRED', 'QUOTA_EXCEEDED']);
-const MAX_ENTITLEMENT_ERROR_BODY_BYTES = 2_048;
-
-/** Converts an HTTP 402 blind-proxy response into a safe `EntitlementError` without echoing raw body text. */
+/** Converts structured 402/403/429/503 metering proxy responses into a dollar-free `EntitlementError`. */
 export async function maybeThrowTinfoilEntitlementError(response: Response): Promise<void> {
-  if (response.status !== 402) return;
-  let resolvedCode = 'LLM_CREDITS_REQUIRED';
-  if (response.body) {
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (total < MAX_ENTITLEMENT_ERROR_BODY_BYTES) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        const remaining = MAX_ENTITLEMENT_ERROR_BODY_BYTES - total;
-        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-        chunks.push(slice);
-        total += slice.byteLength;
-        if (value.byteLength >= remaining) break;
-      }
-    } catch {
-      /* Ignore unreadable error bodies and fall back to LLM_CREDITS_REQUIRED. */
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    if (total > 0) {
-      try {
-        const combined = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          combined.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        const parsed = JSON.parse(new TextDecoder().decode(combined)) as { code?: unknown };
-        if (typeof parsed?.code === 'string' && ALLOWED_ENTITLEMENT_ERROR_CODES.has(parsed.code)) {
-          resolvedCode = parsed.code;
-        }
-      } catch {
-        /* Ignore non-JSON bodies and keep safe default code. */
-      }
-    }
-  }
-  const message =
-    resolvedCode === 'VM_SEAT_REQUIRED'
-      ? 'A Briand Workspace Pass is required to run your workspace.'
-      : resolvedCode === 'QUOTA_EXCEEDED'
-        ? 'Daily credit limit reached.'
-        : 'Active LLM credits are required for inference.';
-  throw new EntitlementError(message, 402, resolvedCode);
+  const err = await parseEntitlementErrorResponse(response);
+  if (err) throw err;
 }
 
 function findErrorInCauseChain<T extends Error>(error: unknown, ctor: new (...args: never[]) => T): T | undefined {
@@ -422,6 +403,10 @@ export class TinfoilEhbpTransport {
   private readonly useDefaultRouterHostMatcher: boolean;
   private readonly now: () => Date;
   private readonly pins?: TinfoilVerificationPins;
+  private readonly resolveToken: () => Promise<string>;
+  private readonly sessionId?: string;
+  private readonly baseFetch: Fetch;
+  private readonly pendingSettlements = new WeakMap<Response, PendingMeterSettlement>();
   #sessionCacheSecret: string;
   private closed = false;
 
@@ -436,6 +421,9 @@ export class TinfoilEhbpTransport {
       proxyBasePath: string;
       allowedEnclaveHosts: ReadonlySet<string>;
       useDefaultRouterHostMatcher: boolean;
+      resolveToken: () => Promise<string>;
+      sessionId?: string;
+      baseFetch: Fetch;
       sessionCacheSecret: string;
       now: () => Date;
       pins?: TinfoilVerificationPins;
@@ -450,6 +438,9 @@ export class TinfoilEhbpTransport {
     this.proxyBasePath = config.proxyBasePath;
     this.allowedEnclaveHosts = config.allowedEnclaveHosts;
     this.useDefaultRouterHostMatcher = config.useDefaultRouterHostMatcher;
+    this.resolveToken = config.resolveToken;
+    this.sessionId = config.sessionId;
+    this.baseFetch = config.baseFetch;
     this.#sessionCacheSecret = config.sessionCacheSecret;
     this.now = config.now;
     this.pins = config.pins;
@@ -504,6 +495,7 @@ export class TinfoilEhbpTransport {
 
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
+      baseFetch: options.fetch ?? ((input, init) => fetch(input, init)),
       pins: options.pins,
     });
   }
@@ -557,6 +549,7 @@ export class TinfoilEhbpTransport {
     }
     return new TinfoilEhbpTransport(activeClient, {
       ...prepared,
+      baseFetch: options.fetch ?? ((input, init) => fetch(input, init)),
       pins: options.pins,
     });
   }
@@ -631,23 +624,17 @@ export class TinfoilEhbpTransport {
       'Content-Type': 'application/json',
       ...(options.accept ? { Accept: options.accept } : {}),
     });
-    try {
-      const response = await this.client.fetch(url.href, {
-        method: 'POST',
-        headers,
-        body: serializedBody,
-        redirect: 'manual',
-        signal: options.signal,
-      });
-      if (response.status === 402) {
-        await maybeThrowTinfoilEntitlementError(response);
-      }
-      return response;
-    } catch (error) {
-      const entitlement = findEntitlementError(error);
-      if (entitlement) throw entitlement;
-      throw redactTinfoilError(error, options.signal);
-    }
+    return this.dispatchMeteredFetch(
+      () =>
+        this.client.fetch(url.href, {
+          method: 'POST',
+          headers,
+          body: serializedBody,
+          redirect: 'manual',
+          signal: options.signal,
+        }),
+      options.signal,
+    );
   }
 
   /** Sends a multipart/form-data request (used by `/v1/audio/transcriptions`) over verified EHBP. */
@@ -664,22 +651,145 @@ export class TinfoilEhbpTransport {
     await this.ensureVerified(options.signal);
     if (this.closed) throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
     const url = new URL(path.replace(/^\//, ''), this.proxyHref);
+    return this.dispatchMeteredFetch(
+      () =>
+        this.client.fetch(url.href, {
+          method: 'POST',
+          body: form,
+          redirect: 'manual',
+          signal: options.signal,
+        }),
+      options.signal,
+    );
+  }
+
+  /** Settles a metered 2xx response via `POST /v1/metering/settle` (idempotent; best-effort). */
+  async settleResponse(
+    response: Response,
+    options: {
+      model?: string;
+      usage?: TinfoilTokenUsageInput;
+      actualMicroUsd?: number;
+      failed?: boolean;
+    } = {},
+  ): Promise<void> {
+    const handle = this.pendingSettlements.get(response);
+    if (!handle || handle.settled) return;
+    handle.settled = true;
+    const actualMicroUsd =
+      typeof options.actualMicroUsd === 'number' &&
+      Number.isFinite(options.actualMicroUsd) &&
+      options.actualMicroUsd >= 0
+        ? Math.round(options.actualMicroUsd)
+        : options.model
+          ? computeTinfoilMicroUsd(options.model, options.usage)
+          : 0;
     try {
-      const response = await this.client.fetch(url.href, {
-        method: 'POST',
-        body: form,
-        redirect: 'manual',
-        signal: options.signal,
-      });
-      if (response.status === 402) {
-        await maybeThrowTinfoilEntitlementError(response);
+      if (handle.meterId) {
+        await this.postMeteringControl('/v1/metering/settle', {
+          requestId: handle.meterId,
+          taskId: handle.taskId,
+          category: handle.category,
+          actualMicroUsd,
+          ...(options.failed ? { failed: true } : {}),
+        });
       }
-      return response;
+    } finally {
+      if (handle.ownsTaskRelease) {
+        await this.releaseTask(handle.taskId, handle.category);
+      }
+    }
+  }
+
+  /** Releases an in-flight multi-call task slot via `POST /v1/metering/task-release`. */
+  async releaseTask(taskId: string, category?: MeteringUsageCategory): Promise<void> {
+    await this.postMeteringControl('/v1/metering/task-release', {
+      taskId: sanitizeMeteringTaskId(taskId),
+      ...(category ? { category } : {}),
+    });
+  }
+
+  private async postMeteringControl(
+    path: '/v1/metering/settle' | '/v1/metering/task-release',
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      const token = await this.resolveToken();
+      const headers = new Headers({
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      });
+      if (this.sessionId) headers.set('x-briand-session-id', this.sessionId);
+      const res = await this.baseFetch(`${this.proxyOrigin}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5_000),
+      });
+      await res.body?.cancel().catch(() => {});
+    } catch {
+      /* Metering control notifications fail silently so completed turns never leak diagnostics. */
+    }
+  }
+
+  private async dispatchMeteredFetch(sendFetch: () => Promise<Response>, signal?: AbortSignal): Promise<Response> {
+    const parentCtx = getMeteringContext();
+    const taskId = parentCtx ? parentCtx.taskId : sanitizeMeteringTaskId(`call-${randomUUID()}`);
+    const category: MeteringUsageCategory = parentCtx ? parentCtx.category : 'interactive';
+    const ownsTaskRelease = !parentCtx;
+    const callMeter: ActiveCallMeter = { taskId, category };
+
+    // CRITICAL: Register multi-call task-release BEFORE fetch() so a first-call 503/error never leaks a slot.
+    if (parentCtx) {
+      parentCtx.registerRelease(`${this.proxyOrigin}\0${taskId}\0${category}`, () =>
+        this.releaseTask(taskId, category),
+      );
+    }
+
+    let response: Response;
+    try {
+      response = await activeCallMeterStorage.run(callMeter, sendFetch);
     } catch (error) {
+      if (callMeter.meterId) {
+        await this.postMeteringControl('/v1/metering/settle', {
+          requestId: callMeter.meterId,
+          taskId,
+          category,
+          actualMicroUsd: 0,
+          failed: true,
+        });
+      }
+      if (ownsTaskRelease) {
+        await this.releaseTask(taskId, category);
+      }
       const entitlement = findEntitlementError(error);
       if (entitlement) throw entitlement;
-      throw redactTinfoilError(error, options.signal);
+      throw redactTinfoilError(error, signal);
     }
+
+    try {
+      await maybeThrowTinfoilEntitlementError(response);
+    } catch (error) {
+      if (ownsTaskRelease) {
+        await this.releaseTask(taskId, category);
+      }
+      throw error;
+    }
+
+    const meterId = callMeter.meterId ?? response.headers.get(BRIAND_METER_ID_HEADER)?.trim() ?? undefined;
+    if (response.ok) {
+      this.pendingSettlements.set(response, {
+        meterId,
+        taskId,
+        category,
+        ownsTaskRelease,
+        settled: false,
+      });
+    } else if (ownsTaskRelease) {
+      await this.releaseTask(taskId, category);
+    }
+    return response;
   }
 
   async close(): Promise<void> {
@@ -858,6 +968,14 @@ function createGuardedProxyFetch(config: {
       } else {
         cleanHeaders.delete('x-briand-session-id');
       }
+      const activeMeter = activeCallMeterStorage.getStore();
+      const fallbackCtx = activeMeter ? undefined : getMeteringContext();
+      const taskId = activeMeter?.taskId ?? fallbackCtx?.taskId;
+      const category = activeMeter?.category ?? fallbackCtx?.category;
+      if (taskId) cleanHeaders.set(BRIAND_TASK_ID_HEADER, taskId);
+      else cleanHeaders.delete(BRIAND_TASK_ID_HEADER);
+      if (category) cleanHeaders.set(BRIAND_USAGE_CATEGORY_HEADER, category);
+      else cleanHeaders.delete(BRIAND_USAGE_CATEGORY_HEADER);
     } catch (error) {
       const redacted = redactTinfoilError(error);
       emit({
@@ -912,6 +1030,14 @@ function createGuardedProxyFetch(config: {
         errorCategory: 'network',
       });
       throw new TinfoilEhbpError('TINFOIL_PROXY_REDIRECT', 502, false);
+    }
+
+    if (response.status >= 200 && response.status < 300) {
+      const activeMeter = activeCallMeterStorage.getStore();
+      const meterId = response.headers.get(BRIAND_METER_ID_HEADER)?.trim();
+      if (meterId && activeMeter) {
+        activeMeter.meterId = meterId;
+      }
     }
 
     emit({

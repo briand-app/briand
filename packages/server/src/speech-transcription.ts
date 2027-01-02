@@ -199,27 +199,37 @@ export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider
         await response.body?.cancel().catch(() => {});
         throw new Error('Confidential transcription failed');
       }
-      const body = await readBoundedJson(response, signal, {
-        maxBytes: MAX_RESPONSE_BYTES,
-        missingBodyError: () => new Error('Missing transcription response body'),
-        tooLargeError: () => new Error('Oversized transcription response'),
-      });
-      signal.throwIfAborted();
+      let settledOk = false;
+      try {
+        const body = await readBoundedJson(response, signal, {
+          maxBytes: MAX_RESPONSE_BYTES,
+          missingBodyError: () => new Error('Missing transcription response body'),
+          tooLargeError: () => new Error('Oversized transcription response'),
+        });
+        signal.throwIfAborted();
 
-      if (!isRecord(body) || body.error || typeof body.text !== 'string') {
-        throw new Error('Invalid confidential transcription response');
+        if (!isRecord(body) || body.error || typeof body.text !== 'string') {
+          throw new Error('Invalid confidential transcription response');
+        }
+        usage = usageOf(body.usage);
+        const text = sanitizeTranscript(body.text, this.resolveExpandedSecrets());
+        const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
+        const durationSeconds =
+          typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
+        settledOk = true;
+        return {
+          text,
+          model: this.model,
+          ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+          usage,
+        };
+      } finally {
+        await this.options.transport.settleResponse?.(response, {
+          model: this.model,
+          usage,
+          failed: !settledOk,
+        });
       }
-      usage = usageOf(body.usage);
-      const text = sanitizeTranscript(body.text, this.resolveExpandedSecrets());
-      const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
-      const durationSeconds =
-        typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
-      return {
-        text,
-        model: this.model,
-        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-        usage,
-      };
     } catch (error) {
       if (error instanceof EntitlementError || error instanceof SpeechTranscriptionError) throw error;
       throw new SpeechTranscriptionError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);

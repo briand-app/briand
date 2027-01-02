@@ -82,7 +82,7 @@ test('validateSpeechInput accepts valid audio containers and rejects spoofed or 
   );
 });
 
-test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as EntitlementError and maps aborts/failures', async () => {
+test('TinfoilEhbpSpeechTranscriber propagates 402 WEEKLY_LIMIT_REACHED as EntitlementError and maps aborts/failures', async () => {
   const wavBase64 = makeWavBytes(80).toString('base64');
   let mode: '402' | '502' = '402';
   const server = await LocalEhbpMockServer.start({
@@ -92,7 +92,7 @@ test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as Entitl
           ? {
               status: 402,
               contentType: 'application/json',
-              body: JSON.stringify({ code: 'LLM_CREDITS_REQUIRED', error: 'Add credits to continue.' }),
+              body: JSON.stringify({ code: 'WEEKLY_LIMIT_REACHED', bucket: 'private_ai', message: 'Limit reached.' }),
             }
           : {
               status: 502,
@@ -111,7 +111,11 @@ test('TinfoilEhbpSpeechTranscriber propagates 402 LLM_CREDITS_REQUIRED as Entitl
     const transcriber = new TinfoilEhbpSpeechTranscriber({ transport });
     await assert.rejects(
       () => transcriber.transcribe({ audio: wavBase64, format: 'wav' }, { signal: new AbortController().signal }),
-      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+      (err: unknown) =>
+        err instanceof EntitlementError &&
+        err.status === 402 &&
+        err.code === 'WEEKLY_LIMIT_REACHED' &&
+        !/\$|\bcredits?\b/i.test(err.message),
     );
 
     mode = '502';

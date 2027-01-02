@@ -96,15 +96,23 @@ describe('confidential-dev-main (local confidential dev runner)', () => {
       const authHeaders = { authorization: `Bearer ${sessionRes.token}`, 'content-type': 'application/json' };
       const overview = (await (await fetch(`${srv.url}/api/account/overview`, { headers: authHeaders })).json()) as {
         accountId: string;
-        entitlements: { vmSeatActive: boolean; entitlementsEnforced: boolean };
-        workspace: { status: string; provider: string };
-        storage: { dwnNodes: unknown[] };
+        suspended: boolean;
+        plan: { active: boolean; vmSeatActive: boolean; weekNumber: number; totalWeeks: number };
+        usage: {
+          privateAi: { percent: number; inBuffer: boolean; exhausted: boolean };
+          imageGen: { percent: number; inBuffer: boolean; exhausted: boolean };
+          videoGen: { percent: number; inBuffer: boolean; exhausted: boolean };
+        };
       };
       assert.ok(overview.accountId.startsWith('dev_ws_'));
-      assert.equal(overview.entitlements.vmSeatActive, true);
-      assert.equal(overview.entitlements.entitlementsEnforced, false);
-      assert.equal(overview.workspace.provider, 'local');
-      assert.deepEqual(overview.storage.dwnNodes, []);
+      assert.equal(overview.suspended, false);
+      assert.equal(overview.plan.active, true);
+      assert.equal(overview.plan.vmSeatActive, true);
+      assert.equal(overview.plan.totalWeeks, 13);
+      assert.equal(overview.usage.privateAi.percent, 0);
+      assert.equal(overview.usage.imageGen.percent, 0);
+      assert.equal(overview.usage.videoGen.percent, 0);
+      assert.doesNotMatch(JSON.stringify(overview), /\$|\bcredits?\b|Micros/i);
 
       // 3. Queue & key-locker policy stubs (aligned field names: submission, checkpoint_ct, result, error)
       const createdQueueJob = (await (

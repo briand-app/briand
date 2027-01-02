@@ -23,6 +23,9 @@ export {
 export { projectAttachmentContexts, projectMemoryContext } from './context.js';
 export {
   APPROVED_BLIND_PROXY_PATHS,
+  BRIAND_METER_ID_HEADER,
+  BRIAND_TASK_ID_HEADER,
+  BRIAND_USAGE_CATEGORY_HEADER,
   DEFAULT_ALLOWED_ENCLAVE_HOSTS,
   DEFAULT_MAX_FRESHNESS_AGE_MS,
   DEFAULT_TINFOIL_MODELS,
@@ -76,6 +79,15 @@ export {
   type TinfoilUnderlyingClient,
   type TinfoilVerificationPins,
 } from './tinfoil-ehbp.js';
+export {
+  EntitlementError,
+  METERING_TASK_ID_RE,
+  getMeteringContext,
+  parseEntitlementErrorResponse,
+  runWithMeteringContext,
+  sanitizeMeteringTaskId,
+  type MeteringContext,
+} from './metering.js';
 export {
   TinfoilEhbpProvider,
   type TinfoilEhbpProviderOptions,

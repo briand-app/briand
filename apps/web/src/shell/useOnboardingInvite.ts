@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { AccountOverviewResponse } from '@briand/shared/account-overview';
-import { API_BASE, type RedeemEntitlementsResponse } from '../api';
+import { API_BASE, type AccountOverviewResponse, type RedeemEntitlementsResponse } from '../api';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';

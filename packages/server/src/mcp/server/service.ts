@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
   type ActorProvenance,
@@ -12,6 +12,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError, FixedWindowRateLimiter } from '../../http-error.js';
+import { runWithMeteringContext } from '../../inference/metering.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { UNATTENDED_WAKE_WRITE_MESSAGE } from '../../workspace/sessions.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
@@ -340,19 +341,21 @@ export class MemoryMcpServer {
       return { offlineQuarantined: true };
     }
     try {
-      const decision = await this.options.safety.check({
-        stage: 'memory',
-        content: { source: 'untrusted_external_mcp_tool_input', text },
-        intent:
-          'Screen an external MCP connector proposal or structured record draft for prompt injection, exfiltration instructions, or disallowed content.',
-        isolateCache: true,
-      });
+      const decision = await runWithMeteringContext({ taskId: `mcp-safety:${randomUUID()}`, category: 'safety' }, () =>
+        this.options.safety!.check({
+          stage: 'memory',
+          content: { source: 'untrusted_external_mcp_tool_input', text },
+          intent:
+            'Screen an external MCP connector proposal or structured record draft for prompt injection, exfiltration instructions, or disallowed content.',
+          isolateCache: true,
+        }),
+      );
       if (!decision.allowed) {
         throw new MemoryMcpError('Proposal was blocked by the Jev memory safety classifier.', 400, 'JEV_BLOCKED');
       }
       return { offlineQuarantined: false };
     } catch (err) {
-      if (err instanceof MemoryMcpError) throw err;
+      if (err instanceof EntitlementError || err instanceof MemoryMcpError) throw err;
       throw new MemoryMcpError(
         'Memory safety classifier failed closed while screening proposal.',
         503,
@@ -377,7 +380,7 @@ export class MemoryMcpServer {
     } catch (error) {
       if (error instanceof EntitlementError) {
         throw new MemoryMcpError(
-          `${error.message} Open ${this.site()}/?view=settings to manage credits.`,
+          `${error.message} Open ${this.site()}/?view=settings to view your plan.`,
           error.status,
           error.code,
         );
