@@ -46,7 +46,6 @@ export {
   expandGrantSpecs,
   fetchMintConfig,
   findMatchingPreparedBatch,
-  getPreparedBlindBatchLastAttemptAtMs,
   grantsFromPreparedStates,
   hasMatchingPreparedBatch,
   inspectInvite,

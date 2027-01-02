@@ -399,8 +399,9 @@ describe('Mint v2 1-RT typed blind redemption, PreparedBlindState retry & quarte
     assert.doesNotMatch(summary.items.join(' '), /\$\d|credits/i);
   });
 
-  it('persists PreparedBlindState before /redeem, replays identical outputs on retry, and surfaces reissue message after 5m receipt expiry', async () => {
+  it('persists PreparedBlindState before /redeem, replays identical outputs on retry, and surfaces reissue message after 10m recovery expiry', async () => {
     clearMintConfigCache();
+    assert.equal(PREPARED_BLIND_RECOVERY_TTL_MS, 10 * 60_000);
     const keys = await makeEpochKeys('2027-Q1');
     const config: MintConfigDocument = {
       version: 2,
@@ -412,7 +413,7 @@ describe('Mint v2 1-RT typed blind redemption, PreparedBlindState retry & quarte
       keys: [...keys.values()].map(k => k.jwk),
     };
 
-    // Case 1: Retry hits 5m redeemIdempotency with identical outputs
+    // Case 1: Retry hits redeemIdempotency with identical outputs
     const s1 = createMemoryStorage();
     const seenOutputs: string[] = [];
     const receipts = new Map<string, Array<{ kid: string; blindSig: string }>>();
@@ -465,7 +466,7 @@ describe('Mint v2 1-RT typed blind redemption, PreparedBlindState retry & quarte
     assert.equal(seenOutputs[0], seenOutputs[1]);
     assert.equal(s1.getItem(PREPARED_BLIND_STATE_KEY), null, 'inv must be wiped once tokens are unblinded');
 
-    // Case 2: Retry AFTER 5m receipt expires (Mint returns 409 InviteExhausted) -> clear reissue/support message & wipe inv
+    // Case 2: Retry AFTER receipt expires (Mint returns 409 InviteExhausted) -> clear reissue/support message & wipe inv
     const s2 = createMemoryStorage();
     let expiredAttempt = 0;
     const expiredReceiptFetch: typeof fetch = async input => {
@@ -501,7 +502,7 @@ describe('Mint v2 1-RT typed blind redemption, PreparedBlindState retry & quarte
       err => {
         assert.ok(err instanceof MintProtocolError);
         assert.equal(err.code, 'InviteReceiptExpired');
-        assert.match(err.message, /5-minute recovery window has passed/i);
+        assert.match(err.message, /10-minute recovery window has passed/i);
         assert.match(err.message, /Support ID/i);
         assert.doesNotMatch(err.message, /\$\d|credits/i);
         return true;
@@ -1286,7 +1287,7 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
     assert.equal(unrelated.valid, false);
     assert.equal(unrelated.resumable, undefined);
 
-    // Expired PreparedBlindBatch (between 5m and 24h) MUST NOT resume, and surfaces Support ID guidance
+    // Expired PreparedBlindBatch (between 10m and 24h) MUST NOT resume, and surfaces Support ID guidance
     const recoverHash = createHash('sha256').update('ENBOX-RECOVER-4').digest('hex');
     const saved = readPreparedBlindBatch('https://mint.enbox.id', recoverHash, storage)!;
     assert.equal(
@@ -1320,7 +1321,7 @@ describe('Review Findings #2, #3, #4, and #8 hardening', () => {
     assert.equal(prunedPreview.valid, false);
     assert.equal(prunedPreview.resumable, undefined);
 
-    // Resubmitting within 5m recovers via redeemIdempotency with strictly 1 consumed use & 1 grant!
+    // Resubmitting within 10m recovers via redeemIdempotency with strictly 1 consumed use & 1 grant!
     writePreparedBlindBatch(saved, storage);
     const recovered = await redeemTypedInvite({
       inviteCode: 'ENBOX-RECOVER-4',
@@ -2080,7 +2081,7 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
     assert.match(planHtml, /Cloud Storage: Unavailable/);
   });
 
-  it('Round 2 P2 #3/#4 & cleanup: fail-closed EmptyInviteGrants, >5m batch TTL parity, AI-only onboarding preserves unbound ?st=, ensureFreshStorageHandoffLink reconciles first, and check-starter-storage requires invite code', async () => {
+  it('Round 2 P2 #3/#4 & cleanup: fail-closed EmptyInviteGrants, >10m batch TTL parity, AI-only onboarding preserves unbound ?st=, ensureFreshStorageHandoffLink reconciles first, and check-starter-storage requires invite code', async () => {
     clearMintConfigCache();
     const keys = await makeEpochKeys('2027-Q1');
     const config: MintConfigDocument = {
@@ -2101,8 +2102,8 @@ describe('Self-adversarial Round 2 regression coverage (P0 #1, P1 #13/#14, P2 #2
     );
 
     // 2. P2 #3b: TTL parity for PreparedBlindBatch + empty info.grants guard:
-    //    - An expired (>5m) batch is pruned on read/write and fails closed (400 EmptyInviteGrants, 0 Mint calls).
-    //    - An unexpired (<5m) batch with empty info.grants resolves its grants and blocks overwriting pending AI!
+    //    - An expired (>10m) batch is not resumable and fails closed (400 EmptyInviteGrants, 0 Mint calls).
+    //    - An unexpired (<10m) batch with empty info.grants resolves its grants and blocks overwriting pending AI!
     const skewStorage = createMemoryStorage();
     const staleCode = 'ENBOX-SKEW-301S';
     const staleCodeHash = createHash('sha256').update(staleCode).digest('hex');
@@ -2577,12 +2578,12 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
     storage.setItem(PREPARED_BLIND_STATE_KEY, JSON.stringify({ entries: 'bad-shape' }));
     assert.deepEqual(readPreparedBlindBatches(storage, baseNow), {});
 
-    // 3. Cap at MAX_PREPARED_BLIND_BATCHES (16) newest entries; retain 5m..24h expired batches without resuming; prune >24h
+    // 3. Cap at MAX_PREPARED_BLIND_BATCHES (16) newest entries; retain 10m..24h expired batches without resuming; prune >24h
     storage.removeItem(PREPARED_BLIND_STATE_KEY);
-    // Between 5m and 24h: retained for support guidance, NOT returned as resumable
-    writePreparedBlindBatch(makeBatch('expired-5m', baseNow - PREPARED_BLIND_RECOVERY_TTL_MS - 1), storage, baseNow);
-    assert.equal(readPreparedBlindBatch('https://mint.enbox.id', 'hash-expired-5m', storage, baseNow), null);
-    assert.ok(readRetainedPreparedBlindBatch('https://mint.enbox.id', 'hash-expired-5m', storage, baseNow));
+    // Between 10m and 24h: retained for support guidance, NOT returned as resumable
+    writePreparedBlindBatch(makeBatch('expired-10m', baseNow - PREPARED_BLIND_RECOVERY_TTL_MS - 1), storage, baseNow);
+    assert.equal(readPreparedBlindBatch('https://mint.enbox.id', 'hash-expired-10m', storage, baseNow), null);
+    assert.ok(readRetainedPreparedBlindBatch('https://mint.enbox.id', 'hash-expired-10m', storage, baseNow));
 
     // Past 24h retention: pruned cleanly from storage
     storage.removeItem(PREPARED_BLIND_STATE_KEY);
@@ -2711,8 +2712,10 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
     );
   });
 
-  it('Finding F: restarts the 5m recovery window on each redeem attempt and retains 5m..24h expired batches for Support ID guidance without replaying outputs', async () => {
+  it('Simplification #1: enforces fixed 10m recovery window from createdAtMs (never sliding), retains 10m..24h expired batches for Support ID guidance, and redeems unused multi-use invites fresh past 10m', async () => {
     clearMintConfigCache();
+    assert.equal(PREPARED_BLIND_RECOVERY_TTL_MS, 10 * 60_000);
+    const MINT_IDEMPOTENCY_TTL_MS = 15 * 60_000;
     const keys = await makeEpochKeys('2027-Q1');
     const config: MintConfigDocument = {
       version: 2,
@@ -2726,6 +2729,7 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
     const t0 = 1_800_000_000_000;
     const t4m30s = t0 + 4 * 60_000 + 30_000;
     const t5m10s = t0 + 5 * 60_000 + 10_000;
+    const t10m10s = t0 + 10 * 60_000 + 10_000;
     const t24h1m = t0 + PREPARED_BLIND_EXPIRED_RETENTION_MS + 60_000;
     const tpl = TEMPLATES['briand-ai-13w']!;
     const cachedPreview = {
@@ -2737,10 +2741,10 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       expiresAt: null,
     };
 
-    // Case 1: Request lost at 0:00, reply lost at 4:30, retry at 5:10 -> recovers token with identical blinded outputs!
+    // Case 1: 0:00 lost request -> 4:30 commit/lost reply -> 5:10 retry recovers cleanly with byte-identical blinded outputs!
     {
       const storage = createMemoryStorage();
-      const code = 'ENBOX-FINDING-F-1';
+      const code = 'ENBOX-FIXED-10M-1';
       const codeHash = createHash('sha256').update(code).digest('hex');
       let nowMs = t0;
       let consumedUses = 0;
@@ -2776,7 +2780,7 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
             throw new TypeError('Request lost before reaching Mint');
           }
           if (redeemCalls === 2) {
-            // 4:30 — Mint commits and starts its 5m receipt clock (valid until 9:30), then reply drops!
+            // 4:30 — Mint commits and starts its 15m receipt clock, then reply drops!
             consumedUses += 1;
             receipt = {
               outputsJson,
@@ -2788,11 +2792,11 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
             };
             throw new TypeError('Reply lost after Mint commit');
           }
-          // 5:10 — Mint checks its 5m receipt from 4:30 (only 40s elapsed!)
+          // 5:10 — Mint replays its 15m receipt from 4:30 (only 40s elapsed!)
           if (
             receipt &&
             receipt.outputsJson === outputsJson &&
-            nowMs - receipt.committedAtMs <= PREPARED_BLIND_RECOVERY_TTL_MS
+            nowMs - receipt.committedAtMs <= MINT_IDEMPOTENCY_TTL_MS
           ) {
             return new Response(JSON.stringify({ signatures: receipt.signatures }), { status: 200 });
           }
@@ -2811,9 +2815,9 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       assert.equal(consumedUses, 0);
       const afterAttempt1 = readPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs)!;
       assert.equal(afterAttempt1.createdAtMs, t0);
-      assert.equal(afterAttempt1.lastAttemptAtMs, t0);
+      assert.equal('lastAttemptAtMs' in afterAttempt1, false);
 
-      // 4:30 — retry reaches Mint, commits, and reply is lost; lastAttemptAtMs advances to 4:30
+      // 4:30 — retry reaches Mint, commits, and reply is lost; fixed createdAtMs stays at 0:00
       nowMs = t4m30s;
       await assert.rejects(
         () => redeemTypedInvite({ inviteCode: code, inviteInfo: cachedPreview, storage, fetchFn, nowMs }),
@@ -2822,9 +2826,8 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       assert.equal(consumedUses, 1);
       const afterAttempt2 = readPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs)!;
       assert.equal(afterAttempt2.createdAtMs, t0);
-      assert.equal(afterAttempt2.lastAttemptAtMs, t4m30s);
 
-      // 5:10 — 5m10s since creation, but only 40s since 4:30 attempt -> STILL resumable!
+      // 5:10 — well within fixed 10m window -> STILL resumable and recovers byte-identical blinded outputs!
       nowMs = t5m10s;
       assert.equal(await hasMatchingPreparedBatch(code, undefined, storage, nowMs), true);
       const resumablePreview = await inspectInviteForRedemption(code, { storage, fetchFn, nowMs });
@@ -2846,13 +2849,15 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
     }
 
-    // Case 2: Reply lost at 0:00, retry at 5:10 -> NEVER replays expired batch, surfaces Support ID guidance, prunes past 24h!
+    // Case 2: 0:00 commit/lost reply -> 4:30 lost reply -> 10:10 retry does NOT extend the window and does NOT replay
+    // (surfaces Support ID guidance instead, preventing any multi-use double-consume!), and 24h retention prunes cleanly.
     {
       const storage = createMemoryStorage();
-      const code = 'ENBOX-FINDING-F-2';
+      const code = 'ENBOX-FIXED-10M-2';
       const codeHash = createHash('sha256').update(code).digest('hex');
       let nowMs = t0;
       let consumedUses = 0;
+      let redeemCalls = 0;
       const seenOutputs: string[] = [];
       let receipt: {
         outputsJson: string;
@@ -2874,11 +2879,12 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
           );
         }
         if (url.endsWith('/v1/invites/redeem')) {
+          redeemCalls += 1;
           const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
           const outputsJson = JSON.stringify(body.outputs);
           seenOutputs.push(outputsJson);
 
-          if (consumedUses === 0) {
+          if (redeemCalls === 1) {
             consumedUses += 1;
             receipt = {
               outputsJson,
@@ -2890,10 +2896,14 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
             };
             throw new TypeError('Reply lost after commit at 0:00');
           }
+          if (redeemCalls === 2) {
+            // 4:30 retry hits Mint receipt, reply drops again — must NEVER slide the 10m window!
+            throw new TypeError('Reply lost again at 4:30');
+          }
           if (
             receipt &&
             receipt.outputsJson === outputsJson &&
-            nowMs - receipt.committedAtMs <= PREPARED_BLIND_RECOVERY_TTL_MS
+            nowMs - receipt.committedAtMs <= MINT_IDEMPOTENCY_TTL_MS
           ) {
             return new Response(JSON.stringify({ signatures: receipt.signatures }), { status: 200 });
           }
@@ -2907,17 +2917,28 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       // 0:00 — Mint commits, reply lost
       await assert.rejects(
         () => redeemTypedInvite({ inviteCode: code, inviteInfo: cachedPreview, storage, fetchFn, nowMs }),
-        /Reply lost/,
+        /Reply lost after commit at 0:00/,
       );
       assert.equal(consumedUses, 1);
       assert.equal(seenOutputs.length, 1);
 
-      // 5:10 — expired (between 5m and 24h): NOT resumable, retained for Support ID guidance
-      nowMs = t5m10s;
+      // 4:30 — retry replays identical outputs, reply drops again; createdAtMs remains fixed at 0:00
+      nowMs = t4m30s;
+      await assert.rejects(
+        () => redeemTypedInvite({ inviteCode: code, inviteInfo: cachedPreview, storage, fetchFn, nowMs }),
+        /Reply lost again at 4:30/,
+      );
+      assert.equal(seenOutputs.length, 2);
+      assert.equal(seenOutputs[1], seenOutputs[0], '4:30 retry within 10m must replay identical outputs');
+      assert.equal(readPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs)?.createdAtMs, t0);
+
+      // 10:10 — past fixed 10m window (4:30 retry did NOT extend it!): NOT resumable, retained for Support ID guidance
+      nowMs = t10m10s;
       assert.equal(await hasMatchingPreparedBatch(code, undefined, storage, nowMs), false);
       assert.equal(readPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs), null);
-      const retainedAt5m10s = readRetainedPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs);
-      assert.ok(retainedAt5m10s, 'expired batch must be retained between 5m and 24h for Support ID guidance');
+      const retainedAt10m10s = readRetainedPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, nowMs);
+      assert.ok(retainedAt10m10s, 'expired batch must be retained between 10m and 24h for Support ID guidance');
+      assert.equal(retainedAt10m10s.createdAtMs, t0);
 
       // 2a: /v1/invites/info returning valid:false / remainingUses:0 surfaces Support ID guidance
       await assert.rejects(
@@ -2927,19 +2948,21 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
           assert.equal(err.status, 409);
           assert.equal(err.code, 'InviteReceiptExpired');
           assert.equal(err.message, INVITE_RECEIPT_EXPIRED_MESSAGE);
+          assert.match(err.message, /10-minute recovery window has passed/i);
+          assert.match(err.message, /Support ID/i);
           assert.equal(errorText(err), INVITE_RECEIPT_EXPIRED_MESSAGE);
           assert.doesNotMatch(err.message, /\$\d|credits/i);
           return true;
         },
       );
-      assert.equal(seenOutputs.length, 1, 'inspectInviteForRedemption must never call /redeem');
+      assert.equal(seenOutputs.length, 2, 'inspectInviteForRedemption must never call /redeem');
 
       // 2b: redeemTypedInvite without cached preview rejects via /info with Support ID guidance and ZERO /redeem replay
       await assert.rejects(
         () => redeemTypedInvite({ inviteCode: code, storage, fetchFn, nowMs }),
         err => err instanceof MintProtocolError && err.code === 'InviteReceiptExpired',
       );
-      assert.equal(seenOutputs.length, 1, 'must never replay expired batch when /info reports 0 uses');
+      assert.equal(seenOutputs.length, 2, 'must never replay expired batch when /info reports 0 uses');
 
       // 2c: redeemTypedInvite WITH already-loaded preview ({ valid: true, remainingUses: 1 }) generates FRESH outputs
       //     (never replays expired outputs) and surfaces Support ID guidance on 409 InviteExhausted!
@@ -2954,37 +2977,40 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
           return true;
         },
       );
-      assert.equal(seenOutputs.length, 2);
-      assert.notEqual(seenOutputs[1], seenOutputs[0], 'must NEVER replay expired blinded outputs after 5m');
+      assert.equal(seenOutputs.length, 3);
+      assert.notEqual(seenOutputs[2], seenOutputs[0], 'must NEVER replay expired blinded outputs after 10m');
       assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
 
       // 2d: Past 24h retention, an expired batch is pruned cleanly and /info falls back to standard invalid state
-      writePreparedBlindBatch(retainedAt5m10s, storage, t5m10s);
+      writePreparedBlindBatch(retainedAt10m10s, storage, t10m10s);
       assert.equal(readRetainedPreparedBlindBatch('https://mint.enbox.id', codeHash, storage, t24h1m), null);
       const after24h = await inspectInviteForRedemption(code, { storage, fetchFn, nowMs: t24h1m });
       assert.equal(after24h.valid, false);
       assert.equal(after24h.resumable, undefined);
     }
 
-    // Bonus Case 3: Request lost at 0:00 (Mint NEVER consumed invite), retry at 5:10 -> succeeds with fresh blinded outputs!
+    // Case 3: Unused multi-use invite (0:00 lost request, remainingUses: 2) retried past 10m still redeems fresh cleanly!
     {
       const storage = createMemoryStorage();
-      const code = 'ENBOX-FINDING-F-3';
+      const code = 'ENBOX-FIXED-10M-MULTI';
+      const multiPreview = { ...cachedPreview, remainingUses: 2 };
       let nowMs = t0;
       let calls = 0;
+      let remainingUses = 2;
       const seenOutputs: string[] = [];
 
       const fetchFn: typeof fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input.toString();
         if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
         if (url.endsWith('/v1/invites/info')) {
-          return new Response(JSON.stringify(cachedPreview), { status: 200 });
+          return new Response(JSON.stringify({ ...multiPreview, remainingUses }), { status: 200 });
         }
         if (url.endsWith('/v1/invites/redeem')) {
           calls += 1;
           const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
           seenOutputs.push(JSON.stringify(body.outputs));
           if (calls === 1) throw new TypeError('Offline at 0:00');
+          remainingUses -= 1;
           return new Response(
             JSON.stringify({
               signatures: body.outputs.map(o => ({
@@ -2999,19 +3025,21 @@ describe('Round 3 regression coverage (Rev 1 P1 #1 keyed prepared blind batches)
       };
 
       await assert.rejects(
-        () => redeemTypedInvite({ inviteCode: code, inviteInfo: cachedPreview, storage, fetchFn, nowMs }),
+        () => redeemTypedInvite({ inviteCode: code, inviteInfo: multiPreview, storage, fetchFn, nowMs }),
         /Offline/,
       );
-      nowMs = t5m10s;
+      nowMs = t10m10s;
+      assert.equal(await hasMatchingPreparedBatch(code, undefined, storage, nowMs), false);
       const freshInfo = await inspectInviteForRedemption(code, { storage, fetchFn, nowMs });
       assert.equal(freshInfo.valid, true);
-      assert.equal(freshInfo.remainingUses, 1);
+      assert.equal(freshInfo.remainingUses, 2);
       assert.equal(freshInfo.resumable, undefined);
 
       const ok = await redeemTypedInvite({ inviteCode: code, inviteInfo: freshInfo, storage, fetchFn, nowMs });
       assert.equal(ok.aiTokens.length, 1);
+      assert.equal(remainingUses, 1);
       assert.equal(seenOutputs.length, 2);
-      assert.notEqual(seenOutputs[1], seenOutputs[0], 'must generate fresh blinded outputs past 5m');
+      assert.notEqual(seenOutputs[1], seenOutputs[0], 'must generate fresh blinded outputs past 10m');
       assert.equal(storage.getItem(PREPARED_BLIND_STATE_KEY), null);
     }
   });

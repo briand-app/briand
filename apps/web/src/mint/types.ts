@@ -9,11 +9,11 @@ export const RAW_TOKEN_BYTES = 32;
 export const RSA_MODULUS_BYTES = 256;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const CONFIG_CACHE_TTL_MS = 300_000;
-/** Matches Mint's 5-minute `redeemIdempotency` receipt window for interrupted redemptions. */
-export const PREPARED_BLIND_RECOVERY_TTL_MS = 300_000;
+/** Fixed 10-minute client recovery window for interrupted redemptions (paired with Mint's 15-minute `redeemIdempotency` receipt TTL). */
+export const PREPARED_BLIND_RECOVERY_TTL_MS = 10 * 60_000;
 /**
  * Retains expired prepared blind batches for 24 hours (without ever replaying their outputs)
- * so retries after the 5-minute receipt window surface Support ID guidance instead of a generic invalid error.
+ * so retries after the 10-minute recovery window surface Support ID guidance instead of a generic invalid error.
  */
 export const PREPARED_BLIND_EXPIRED_RETENTION_MS = 24 * 60 * 60_000;
 /** Maximum number of concurrent prepared blind batches retained across invites in browser storage. */
@@ -91,7 +91,7 @@ export interface InviteInfo {
   grants: MintGrantSpec[];
   remainingUses: number;
   expiresAt: string | null;
-  /** True when a matching local PreparedBlindBatch within Mint's 5-minute window allows resuming an interrupted attempt. */
+  /** True when a matching local PreparedBlindBatch within the 10-minute recovery window allows resuming an interrupted attempt. */
   resumable?: boolean;
 }
 
@@ -99,8 +99,8 @@ export type InvitePreview = InviteInfo;
 
 /**
  * Blinded output state persisted locally BEFORE calling `POST /v1/invites/redeem`
- * so network-drop retries resend identical `outputs` and hit Mint's 5-minute
- * `redeemIdempotency` receipt instead of burning single-use invites.
+ * so network-drop retries resend identical `outputs` and hit Mint's `redeemIdempotency`
+ * receipt instead of burning single-use invites.
  * `inv` is wiped immediately after unblinded tokens are saved.
  */
 export interface PreparedBlindState {
@@ -117,8 +117,6 @@ export interface StoredPreparedBlindBatch {
   inviteCodeHash: string;
   mintUrl: string;
   createdAtMs: number;
-  /** Timestamp of the most recent `POST /v1/invites/redeem` attempt (defaults to `createdAtMs`). */
-  lastAttemptAtMs?: number;
   states: PreparedBlindState[];
 }
 

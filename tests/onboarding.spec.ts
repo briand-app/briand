@@ -1222,7 +1222,7 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   await onboarding.getByRole('textbox', { name: 'Invite code' }).fill(code);
   await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toBeVisible();
 
-  // Simulate tab remaining open past the 5-minute window
+  // Simulate tab remaining open past the 10-minute window
   await page.evaluate(
     ({ hash }) => {
       const key = `https://mint.enbox.id::${hash}`;
@@ -1232,7 +1232,7 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
         'briand:prepared-blind-state:v1',
         JSON.stringify({
           entries: {
-            [key]: { ...entry, createdAtMs: Date.now() - 10 * 60_000 },
+            [key]: { ...entry, createdAtMs: Date.now() - 11 * 60_000 },
           },
         }),
       );
@@ -1241,7 +1241,7 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   );
 
   await onboarding.getByRole('button', { name: /Resume activation/ }).click();
-  await expect(onboarding.getByRole('alert')).toContainText('5-minute recovery window has passed');
+  await expect(onboarding.getByRole('alert')).toContainText('10-minute recovery window has passed');
   await expect(onboarding.getByRole('alert')).toContainText('Support ID');
   await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toHaveCount(0);
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeVisible();

@@ -583,8 +583,8 @@ export function InviteRedeemCard({
             </ul>
             {invite.preview.resumable ? (
               <p className="field-hint">
-                Your previous activation was interrupted. Resume within 5 minutes to finish applying this invite without
-                losing it.
+                Your previous activation was interrupted. Resume within 10 minutes to finish applying this invite
+                without losing it.
               </p>
             ) : (
               grantSummary.hasDwnStorage &&
