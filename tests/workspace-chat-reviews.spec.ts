@@ -1963,20 +1963,23 @@ test('nested identity-document review surfaces amber Verify chips, edits address
   await expect(addressChip).toHaveClass(/is-uncertain/);
   await expect(docNumChip).toHaveClass(/is-uncertain/);
 
-  // Click amber address chip -> inline popover renders scoped address sub-editor with amber Verify fields; Cancel reverts.
+  // Click amber address chip -> inline popover renders scoped address sub-editor (no redundant Formatted); Cancel reverts.
   await addressChip.click();
   const popover = card.locator('.review-inline-popover');
   await expect(popover.locator('.review-inline-group-label')).toHaveText('Holder › Address');
-  await popover.getByLabel(/^Formatted/).fill('999 TEMP ST');
+  await expect(popover.getByLabel(/^Formatted/)).toHaveCount(0);
+  await popover.getByLabel(/^Street/).fill('999 TEMP ST');
+  // Sibling Verify tags stay visible while editing inside the group popover until Done.
+  await expect(popover.locator('.editor-verify-tag')).toHaveCount(5);
   await popover.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(card.getByRole('button', { name: '444 NE 34TH ST, MIAMI, FL 33137' })).toHaveClass(/is-uncertain/);
 
-  // Fix 444 -> 121 in Formatted & Street and click Done -> chip updates cleanly and clears Holder › Address from Verify banner.
+  // Fix ONLY Street (444 -> 121) and click Done -> formatted & chip stay 100% in sync and Verify drops Holder › Address.
   await card.getByRole('button', { name: '444 NE 34TH ST, MIAMI, FL 33137' }).click();
-  await popover.getByLabel(/^Formatted/).fill('121 NE 34TH ST, MIAMI, FL 33137');
   await popover.getByLabel(/^Street/).fill('121 NE 34TH ST');
+  await expect(popover.locator('.editor-verify-tag')).toHaveCount(5);
   await popover.getByRole('button', { name: 'Done', exact: true }).click();
-  const fixedChip = card.getByRole('button', { name: '121 NE 34TH ST, MIAMI, FL 33137' });
+  const fixedChip = card.getByRole('button', { name: '121 NE 34TH ST, MIAMI, FL 33137, US' });
   await expect(fixedChip).toBeVisible();
   await expect(fixedChip).not.toHaveClass(/is-uncertain/);
   await expect(verifyBanner).toContainText('Verify: Document number (Verify last digit)');
@@ -1999,7 +2002,7 @@ test('nested identity-document review surfaces amber Verify chips, edits address
   expect(reviewPost).toBeTruthy();
   const savedData = reviewPost!.body.decisions[0].data;
   expect(savedData.fields.holder.address).toMatchObject({
-    formatted: '121 NE 34TH ST, MIAMI, FL 33137',
+    formatted: '121 NE 34TH ST, MIAMI, FL 33137, US',
     street: '121 NE 34TH ST',
     locality: 'MIAMI',
     region: 'FL',

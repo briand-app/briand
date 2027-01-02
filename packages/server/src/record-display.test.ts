@@ -38,7 +38,9 @@ if (typeof (module as { registerHooks?: unknown }).registerHooks === 'function')
   });
 }
 
-const { isInlineEditableKind, RecordEditor } = await import('../../../apps/web/src/data/RecordEditor.tsx');
+const { isInlineEditableKind, RecordEditor, updateRecordField } = await import(
+  '../../../apps/web/src/data/RecordEditor.tsx'
+);
 const { ReviewItemRow } = await import('../../../apps/web/src/inbox/ReviewItemRow.tsx');
 
 const idDocBundle = findModule('identity-documents')!.bundle;
@@ -159,7 +161,7 @@ test('displayValue and recordFacts flatten nested identity-documents, format add
   );
   assert.equal(
     displayValue({ street: '121 NE 34TH ST', locality: 'MIAMI', region: 'FL', postalCode: '33137', countryCode: 'US' }),
-    '121 NE 34TH ST, MIAMI, FL, 33137, US',
+    '121 NE 34TH ST, MIAMI, FL 33137, US',
   );
   assert.equal(displayValue({ region: 'FL' }), 'Region: FL');
 
@@ -233,7 +235,8 @@ test('RecordEditor and ReviewItemRow render nested editable fields, prefix-highl
   assert.equal(isInlineEditableKind(resolvePathSchema(docSchema, 'fields.holder.address'), docSchema), true);
   assert.equal(isInlineEditableKind(resolvePathSchema(docSchema, 'fields.drivingPrivileges'), docSchema), false);
 
-  // RecordEditor recursively renders nested leaves and prefix-highlights all address subfields with Verify tags.
+  // RecordEditor recursively renders nested leaves, hides redundant Formatted when structured parts exist,
+  // and prefix-highlights all address subfields with Verify tags.
   const editorHtml = renderToStaticMarkup(
     createElement(RecordEditor, {
       schema: docSchema,
@@ -245,11 +248,89 @@ test('RecordEditor and ReviewItemRow render nested editable fields, prefix-highl
   );
   assert.match(editorHtml, /Holder › Full name/);
   assert.match(editorHtml, /Document number/);
-  assert.match(editorHtml, /Holder › Address › Formatted[\s\S]*?editor-verify-tag">Verify/);
+  assert.doesNotMatch(editorHtml, /Holder › Address › Formatted/);
   assert.match(editorHtml, /Holder › Address › Street[\s\S]*?editor-verify-tag">Verify/);
   assert.match(editorHtml, /Holder › Address › Postal code[\s\S]*?editor-verify-tag">Verify/);
   assert.match(editorHtml, /Holder › Address › Country code[\s\S]*?editor-verify-tag">Verify/);
   assert.doesNotMatch(editorHtml, /Driving privileges/);
+
+  // Formatted IS shown when an address has no structured parts.
+  const formattedOnlyHtml = renderToStaticMarkup(
+    createElement(RecordEditor, {
+      schema: docSchema,
+      value: {
+        ...sampleLicense,
+        fields: { holder: { address: { formatted: '444 NE 34TH ST, MIAMI, FL 33137' } } },
+      },
+      everyField: false,
+      highlightedFields: new Set(['fields.holder.address']),
+      onChange: () => {},
+    }),
+  );
+  assert.match(formattedOnlyHtml, /Holder › Address › Formatted[\s\S]*?editor-verify-tag">Verify/);
+
+  // Missing required nested object still renders its required leaves when everyField is false.
+  const nestedRequiredSchema = {
+    type: 'object',
+    required: ['jurisdiction'],
+    properties: {
+      jurisdiction: {
+        type: 'object',
+        required: ['country'],
+        properties: { country: { type: 'string' }, region: { type: 'string' } },
+      },
+    },
+  };
+  const missingReqHtml = renderToStaticMarkup(
+    createElement(RecordEditor, {
+      schema: nestedRequiredSchema,
+      value: {},
+      everyField: false,
+      onChange: () => {},
+    }),
+  );
+  assert.match(missingReqHtml, /Jurisdiction › Country[\s\S]*?aria-label="required"/);
+  assert.doesNotMatch(missingReqHtml, /Jurisdiction › Region/);
+
+  // updateRecordField keeps formatted <-> structured address parts in sync and prunes empty addresses cleanly.
+  const syncedFull = updateRecordField(
+    docSchema,
+    docSchema,
+    sampleLicense,
+    'fields.holder.address.street',
+    '121 NE 34TH ST',
+  );
+  assert.equal(getAtPath(syncedFull, 'fields.holder.address.street'), '121 NE 34TH ST');
+  assert.equal(getAtPath(syncedFull, 'fields.holder.address.formatted'), '121 NE 34TH ST, MIAMI, FL 33137, US');
+
+  const addrSchema = resolvePathSchema(docSchema, 'fields.holder.address')!;
+  const syncedScoped = updateRecordField(
+    addrSchema,
+    docSchema,
+    sampleLicense.fields.holder.address,
+    'street',
+    '121 NE 34TH ST',
+  );
+  assert.equal(syncedScoped.street, '121 NE 34TH ST');
+  assert.equal(syncedScoped.formatted, '121 NE 34TH ST, MIAMI, FL 33137, US');
+
+  const clearedSoleStreet = updateRecordField(
+    docSchema,
+    docSchema,
+    { label: 'ID', fields: { documentNumber: 'D1', holder: { address: { formatted: '444 ST', street: '444 ST' } } } },
+    'fields.holder.address.street',
+    undefined,
+  );
+  assert.equal(getAtPath(clearedSoleStreet, 'fields.holder'), undefined);
+
+  const formattedDirect = updateRecordField(
+    addrSchema,
+    docSchema,
+    { formatted: '444 ST', street: '444 ST', locality: 'MIAMI' },
+    'formatted',
+    '121 NE 34TH ST, MIAMI, FL 33137',
+  );
+  assert.deepEqual(formattedDirect, { formatted: '121 NE 34TH ST, MIAMI, FL 33137' });
 
   const review: CaptureReview & { id: string } = {
     id: 'rec-dl-1',
@@ -310,7 +391,7 @@ test('RecordEditor and ReviewItemRow render nested editable fields, prefix-highl
   assert.match(collapsedHtml, /class="review-fact-chip is-uncertain"[^>]*>444 NE 34TH ST, MIAMI, FL 33137<\/button>/);
   assert.match(collapsedHtml, /class="review-fact-chip is-uncertain"[^>]*>D123-456-90-123-0<\/button>/);
 
-  // Active inline popover on fields.holder.address renders scoped RecordEditor with amber Verify address inputs.
+  // Active inline popover on fields.holder.address renders scoped RecordEditor with structured amber Verify inputs (no redundant Formatted).
   const addrPopoverHtml = renderToStaticMarkup(
     createElement(ReviewItemRow, {
       ...baseRowProps,
@@ -322,11 +403,11 @@ test('RecordEditor and ReviewItemRow render nested editable fields, prefix-highl
     }),
   );
   assert.match(addrPopoverHtml, /review-inline-group-label">Holder › Address<\/div>/);
-  assert.match(addrPopoverHtml, /<textarea[^>]*>444 NE 34TH ST, MIAMI, FL 33137<\/textarea>/);
+  assert.doesNotMatch(addrPopoverHtml, /Formatted<span class="editor-verify-tag">Verify<\/span>/);
   assert.match(addrPopoverHtml, /<textarea[^>]*>444 NE 34TH ST<\/textarea>/);
   assert.match(addrPopoverHtml, /value="MIAMI"/);
-  assert.match(addrPopoverHtml, /Formatted<span class="editor-verify-tag">Verify<\/span>/);
   assert.match(addrPopoverHtml, /Street<span class="editor-verify-tag">Verify<\/span>/);
+  assert.match(addrPopoverHtml, /Postal code<span class="editor-verify-tag">Verify<\/span>/);
 
   // Active inline popover on fields.documentNumber renders single-field Document number control.
   const docNumPopoverHtml = renderToStaticMarkup(

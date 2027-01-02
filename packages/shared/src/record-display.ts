@@ -423,14 +423,21 @@ function withVisit<T>(obj: object, seen: WeakSet<object> | undefined, fn: (v: We
 const ADDRESS_PART_KEYS = ['street', 'locality', 'region', 'postalCode', 'countryCode'] as const;
 const ADDRESS_ALL_KEYS = new Set<string>(['formatted', ...ADDRESS_PART_KEYS]);
 
+/** Formats structured address parts (`street`, `locality`, `region`, `postalCode`, `countryCode`) into one line. */
+export function formatAddressParts(value: Fields): string | undefined {
+  const part = (key: (typeof ADDRESS_PART_KEYS)[number]) => (typeof value[key] === 'string' ? value[key].trim() : '');
+  const regionPostal = [part('region'), part('postalCode')].filter(Boolean).join(' ');
+  const parts = [part('street'), part('locality'), regionPostal, part('countryCode')].filter(Boolean);
+  return parts.length ? parts.join(', ') : undefined;
+}
+
 function formatAddress(value: Fields): string | undefined {
   const keys = Object.keys(value).filter(key => !HIDDEN_FIELDS.has(key));
   if (!keys.length || !keys.every(key => ADDRESS_ALL_KEYS.has(key)) || !keys.some(key => key !== 'region')) {
     return undefined;
   }
   if (typeof value.formatted === 'string' && value.formatted.trim()) return value.formatted.trim();
-  const parts = ADDRESS_PART_KEYS.map(key => (typeof value[key] === 'string' ? value[key].trim() : '')).filter(Boolean);
-  return parts.length ? parts.join(', ') : undefined;
+  return formatAddressParts(value);
 }
 
 const isAtomicFactObject = (value: Fields): boolean =>

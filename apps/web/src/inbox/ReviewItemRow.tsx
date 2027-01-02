@@ -1,6 +1,7 @@
 import { AlertCircle, LoaderCircle, Paperclip, Pencil, Upload } from 'lucide-react';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
 import {
+  fieldShape,
   formatFieldPath,
   getAtPath,
   recordFacts,
@@ -101,11 +102,12 @@ export function ReviewItemRow({
   const hasMoreDiffs = allDiffs.length > COMPACT_DIFF_LIMIT;
   const hiddenDiffCount = hiddenDiffs.length;
   const hiddenRemovalCount = hiddenDiffs.filter(diff => diff.kind === 'removed').length;
+  const normalizePath = (path: string) => path.replace(/^\/+/, '').replaceAll('/', '.');
   const verifiedList = draft.verifiedFields ?? [];
   const verifiedSet = new Set(verifiedList);
   const isVerifiedPath = (path: string) => verifiedList.some(v => path === v || path.startsWith(`${v}.`));
   const serverIssues = reviewValidationIssues(review).filter(issue => {
-    const normalized = issue.path.replace(/^\/+/, '').replaceAll('/', '.');
+    const normalized = normalizePath(issue.path);
     const leaf = normalized.split('.').at(-1) ?? normalized;
     return !isVerifiedPath(normalized) && !verifiedSet.has(leaf);
   });
@@ -119,7 +121,9 @@ export function ReviewItemRow({
     seenIssueKeys.add(key);
     return true;
   });
-  const uncertainList = reviewUncertainFields(review).filter(item => !isVerifiedPath(item.field));
+  const uncertainList = reviewUncertainFields(review)
+    .map(item => ({ ...item, field: normalizePath(item.field) }))
+    .filter(item => !isVerifiedPath(item.field));
   const uncertainSet = new Set(uncertainList.map(item => item.field));
   const uncertainReasons = new Map(uncertainList.map(item => [item.field, item.reason]));
   const canEdit = !done && !isDeleteItem && !isEditing;
@@ -139,6 +143,9 @@ export function ReviewItemRow({
   const shownFacts = draft.showAllSummary ? fullFacts : collapsedFacts;
   const activeInlineSchema =
     activeInline && !activeInline.isTitle ? resolvePathSchema(schema, activeInline.field) : undefined;
+  const activeInlineIsGroup = Boolean(
+    activeInlineSchema && fieldShape(activeInlineSchema, schema).kind === 'Group of fields',
+  );
   const isPathRequired = (path: string) => {
     const dot = path.lastIndexOf('.');
     const parent = dot === -1 ? resolveSchema(schema, schema) : resolvePathSchema(schema, path.slice(0, dot));
@@ -148,6 +155,17 @@ export function ReviewItemRow({
   const markVerified = (field: string) => {
     const existing = draft.verifiedFields ?? [];
     return existing.includes(field) ? existing : [...existing, field];
+  };
+  const startFieldEdit = (next: ReviewInlineEditState) => {
+    if (
+      activeInline &&
+      !activeInline.isTitle &&
+      activeInline.field !== next.field &&
+      JSON.stringify(getAtPath(draft.data, activeInline.field)) !== JSON.stringify(activeInline.originalValue)
+    ) {
+      onUpdateDraft({ verifiedFields: markVerified(activeInline.field) });
+    }
+    onSetInlineEdit(next);
   };
   const commitInlineField = (field: string) => {
     onUpdateDraft({ verifiedFields: markVerified(field) });
@@ -230,7 +248,7 @@ export function ReviewItemRow({
             uncertainReasons={uncertainReasons}
             onToggleShowAll={() => onUpdateDraft({ showAllSummary: !draft.showAllSummary })}
             onToggleShowAllDiffs={() => onUpdateDraft({ showAllDiffs: !draft.showAllDiffs })}
-            onStartFieldEdit={onSetInlineEdit}
+            onStartFieldEdit={startFieldEdit}
             onCommitField={commitInlineField}
           />
         </div>
@@ -245,7 +263,7 @@ export function ReviewItemRow({
             onChangeValue={nextVal =>
               onUpdateDraft({
                 data: setAtPath(draft.data, activeInline.field, nextVal),
-                verifiedFields: markVerified(activeInline.field),
+                ...(activeInlineIsGroup ? {} : { verifiedFields: markVerified(activeInline.field) }),
               })
             }
             onDone={() => commitInlineField(activeInline.field)}

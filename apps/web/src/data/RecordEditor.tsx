@@ -2,10 +2,12 @@ import { useId } from 'react';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
 import {
   fieldShape,
+  formatAddressParts,
   formatFieldPath,
   getAtPath,
   humanize,
   isTechnicalField,
+  resolvePathSchema,
   setAtPath,
 } from '@briand/shared/record-display';
 import { localOffsetIso } from '@briand/shared/record-temporal';
@@ -228,6 +230,9 @@ function Field({
 }
 
 const MAX_EDITOR_DEPTH = 5;
+const ADDRESS_PART_SET = new Set(['street', 'locality', 'region', 'postalCode', 'countryCode']);
+const isAddressSchema = (s: { properties?: Record<string, JsonSchema> }) =>
+  !!s.properties && 'formatted' in s.properties && ['street', 'locality', 'postalCode'].some(k => k in s.properties!);
 const matchesHighlight = (path: string, highlighted?: ReadonlySet<string>, includeDescendants = false) =>
   !!highlighted?.size &&
   [...highlighted].some(
@@ -245,8 +250,14 @@ function collectEditorFields(
   const walk = (cur: JsonSchema, prefix: string, depth: number, parentPresent: boolean) => {
     const s = objectSchema(cur, root);
     const required = new Set(s.required ?? []);
+    const isAddr = isAddressSchema(s);
+    const addrObj = isAddr ? (prefix ? getAtPath(value, prefix) : value) : undefined;
+    const hasStructuredAddr =
+      isAddr &&
+      isFields(addrObj) &&
+      [...ADDRESS_PART_SET].some(key => typeof addrObj[key] === 'string' && addrObj[key].trim().length > 0);
     for (const [name, prop] of Object.entries(s.properties ?? {})) {
-      if (isTechnicalField(name)) continue;
+      if (isTechnicalField(name) || (name === 'formatted' && hasStructuredAddr)) continue;
       const path = prefix ? `${prefix}.${name}` : name;
       const kind = fieldShape(prop, root).kind;
       const req = parentPresent && required.has(name);
@@ -258,7 +269,7 @@ function collectEditorFields(
       } else if (kind === 'Group of fields' && depth < MAX_EDITOR_DEPTH) {
         const present = isFields(getAtPath(value, path));
         if (everyField || req || present || matchesHighlight(path, highlightedFields, true)) {
-          walk(prop, path, depth + 1, present);
+          walk(prop, path, depth + 1, present || req);
         }
       }
     }
@@ -306,6 +317,31 @@ export function InlineFieldControl({
   );
 }
 
+/** Updates a leaf field immutably, keeping structured address parts and `formatted` in sync. */
+export function updateRecordField(
+  schema: JsonSchema,
+  root: JsonSchema,
+  value: Fields,
+  path: string,
+  next: unknown,
+): Fields {
+  let updated = setAtPath(value, path, next);
+  const dot = path.lastIndexOf('.');
+  const parentPath = dot === -1 ? '' : path.slice(0, dot);
+  const leaf = dot === -1 ? path : path.slice(dot + 1);
+  const parentSchema = objectSchema(parentPath ? (resolvePathSchema(schema, parentPath) ?? {}) : schema, root);
+  if (isAddressSchema(parentSchema)) {
+    const sibling = (key: string) => (parentPath ? `${parentPath}.${key}` : key);
+    if (ADDRESS_PART_SET.has(leaf)) {
+      const addr = parentPath ? getAtPath(updated, parentPath) : updated;
+      updated = setAtPath(updated, sibling('formatted'), isFields(addr) ? formatAddressParts(addr) : undefined);
+    } else if (leaf === 'formatted' && typeof next === 'string' && next.trim()) {
+      for (const part of ADDRESS_PART_SET) updated = setAtPath(updated, sibling(part), undefined);
+    }
+  }
+  return updated;
+}
+
 /**
  * A compact form for one record: the fields it already has and the ones the schema
  * requires, or every simple field once the person asks for more. Provenance, links
@@ -339,7 +375,7 @@ export function RecordEditor({
           required={field.required}
           uncertain={field.uncertain}
           value={getAtPath(value, field.path)}
-          onChange={next => onChange(setAtPath(value, field.path, next))}
+          onChange={next => onChange(updateRecordField(schema, root, value, field.path, next))}
         />
       ))}
     </div>
