@@ -4,6 +4,7 @@ import {
   CONFIG_CACHE_TTL_MS,
   DEFAULT_MINT_URL,
   MAX_PREPARED_BLIND_BATCHES,
+  PREPARED_BLIND_EXPIRED_RETENTION_MS,
   PREPARED_BLIND_RECOVERY_TTL_MS,
   PREPARED_BLIND_STATE_KEY,
   RAW_TOKEN_BYTES,
@@ -21,6 +22,9 @@ import {
   type StoredPreparedBlindBatch,
   type StoredPreparedBlindBatchMap,
 } from './types';
+
+export const INVITE_RECEIPT_EXPIRED_MESSAGE =
+  "That invite code was already attempted here and the 5-minute recovery window has passed. Contact support with your Support ID if your plan didn't activate.";
 
 export class MintProtocolError extends Error {
   constructor(
@@ -271,10 +275,27 @@ function isValidStoredPreparedBlindBatch(item: unknown): item is StoredPreparedB
       parsed.mintUrl.trim().length > 0 &&
       typeof parsed.createdAtMs === 'number' &&
       Number.isFinite(parsed.createdAtMs) &&
+      (parsed.lastAttemptAtMs === undefined ||
+        (typeof parsed.lastAttemptAtMs === 'number' && Number.isFinite(parsed.lastAttemptAtMs))) &&
       Array.isArray(parsed.states) &&
       parsed.states.length > 0 &&
       parsed.states.every(isValidPreparedState),
   );
+}
+
+export function getPreparedBlindBatchLastAttemptAtMs(
+  batch: Pick<StoredPreparedBlindBatch, 'createdAtMs' | 'lastAttemptAtMs'>,
+): number {
+  return typeof batch.lastAttemptAtMs === 'number' && Number.isFinite(batch.lastAttemptAtMs)
+    ? batch.lastAttemptAtMs
+    : batch.createdAtMs;
+}
+
+export function isPreparedBlindBatchResumable(
+  batch: Pick<StoredPreparedBlindBatch, 'createdAtMs' | 'lastAttemptAtMs'>,
+  nowMs: number = Date.now(),
+): boolean {
+  return nowMs - getPreparedBlindBatchLastAttemptAtMs(batch) <= PREPARED_BLIND_RECOVERY_TTL_MS;
 }
 
 export function preparedBlindBatchKey(mintUrl: string, inviteCodeHash: string): string {
@@ -289,18 +310,24 @@ function prunePreparedBlindBatchEntries(
   let order = 0;
   for (const item of rawEntries) {
     if (!isValidStoredPreparedBlindBatch(item)) continue;
-    if (nowMs - item.createdAtMs > PREPARED_BLIND_RECOVERY_TTL_MS) continue;
+    const lastAttemptAtMs = getPreparedBlindBatchLastAttemptAtMs(item);
+    if (nowMs - lastAttemptAtMs > PREPARED_BLIND_EXPIRED_RETENTION_MS) continue;
     const normalizedMintUrl = normalizeBaseUrl(item.mintUrl);
     const key = preparedBlindBatchKey(normalizedMintUrl, item.inviteCodeHash);
     const normalized: StoredPreparedBlindBatch =
       normalizedMintUrl === item.mintUrl ? item : { ...item, mintUrl: normalizedMintUrl };
     const existing = deduped.get(key);
-    if (!existing || normalized.createdAtMs >= existing.batch.createdAtMs) {
+    if (!existing || lastAttemptAtMs >= getPreparedBlindBatchLastAttemptAtMs(existing.batch)) {
       deduped.set(key, { batch: normalized, order: order++ });
     }
   }
   const sorted = [...deduped.entries()]
-    .sort(([, a], [, b]) => a.batch.createdAtMs - b.batch.createdAtMs || a.order - b.order)
+    .sort(
+      ([, a], [, b]) =>
+        getPreparedBlindBatchLastAttemptAtMs(a.batch) - getPreparedBlindBatchLastAttemptAtMs(b.batch) ||
+        a.batch.createdAtMs - b.batch.createdAtMs ||
+        a.order - b.order,
+    )
     .slice(-MAX_PREPARED_BLIND_BATCHES);
   const result: Record<string, StoredPreparedBlindBatch> = {};
   for (const [key, { batch }] of sorted) {
@@ -326,7 +353,7 @@ function persistPreparedBlindBatchMap(
   return pruned;
 }
 
-export function readPreparedBlindBatches(
+export function readRetainedPreparedBlindBatches(
   storage?: StorageLike,
   nowMs?: number,
 ): Record<string, StoredPreparedBlindBatch> {
@@ -411,6 +438,31 @@ export function readPreparedBlindBatches(
   return pruned;
 }
 
+export function readRetainedPreparedBlindBatch(
+  mintUrl: string,
+  inviteCodeHash: string,
+  storage?: StorageLike,
+  nowMs?: number,
+): StoredPreparedBlindBatch | null {
+  const entries = readRetainedPreparedBlindBatches(storage, nowMs);
+  return entries[preparedBlindBatchKey(mintUrl, inviteCodeHash)] ?? null;
+}
+
+export function readPreparedBlindBatches(
+  storage?: StorageLike,
+  nowMs?: number,
+): Record<string, StoredPreparedBlindBatch> {
+  const effectiveNow = nowMs ?? Date.now();
+  const retained = readRetainedPreparedBlindBatches(storage, nowMs);
+  const resumable: Record<string, StoredPreparedBlindBatch> = {};
+  for (const [key, batch] of Object.entries(retained)) {
+    if (isPreparedBlindBatchResumable(batch, effectiveNow)) {
+      resumable[key] = batch;
+    }
+  }
+  return resumable;
+}
+
 export function readPreparedBlindBatch(
   mintUrl: string,
   inviteCodeHash: string,
@@ -424,7 +476,7 @@ export function readPreparedBlindBatch(
 export function writePreparedBlindBatch(batch: StoredPreparedBlindBatch, storage?: StorageLike, nowMs?: number): void {
   const resolved = resolveStorage(storage);
   const effectiveNow = nowMs ?? Date.now();
-  const entries = readPreparedBlindBatches(resolved, effectiveNow);
+  const entries = readRetainedPreparedBlindBatches(resolved, effectiveNow);
   const normalized: StoredPreparedBlindBatch = { ...batch, mintUrl: normalizeBaseUrl(batch.mintUrl) };
   const key = preparedBlindBatchKey(normalized.mintUrl, normalized.inviteCodeHash);
   // Delete before re-inserting so the newly written entry is newest on timestamp ties.
@@ -441,7 +493,7 @@ export function removePreparedBlindBatch(
 ): void {
   const resolved = resolveStorage(storage);
   const effectiveNow = nowMs ?? Date.now();
-  const entries = readPreparedBlindBatches(resolved, nowMs);
+  const entries = readRetainedPreparedBlindBatches(resolved, nowMs);
   const key = preparedBlindBatchKey(mintUrl, inviteCodeHash);
   if (!(key in entries)) {
     if (Object.keys(entries).length === 0) resolved.removeItem(PREPARED_BLIND_STATE_KEY);
@@ -486,11 +538,23 @@ export async function hasMatchingPreparedBatch(
   return Boolean(await findMatchingPreparedBatch(inviteCode, { mintUrl, storage, nowMs }));
 }
 
+async function findRetainedPreparedBatch(
+  inviteCode: string,
+  options: { mintUrl?: string; storage?: StorageLike; nowMs?: number } = {},
+): Promise<StoredPreparedBlindBatch | null> {
+  const code = inviteCode.trim();
+  if (!code) return null;
+  const mintUrl = normalizeBaseUrl(options.mintUrl || DEFAULT_MINT_URL);
+  const codeHash = await sha256Hex(code);
+  return readRetainedPreparedBlindBatch(mintUrl, codeHash, options.storage, options.nowMs);
+}
+
 /**
  * Inspects an invite code for UI verification and redemption.
- * Checks for a matching saved `PreparedBlindBatch` within Mint's 5-minute recovery window
- * BEFORE rejecting `valid: false` or `remainingUses <= 0` so a page reload after a dropped
- * Mint commit response can resume activation via `redeemTypedInvite` without losing the invite.
+ * - Within 5 minutes of the last redeem attempt: resumes a matching `PreparedBlindBatch`
+ *   even when `/v1/invites/info` returns `valid: false` or `remainingUses <= 0`.
+ * - Between 5 minutes and 24 hours after the last redeem attempt: does NOT resume, and
+ *   surfaces Support ID recovery guidance when `/v1/invites/info` reports the invite exhausted.
  */
 export async function inspectInviteForRedemption(
   inviteCode: string,
@@ -500,7 +564,11 @@ export async function inspectInviteForRedemption(
   if (!code) {
     throw new MintProtocolError('Enter an invite code first.', 400, 'InviteCodeRequired');
   }
-  const matchingBatch = await findMatchingPreparedBatch(code, options);
+  const retainedBatch = await findRetainedPreparedBatch(code, options);
+  const effectiveNow = options.nowMs ?? Date.now();
+  const matchingBatch =
+    retainedBatch && isPreparedBlindBatchResumable(retainedBatch, effectiveNow) ? retainedBatch : null;
+  const hasExpiredBatch = Boolean(retainedBatch && !matchingBatch);
   try {
     const info = await inspectInvite(code, options);
     if (matchingBatch) {
@@ -524,6 +592,8 @@ export async function inspectInviteForRedemption(
           resumable: true,
         };
       }
+    } else if (hasExpiredBatch && (!info.valid || info.remainingUses <= 0)) {
+      throw new MintProtocolError(INVITE_RECEIPT_EXPIRED_MESSAGE, 409, 'InviteReceiptExpired');
     }
     return info;
   } catch (err) {
@@ -685,6 +755,7 @@ export async function redeemTypedInvite(params: {
   config?: MintConfigDocument;
   fetchFn?: typeof fetch;
   storage?: StorageLike;
+  nowMs?: number;
   onTokensUnblinded?: (result: RedeemTypedInviteResult) => void;
 }): Promise<RedeemTypedInviteResult> {
   const code = params.inviteCode.trim();
@@ -694,11 +765,14 @@ export async function redeemTypedInvite(params: {
   const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
   const fetchFn = params.fetchFn ?? fetch;
   const storage = resolveStorage(params.storage);
+  const getNow = () => params.nowMs ?? Date.now();
   const inviteCodeHash = await sha256Hex(code);
 
   let config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
-  const savedBatch = readPreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+  const retainedBatch = readRetainedPreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
+  const savedBatch = retainedBatch && isPreparedBlindBatchResumable(retainedBatch, getNow()) ? retainedBatch : null;
   const hasMatchingSavedBatch = Boolean(savedBatch);
+  const hasExpiredSavedBatch = Boolean(retainedBatch && !savedBatch);
 
   let info = params.inviteInfo;
   if (!info) {
@@ -713,6 +787,7 @@ export async function redeemTypedInvite(params: {
   }
 
   let states: PreparedBlindState[];
+  let activeBatch: StoredPreparedBlindBatch;
   let reusedState = false;
 
   if (
@@ -723,43 +798,53 @@ export async function redeemTypedInvite(params: {
       multisetSignature(savedBatch.states) === multisetSignature(expandGrantSpecs(info.grants)))
   ) {
     states = savedBatch.states;
+    activeBatch = savedBatch;
     reusedState = true;
   } else {
     if (!info || !info.valid || info.remainingUses <= 0) {
+      if (hasExpiredSavedBatch) {
+        throw new MintProtocolError(INVITE_RECEIPT_EXPIRED_MESSAGE, 409, 'InviteReceiptExpired');
+      }
       throw new MintProtocolError('That invite code is invalid, already used, or expired.', 409, 'InviteExhausted');
     }
     states = await createPreparedStates(inviteCodeHash, info.grants, config);
-    writePreparedBlindBatch({ inviteCodeHash, mintUrl, createdAtMs: Date.now(), states }, storage);
+    const createdAtMs = getNow();
+    activeBatch = { inviteCodeHash, mintUrl, createdAtMs, lastAttemptAtMs: createdAtMs, states };
   }
 
-  const sendRedeem = async (currentStates: readonly PreparedBlindState[]) =>
-    fetchFn(`${mintUrl}/v1/invites/redeem`, {
+  const sendRedeem = async (batch: StoredPreparedBlindBatch, preserveLastAttemptAt = false) => {
+    const attemptAtMs = preserveLastAttemptAt ? getPreparedBlindBatchLastAttemptAtMs(batch) : getNow();
+    const updatedBatch: StoredPreparedBlindBatch = { ...batch, lastAttemptAtMs: attemptAtMs };
+    writePreparedBlindBatch(updatedBatch, storage, params.nowMs);
+    return fetchFn(`${mintUrl}/v1/invites/redeem`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         inviteCode: code,
-        outputs: currentStates.map(slot => ({ kid: slot.kid, blindedMsg: slot.blindedMsg })),
+        outputs: updatedBatch.states.map(slot => ({ kid: slot.kid, blindedMsg: slot.blindedMsg })),
       }),
     });
+  };
 
-  let res = await sendRedeem(states);
+  let res = await sendRedeem(activeBatch, !reusedState);
 
   // Quarter rollover handling: Mint checks redeemIdempotency FIRST and rejects InvalidOutputKey
   // pre-consumption. Refetch mint-config.json with cache: 'no-store', re-blind once, and retry!
   if (res.status === 400) {
     const err = await parseErrorBody(res);
     if (err.code === 'InvalidOutputKey') {
-      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
       config = await fetchMintConfig(mintUrl, fetchFn, { forceRefresh: true, cache: 'no-store' });
       const grantsForRetry: MintGrantSpec[] =
         info && info.grants.length > 0 ? info.grants : grantsFromPreparedStates(states);
       states = await createPreparedStates(inviteCodeHash, grantsForRetry, config);
       reusedState = false;
-      writePreparedBlindBatch({ inviteCodeHash, mintUrl, createdAtMs: Date.now(), states }, storage);
-      res = await sendRedeem(states);
+      const retryAtMs = getNow();
+      activeBatch = { inviteCodeHash, mintUrl, createdAtMs: retryAtMs, lastAttemptAtMs: retryAtMs, states };
+      res = await sendRedeem(activeBatch, true);
     } else {
       if (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code)) {
-        removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+        removePreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
       }
       throw new MintProtocolError(`Could not redeem invite (${res.status}): ${err.detail}`, res.status, err.code);
     }
@@ -767,13 +852,9 @@ export async function redeemTypedInvite(params: {
 
   if (!res.ok) {
     const err = await parseErrorBody(res);
-    if (res.status === 409 && (err.code === 'InviteExhausted' || !err.code) && reusedState) {
-      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
-      throw new MintProtocolError(
-        'This invite code was already redeemed and its 5-minute recovery window has expired. Contact support with your Support ID to have a replacement invite issued.',
-        409,
-        'InviteReceiptExpired',
-      );
+    if (res.status === 409 && (err.code === 'InviteExhausted' || !err.code) && (reusedState || hasExpiredSavedBatch)) {
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
+      throw new MintProtocolError(INVITE_RECEIPT_EXPIRED_MESSAGE, 409, 'InviteReceiptExpired');
     }
     if (
       res.status === 403 ||
@@ -782,7 +863,7 @@ export async function redeemTypedInvite(params: {
       res.status === 410 ||
       (err.code && PERMANENT_INVITE_ERROR_CODES.has(err.code))
     ) {
-      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+      removePreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
     }
     if (res.status === 404 || res.status === 409 || res.status === 410) {
       throw new MintProtocolError('That invite code is invalid, already used, or expired.', res.status, err.code);
@@ -810,6 +891,6 @@ export async function redeemTypedInvite(params: {
 
   // Persist unblinded tokens via callback BEFORE wiping `inv` for this invite!
   params.onTokensUnblinded?.(result);
-  removePreparedBlindBatch(mintUrl, inviteCodeHash, storage);
+  removePreparedBlindBatch(mintUrl, inviteCodeHash, storage, params.nowMs);
   return result;
 }

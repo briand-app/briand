@@ -108,7 +108,7 @@ export const retrySignInNow=()=>{};
     }),
   );
   await page.route('**/src/confidential/config.ts*', async route => {
-    const response = await route.fetch();
+    const response = await route.fetch({ maxRetries: 2 });
     const body = (await response.text()).replace(
       /\blet\s+egressGuardInstalled\s*=\s*(?:false|!1)\b/,
       'let egressGuardInstalled = true',

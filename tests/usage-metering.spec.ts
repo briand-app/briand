@@ -4,7 +4,7 @@ import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-proto
 import { MEDIA_GENERATION_APPROVAL_WAIT_CODE, quoteExternalMedia } from '@briand/shared/external-media';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { mockBrowserData } from './browser-data-mock';
-import { makeAccountOverview, makeJob, mockStandardApiRoutes } from './background-api-mock';
+import { makeAccountOverview, makeJob, mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 function toBase64Url(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('base64url');
@@ -97,6 +97,7 @@ async function setupUsageFixture(
 
 test('Sidebar UsageWidget (expanded + compact) & UsagePopover display 3 AI buckets, Cloud Storage estimate, and omit Dreaming', async ({
   page,
+  isMobile,
 }) => {
   await setupUsageFixture(page, {
     storageRecordSizes: [15 * 1024 * 1024, 9 * 1024 * 1024], // ~24 MB
@@ -134,6 +135,7 @@ test('Sidebar UsageWidget (expanded + compact) & UsagePopover display 3 AI bucke
   });
 
   await page.goto('/');
+  await openNavigation(page);
   const widget = page.getByTestId('sidebar-usage-widget');
   await expect(widget).toBeVisible();
   await expect(widget).toHaveClass(/is-warn/); // amber at >= 75%!
@@ -158,6 +160,7 @@ test('Sidebar UsageWidget (expanded + compact) & UsagePopover display 3 AI bucke
   // Close popover, collapse sidebar into compact mode, and verify compact ring widget opens popover cleanly
   await popover.getByRole('button', { name: 'Close usage' }).click();
   await expect(popover).toHaveCount(0);
+  if (isMobile) return;
   await page.getByRole('button', { name: 'Collapse sidebar' }).click();
 
   const compactWidget = page.getByTestId('sidebar-usage-widget-compact');
@@ -983,6 +986,7 @@ test('Finding #8: delegated browser queries authorized Briand & Files modules ex
   });
 
   await page.goto('/');
+  await openNavigation(page);
   await page.getByTestId('sidebar-usage-widget').click();
   await expect(page.getByTestId('usage-popover-storage')).toContainText('~24 MB / 1 GB');
   expect(seenModules).toContain(BRIAND_PRIVATE_PROTOCOL_URI);
@@ -1152,6 +1156,7 @@ test('P2 #22: expired plan does not fire a duplicate overview fetch on mount or 
   await page.waitForTimeout(200);
   expect(overviewCalls).toBe(callsAfterMount);
 
+  await openNavigation(page);
   await page.getByRole('button', { name: /Settings and identity/ }).click();
   await expect(page.getByTestId('plan-and-usage-section')).toBeVisible();
   await page.waitForTimeout(200);

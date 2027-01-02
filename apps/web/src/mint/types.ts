@@ -11,6 +11,11 @@ export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const CONFIG_CACHE_TTL_MS = 300_000;
 /** Matches Mint's 5-minute `redeemIdempotency` receipt window for interrupted redemptions. */
 export const PREPARED_BLIND_RECOVERY_TTL_MS = 300_000;
+/**
+ * Retains expired prepared blind batches for 24 hours (without ever replaying their outputs)
+ * so retries after the 5-minute receipt window surface Support ID guidance instead of a generic invalid error.
+ */
+export const PREPARED_BLIND_EXPIRED_RETENTION_MS = 24 * 60 * 60_000;
 /** Maximum number of concurrent prepared blind batches retained across invites in browser storage. */
 export const MAX_PREPARED_BLIND_BATCHES = 16;
 /** Unified browser lock serializing ALL invite, storage handoff, and AI redemption mutations. */
@@ -112,6 +117,8 @@ export interface StoredPreparedBlindBatch {
   inviteCodeHash: string;
   mintUrl: string;
   createdAtMs: number;
+  /** Timestamp of the most recent `POST /v1/invites/redeem` attempt (defaults to `createdAtMs`). */
+  lastAttemptAtMs?: number;
   states: PreparedBlindState[];
 }
 

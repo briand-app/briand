@@ -1241,7 +1241,8 @@ test('P2 #23: expired resumable PreparedBlindBatch clears Resume activation CTA 
   );
 
   await onboarding.getByRole('button', { name: /Resume activation/ }).click();
-  await expect(onboarding.getByRole('alert')).toContainText('invalid, already used, or expired');
+  await expect(onboarding.getByRole('alert')).toContainText('5-minute recovery window has passed');
+  await expect(onboarding.getByRole('alert')).toContainText('Support ID');
   await expect(onboarding.getByRole('button', { name: /Resume activation/ })).toHaveCount(0);
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeVisible();
 });
@@ -1381,12 +1382,14 @@ test('Round 3 Rev 2 #8 + P2 #5: transient pending AI failure does not block work
 
   // P2 #5: Resolve pending AI in Settings -> returning to Chat clears stale inviteApplyError & restores ChatStarters!
   failRedeem = false;
+  await openNavigation(page);
   await page.getByRole('button', { name: /Settings and identity/ }).click();
   const finishBtn = page.getByRole('button', { name: 'Finish applying' });
   await expect(finishBtn).toBeVisible();
   await finishBtn.click();
   await expect(finishBtn).toHaveCount(0);
 
+  await openNavigation(page);
   await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Chat' }).click();
   await expect(page.getByRole('button', { name: 'Retry applying invite' })).toHaveCount(0);
   await expect(
